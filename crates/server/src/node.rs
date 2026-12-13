@@ -106,6 +106,13 @@ impl NodeIdentity {
         base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())
     }
 
+    /// Ed25519 signature over `payload`, base64url without padding. This is the
+    /// wire format of the `X-Svyaz-Signature` header of the S2S protocol.
+    pub fn sign_url_safe(&self, payload: &str) -> String {
+        let signature = self.signing.sign(payload.as_bytes());
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes())
+    }
+
     /// Fill `signature` so a client can verify the whole `/api/node/info` body.
     pub fn sign_info(&self, info: &mut NodeInfoResponse) {
         info.signature = self.sign(&info.signing_payload());
@@ -197,6 +204,32 @@ pub fn verify_signature(public_key_b64: &str, payload: &str, signature_b64: &str
         return false;
     };
     let Ok(signature) = base64::engine::general_purpose::STANDARD.decode(signature_b64.trim())
+    else {
+        return false;
+    };
+    let Ok(signature) = Signature::from_slice(&signature) else {
+        return false;
+    };
+    key.verify_strict(payload.as_bytes(), &signature).is_ok()
+}
+
+/// Verify an S2S request signature (base64url, no padding).
+pub fn verify_url_safe_signature(
+    public_key_b64: &str,
+    payload: &str,
+    signature_b64url: &str,
+) -> bool {
+    let Ok(key_bytes) = base64::engine::general_purpose::STANDARD.decode(public_key_b64.trim())
+    else {
+        return false;
+    };
+    let Ok(key_bytes) = <[u8; 32]>::try_from(key_bytes.as_slice()) else {
+        return false;
+    };
+    let Ok(key) = VerifyingKey::from_bytes(&key_bytes) else {
+        return false;
+    };
+    let Ok(signature) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(signature_b64url)
     else {
         return false;
     };

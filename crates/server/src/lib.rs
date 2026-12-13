@@ -13,6 +13,7 @@ pub mod db;
 pub mod download_page;
 pub mod dpi;
 pub mod fcm;
+pub mod federation;
 pub mod media;
 pub mod node;
 pub mod relay;
@@ -135,6 +136,16 @@ pub struct ServerConfig {
     pub sfu_public_ip: Option<String>,
     /// Devices allowed in one group call (`SFU_MAX_PARTICIPANTS`).
     pub sfu_max_participants: usize,
+    /// Server-to-server federation policy (`SVYAZ_FEDERATION_MODE`): `off`
+    /// (default), `allowlist` or `open`.
+    pub federation_mode: federation::FederationMode,
+    /// Dev/test escape hatch: allow S2S requests to loopback/RFC1918 hosts
+    /// (`SVYAZ_FEDERATION_ALLOW_PRIVATE_NET=1`). Never enable it in production.
+    pub federation_allow_private_net: bool,
+    /// Base of the exponential outbox retry (tests set it to ~100 ms).
+    pub federation_outbox_retry_base_ms: u64,
+    /// Attempts before a queued event is marked `dead`.
+    pub federation_outbox_max_attempts: i64,
 }
 
 impl Default for ServerConfig {
@@ -184,13 +195,21 @@ impl Default for ServerConfig {
             sfu_bind_addr: Some(format!("0.0.0.0:{}", messeger_shared::DEFAULT_SFU_PORT)),
             sfu_public_ip: None,
             sfu_max_participants: messeger_media_sfu::sfu::SFU_MAX_PARTICIPANTS,
+            federation_mode: federation::FederationMode::Off,
+            federation_allow_private_net: false,
+            federation_outbox_retry_base_ms: 5_000,
+            federation_outbox_max_attempts: 20,
         }
     }
 }
 
 impl ServerConfig {
     /// Read overrides from the environment (used by `scripts/dev-server.ps1`).
-    pub fn from_env() -> Self {
+    ///
+    /// Returns an error for an invalid value instead of silently falling back:
+    /// a typo in `SVYAZ_FEDERATION_MODE` must stop the node at startup, not
+    /// leave it in an unexpected trust mode.
+    pub fn from_env() -> Result<Self, String> {
         let mut cfg = Self::default();
         if let Ok(dir) = env_any(&["SVYAZ_DATA_DIR", "MESSENGER_DATA_DIR", "MESSEGER_DATA_DIR"]) {
             cfg.data_dir = PathBuf::from(dir);
@@ -408,7 +427,34 @@ impl ServerConfig {
         {
             cfg.sfu_max_participants = value.clamp(2, 64);
         }
-        cfg
+        // Federation is off by default. The mode is validated here (not later)
+        // so an unknown value aborts the start with a readable message.
+        let federation_raw = env_any(&[
+            "SVYAZ_FEDERATION_MODE",
+            "MESSEGER_FEDERATION_MODE",
+            "MESSENGER_FEDERATION_MODE",
+        ])
+        .unwrap_or_default();
+        cfg.federation_mode = federation::FederationMode::parse(&federation_raw)?;
+        cfg.federation_allow_private_net = env_flag("SVYAZ_FEDERATION_ALLOW_PRIVATE_NET")
+            || env_flag("MESSEGER_FEDERATION_ALLOW_PRIVATE_NET");
+        if let Ok(raw) = env_any(&[
+            "SVYAZ_FEDERATION_OUTBOX_RETRY_MS",
+            "MESSEGER_FEDERATION_OUTBOX_RETRY_MS",
+        ]) {
+            if let Ok(value) = raw.trim().parse::<u64>() {
+                cfg.federation_outbox_retry_base_ms = value.clamp(50, 3_600_000);
+            }
+        }
+        if let Ok(raw) = env_any(&[
+            "SVYAZ_FEDERATION_OUTBOX_MAX_ATTEMPTS",
+            "MESSEGER_FEDERATION_OUTBOX_MAX_ATTEMPTS",
+        ]) {
+            if let Ok(value) = raw.trim().parse::<i64>() {
+                cfg.federation_outbox_max_attempts = value.clamp(1, 1_000);
+            }
+        }
+        Ok(cfg)
     }
 
     /// True when `username` is configured as a super-admin (case-insensitive,
@@ -475,6 +521,8 @@ pub struct AppState {
     /// Embedded STUN/TURN relay + WebRTC SFU; `None` when both are off or could
     /// not bind a listener.
     pub media: Option<Arc<media::MediaState>>,
+    /// S2S HTTP client and the replay-nonce memory.
+    pub federation: federation::FederationState,
 }
 
 impl AppState {
@@ -554,6 +602,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
     calls.attach_notes(notes_tx);
     let dpi = dpi::prepare(&config).context("prepare anti-DPI transport")?;
     let media = media::prepare(&config);
+    let federation = federation::FederationState::new().context("init federation client")?;
 
     Ok(Arc::new(AppState {
         db,
@@ -577,6 +626,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
         call_notes_rx: std::sync::Mutex::new(Some(notes_rx)),
         dpi,
         media,
+        federation,
         config: config.clone(),
     }))
 }
@@ -653,6 +703,15 @@ pub async fn run(config: ServerConfig) -> Result<()> {
         state.node.node_id(),
         state.node.fingerprint()
     );
+    info!(
+        "  federation: {} ({})",
+        config.federation_mode.as_str(),
+        if config.federation_allow_private_net {
+            "private network allowed"
+        } else {
+            "public addresses only"
+        }
+    );
     info!("  relay dir: {}", state.relay.tmp_dir().display());
     info!(
         "  relay TTL: {} h, GC every {} s",
@@ -678,6 +737,7 @@ pub async fn run(config: ServerConfig) -> Result<()> {
     dpi::spawn(&state, app.clone())?;
     media::spawn(&state);
     media::spawn_events(state.clone());
+    federation::spawn(state.clone());
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -801,6 +861,7 @@ pub async fn spawn_test_server_with_state(
     dpi::spawn(&state, app.clone())?;
     media::spawn(&state);
     media::spawn_events(state.clone());
+    federation::spawn(state.clone());
     let handle = tokio::spawn(async move {
         let _ = axum::serve(
             listener,

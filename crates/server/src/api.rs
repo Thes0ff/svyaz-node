@@ -3,12 +3,13 @@
 use crate::apns::PushKind;
 use crate::auth::{client_ip, human_retry, valid_account_username, validate_password, AttemptKind};
 use crate::db::{DbError, DbResult, MediaUploadRow};
+use crate::federation::{self, FederationAddPeerRequest, FederationEventEnvelope};
 use crate::relay::{AcceptMedia, ByteRange};
 use crate::security;
 use crate::{AppState, ServerConfig};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, OriginalUri, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -61,6 +62,29 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health))
         .route("/api/server-info", get(server_info))
         .route("/api/node/info", get(node_info))
+        .route("/api/federation/v1/ping", post(federation_ping))
+        .route("/api/federation/v1/events", post(federation_events))
+        .route("/api/admin/federation/status", get(admin_federation_status))
+        .route(
+            "/api/admin/federation/peers",
+            get(admin_list_federation_peers).post(admin_add_federation_peer),
+        )
+        .route(
+            "/api/admin/federation/peers/{node_id}",
+            delete(admin_delete_federation_peer),
+        )
+        .route(
+            "/api/admin/federation/peers/{node_id}/block",
+            post(admin_block_federation_peer),
+        )
+        .route(
+            "/api/admin/federation/peers/{node_id}/ping",
+            post(admin_ping_federation_peer),
+        )
+        .route(
+            "/api/admin/federation/peers/{node_id}/test-event",
+            post(admin_test_federation_event),
+        )
         .route("/api/setup/claim", post(setup_claim))
         .route("/api/transport", get(transport_info))
         .route("/api/auth/register", post(register))
@@ -893,7 +917,7 @@ fn build_node_info(state: &AppState) -> Result<NodeInfoResponse, ApiError> {
         node_name: state.config.node_name.clone(),
         version: SERVER_VERSION.to_string(),
         registration_mode: state.config.registration_mode().to_string(),
-        federation_mode: messeger_shared::FEDERATION_MODE_OFF.to_string(),
+        federation_mode: state.config.federation_mode.as_str().to_string(),
         capabilities: NodeCapabilities {
             sfu: state.media.as_ref().and_then(|media| media.sfu()).is_some(),
             turn: turn_is_configured(state),
@@ -914,6 +938,240 @@ fn build_node_info(state: &AppState) -> Result<NodeInfoResponse, ApiError> {
 /// `GET /api/node/info` — public node identity, capabilities and setup state.
 async fn node_info(State(state): State<Arc<AppState>>) -> Result<Json<NodeInfoResponse>, ApiError> {
     Ok(Json(build_node_info(&state)?))
+}
+
+// ---------------------------------------------------------------------------
+// Federation (stage 2A): S2S endpoints and admin controls
+// ---------------------------------------------------------------------------
+
+/// Map an internal federation error to a stable HTTP code. The receiver side
+/// answers with explicit codes (`federation_disabled`, `federation_replay`, …)
+/// so the sending node can tell a policy refusal from a network hiccup and
+/// either give up or retry appropriately.
+fn federation_api_error(error: federation::FederationError) -> ApiError {
+    use federation::FederationError as F;
+    let (status, code): (StatusCode, &'static str) = match &error {
+        F::Disabled => (StatusCode::FORBIDDEN, "federation_disabled"),
+        F::Blocked(_) => (StatusCode::FORBIDDEN, "federation_peer_blocked"),
+        F::NotAllowed(_) => (StatusCode::FORBIDDEN, "federation_not_allowed"),
+        F::UnknownPeer(_) => (StatusCode::FORBIDDEN, "federation_unknown_peer"),
+        F::PeerNotFound(_) => (StatusCode::NOT_FOUND, "federation_peer_not_found"),
+        F::BadSignature | F::NodeIdMismatch | F::KeyChanged { .. } => {
+            (StatusCode::FORBIDDEN, "federation_bad_signature")
+        }
+        F::BadHeader(_) => (StatusCode::BAD_REQUEST, "federation_bad_request"),
+        F::StaleTimestamp(_) => (StatusCode::FORBIDDEN, "federation_stale_request"),
+        F::Replayed => (StatusCode::FORBIDDEN, "federation_replay"),
+        F::UnsupportedEvent(_) => (StatusCode::BAD_REQUEST, "federation_unsupported_event"),
+        F::InvalidUrl(_) => (StatusCode::BAD_REQUEST, "federation_invalid_url"),
+        F::PrivateAddress(_) => (StatusCode::BAD_REQUEST, "federation_private_address"),
+        F::Network(_) | F::BadStatus { .. } => (StatusCode::BAD_GATEWAY, "federation_unreachable"),
+        F::InvalidNodeInfo(_)
+        | F::ClockSkew
+        | F::FederationOff(_)
+        | F::InvalidFederationMode(_) => (StatusCode::BAD_GATEWAY, "federation_invalid_node_info"),
+        F::Internal(_) | F::Db(_) => (StatusCode::INTERNAL_SERVER_ERROR, "federation_internal"),
+    };
+    ApiError::new(status, code, error.to_string())
+}
+
+/// The exact `path?query` the sender signed. `OriginalUri` keeps the bytes the
+/// client sent, which is what the canonical `svyaz-s2s-v1` payload covers.
+fn signed_path_and_query(uri: &axum::http::Uri) -> String {
+    uri.path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| uri.path().to_string())
+}
+
+/// `POST /api/federation/v1/ping` — liveness and identity of this node.
+async fn federation_ping(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.config.federation_mode.enabled() {
+        return Err(federation_api_error(federation::FederationError::Disabled));
+    }
+    let path_and_query = signed_path_and_query(&uri);
+    federation::verify_s2s_request(&state, &headers, "POST", &path_and_query, &body)
+        .await
+        .map_err(federation_api_error)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "node_id": state.node.node_id(),
+        "fingerprint": state.node.fingerprint(),
+        "timestamp": now_ms(),
+    })))
+}
+
+/// `POST /api/federation/v1/events` — one signed, idempotent event envelope.
+async fn federation_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.config.federation_mode.enabled() {
+        return Err(federation_api_error(federation::FederationError::Disabled));
+    }
+    let path_and_query = signed_path_and_query(&uri);
+    let sender = federation::verify_s2s_request(&state, &headers, "POST", &path_and_query, &body)
+        .await
+        .map_err(federation_api_error)?;
+    let envelope: FederationEventEnvelope = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::bad_request(format!("некорректный конверт: {e}")))?;
+    if !matches!(
+        envelope.event_type.as_str(),
+        "federation.ping" | "federation.echo"
+    ) {
+        return Err(federation_api_error(
+            federation::FederationError::UnsupportedEvent(envelope.event_type.clone()),
+        ));
+    }
+    let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+        .map_err(federation_api_error)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "status": if inserted { "accepted" } else { "duplicate" },
+    })))
+}
+
+/// `GET /api/admin/federation/status` — policy, own identity and queue depth.
+async fn admin_federation_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<federation::FederationStatusResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let outbox = state.db.federation_outbox_stats()?;
+    Ok(Json(federation::FederationStatusResponse {
+        federation_mode: state.config.federation_mode.as_str().to_string(),
+        node_id: state.node.node_id(),
+        fingerprint: state.node.fingerprint(),
+        node_name: state.config.node_name.clone(),
+        public_url: state.config.public_url.clone(),
+        allow_private_net: state.config.federation_allow_private_net,
+        outbox: federation::FederationOutboxStats {
+            pending: outbox.pending,
+            delivered: outbox.delivered,
+            dead: outbox.dead,
+        },
+    }))
+}
+
+/// `GET /api/admin/federation/peers` — every known peer with its trust state.
+async fn admin_list_federation_peers(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<federation::FederationPeerDto>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let peers = state.db.federation_peers()?;
+    Ok(Json(
+        peers
+            .iter()
+            .map(federation::FederationPeerDto::from)
+            .collect(),
+    ))
+}
+
+/// `POST /api/admin/federation/peers` — discover, verify and approve a peer.
+async fn admin_add_federation_peer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<FederationAddPeerRequest>,
+) -> Result<Json<federation::FederationPeerDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    if !state.config.federation_mode.enabled() {
+        return Err(federation_api_error(federation::FederationError::Disabled));
+    }
+    let peer = federation::approve_peer(
+        &state.db,
+        &state.federation.http,
+        state.config.federation_allow_private_net,
+        &req,
+        now_ms(),
+    )
+    .await
+    .map_err(federation_api_error)?;
+    info!(
+        "[federation] peer {} ({}) approved by {}",
+        peer.node_id, peer.fingerprint, me.username
+    );
+    Ok(Json(federation::FederationPeerDto::from(&peer)))
+}
+
+/// `POST /api/admin/federation/peers/:node_id/block` — hard deny.
+async fn admin_block_federation_peer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<federation::FederationPeerDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    if !state
+        .db
+        .set_federation_peer_trust(&node_id, federation::TRUST_BLOCKED, now_ms())?
+    {
+        return Err(ApiError::not_found("пир не найден"));
+    }
+    let peer = state
+        .db
+        .federation_peer_by_node_id(&node_id)?
+        .ok_or_else(|| ApiError::not_found("пир не найден"))?;
+    info!("[federation] peer {node_id} blocked by {}", me.username);
+    Ok(Json(federation::FederationPeerDto::from(&peer)))
+}
+
+/// `DELETE /api/admin/federation/peers/:node_id` — forget the peer entirely.
+async fn admin_delete_federation_peer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    if !state.db.delete_federation_peer(&node_id)? {
+        return Err(ApiError::not_found("пир не найден"));
+    }
+    info!("[federation] peer {node_id} removed by {}", me.username);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// `POST /api/admin/federation/peers/:node_id/ping` — live signed round trip.
+async fn admin_ping_federation_peer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<federation::FederationPingResult>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let peer = state
+        .db
+        .federation_peer_by_node_id(&node_id)?
+        .ok_or_else(|| ApiError::not_found("пир не найден"))?;
+    let result = federation::ping_peer(&state, &peer)
+        .await
+        .map_err(federation_api_error)?;
+    Ok(Json(result))
+}
+
+/// `POST /api/admin/federation/peers/:node_id/test-event` — queue `federation.echo`.
+async fn admin_test_federation_event(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<federation::FederationQueuedEvent>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let peer = state
+        .db
+        .federation_peer_by_node_id(&node_id)?
+        .ok_or_else(|| ApiError::not_found("пир не найден"))?;
+    let queued = federation::queue_test_event(&state, &peer).map_err(federation_api_error)?;
+    Ok(Json(queued))
 }
 
 /// `POST /api/setup/claim` — redeem the first-run bootstrap token and create the
@@ -6382,6 +6640,12 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
         sfu_bind_addr: None,
         sfu_public_ip: None,
         sfu_max_participants: messeger_media_sfu::sfu::SFU_MAX_PARTICIPANTS,
+        // Federation is off in tests unless a suite opts in. The outbox retries
+        // fast so a restart test does not wait seconds for the first attempt.
+        federation_mode: federation::FederationMode::Off,
+        federation_allow_private_net: false,
+        federation_outbox_retry_base_ms: 100,
+        federation_outbox_max_attempts: 5,
     }
 }
 

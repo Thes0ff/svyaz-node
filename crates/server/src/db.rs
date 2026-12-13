@@ -49,6 +49,45 @@ pub struct WebPushRow {
     pub session_id: Option<String>,
 }
 
+/// One known federation peer (`federation_peers`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederationPeer {
+    pub node_id: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub base_url: String,
+    pub node_name: String,
+    /// `allowed` | `tofu` | `blocked`.
+    pub trust_state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_seen_at: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+/// One queued outbound federation event (`federation_outbox`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederationOutboxRow {
+    pub event_id: String,
+    pub target_node_id: String,
+    pub event_type: String,
+    pub payload_json: String,
+    pub status: String,
+    pub attempts: i64,
+    pub next_retry_at: i64,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub delivered_at: Option<i64>,
+}
+
+/// Counts of outbox rows by status (admin federation screen).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FederationOutboxStats {
+    pub pending: i64,
+    pub delivered: i64,
+    pub dead: i64,
+}
+
 /// One resumable upload session (metadata fixed at `init`).
 #[derive(Debug, Clone)]
 pub struct MediaUploadRow {
@@ -587,6 +626,12 @@ impl Db {
         // again because `used_at` is no longer NULL.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS setup_tokens (\n                 token_hash TEXT PRIMARY KEY,\n                 created_at INTEGER NOT NULL,\n                 expires_at INTEGER NOT NULL,\n                 used_at    INTEGER\n             );",
+        )?;
+        // Stage 2A: federation peers, the idempotent inbox and the retrying
+        // outbox. Everything is additive; an old database keeps working with
+        // federation off.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS federation_peers (\n                 node_id       TEXT PRIMARY KEY,\n                 public_key    TEXT NOT NULL UNIQUE,\n                 fingerprint   TEXT NOT NULL,\n                 base_url      TEXT NOT NULL,\n                 node_name     TEXT NOT NULL,\n                 trust_state   TEXT NOT NULL DEFAULT 'tofu',\n                 created_at    INTEGER NOT NULL,\n                 updated_at    INTEGER NOT NULL,\n                 last_seen_at  INTEGER,\n                 last_error    TEXT\n             );\n             -- One address, one identity: a domain may never point at two keys.\n             CREATE UNIQUE INDEX IF NOT EXISTS idx_federation_peers_base_url\n                 ON federation_peers(base_url);\n             CREATE TABLE IF NOT EXISTS federation_inbox (\n                 id             INTEGER PRIMARY KEY AUTOINCREMENT,\n                 sender_node_id TEXT NOT NULL,\n                 event_id       TEXT NOT NULL,\n                 event_type     TEXT NOT NULL,\n                 created_at     INTEGER NOT NULL,\n                 payload_json   TEXT NOT NULL,\n                 received_at    INTEGER NOT NULL,\n                 UNIQUE(sender_node_id, event_id)\n             );\n             CREATE TABLE IF NOT EXISTS federation_outbox (\n                 event_id       TEXT NOT NULL,\n                 target_node_id TEXT NOT NULL,\n                 event_type     TEXT NOT NULL,\n                 payload_json   TEXT NOT NULL,\n                 status         TEXT NOT NULL DEFAULT 'pending',\n                 attempts       INTEGER NOT NULL DEFAULT 0,\n                 next_retry_at  INTEGER NOT NULL,\n                 last_error     TEXT,\n                 created_at     INTEGER NOT NULL,\n                 delivered_at   INTEGER,\n                 PRIMARY KEY (event_id, target_node_id)\n             );\n             CREATE INDEX IF NOT EXISTS idx_federation_outbox_due\n                 ON federation_outbox(status, next_retry_at);",
         )?;
         Ok(())
     }
@@ -4307,6 +4352,278 @@ impl Db {
             .flatten();
         Ok(value)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Federation (stage 2A): peers, idempotent inbox, retrying outbox
+// ---------------------------------------------------------------------------
+
+impl Db {
+    pub fn federation_peer_by_node_id(&self, node_id: &str) -> DbResult<Option<FederationPeer>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT node_id, public_key, fingerprint, base_url, node_name, trust_state,\n                    created_at, updated_at, last_seen_at, last_error\n               FROM federation_peers WHERE node_id = ?1",
+            params![node_id],
+            map_federation_peer,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn federation_peer_by_base_url(&self, base_url: &str) -> DbResult<Option<FederationPeer>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT node_id, public_key, fingerprint, base_url, node_name, trust_state,\n                    created_at, updated_at, last_seen_at, last_error\n               FROM federation_peers WHERE base_url = ?1",
+            params![base_url],
+            map_federation_peer,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn federation_peers(&self) -> DbResult<Vec<FederationPeer>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT node_id, public_key, fingerprint, base_url, node_name, trust_state,\n                    created_at, updated_at, last_seen_at, last_error\n               FROM federation_peers ORDER BY node_name COLLATE NOCASE, node_id",
+        )?;
+        let rows = stmt
+            .query_map([], map_federation_peer)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Insert a discovered peer or refresh it in place.
+    ///
+    /// The stored trust is never weakened by a later refresh: an explicit
+    /// `allowed` survives a `tofu` discovery, and `blocked` survives everything
+    /// short of the administrator approving the peer again.
+    pub fn upsert_federation_peer(&self, peer: &FederationPeer) -> DbResult<FederationPeer> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO federation_peers\n                 (node_id, public_key, fingerprint, base_url, node_name, trust_state,\n                  created_at, updated_at, last_seen_at, last_error)\n             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)\n             ON CONFLICT(node_id) DO UPDATE SET\n                 public_key   = excluded.public_key,\n                 fingerprint  = excluded.fingerprint,\n                 base_url     = excluded.base_url,\n                 node_name    = excluded.node_name,\n                 trust_state  = CASE\n                     WHEN federation_peers.trust_state = 'blocked'\n                          AND excluded.trust_state <> 'allowed' THEN 'blocked'\n                     WHEN federation_peers.trust_state = 'allowed'\n                          AND excluded.trust_state = 'tofu' THEN 'allowed'\n                     ELSE excluded.trust_state END,\n                 updated_at   = excluded.updated_at,\n                 last_seen_at = excluded.last_seen_at,\n                 last_error   = excluded.last_error",
+            params![
+                peer.node_id,
+                peer.public_key,
+                peer.fingerprint,
+                peer.base_url,
+                peer.node_name,
+                peer.trust_state,
+                peer.created_at,
+                peer.updated_at,
+                peer.last_seen_at,
+                peer.last_error,
+            ],
+        )?;
+        conn.query_row(
+            "SELECT node_id, public_key, fingerprint, base_url, node_name, trust_state,\n                    created_at, updated_at, last_seen_at, last_error\n               FROM federation_peers WHERE node_id = ?1",
+            params![peer.node_id],
+            map_federation_peer,
+        )
+        .map_err(DbError::from)
+    }
+
+    /// `false` when the peer does not exist (already removed).
+    pub fn set_federation_peer_trust(
+        &self,
+        node_id: &str,
+        trust_state: &str,
+        now: i64,
+    ) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE federation_peers SET trust_state = ?2, updated_at = ?3,\n                    last_error = NULL\n               WHERE node_id = ?1",
+            params![node_id, trust_state, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_federation_peer(&self, node_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM federation_peers WHERE node_id = ?1",
+            params![node_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Remember a successful exchange, or the last delivery error. A failed
+    /// attempt records `last_error` but does not pretend the peer was seen.
+    pub fn touch_federation_peer(
+        &self,
+        node_id: &str,
+        at: i64,
+        error: Option<&str>,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE federation_peers\n                SET last_seen_at = CASE WHEN ?3 IS NULL THEN ?2 ELSE last_seen_at END,\n                    last_error = ?3,\n                    updated_at = ?4\n              WHERE node_id = ?1",
+            params![node_id, at, error, at],
+        )?;
+        Ok(())
+    }
+
+    /// Insert an inbox row; `false` means `(sender_node_id, event_id)` was
+    /// already delivered and this is a duplicate.
+    pub fn insert_federation_event(
+        &self,
+        sender_node_id: &str,
+        event_id: &str,
+        event_type: &str,
+        created_at: i64,
+        payload_json: &str,
+        received_at: i64,
+    ) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO federation_inbox\n                 (sender_node_id, event_id, event_type, created_at, payload_json, received_at)\n             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                sender_node_id,
+                event_id,
+                event_type,
+                created_at,
+                payload_json,
+                received_at
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn federation_inbox_count(&self) -> DbResult<i64> {
+        let conn = self.conn();
+        Ok(conn.query_row("SELECT COUNT(*) FROM federation_inbox", [], |r| r.get(0))?)
+    }
+
+    pub fn enqueue_federation_event(
+        &self,
+        event_id: &str,
+        target_node_id: &str,
+        event_type: &str,
+        payload_json: &str,
+        created_at: i64,
+        next_retry_at: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR IGNORE INTO federation_outbox\n                 (event_id, target_node_id, event_type, payload_json, status,\n                  attempts, next_retry_at, last_error, created_at, delivered_at)\n             VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5, NULL, ?6, NULL)",
+            params![
+                event_id,
+                target_node_id,
+                event_type,
+                payload_json,
+                next_retry_at,
+                created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn federation_outbox_due(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> DbResult<Vec<FederationOutboxRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT event_id, target_node_id, event_type, payload_json, status, attempts,\n                    next_retry_at, last_error, created_at, delivered_at\n               FROM federation_outbox\n              WHERE status = 'pending' AND next_retry_at <= ?1\n              ORDER BY next_retry_at, created_at\n              LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![now, limit], map_federation_outbox)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn federation_outbox_stats(&self) -> DbResult<FederationOutboxStats> {
+        let conn = self.conn();
+        let mut stats = FederationOutboxStats::default();
+        let mut stmt =
+            conn.prepare("SELECT status, COUNT(*) FROM federation_outbox GROUP BY status")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (status, count) = row?;
+            match status.as_str() {
+                "pending" => stats.pending = count,
+                "delivered" => stats.delivered = count,
+                "dead" => stats.dead = count,
+                _ => {}
+            }
+        }
+        Ok(stats)
+    }
+
+    pub fn mark_federation_outbox_delivered(
+        &self,
+        event_id: &str,
+        target_node_id: &str,
+        now: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE federation_outbox\n                SET status = 'delivered', delivered_at = ?3, last_error = NULL\n              WHERE event_id = ?1 AND target_node_id = ?2",
+            params![event_id, target_node_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_federation_outbox_failed(
+        &self,
+        event_id: &str,
+        target_node_id: &str,
+        attempts: i64,
+        next_retry_at: i64,
+        last_error: &str,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE federation_outbox\n                SET attempts = ?3, next_retry_at = ?4, last_error = ?5\n              WHERE event_id = ?1 AND target_node_id = ?2",
+            params![event_id, target_node_id, attempts, next_retry_at, last_error],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_federation_outbox_dead(
+        &self,
+        event_id: &str,
+        target_node_id: &str,
+        attempts: i64,
+        last_error: &str,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE federation_outbox\n                SET status = 'dead', attempts = ?3, last_error = ?4\n              WHERE event_id = ?1 AND target_node_id = ?2",
+            params![event_id, target_node_id, attempts, last_error],
+        )?;
+        Ok(())
+    }
+}
+
+fn map_federation_peer(r: &Row<'_>) -> rusqlite::Result<FederationPeer> {
+    Ok(FederationPeer {
+        node_id: r.get(0)?,
+        public_key: r.get(1)?,
+        fingerprint: r.get(2)?,
+        base_url: r.get(3)?,
+        node_name: r.get(4)?,
+        trust_state: r.get(5)?,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+        last_seen_at: r.get(8)?,
+        last_error: r.get(9)?,
+    })
+}
+
+fn map_federation_outbox(r: &Row<'_>) -> rusqlite::Result<FederationOutboxRow> {
+    Ok(FederationOutboxRow {
+        event_id: r.get(0)?,
+        target_node_id: r.get(1)?,
+        event_type: r.get(2)?,
+        payload_json: r.get(3)?,
+        status: r.get(4)?,
+        attempts: r.get(5)?,
+        next_retry_at: r.get(6)?,
+        last_error: r.get(7)?,
+        created_at: r.get(8)?,
+        delivered_at: r.get(9)?,
+    })
 }
 
 /// Give every group without an admin its earliest member as the owner.

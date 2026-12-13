@@ -34,7 +34,7 @@ fn main() -> Result<()> {
     let Some(cli) = parse_args()? else {
         return Ok(());
     };
-    let mut config = ServerConfig::from_env();
+    let mut config = ServerConfig::from_env().map_err(|error| anyhow::anyhow!(error))?;
     if let Some(dir) = cli.data_dir {
         config.data_dir = dir;
     }
@@ -93,7 +93,8 @@ fn print_help() {
          Переменные окружения (основные):\n\
          \x20 SVYAZ_DATA_DIR, SVYAZ_BIND, SVYAZ_PORT, SVYAZ_PUBLIC_URL,\n\
          \x20 SVYAZ_NODE_NAME, SVYAZ_REGISTRATION_MODE=invite_only|open,\n\
-         \x20 SVYAZ_ANNOUNCEMENTS_ENABLED=0|1\n\
+         \x20 SVYAZ_ANNOUNCEMENTS_ENABLED=0|1,\n\
+         \x20 SVYAZ_FEDERATION_MODE=off|allowlist|open\n\
          \n\
          Первый запуск создаёт ключ узла, печатает ссылку настройки\n\
          svyaz-node://setup?… и QR-код для приложения «Связь»."

@@ -1357,8 +1357,15 @@ impl ServerInfoResponse {
 pub const REGISTRATION_MODE_INVITE_ONLY: &str = "invite_only";
 pub const REGISTRATION_MODE_OPEN: &str = "open";
 
-/// Federation is a stage-3 feature; every node answers `off` for now.
+/// Server-to-server federation policy published at `GET /api/node/info`.
+///
+/// * [`FEDERATION_MODE_OFF`] — no S2S endpoints at all (the default).
+/// * [`FEDERATION_MODE_ALLOWLIST`] — only peers approved by the administrator.
+/// * [`FEDERATION_MODE_OPEN`] — an unknown peer that proves its key through
+///   discovery is remembered as trusted-on-first-use.
 pub const FEDERATION_MODE_OFF: &str = "off";
+pub const FEDERATION_MODE_ALLOWLIST: &str = "allowlist";
+pub const FEDERATION_MODE_OPEN: &str = "open";
 
 /// Deep-link prefix of the first-run setup link (`svyaz-node://setup?...`).
 pub const SETUP_DEEP_LINK_PREFIX: &str = "svyaz-node://setup";
@@ -1417,7 +1424,8 @@ pub struct NodeInfoResponse {
     pub version: String,
     /// [`REGISTRATION_MODE_INVITE_ONLY`] or [`REGISTRATION_MODE_OPEN`].
     pub registration_mode: String,
-    /// [`FEDERATION_MODE_OFF`] until stage 3.
+    /// [`FEDERATION_MODE_OFF`], [`FEDERATION_MODE_ALLOWLIST`] or
+    /// [`FEDERATION_MODE_OPEN`]. Part of the signed payload.
     pub federation_mode: String,
     pub capabilities: NodeCapabilities,
     /// `true` while the node has no administrator yet (first-run setup).

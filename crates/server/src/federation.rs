@@ -1,0 +1,1235 @@
+//! Stage 2A — server-to-server (S2S) federation between Svyaz nodes.
+//!
+//! Two nodes talk directly, without a central broker:
+//!
+//! * the canonical identity is always the Ed25519 `node_id`; a domain or
+//!   `base_url` is only a transport address that [`discover`] re-validates
+//!   against the signed `/api/node/info` on every first contact;
+//! * every S2S request is signed with `node_identity.key` over a canonical
+//!   `svyaz-s2s-v1` string (method, path+query, timestamp, nonce, body hash)
+//!   and carries a timestamp plus a one-use nonce;
+//! * trust is explicit: [`FederationMode::Allowlist`] accepts only peers an
+//!   administrator approved, [`FederationMode::Open`] pins an unknown but
+//!   signature-proven peer as `tofu`, and `blocked` always wins;
+//! * delivery is asynchronous: [`spawn`] drains `federation_outbox` with
+//!   exponential backoff, so a node that comes back online receives everything
+//!   queued for it. `federation_inbox` keeps `(sender_node_id, event_id)`
+//!   unique, which makes redelivery idempotent.
+//!
+//! The module is deliberately transport-only: it stores envelopes and
+//! validates their sender, but the meaning of an event belongs to stage 2B.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::http::HeaderMap;
+use base64::Engine as _;
+use messeger_shared::{
+    now_ms, NodeInfoResponse, FEDERATION_MODE_ALLOWLIST, FEDERATION_MODE_OFF, FEDERATION_MODE_OPEN,
+};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tracing::{info, warn};
+
+use crate::db::{Db, DbError, FederationOutboxRow, FederationPeer};
+use crate::node::{fingerprint_for_public_key, node_id_for_public_key, verify_signature};
+use crate::{security, AppState};
+
+// ---------------------------------------------------------------------------
+// Policy and protocol constants
+// ---------------------------------------------------------------------------
+
+/// How an incoming S2S request is admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FederationMode {
+    /// No federation endpoints at all (and no outbox worker).
+    #[default]
+    Off,
+    /// Only peers with `trust_state = allowed` (approved by the administrator).
+    Allowlist,
+    /// Unknown peers are accepted after discovery and pinned as `tofu`.
+    Open,
+}
+
+impl FederationMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "0" | "false" | "no" => Ok(Self::Off),
+            "allowlist" | "allow" | "allow_list" => Ok(Self::Allowlist),
+            "open" | "public" | "1" | "true" | "yes" | "on" => Ok(Self::Open),
+            other => Err(format!(
+                "unknown SVYAZ_FEDERATION_MODE `{other}`: expected off, allowlist or open"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => FEDERATION_MODE_OFF,
+            Self::Allowlist => FEDERATION_MODE_ALLOWLIST,
+            Self::Open => FEDERATION_MODE_OPEN,
+        }
+    }
+
+    pub fn enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Domain separator of the canonical S2S request payload (versioned).
+pub const S2S_SIGNATURE_DOMAIN: &str = "svyaz-s2s-v1";
+/// Accepted clock difference between the two nodes, seconds.
+pub const S2S_TIMESTAMP_WINDOW_SECS: i64 = 300;
+/// A nonce stays burned for at least the timestamp window.
+pub const S2S_NONCE_TTL_MS: i64 = 600_000;
+/// Accepted clock difference of a discovered `/api/node/info`, milliseconds.
+pub const NODE_INFO_CLOCK_SKEW_MS: i64 = 10 * 60 * 1000;
+
+pub const HEADER_NODE_ID: &str = "x-svyaz-node-id";
+pub const HEADER_TIMESTAMP: &str = "x-svyaz-timestamp";
+pub const HEADER_NONCE: &str = "x-svyaz-nonce";
+pub const HEADER_SIGNATURE: &str = "x-svyaz-signature";
+pub const HEADER_SENDER_URL: &str = "x-svyaz-sender-url";
+
+pub const TRUST_ALLOWED: &str = "allowed";
+pub const TRUST_TOFU: &str = "tofu";
+pub const TRUST_BLOCKED: &str = "blocked";
+
+pub const PING_PATH: &str = "/api/federation/v1/ping";
+pub const EVENTS_PATH: &str = "/api/federation/v1/events";
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum FederationError {
+    #[error("федерация выключена на этом узле")]
+    Disabled,
+    #[error("некорректный адрес узла: {0}")]
+    InvalidUrl(String),
+    #[error("адрес {0} не является публичным — исходящие S2S-запросы к нему запрещены")]
+    PrivateAddress(String),
+    #[error("сеть: {0}")]
+    Network(String),
+    #[error("узел {base_url} ответил ошибкой {status}")]
+    BadStatus { base_url: String, status: u16 },
+    #[error("ответ /api/node/info не прошёл проверку: {0}")]
+    InvalidNodeInfo(String),
+    #[error("node_id не соответствует публичному ключу")]
+    NodeIdMismatch,
+    #[error("подпись узла недействительна")]
+    BadSignature,
+    #[error("часы узлов расходятся больше чем на 10 минут")]
+    ClockSkew,
+    #[error("узел {0} работает с выключенной федерацией")]
+    FederationOff(String),
+    #[error("federation_mode `{0}` не поддерживается")]
+    InvalidFederationMode(String),
+    #[error(
+        "ключ узла по адресу {base_url} изменился: был {old_node_id} ({old_fingerprint}), \
+         сейчас {new_node_id} ({new_fingerprint}) — подключение заблокировано"
+    )]
+    KeyChanged {
+        base_url: String,
+        old_node_id: String,
+        old_fingerprint: String,
+        new_node_id: String,
+        new_fingerprint: String,
+    },
+    #[error("пир {0} заблокирован")]
+    Blocked(String),
+    #[error("пир {0} не разрешён (режим allowlist)")]
+    NotAllowed(String),
+    #[error("незнакомый узел {0}: нужен X-Svyaz-Sender-Url для discovery")]
+    UnknownPeer(String),
+    #[error("отсутствует или испорчен заголовок {0}")]
+    BadHeader(&'static str),
+    #[error("timestamp запроса вне окна ±{0} секунд")]
+    StaleTimestamp(i64),
+    #[error("nonce уже использован (replay)")]
+    Replayed,
+    #[error("неизвестный пир {0}")]
+    PeerNotFound(String),
+    #[error("события типа `{0}` этап 2A не принимает")]
+    UnsupportedEvent(String),
+    #[error("внутренняя ошибка федерации: {0}")]
+    Internal(String),
+    #[error(transparent)]
+    Db(#[from] DbError),
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+/// A verified remote node, ready to be stored as a peer.
+#[derive(Debug, Clone)]
+pub struct DiscoveredNode {
+    pub node_id: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub base_url: String,
+    pub node_name: String,
+    pub info: NodeInfoResponse,
+}
+
+/// Normalise an operator/peer supplied address to `scheme://host[:port][/path]`
+/// without a trailing slash. A bare domain becomes `https://<domain>`.
+pub fn normalize_base_url(raw: &str) -> Result<String, FederationError> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(FederationError::InvalidUrl("пустой адрес".to_string()));
+    }
+    let candidate = if text.contains("://") {
+        text.to_string()
+    } else {
+        format!("https://{text}")
+    };
+    let mut url = Url::parse(&candidate).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(FederationError::InvalidUrl(format!(
+            "схема `{}` не поддерживается",
+            url.scheme()
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(FederationError::InvalidUrl(
+            "адрес не должен содержать логин/пароль".to_string(),
+        ));
+    }
+    url.set_fragment(None);
+    url.set_query(None);
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Reject addresses that could reach the node's own host or the local network.
+/// `allow_private` is the explicit development/test escape hatch
+/// (`SVYAZ_FEDERATION_ALLOW_PRIVATE_NET=1`).
+pub async fn ensure_public_address(url: &Url, allow_private: bool) -> Result<(), FederationError> {
+    if allow_private {
+        return Ok(());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| FederationError::InvalidUrl("адрес без хоста".to_string()))?;
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "metadata.google.internal"
+    {
+        return Err(FederationError::PrivateAddress(host.to_string()));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_private_ip(ip) {
+            return Err(FederationError::PrivateAddress(host.to_string()));
+        }
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| FederationError::Network(format!("{host}: {e}")))?;
+    let mut resolved = false;
+    for addr in addrs {
+        resolved = true;
+        if is_private_ip(addr.ip()) {
+            return Err(FederationError::PrivateAddress(addr.ip().to_string()));
+        }
+    }
+    if !resolved {
+        return Err(FederationError::Network(format!(
+            "{host}: имя не разрешилось"
+        )));
+    }
+    Ok(())
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            // RFC1918/loopback/link-local plus CGNAT (100.64/10), which is
+            // what container and carrier-grade networks use.
+            let cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || cgnat
+        }
+        IpAddr::V6(v6) => {
+            let head = v6.segments()[0];
+            // fc00::/7 (unique local) and fe80::/10 (link local) are written
+            // out by hand: the `Ipv6Addr` helpers need Rust 1.84 and the
+            // workspace still supports 1.80.
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (head & 0xfe00) == 0xfc00
+                || (head & 0xffc0) == 0xfe80
+                || v6.is_multicast()
+        }
+    }
+}
+
+/// The HTTP client used for every outbound S2S call. Redirects are disabled:
+/// otherwise a public peer could bounce the request into the local network
+/// (the SSRF guard only sees the first URL). No cookie jar, no proxy reuse of
+/// the caller's credentials.
+pub fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("svyaz-server/{}", messeger_shared::SERVER_VERSION))
+        .build()
+}
+
+/// Fetch and fully verify `<base_url>/api/node/info`.
+///
+/// The returned identity is derived from the signature, never from the URL:
+/// the node id and fingerprint are recomputed from `public_key`, the Ed25519
+/// signature is checked over the canonical payload, the answer must be fresh
+/// (±10 minutes) and the remote node must have federation enabled.
+pub async fn discover(
+    http: &reqwest::Client,
+    raw_base_url: &str,
+    allow_private: bool,
+) -> Result<DiscoveredNode, FederationError> {
+    let base_url = normalize_base_url(raw_base_url)?;
+    let url = Url::parse(&format!("{base_url}/api/node/info"))
+        .map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
+    ensure_public_address(&url, allow_private).await?;
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| FederationError::Network(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(FederationError::BadStatus {
+            base_url,
+            status: response.status().as_u16(),
+        });
+    }
+    let info: NodeInfoResponse = response
+        .json()
+        .await
+        .map_err(|e| FederationError::InvalidNodeInfo(format!("не JSON: {e}")))?;
+    verify_node_info(&info)?;
+    if info.federation_mode == FEDERATION_MODE_OFF {
+        return Err(FederationError::FederationOff(base_url));
+    }
+    Ok(DiscoveredNode {
+        node_id: info.node_id.clone(),
+        public_key: info.public_key.clone(),
+        fingerprint: info.fingerprint.clone(),
+        base_url,
+        node_name: info.node_name.clone(),
+        info,
+    })
+}
+
+// ---------------------------------------------------------------------------
+
+/// Verify a `/api/node/info` answer independent of the transport that fetched
+/// it (discovery, tests, future federation of a node-info cache).
+pub fn verify_node_info(info: &NodeInfoResponse) -> Result<(), FederationError> {
+    let key_bytes = base64::engine::general_purpose::STANDARD
+        .decode(info.public_key.trim())
+        .map_err(|_| FederationError::InvalidNodeInfo("public_key: не base64".to_string()))?;
+    let key: [u8; 32] = key_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| FederationError::InvalidNodeInfo("public_key: не 32 байта".to_string()))?;
+    if node_id_for_public_key(&key) != info.node_id {
+        return Err(FederationError::NodeIdMismatch);
+    }
+    if fingerprint_for_public_key(&key) != info.fingerprint.to_uppercase() {
+        return Err(FederationError::InvalidNodeInfo(
+            "отпечаток не соответствует ключу".to_string(),
+        ));
+    }
+    if !verify_signature(&info.public_key, &info.signing_payload(), &info.signature) {
+        return Err(FederationError::BadSignature);
+    }
+    if (now_ms() - info.timestamp).abs() > NODE_INFO_CLOCK_SKEW_MS {
+        return Err(FederationError::ClockSkew);
+    }
+    match info.federation_mode.as_str() {
+        FEDERATION_MODE_OFF | FEDERATION_MODE_ALLOWLIST | FEDERATION_MODE_OPEN => Ok(()),
+        other => Err(FederationError::InvalidFederationMode(other.to_string())),
+    }
+}
+
+fn public_key_matches_node_id(public_key_b64: &str, node_id: &str) -> bool {
+    base64::engine::general_purpose::STANDARD
+        .decode(public_key_b64.trim())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+        .map(|key| node_id_for_public_key(&key) == node_id)
+        .unwrap_or(false)
+}
+
+/// Store a discovered peer, refusing to repoint an address to another key.
+///
+/// * same `base_url`, same key → refresh `node_name`/`last_seen`;
+/// * same `node_id`, new `base_url` → the node moved, update the address and
+///   keep the identity (explicit administrator action);
+/// * same address, different key → [`FederationError::KeyChanged`], the caller
+///   must resolve it by hand (delete the old peer first).
+pub fn remember_discovered_peer(
+    db: &Db,
+    node: &DiscoveredNode,
+    trust_state: &str,
+    now: i64,
+) -> Result<FederationPeer, FederationError> {
+    if let Some(existing) = db.federation_peer_by_base_url(&node.base_url)? {
+        if existing.node_id != node.node_id || existing.public_key != node.public_key {
+            return Err(FederationError::KeyChanged {
+                base_url: node.base_url.clone(),
+                old_node_id: existing.node_id,
+                old_fingerprint: existing.fingerprint,
+                new_node_id: node.node_id.clone(),
+                new_fingerprint: node.fingerprint.clone(),
+            });
+        }
+    }
+    if let Some(existing) = db.federation_peer_by_node_id(&node.node_id)? {
+        if existing.public_key != node.public_key {
+            return Err(FederationError::KeyChanged {
+                base_url: node.base_url.clone(),
+                old_node_id: existing.node_id,
+                old_fingerprint: existing.fingerprint,
+                new_node_id: node.node_id.clone(),
+                new_fingerprint: node.fingerprint.clone(),
+            });
+        }
+    }
+    let peer = FederationPeer {
+        node_id: node.node_id.clone(),
+        public_key: node.public_key.clone(),
+        fingerprint: node.fingerprint.clone(),
+        base_url: node.base_url.clone(),
+        node_name: node.node_name.clone(),
+        trust_state: trust_state.to_string(),
+        created_at: now,
+        updated_at: now,
+        last_seen_at: Some(now),
+        last_error: None,
+    };
+    Ok(db.upsert_federation_peer(&peer)?)
+}
+
+/// Approve a peer by address (the administrator clicked “add”): discovery,
+/// optional strict identity checks, then `allowed`.
+pub async fn approve_peer(
+    db: &Db,
+    http: &reqwest::Client,
+    allow_private: bool,
+    request: &FederationAddPeerRequest,
+    now: i64,
+) -> Result<FederationPeer, FederationError> {
+    let discovered = discover(http, &request.url, allow_private).await?;
+    if let Some(expected) = request.expected_node_id.as_deref() {
+        if expected.trim() != discovered.node_id {
+            return Err(FederationError::InvalidNodeInfo(
+                "node_id не совпал с ожидаемым".to_string(),
+            ));
+        }
+    }
+    if let Some(expected) = request.expected_fingerprint.as_deref() {
+        if !expected
+            .trim()
+            .eq_ignore_ascii_case(&discovered.fingerprint)
+        {
+            return Err(FederationError::InvalidNodeInfo(
+                "отпечаток не совпал с ожидаемым".to_string(),
+            ));
+        }
+    }
+    remember_discovered_peer(db, &discovered, TRUST_ALLOWED, now)
+}
+
+// ---------------------------------------------------------------------------
+// S2S request signing
+// ---------------------------------------------------------------------------
+
+/// Header values of one signed S2S request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct S2sHeaders {
+    pub node_id: String,
+    pub timestamp: i64,
+    pub nonce: String,
+    pub signature: String,
+    pub sender_url: String,
+}
+
+impl S2sHeaders {
+    /// Attach every S2S header to a request builder.
+    pub fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        request
+            .header(HEADER_NODE_ID, &self.node_id)
+            .header(HEADER_TIMESTAMP, self.timestamp.to_string())
+            .header(HEADER_NONCE, &self.nonce)
+            .header(HEADER_SIGNATURE, &self.signature)
+            .header(HEADER_SENDER_URL, &self.sender_url)
+    }
+}
+
+/// `svyaz-s2s-v1\n<METHOD>\n<PATH_AND_QUERY>\n<TIMESTAMP>\n<NONCE>\n<BODY_BLAKE3_HEX>`.
+pub fn canonical_s2s_payload(
+    method: &str,
+    path_and_query: &str,
+    timestamp: i64,
+    nonce: &str,
+    body: &[u8],
+) -> String {
+    format!(
+        "{S2S_SIGNATURE_DOMAIN}\n{}\n{}\n{}\n{}\n{}",
+        method.to_ascii_uppercase(),
+        path_and_query,
+        timestamp,
+        nonce,
+        blake3::hash(body).to_hex()
+    )
+}
+
+/// Sign a request with the current time.
+pub fn sign_s2s_request(
+    identity: &crate::node::NodeIdentity,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    sender_url: &str,
+) -> S2sHeaders {
+    sign_s2s_at(
+        identity,
+        method,
+        path_and_query,
+        body,
+        sender_url,
+        now_ms() / 1000,
+    )
+}
+
+/// Sign a request at an explicit timestamp (tests, clock-skew scenarios).
+pub fn sign_s2s_at(
+    identity: &crate::node::NodeIdentity,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    sender_url: &str,
+    timestamp: i64,
+) -> S2sHeaders {
+    let nonce = security::random_token(16);
+    let payload = canonical_s2s_payload(method, path_and_query, timestamp, &nonce, body);
+    S2sHeaders {
+        node_id: identity.node_id(),
+        timestamp,
+        nonce,
+        signature: identity.sign_url_safe(&payload),
+        sender_url: sender_url.to_string(),
+    }
+}
+
+/// One-use nonce memory. A replay of an already accepted `(node_id, nonce)`
+/// pair is refused for at least the whole timestamp window.
+#[derive(Debug, Default)]
+pub struct ReplayGuard {
+    seen: Mutex<HashMap<String, i64>>,
+}
+
+impl ReplayGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `true` when this nonce was already accepted; expired entries are pruned
+    /// opportunistically so a long-running node does not grow without bound.
+    pub fn is_seen(&self, node_id: &str, nonce: &str, now: i64) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() > 4096 {
+            seen.retain(|_, expires_at| *expires_at > now);
+        }
+        seen.get(&nonce_key(node_id, nonce))
+            .map(|expires_at| *expires_at > now)
+            .unwrap_or(false)
+    }
+
+    /// Record a verified request. `false` means another request with the same
+    /// `(node_id, nonce)` won the race or replayed it.
+    pub fn accept(&self, node_id: &str, nonce: &str, now: i64, ttl_ms: i64) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() > 4096 {
+            seen.retain(|_, expires_at| *expires_at > now);
+        }
+        let key = nonce_key(node_id, nonce);
+        if seen
+            .get(&key)
+            .map(|expires_at| *expires_at > now)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        seen.insert(key, now.saturating_add(ttl_ms));
+        true
+    }
+}
+
+fn nonce_key(node_id: &str, nonce: &str) -> String {
+    format!("{node_id}\n{nonce}")
+}
+
+// ---------------------------------------------------------------------------
+// Incoming request verification
+// ---------------------------------------------------------------------------
+
+/// The sender after every check passed.
+#[derive(Debug, Clone)]
+pub struct VerifiedSender {
+    pub node_id: String,
+    pub public_key: String,
+}
+
+/// Shared runtime state of federation (HTTP client + replay memory).
+#[derive(Debug)]
+pub struct FederationState {
+    pub http: reqwest::Client,
+    replay: ReplayGuard,
+}
+
+impl FederationState {
+    pub fn new() -> Result<Self, reqwest::Error> {
+        Ok(Self {
+            http: http_client()?,
+            replay: ReplayGuard::new(),
+        })
+    }
+
+    pub fn replay_guard(&self) -> &ReplayGuard {
+        &self.replay
+    }
+}
+
+fn required_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> Result<&'a str, FederationError> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or(FederationError::BadHeader(name))
+}
+
+/// Authenticate an S2S request end to end: policy, timestamp, nonce, trust,
+/// discovery (open mode only) and the Ed25519 signature over the exact bytes.
+pub async fn verify_s2s_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+) -> Result<VerifiedSender, FederationError> {
+    let mode = state.config.federation_mode;
+    if !mode.enabled() {
+        return Err(FederationError::Disabled);
+    }
+
+    let node_id = required_header(headers, HEADER_NODE_ID)?.to_string();
+    let timestamp: i64 = required_header(headers, HEADER_TIMESTAMP)?
+        .parse()
+        .map_err(|_| FederationError::BadHeader(HEADER_TIMESTAMP))?;
+    let nonce = required_header(headers, HEADER_NONCE)?.to_string();
+    let signature = required_header(headers, HEADER_SIGNATURE)?.to_string();
+    let sender_url = headers
+        .get(HEADER_SENDER_URL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if !(16..=128).contains(&nonce.len()) {
+        return Err(FederationError::BadHeader(HEADER_NONCE));
+    }
+    if !signature
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || signature.len() < 80
+    {
+        return Err(FederationError::BadHeader(HEADER_SIGNATURE));
+    }
+
+    let now = now_ms();
+    if (now / 1000 - timestamp).abs() > S2S_TIMESTAMP_WINDOW_SECS {
+        return Err(FederationError::StaleTimestamp(S2S_TIMESTAMP_WINDOW_SECS));
+    }
+    if state
+        .federation
+        .replay_guard()
+        .is_seen(&node_id, &nonce, now)
+    {
+        return Err(FederationError::Replayed);
+    }
+
+    // Resolve the key this node is allowed to speak for. In `open` mode an
+    // unknown sender is discovered by its advertised URL and pinned as `tofu`
+    // before its signature is checked.
+    let peer = state.db.federation_peer_by_node_id(&node_id)?;
+    let public_key = match mode {
+        FederationMode::Off => return Err(FederationError::Disabled),
+        FederationMode::Allowlist => {
+            let peer = peer.ok_or_else(|| FederationError::NotAllowed(node_id.clone()))?;
+            match peer.trust_state.as_str() {
+                TRUST_BLOCKED => return Err(FederationError::Blocked(node_id.clone())),
+                TRUST_ALLOWED => {}
+                _ => return Err(FederationError::NotAllowed(node_id.clone())),
+            }
+            if !public_key_matches_node_id(&peer.public_key, &node_id) {
+                return Err(FederationError::NodeIdMismatch);
+            }
+            peer.public_key
+        }
+        FederationMode::Open => match peer {
+            Some(peer) => {
+                if peer.trust_state == TRUST_BLOCKED {
+                    return Err(FederationError::Blocked(node_id.clone()));
+                }
+                if !public_key_matches_node_id(&peer.public_key, &node_id) {
+                    return Err(FederationError::NodeIdMismatch);
+                }
+                peer.public_key
+            }
+            None => {
+                let sender_url = sender_url
+                    .as_deref()
+                    .ok_or_else(|| FederationError::UnknownPeer(node_id.clone()))?;
+                let discovered = discover(
+                    &state.federation.http,
+                    sender_url,
+                    state.config.federation_allow_private_net,
+                )
+                .await?;
+                if discovered.node_id != node_id {
+                    return Err(FederationError::NodeIdMismatch);
+                }
+                let stored = remember_discovered_peer(&state.db, &discovered, TRUST_TOFU, now)?;
+                stored.public_key
+            }
+        },
+    };
+
+    let payload = canonical_s2s_payload(method, path_and_query, timestamp, &nonce, body);
+    if !crate::node::verify_url_safe_signature(&public_key, &payload, &signature) {
+        return Err(FederationError::BadSignature);
+    }
+    // Record only after the signature proves the caller owns the nonce. The
+    // atomic insert also closes a race between two identical requests.
+    if !state
+        .federation
+        .replay_guard()
+        .accept(&node_id, &nonce, now, S2S_NONCE_TTL_MS)
+    {
+        return Err(FederationError::Replayed);
+    }
+    let _ = state.db.touch_federation_peer(&node_id, now, None);
+    Ok(VerifiedSender {
+        node_id,
+        public_key,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Envelopes, inbox and outbox
+// ---------------------------------------------------------------------------
+
+/// A delivered federation event. The envelope is deliberately generic; stage 2B
+/// adds chat/message payloads without changing the transport.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FederationEventEnvelope {
+    pub event_id: String,
+    pub event_type: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+/// Accept one event: idempotent by `(sender_node_id, event_id)`.
+///
+/// Returns `true` when the event is new, `false` for a duplicate delivery.
+pub fn accept_event(
+    state: &AppState,
+    sender_node_id: &str,
+    envelope: &FederationEventEnvelope,
+    now: i64,
+) -> Result<bool, FederationError> {
+    if envelope.event_id.trim().is_empty() {
+        return Err(FederationError::BadHeader("event_id"));
+    }
+    let payload_json =
+        serde_json::to_string(&envelope.payload).unwrap_or_else(|_| "null".to_string());
+    Ok(state.db.insert_federation_event(
+        sender_node_id,
+        &envelope.event_id,
+        &envelope.event_type,
+        envelope.created_at,
+        &payload_json,
+        now,
+    )?)
+}
+
+fn backoff_ms(base_ms: u64, attempts: i64) -> u64 {
+    let exponent = attempts.clamp(1, 10) as u32 - 1;
+    base_ms
+        .max(50)
+        .saturating_mul(1u64 << exponent)
+        .min(3_600_000)
+}
+
+/// Deliver one queued event now. Shared by the worker and the admin “test
+/// event” path so both use the same signing and error handling.
+pub async fn deliver_outbox_event(
+    state: &AppState,
+    row: &FederationOutboxRow,
+) -> Result<(), FederationError> {
+    let peer = state
+        .db
+        .federation_peer_by_node_id(&row.target_node_id)?
+        .ok_or_else(|| FederationError::PeerNotFound(row.target_node_id.clone()))?;
+    if peer.trust_state == TRUST_BLOCKED {
+        return Err(FederationError::Blocked(peer.node_id));
+    }
+    let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
+    let envelope = FederationEventEnvelope {
+        event_id: row.event_id.clone(),
+        event_type: row.event_type.clone(),
+        created_at: row.created_at,
+        payload,
+    };
+    let body = serde_json::to_vec(&envelope)
+        .map_err(|e| FederationError::Internal(format!("envelope: {e}")))?;
+    let headers = sign_s2s_request(
+        &state.node,
+        "POST",
+        EVENTS_PATH,
+        &body,
+        &state.config.public_url,
+    );
+    let url = format!("{}{}", peer.base_url.trim_end_matches('/'), EVENTS_PATH);
+    let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
+    ensure_public_address(&parsed, state.config.federation_allow_private_net).await?;
+    let response = headers
+        .apply(state.federation.http.post(url))
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| FederationError::Network(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(FederationError::BadStatus {
+            base_url: peer.base_url,
+            status: response.status().as_u16(),
+        });
+    }
+    Ok(())
+}
+
+/// Background outbox worker. No-op in `off` mode (no queue is produced anyway).
+pub fn spawn(state: Arc<AppState>) {
+    if !state.config.federation_mode.enabled() {
+        return;
+    }
+    let tick_ms = (state.config.federation_outbox_retry_base_ms / 2).clamp(100, 2_000);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
+        ticker.tick().await; // immediate first tick is wasted; skip it
+        loop {
+            ticker.tick().await;
+            let now = now_ms();
+            let due = match state.db.federation_outbox_due(now, 20) {
+                Ok(due) => due,
+                Err(error) => {
+                    warn!("[federation] outbox query failed: {error}");
+                    continue;
+                }
+            };
+            for row in due {
+                match deliver_outbox_event(&state, &row).await {
+                    Ok(()) => {
+                        let at = now_ms();
+                        if let Err(error) = state.db.mark_federation_outbox_delivered(
+                            &row.event_id,
+                            &row.target_node_id,
+                            at,
+                        ) {
+                            warn!(
+                                "[federation] could not mark {} delivered: {error}",
+                                row.event_id
+                            );
+                        }
+                        let _ = state
+                            .db
+                            .touch_federation_peer(&row.target_node_id, at, None);
+                    }
+                    Err(error) => {
+                        let attempts = row.attempts + 1;
+                        let message = error.to_string();
+                        if attempts >= state.config.federation_outbox_max_attempts.max(1) {
+                            if let Err(mark_error) = state.db.mark_federation_outbox_dead(
+                                &row.event_id,
+                                &row.target_node_id,
+                                attempts,
+                                &message,
+                            ) {
+                                warn!(
+                                    "[federation] could not mark {} dead: {mark_error}",
+                                    row.event_id
+                                );
+                            }
+                            warn!(
+                                "[federation] event {} to {} gave up after {attempts} attempts: {message}",
+                                row.event_id, row.target_node_id
+                            );
+                        } else {
+                            let next_retry_at = now_ms()
+                                + backoff_ms(state.config.federation_outbox_retry_base_ms, attempts)
+                                    as i64;
+                            if let Err(mark_error) = state.db.mark_federation_outbox_failed(
+                                &row.event_id,
+                                &row.target_node_id,
+                                attempts,
+                                next_retry_at,
+                                &message,
+                            ) {
+                                warn!(
+                                    "[federation] could not reschedule {}: {mark_error}",
+                                    row.event_id
+                                );
+                            }
+                            let _ = state.db.touch_federation_peer(
+                                &row.target_node_id,
+                                now_ms(),
+                                Some(&message),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Admin API DTOs and operations
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FederationAddPeerRequest {
+    /// Address of the peer: a full `https://…` URL or a bare domain.
+    pub url: String,
+    /// Optional strict check before anything is stored.
+    #[serde(default)]
+    pub expected_node_id: Option<String>,
+    #[serde(default)]
+    pub expected_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FederationPeerDto {
+    pub node_id: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub base_url: String,
+    pub node_name: String,
+    pub trust_state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_seen_at: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+impl From<&FederationPeer> for FederationPeerDto {
+    fn from(peer: &FederationPeer) -> Self {
+        Self {
+            node_id: peer.node_id.clone(),
+            public_key: peer.public_key.clone(),
+            fingerprint: peer.fingerprint.clone(),
+            base_url: peer.base_url.clone(),
+            node_name: peer.node_name.clone(),
+            trust_state: peer.trust_state.clone(),
+            created_at: peer.created_at,
+            updated_at: peer.updated_at,
+            last_seen_at: peer.last_seen_at,
+            last_error: peer.last_error.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FederationOutboxStats {
+    pub pending: i64,
+    pub delivered: i64,
+    pub dead: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FederationStatusResponse {
+    pub federation_mode: String,
+    pub node_id: String,
+    pub fingerprint: String,
+    pub node_name: String,
+    pub public_url: String,
+    pub allow_private_net: bool,
+    pub outbox: FederationOutboxStats,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FederationPingResult {
+    pub ok: bool,
+    pub node_id: String,
+    pub fingerprint: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FederationQueuedEvent {
+    pub event_id: String,
+    pub target_node_id: String,
+    pub event_type: String,
+    pub status: String,
+}
+
+/// Live signed ping to a stored peer. Returns the identity the peer answered
+/// with and the round-trip time; a different `node_id` is a hard error.
+pub async fn ping_peer(
+    state: &AppState,
+    peer: &FederationPeer,
+) -> Result<FederationPingResult, FederationError> {
+    if peer.trust_state == TRUST_BLOCKED {
+        return Err(FederationError::Blocked(peer.node_id.clone()));
+    }
+    let body = serde_json::to_vec(&serde_json::json!({
+        "from": state.node.node_id(),
+        "timestamp": now_ms(),
+    }))
+    .map_err(|e| FederationError::Internal(e.to_string()))?;
+    let headers = sign_s2s_request(
+        &state.node,
+        "POST",
+        PING_PATH,
+        &body,
+        &state.config.public_url,
+    );
+    let url = format!("{}{}", peer.base_url.trim_end_matches('/'), PING_PATH);
+    let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
+    ensure_public_address(&parsed, state.config.federation_allow_private_net).await?;
+    let started = Instant::now();
+    let response = headers
+        .apply(state.federation.http.post(url))
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| FederationError::Network(e.to_string()))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    if !response.status().is_success() {
+        return Err(FederationError::BadStatus {
+            base_url: peer.base_url.clone(),
+            status: response.status().as_u16(),
+        });
+    }
+    let reply: Value = response
+        .json()
+        .await
+        .map_err(|e| FederationError::Internal(format!("ping reply: {e}")))?;
+    let node_id = reply
+        .get("node_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if node_id != peer.node_id {
+        return Err(FederationError::NodeIdMismatch);
+    }
+    let fingerprint = reply
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let _ = state
+        .db
+        .touch_federation_peer(&peer.node_id, now_ms(), None);
+    info!(
+        "[federation] ping {} ({}) ok in {latency_ms} ms",
+        peer.node_id, peer.fingerprint
+    );
+    Ok(FederationPingResult {
+        ok: true,
+        node_id,
+        fingerprint,
+        latency_ms,
+    })
+}
+
+/// Queue a diagnostic `federation.echo` event for a peer.
+pub fn queue_test_event(
+    state: &AppState,
+    peer: &FederationPeer,
+) -> Result<FederationQueuedEvent, FederationError> {
+    if peer.trust_state == TRUST_BLOCKED {
+        return Err(FederationError::Blocked(peer.node_id.clone()));
+    }
+    let event_id = uuid::Uuid::new_v4().to_string();
+    let now = now_ms();
+    let payload = serde_json::json!({
+        "message": "federation test",
+        "from": state.node.node_id(),
+        "sent_at": now,
+    });
+    state.db.enqueue_federation_event(
+        &event_id,
+        &peer.node_id,
+        "federation.echo",
+        &payload.to_string(),
+        now,
+        now,
+    )?;
+    Ok(FederationQueuedEvent {
+        event_id,
+        target_node_id: peer.node_id.clone(),
+        event_type: "federation.echo".to_string(),
+        status: "queued".to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for the transport primitives
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::NodeIdentity;
+
+    #[test]
+    fn mode_parser_accepts_the_documented_values() {
+        assert_eq!(FederationMode::parse("off").unwrap(), FederationMode::Off);
+        assert_eq!(FederationMode::parse(" OFF ").unwrap(), FederationMode::Off);
+        assert_eq!(
+            FederationMode::parse("allowlist").unwrap(),
+            FederationMode::Allowlist
+        );
+        assert_eq!(FederationMode::parse("open").unwrap(), FederationMode::Open);
+        assert!(FederationMode::parse("sometimes").is_err());
+        assert_eq!(FederationMode::default().as_str(), FEDERATION_MODE_OFF);
+    }
+
+    #[test]
+    fn canonical_payload_is_stable() {
+        let body = b"{\"a\":1}";
+        let payload = canonical_s2s_payload(
+            "post",
+            "/api/federation/v1/ping",
+            1_700_000_000,
+            "nonce",
+            body,
+        );
+        assert!(
+            payload.starts_with("svyaz-s2s-v1\nPOST\n/api/federation/v1/ping\n1700000000\nnonce\n")
+        );
+        assert!(payload.ends_with(&blake3::hash(body).to_hex().to_string()));
+    }
+
+    #[test]
+    fn signed_headers_verify_and_tampering_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = NodeIdentity::load_or_create(dir.path()).unwrap();
+        let body = b"payload";
+        let headers = sign_s2s_at(
+            &identity,
+            "POST",
+            "/api/federation/v1/ping",
+            body,
+            "https://a.example",
+            1_700_000_000,
+        );
+        let payload = canonical_s2s_payload(
+            "POST",
+            "/api/federation/v1/ping",
+            1_700_000_000,
+            &headers.nonce,
+            body,
+        );
+        assert!(crate::node::verify_url_safe_signature(
+            &identity.public_key_b64(),
+            &payload,
+            &headers.signature
+        ));
+        let tampered = canonical_s2s_payload(
+            "POST",
+            "/api/federation/v1/ping",
+            1_700_000_000,
+            &headers.nonce,
+            b"other",
+        );
+        assert!(!crate::node::verify_url_safe_signature(
+            &identity.public_key_b64(),
+            &tampered,
+            &headers.signature
+        ));
+    }
+
+    #[test]
+    fn replay_guard_accepts_once() {
+        let guard = ReplayGuard::new();
+        assert!(!guard.is_seen("node", "nonce", 1_000));
+        assert!(guard.accept("node", "nonce", 1_000, 600_000));
+        assert!(guard.is_seen("node", "nonce", 1_000));
+        assert!(!guard.accept("node", "nonce", 1_000, 600_000));
+        // Another node may use the same nonce; the tuple is the key.
+        assert!(guard.accept("other", "nonce", 1_000, 600_000));
+        // Expired entries are forgotten.
+        assert!(!guard.is_seen("node", "nonce", 1_000_000));
+    }
+
+    #[test]
+    fn base_url_normalisation() {
+        assert_eq!(
+            normalize_base_url("example.com").unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            normalize_base_url("https://example.com/").unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            normalize_base_url("http://127.0.0.1:8088").unwrap(),
+            "http://127.0.0.1:8088"
+        );
+        assert!(normalize_base_url("").is_err());
+        assert!(normalize_base_url("ftp://example.com").is_err());
+        assert!(normalize_base_url("https://user:pass@example.com").is_err());
+    }
+
+    #[test]
+    fn private_addresses_are_classified() {
+        for raw in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.4.5",
+            "192.168.1.1",
+            "169.254.10.10",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(is_private_ip(raw.parse().unwrap()), "{raw} must be private");
+        }
+        assert!(!is_private_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_private_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+}

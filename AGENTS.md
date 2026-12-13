@@ -33,7 +33,7 @@
 | --- | --- | --- |
 | **0** | Изоляция форка: свои идентификаторы, порты, каталоги, схема deep link; `BOOSTY_URL` одной константой; личные скрипты и домены убраны | **сделано** |
 | **1** | Установка узла одной командой: bootstrap-скрипт, TLS, systemd, первый админ, инвайты | **1A, 1B сделано**: узел, `install.sh`, Docker, QR-настройка; клиент — проверка подписи узла, TOFU, экран подключения и мастер первого админа; 1C — sidecar |
-| **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | проектирование |
+| **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | **2A сделано**: S2S-транспорт, discovery, allowlist/open, админ-API и outbox; 2B — сообщения между узлами |
 | **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | — |
 | **4** | Обновления: подписанные релизы, автообновление сервера и клиентов, `latest.json` на самом узле | — |
 | **5** | Мобильный паритет и звонки: настройка SFU/TURN, пуши iOS/Android, групповые звонки | — |
@@ -204,9 +204,9 @@ pnpm build:web      # dist-web/ для PWA
   Ed25519-ключ узла (создаётся один раз, 0600); `node_id` = `svyaz1` +
   base32(blake3(домен‖pubkey)[..16]), отпечаток `XXXX-XXXX`.
   `GET /api/node/info` отдаёт `node_id`, `public_key`, `node_name`,
-  `version`, `registration_mode`, `federation_mode: off`, `capabilities`
-  (`sfu/turn/quic/announcements`), `setup_required`, `timestamp` и
-  Ed25519-подпись; канонический payload —
+  `version`, `registration_mode`, `federation_mode` (`off`/`allowlist`/
+  `open`), `capabilities` (`sfu/turn/quic/announcements`), `setup_required`,
+  `timestamp` и Ed25519-подпись; канонический payload —
   `NodeInfoResponse::signing_payload()` (`svyaz-node-info-v1`).
 * Настройка: без админа сервер печатает
   `svyaz-node://setup?url=…&node_id=…&token=…` и QR в терминал;
@@ -263,6 +263,51 @@ pnpm build:web      # dist-web/ для PWA
   режим регистрации (`invite_only`/`open`) и включённые возможности
   (`sfu`/`turn`/`quic`/`announcements`). Кнопка «Сканировать QR» использует
   `BarcodeDetector` + камеру, при их отсутствии предлагает вставить ссылку.
+
+### 7.2 Федерация узлов (stage 2A)
+
+* Режим — `SVYAZ_FEDERATION_MODE=off` (по умолчанию) | `allowlist` | `open`;
+  неизвестное значение останавливает старт с внятной ошибкой. Клиент читает
+  `federation_mode` из подписанного `/api/node/info` и принимает все три
+  значения. `off` не поднимает S2S-эндпоинты и outbox-воркер.
+* Исходящие запросы: `X-Svyaz-Node-Id`, `X-Svyaz-Timestamp` (unix-секунды),
+  `X-Svyaz-Nonce` (16 случайных байт base64url), `X-Svyaz-Signature`
+  (base64url) и `X-Svyaz-Sender-Url`. Каноническая строка подписи
+  `svyaz-s2s-v1\n<METHOD>\n<PATH_AND_QUERY>\n<TIMESTAMP>\n<NONCE>\n<BLAKE3_HEX_BODY>`;
+  подпись — Ed25519 ключом `node_identity.key`. Получатель проверяет режим,
+  timestamp ±5 минут, одноразовый `(node_id, nonce)` (TTL 10 минут, память
+  процесса), политику доверия, затем подпись.
+* Политика: `allowlist` — только `trust_state=allowed`; `open` — `blocked`
+  всегда 403, известный пир сверяется с закреплённым ключом, неизвестный
+  проходит discovery по `X-Svyaz-Sender-Url` и сохраняется как `tofu` после
+  проверки подписи.
+* Discovery — `GET <base_url>/api/node/info`: нормализация адреса (голый
+  домен → `https://<домен>`, без хвостового `/`), проверка Ed25519-подписи,
+  пересчёт `node_id`/отпечатка из `public_key`, timestamp ±10 минут и
+  `federation_mode != off`. Смена ключа на том же `base_url` — явная ошибка
+  `KeyChanged`; тот же `node_id` может переехать на новый адрес только
+  действием админа.
+* SSRF: исходящие S2S-запросы к loopback/RFC1918/link-local/`.local`/
+  `.internal` запрещены; исключение для разработки и тестов —
+  `SVYAZ_FEDERATION_ALLOW_PRIVATE_NET=1` (и поле
+  `ServerConfig::federation_allow_private_net`). Редиректы у HTTP-клиента
+  выключены, адрес проверяется и при discovery, и перед доставкой.
+* Таблицы: `federation_peers` (`node_id` PK, `public_key` UNIQUE, `base_url`
+  UNIQUE, `trust_state`), `federation_inbox` (`UNIQUE(sender_node_id,
+  event_id)` — идемпотентность), `federation_outbox` (`pending`/`delivered`/
+  `dead`, `attempts`, `next_retry_at`).
+* S2S: `POST /api/federation/v1/ping` → `{ok, node_id, fingerprint,
+  timestamp}`; `POST /api/federation/v1/events` — конверт `{event_id,
+  event_type, created_at, payload}`; дубликат → `200 {status: "duplicate"}`.
+  В 2A принимаются `federation.ping` и `federation.echo`.
+* Админ (`is_server_admin`): `GET /api/admin/federation/status`,
+  `GET|POST /api/admin/federation/peers`, `POST .../peers/:node_id/block`,
+  `DELETE .../peers/:node_id`, `POST .../peers/:node_id/ping`,
+  `POST .../peers/:node_id/test-event`.
+* Outbox-воркер (`federation::spawn`) шлёт события с экспоненциальным
+  backoff (по умолчанию 5 с, потолок 1 ч, `SVYAZ_FEDERATION_OUTBOX_RETRY_MS`
+  и `SVYAZ_FEDERATION_OUTBOX_MAX_ATTEMPTS`), после исчерпания попыток —
+  `dead`. Узел, вернувшийся online, получает очередь автоматически.
 
 ## 8. Подсистемы
 
@@ -405,7 +450,9 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
   `MESSENGER_*` и `MESSEGER_*` — алиасы для совместимости. Операторские
   имена: `SVYAZ_NODE_NAME`, `SVYAZ_REGISTRATION_MODE`,
   `SVYAZ_ANNOUNCEMENTS_ENABLED`, `SVYAZ_PUBLIC_URL`, `SVYAZ_WEB_DIR`
-  (всегда первым читается; `MESSEGER_WEB_DIR`/`MESSENGER_WEB_DIR` — алиасы);
+  (всегда читается первым; `MESSEGER_WEB_DIR`/`MESSENGER_WEB_DIR` — алиасы),
+  `SVYAZ_FEDERATION_MODE` (`off`/`allowlist`/`open`),
+  `SVYAZ_FEDERATION_ALLOW_PRIVATE_NET` (только для разработки/tests);
   алиасы `MESSEGER_*` (`PUBLIC_URL`, `WEB_DIR`, `REQUIRE_INVITE`, `TURN_*`,
   `APNS_*`, `VAPID_*`, `BOOTSTRAP_INVITE`, `SUPER_ADMIN_USERNAMES`). Секреты —
   только в `server.env` на узле. При старте сервер пишет `web UI : <path>`

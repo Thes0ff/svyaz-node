@@ -23,6 +23,7 @@ import {
   fingerprintForPublicKey,
   loadPinnedNode,
   nodeIdForPublicKey,
+  normalizeNodeInfo,
   parseNodeAddress,
   parseSetupLink,
   pinnedFromInfo,
@@ -104,6 +105,18 @@ test("canonical payload matches the Rust server byte for byte", () => {
     "quic",
     "sfu",
   ]);
+});
+
+test("federation mode is published verbatim and defaults to off", () => {
+  for (const mode of ["off", "allowlist", "open"]) {
+    const info = normalizeNodeInfo(vector({ federation_mode: mode }));
+    assert.equal(info.federation_mode, mode);
+    assert.ok(signingPayload(info).includes(`\n${mode}\n`));
+  }
+  // A node that predates the field is read as `off`; its signature no longer
+  // matches this payload, so verification still rejects it.
+  const { federation_mode, ...legacy } = vector();
+  assert.equal(normalizeNodeInfo(legacy).federation_mode, "off");
 });
 
 test("a valid node answer verifies at its own timestamp", async () => {
