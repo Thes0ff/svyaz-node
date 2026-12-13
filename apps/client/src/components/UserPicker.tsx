@@ -1,8 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "../bridge";
-import type { UserSearchResult } from "../types";
+import type { DirectorySearchResult, UserSearchResult } from "../types";
 import Avatar from "./Avatar";
 import Icon from "./Icon";
+
+/** A directory row becomes a pickable entry whose `username` is already the
+ * canonical `name@node` address, so the same picker can add a remote member. */
+function directoryRow(row: DirectorySearchResult): UserSearchResult {
+  return {
+    user_id: `remote:${row.canonical_address}`,
+    username: row.canonical_address,
+    display_name: row.display_name || row.username,
+    avatar_id: null,
+    avatar_hash: row.avatar_hash ?? null,
+    node_id: row.node_id,
+    node_name: row.node_name,
+  };
+}
 
 /**
  * Shared “add people” picker: server-side search by username/display name,
@@ -39,8 +53,25 @@ export default function UserPicker({
     setHint(null);
     setLoading(true);
     const handle = window.setTimeout(() => {
+      // Local accounts and the federated nickname directory are searched in
+      // parallel. A node that does not answer the directory (federation off) is
+      // not an error: the local list still works.
       const request = value
-        ? invoke<UserSearchResult[]>("search_users", { query: value, limit: 30 })
+        ? Promise.all([
+            invoke<UserSearchResult[]>("search_users", { query: value, limit: 30 }),
+            invoke<DirectorySearchResult[]>("directory_search", { query: value }).catch(
+              () => [] as DirectorySearchResult[],
+            ),
+          ]).then(([local, remote]) => {
+            const seen = new Set(local.map((row) => row.username.toLowerCase()));
+            const merged = [...local];
+            for (const row of remote) {
+              if (seen.has(row.canonical_address.toLowerCase())) continue;
+              seen.add(row.canonical_address.toLowerCase());
+              merged.push(directoryRow(row));
+            }
+            return merged;
+          })
         : invoke<UserSearchResult[]>("recent_contacts");
       void request
         .then((rows) => {
@@ -76,6 +107,11 @@ export default function UserPicker({
             <span className="chip" key={user.user_id}>
               {user.display_name || user.username}
               <span className="muted small"> @{user.username}</span>
+              {user.node_id && (
+                <span className="node-badge" title={`Узел ${user.node_name || user.node_id}`}>
+                  {user.node_name || "узел"}
+                </span>
+              )}
               <button
                 type="button"
                 aria-label={`Убрать ${user.username}`}
@@ -137,7 +173,14 @@ export default function UserPicker({
                 />
                 <span className="user-picker-main">
                   <span className="user-picker-name">{user.display_name || user.username}</span>
-                  <span className="muted small">@{user.username}</span>
+                  <span className="muted small">
+                    @{user.username}
+                    {user.node_id && (
+                      <span className="node-badge" title={`Узел ${user.node_name || user.node_id}`}>
+                        {user.node_name || "другой узел"}
+                      </span>
+                    )}
+                  </span>
                 </span>
                 <span className="user-picker-state">
                   {isMember ? (

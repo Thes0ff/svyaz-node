@@ -2276,6 +2276,7 @@ export default function App() {
     inviteeIds: string[],
     isChannel: boolean,
     commentsEnabled: boolean,
+    memberHandles: string[] = [],
   ) {
     setBusy(true);
     try {
@@ -2283,6 +2284,7 @@ export default function App() {
         title,
         description,
         inviteeIds,
+        memberHandles,
         isChannel,
         commentsEnabled,
       });

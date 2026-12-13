@@ -46,6 +46,9 @@ export interface UserSearchResult {
   display_name: string;
   avatar_id: string | null;
   avatar_hash: string | null;
+  /** Stage 3A: set only for a cross-node directory row; `username` is then `name@node`. */
+  node_id?: string | null;
+  node_name?: string | null;
 }
 
 export type GroupInviteStatus = "pending" | "accepted" | "declined" | "cancelled";
@@ -95,6 +98,10 @@ export interface ChatView {
   peer_node_id?: string | null;
   /** Human node name shown next to the federation badge. */
   peer_node_name?: string | null;
+  /** Stage 3A: node that owns a federated group (`null` for local chats). */
+  owner_node_id?: string | null;
+  /** Human name of the owner node for the group header. */
+  owner_node_name?: string | null;
   last_message: string | null;
   /** Sender of the previewed message when known locally (drives «Вы:»). */
   last_message_sender_id?: string | null;
@@ -132,6 +139,20 @@ export interface ChatView {
 }
 
 export type RequestState = "none" | "incoming_request" | "outgoing_request";
+
+/**
+ * Passive status of a federated group (stage 3A): who owns it and whether the
+ * last delivery to the owner node succeeded. The UI shows a non-blocking
+ * “owner unreachable” hint instead of failing the whole group.
+ */
+export interface GroupFederationStatus {
+  federated: boolean;
+  owner_node_id: string | null;
+  owner_node_name: string | null;
+  reachable: boolean;
+  pending_events: number;
+  last_error: string | null;
+}
 
 /** One first-contact proof-of-work stamp solved by this device. */
 export interface PowStamp {

@@ -24,6 +24,7 @@ import type {
   FileDownloadStage,
   GroupCallInfo,
   GroupCallParticipant,
+  GroupFederationStatus,
   GroupInviteDto,
   GroupInviteInfo,
   GroupInviteStatus,
@@ -3139,15 +3140,24 @@ export class WebEngine {
     inviteeIds: string[],
     isChannel = false,
     commentsEnabled = false,
+    memberHandles: string[] = [],
   ): Promise<ChatView> {
     const dto = await this.api.post<ChatDto>("/api/chats/group", {
       title,
       description,
       invitee_ids: inviteeIds,
+      members: memberHandles,
       is_channel: isChannel,
       comments_enabled: isChannel && commentsEnabled,
     });
     return this.storeChat(dto);
+  }
+
+  /** Passive owner-node status of a federated group; never pings the owner. */
+  async chatFederationStatus(chatId: string): Promise<GroupFederationStatus> {
+    return this.api.get<GroupFederationStatus>(
+      `/api/chats/${encodeURIComponent(chatId)}/federation-status`,
+    );
   }
 
   async createSavedChat(): Promise<ChatView> {
@@ -3199,6 +3209,9 @@ export class WebEngine {
   }
 
   async kickMember(chatId: string, userId: string): Promise<ChatMemberKeyDto[]> {
+    // A kick is a re-key: the server bumps the group key epoch and the next
+    // message is wrapped only to the remaining devices, so the kicked one
+    // cannot read anything sent after it left.
     await this.api.delete(
       `/api/chats/${encodeURIComponent(chatId)}/members/${encodeURIComponent(userId)}`,
     );

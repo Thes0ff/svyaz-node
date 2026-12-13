@@ -5,7 +5,9 @@ use crate::auth::{client_ip, human_retry, valid_account_username, validate_passw
 use crate::db::{DbError, DbResult, FederationPeer, MediaUploadRow};
 use crate::federation::{
     self, DmMessagePayload, DmReceiptPayload, DmRequestDecisionPayload, FederatedMediaRef,
-    FederationAddPeerRequest, FederationEventEnvelope, FederationMode,
+    FederationAddPeerRequest, FederationEventEnvelope, FederationMode, GroupActionPayload,
+    GroupFanoutPayload, GroupLeavePayload, GroupMemberUpdatedPayload, GroupStatePayload,
+    GroupSubmitPayload,
 };
 use crate::relay::{AcceptMedia, AcceptPreview, ByteRange, RetentionMode};
 use crate::security;
@@ -30,9 +32,9 @@ use messeger_shared::{
     DeliveredResponse, DirectoryEntry, DirectorySearchResult, DirectoryStatus, E2eEnvelope,
     EditMessageRequest, EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys,
     FeedbackCreated, FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
-    GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse, IceServerConfig,
-    IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge,
-    LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
+    GroupFederationStatus, GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse,
+    IceServerConfig, IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation,
+    LoginChallenge, LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
     MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto,
     MessageDto, MessageKind, NodeCapabilities, NodeInfoResponse, NodeSettings, OfficialNewsRequest,
     OfficialNewsResponse, PasswordConfirmRequest, PinMessageRequest, PowParamsResponse, PowStamp,
@@ -267,6 +269,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(upload_chat_avatar).delete(delete_chat_avatar),
         )
         .route("/api/chats/{chat_id}/deletions", get(list_deletions))
+        .route(
+            "/api/chats/{chat_id}/federation-status",
+            get(chat_federation_status),
+        )
         .route("/api/chats/{chat_id}/clear", post(clear_chat_history))
         .route("/api/chats/{chat_id}/call", get(group_call_info))
         .route(
@@ -591,6 +597,13 @@ fn decorate_chat(state: &AppState, chat: &mut ChatDto) {
             }
         }
     }
+    // A federated group owned by this very node has no `federation_peers` row
+    // to read a name from, so fill it from the node config.
+    if chat.owner_node_id.as_deref() == Some(state.node.node_id().as_str())
+        && chat.owner_node_name.is_none()
+    {
+        chat.owner_node_name = Some(state.config.node_name.clone());
+    }
 }
 
 /// Personal snapshot of one chat (direct chats are titled after the peer).
@@ -634,6 +647,14 @@ fn broadcast_system(state: &AppState, chat_id: &str, message: &MessageDto) {
             },
         );
     }
+    // The owner is the only node allowed to invent system lines in a federated
+    // group; member nodes relay nothing of their own.
+    fanout_group_system(state, chat_id, message);
+}
+
+/// `true` when this node merely mirrors a group whose owner lives elsewhere.
+fn is_foreign_group(state: &AppState, chat_id: &str) -> bool {
+    matches!(state.db.chat_owner_node(chat_id), Ok(Some(owner)) if owner != state.node.node_id())
 }
 
 /// Deliver a chat tombstone to one user (kicked / left).
@@ -1029,6 +1050,9 @@ fn federation_api_error(error: federation::FederationError) -> ApiError {
             (StatusCode::FORBIDDEN, "federation_bad_signature")
         }
         F::SpoofedSender(_) => (StatusCode::FORBIDDEN, "federation_spoofed_sender"),
+        F::SpoofedOwner(_) => (StatusCode::FORBIDDEN, "federation_spoofed_owner"),
+        F::GroupOwnerRequired => (StatusCode::FORBIDDEN, "group_owner_required"),
+        F::NotGroupMember(_) => (StatusCode::FORBIDDEN, "group_member_required"),
         F::PowRequired => (StatusCode::FORBIDDEN, "pow_required"),
         F::PowInvalid(_) => (StatusCode::FORBIDDEN, "pow_invalid"),
         F::RecipientPrivate => (StatusCode::FORBIDDEN, "recipient_private"),
@@ -1252,9 +1276,1587 @@ async fn federation_events(
                 "status": if inserted { "accepted" } else { "duplicate" },
             })))
         }
+        federation::EVENT_GROUP_INVITE | federation::EVENT_GROUP_STATE_SYNC => {
+            let payload: GroupStatePayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("group.state: {e}")))?;
+            if payload.owner_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedOwner(payload.owner_node_id),
+                ));
+            }
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            if inserted {
+                let hint = envelope.event_type == federation::EVENT_GROUP_INVITE;
+                if let Err(e) = handle_group_state_event(&state, &payload, hint) {
+                    tracing::warn!(
+                        "[federation] group state {} dropped: {} ({})",
+                        payload.chat_id,
+                        e.message,
+                        e.code
+                    );
+                }
+            }
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
+        federation::EVENT_GROUP_MEMBER_UPDATED => {
+            let payload: GroupMemberUpdatedPayload =
+                serde_json::from_value(envelope.payload.clone())
+                    .map_err(|e| ApiError::bad_request(format!("group.member_updated: {e}")))?;
+            let from_owner = payload.state.owner_node_id == sender.node_id;
+            // A non-owner may only send a membership *request*, and only to the
+            // node that actually owns the group.
+            if !from_owner && payload.state.owner_node_id != state.node.node_id() {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedOwner(payload.state.owner_node_id),
+                ));
+            }
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            if inserted {
+                let result = if from_owner {
+                    handle_group_state_event(&state, &payload.state, false)
+                } else {
+                    handle_group_member_request(&state, &sender, &payload)
+                };
+                if let Err(e) = result {
+                    tracing::warn!(
+                        "[federation] group.member_updated {} dropped: {} ({})",
+                        payload.state.chat_id,
+                        e.message,
+                        e.code
+                    );
+                }
+            }
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
+        federation::EVENT_GROUP_KEY_DISTRIBUTION => {
+            let payload: GroupStatePayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("group.key_distribution: {e}")))?;
+            if payload.owner_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedOwner(payload.owner_node_id),
+                ));
+            }
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            if inserted {
+                if let Err(e) = handle_group_state_event(&state, &payload, false) {
+                    tracing::warn!(
+                        "[federation] group.key_distribution {} dropped: {} ({})",
+                        payload.chat_id,
+                        e.message,
+                        e.code
+                    );
+                }
+            }
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
+        federation::EVENT_GROUP_SUBMIT => {
+            let payload: GroupSubmitPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("group.submit: {e}")))?;
+            if payload.sender_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedSender(payload.sender_node_id),
+                ));
+            }
+            // Membership and ownership are checked *before* the inbox so a
+            // forged or stale submit gets a real 403 instead of a silent drop,
+            // and so the owner's canonical `seq` is assigned exactly once.
+            handle_group_submit(&state, &sender, &payload)?;
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
+        federation::EVENT_GROUP_FANOUT => {
+            let payload: GroupFanoutPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("group.fanout: {e}")))?;
+            if payload.owner_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedOwner(payload.owner_node_id),
+                ));
+            }
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            if inserted {
+                if let Err(e) = handle_group_fanout(&state, &sender, &payload) {
+                    tracing::warn!(
+                        "[federation] group.fanout {} dropped: {} ({})",
+                        payload.message_id,
+                        e.message,
+                        e.code
+                    );
+                }
+            }
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
+        federation::EVENT_GROUP_LEAVE => {
+            let payload: GroupLeavePayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("group.leave: {e}")))?;
+            if payload.sender_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedSender(payload.sender_node_id),
+                ));
+            }
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            if inserted {
+                if let Err(e) = handle_group_leave(&state, &sender, &payload) {
+                    tracing::warn!(
+                        "[federation] group.leave {} dropped: {} ({})",
+                        payload.chat_id,
+                        e.message,
+                        e.code
+                    );
+                }
+            }
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
+        federation::EVENT_GROUP_EDIT
+        | federation::EVENT_GROUP_DELETE
+        | federation::EVENT_GROUP_REACTION
+        | federation::EVENT_GROUP_READ_RECEIPT => {
+            let payload: GroupActionPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("group action: {e}")))?;
+            if payload.sender_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedSender(payload.sender_node_id),
+                ));
+            }
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            if inserted {
+                if let Err(e) = handle_group_action(&state, &sender, &payload) {
+                    tracing::warn!(
+                        "[federation] group action {} dropped: {} ({})",
+                        payload.action,
+                        e.message,
+                        e.code
+                    );
+                }
+            }
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
         other => Err(federation_api_error(
             federation::FederationError::UnsupportedEvent(other.to_string()),
         )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3A — federated E2EE groups (Owner-Node model)
+// ---------------------------------------------------------------------------
+
+/// Distinct remote nodes that currently have an active member in the chat.
+fn group_remote_nodes(state: &AppState, chat_id: &str) -> Result<Vec<String>, ApiError> {
+    let mut out: Vec<String> = Vec::new();
+    for member in state.db.chat_member_ids(chat_id)? {
+        if let Some(node_id) = state.db.remote_node_id_for_user(&member)? {
+            if !out.contains(&node_id) {
+                out.push(node_id);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn group_local_members(state: &AppState, chat_id: &str) -> Result<Vec<String>, ApiError> {
+    let mut out = Vec::new();
+    for member in state.db.chat_member_ids(chat_id)? {
+        if state.db.remote_node_id_for_user(&member)?.is_none() {
+            out.push(member);
+        }
+    }
+    Ok(out)
+}
+
+/// One canonical member of a federated group as this node sees it. Local users
+/// keep their plain name; shadow users are unwrapped from `<name>@<node>`.
+fn group_member_payloads(
+    state: &AppState,
+    chat_id: &str,
+) -> Result<Vec<federation::GroupMemberPayload>, ApiError> {
+    let mut out = Vec::new();
+    for key in state.db.chat_member_keys(chat_id)? {
+        let remote = state.db.remote_user_row(&key.user_id)?;
+        let (node_id, username, display_name, avatar_hash) = match remote {
+            Some(row) => (
+                row.node_id,
+                row.username,
+                row.display_name,
+                row.avatar_hash.or(key.avatar_hash),
+            ),
+            None => (
+                state.node.node_id(),
+                key.username,
+                key.display_name,
+                key.avatar_hash,
+            ),
+        };
+        out.push(federation::GroupMemberPayload {
+            node_id,
+            username,
+            display_name,
+            avatar_hash,
+            role: key.role.as_str().to_string(),
+            devices: key.devices,
+        });
+    }
+    Ok(out)
+}
+
+/// Full canonical state of a federated group, ready for `group.invite`,
+/// `group.state_sync`, `group.member_updated` and `group.key_distribution`.
+fn group_state_payload(
+    state: &AppState,
+    chat_id: &str,
+    actor_username: &str,
+) -> Result<GroupStatePayload, ApiError> {
+    let row = state
+        .db
+        .federated_chat_row(chat_id)?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    let owner_node_id = row
+        .owner_node_id
+        .clone()
+        .unwrap_or_else(|| state.node.node_id());
+    let owner_node_name = if owner_node_id == state.node.node_id() {
+        state.config.node_name.clone()
+    } else {
+        state
+            .db
+            .federation_peer_by_node_id(&owner_node_id)?
+            .map(|peer| peer.node_name)
+            .unwrap_or_default()
+    };
+    Ok(GroupStatePayload {
+        chat_id: row.id,
+        owner_node_id,
+        owner_node_name,
+        title: row.title,
+        description: row.description.unwrap_or_default(),
+        is_channel: row.is_channel,
+        comments_enabled: row.comments_enabled,
+        created_at: row.created_at,
+        key_epoch: row.key_epoch,
+        actor_username: actor_username.to_string(),
+        members: group_member_payloads(state, chat_id)?,
+    })
+}
+
+fn enqueue_group_event<T: serde::Serialize>(
+    state: &AppState,
+    target_node_id: &str,
+    event_type: &str,
+    payload: &T,
+) -> Result<(), ApiError> {
+    let payload_json = serde_json::to_string(payload)
+        .map_err(|e| ApiError::internal(format!("{event_type}: {e}")))?;
+    let now = now_ms();
+    state.db.enqueue_federation_event(
+        &uuid::Uuid::new_v4().to_string(),
+        target_node_id,
+        event_type,
+        &payload_json,
+        now,
+        now,
+    )?;
+    Ok(())
+}
+
+/// Resolve `name@node` for a group membership change: policy, profile, device
+/// keys and the recipient's first-contact privacy all have to agree before a
+/// pending chat is even created.
+async fn resolve_remote_group_member(
+    state: &Arc<AppState>,
+    name: &str,
+    node_ref: &str,
+) -> Result<(FederationPeer, FederatedUserKeys), ApiError> {
+    let peer = resolve_peer(state, node_ref)
+        .await
+        .map_err(federation_resolve_error)?;
+    let keys = federation::fetch_user_keys(state, &peer, name)
+        .await
+        .map_err(federation_resolve_error)?;
+    // A group invitation is a first contact too: honour the recipient's policy
+    // instead of giving every node a spam channel into someone's chat list.
+    match keys.dm_privacy.as_str() {
+        DM_PRIVACY_CONTACTS_ONLY => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "recipient_private",
+                "получатель принимает приглашения только от контактов".to_string(),
+            ))
+        }
+        DM_PRIVACY_TRUSTED_NODES if peer.trust_state != federation::TRUST_ALLOWED => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "recipient_private",
+                "получатель принимает приглашения только с доверенных узлов".to_string(),
+            ))
+        }
+        _ => {}
+    }
+    let shadow = state.db.ensure_remote_user(
+        &peer.node_id,
+        name,
+        &keys.display_name,
+        keys.avatar_hash.as_deref(),
+        &peer.node_name,
+        &peer.base_url,
+        now_ms(),
+    )?;
+    for device in &keys.devices {
+        if let Some(key) = device.public_key.as_deref() {
+            state.db.upsert_remote_device(
+                &shadow.id,
+                &peer.node_id,
+                &device.device_id,
+                &device.device_name,
+                key,
+            )?;
+        }
+    }
+    Ok((peer, keys))
+}
+
+/// Create or update the local `chat_members` row for a canonical member and
+/// return the local user id (real for a local user, shadow for a remote one).
+fn ensure_group_member(
+    state: &AppState,
+    chat_id: &str,
+    member: &federation::GroupMemberPayload,
+) -> Result<String, ApiError> {
+    let role = ChatMemberRole::from_str_opt(&member.role).unwrap_or_default();
+    let user_id = if member.node_id == state.node.node_id() {
+        let user = state
+            .db
+            .find_user_by_username(&member.username)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "group_member_unknown",
+                    format!("пользователь {} не найден на этом узле", member.username),
+                )
+            })?;
+        if state.db.remote_node_id_for_user(&user.id)?.is_some() {
+            return Err(ApiError::bad_request("некорректный участник группы"));
+        }
+        user.id
+    } else {
+        let peer = state.db.federation_peer_by_node_id(&member.node_id)?;
+        let (node_name, base_url) = match peer {
+            Some(peer) => (peer.node_name, peer.base_url),
+            None => (String::new(), String::new()),
+        };
+        let shadow = state.db.ensure_remote_user(
+            &member.node_id,
+            &member.username,
+            &member.display_name,
+            member.avatar_hash.as_deref(),
+            &node_name,
+            &base_url,
+            now_ms(),
+        )?;
+        for device in &member.devices {
+            if let Some(key) = device.public_key.as_deref() {
+                state.db.upsert_remote_device(
+                    &shadow.id,
+                    &member.node_id,
+                    &device.device_id,
+                    &device.device_name,
+                    key,
+                )?;
+            }
+        }
+        shadow.id
+    };
+    if state.db.is_member(chat_id, &user_id)? {
+        state.db.set_chat_member_role(chat_id, &user_id, role)?;
+    } else {
+        state
+            .db
+            .add_chat_member_with_role(chat_id, &user_id, role)?;
+    }
+    Ok(user_id)
+}
+
+/// Apply the owner's canonical group state on a member node. Idempotent: the
+/// same state may arrive as `group.invite`, `group.state_sync`,
+/// `group.member_updated` or `group.key_distribution`.
+fn apply_group_state(
+    state: &Arc<AppState>,
+    payload: &GroupStatePayload,
+    new_chat_hint: bool,
+) -> Result<(), ApiError> {
+    let existed = state.db.chat_kind(&payload.chat_id)?.is_some();
+    if !existed {
+        state.db.create_federated_group_chat(
+            &payload.chat_id,
+            &payload.title,
+            payload.is_channel,
+            payload.comments_enabled,
+            &payload.owner_node_id,
+        )?;
+    } else {
+        if let Some(owner) = state.db.chat_owner_node(&payload.chat_id)? {
+            if owner != payload.owner_node_id {
+                return Err(ApiError::forbidden("группа принадлежит другому узлу"));
+            }
+        }
+        state
+            .db
+            .set_chat_owner_node(&payload.chat_id, Some(&payload.owner_node_id))?;
+        state.db.apply_federated_chat_meta(
+            &payload.chat_id,
+            &payload.title,
+            Some(payload.description.as_str()),
+            payload.is_channel,
+            payload.comments_enabled,
+            payload.key_epoch,
+        )?;
+    }
+
+    let mut wanted: Vec<String> = Vec::new();
+    for member in &payload.members {
+        let id = ensure_group_member(state, &payload.chat_id, member)?;
+        if !wanted.contains(&id) {
+            wanted.push(id);
+        }
+    }
+    // Anything the owner no longer lists is gone. A local user gets a real
+    // `ChatRemoved`; a shadow row is simply dropped.
+    for existing in state.db.chat_member_ids(&payload.chat_id)? {
+        if !wanted.contains(&existing) {
+            state.db.remove_chat_member(&payload.chat_id, &existing)?;
+            if state.db.remote_node_id_for_user(&existing)?.is_none() {
+                send_chat_removed(state, &payload.chat_id, &existing);
+            }
+        }
+    }
+
+    let local = group_local_members(state, &payload.chat_id)?;
+    if local.is_empty() {
+        // No local account is in this group any more (kicked/left): drop the
+        // projection entirely, so no stale ciphertext lingers.
+        state.db.delete_chat(&payload.chat_id)?;
+        return Ok(());
+    }
+
+    let keys = state
+        .db
+        .chat_member_keys(&payload.chat_id)
+        .unwrap_or_default();
+    for member in &local {
+        let Some(chat) = chat_snapshot_for(state, &payload.chat_id, member) else {
+            continue;
+        };
+        let event = if existed || !new_chat_hint {
+            ServerEvent::ChatUpdated { chat }
+        } else {
+            ServerEvent::ChatCreated { chat }
+        };
+        state.hub.send(member, &event);
+        state.hub.send(
+            member,
+            &ServerEvent::ChatMembersUpdated {
+                chat_id: payload.chat_id.clone(),
+                members: keys.clone(),
+            },
+        );
+        state.hub.send(
+            member,
+            &ServerEvent::DeviceKeysUpdated {
+                chat_id: payload.chat_id.clone(),
+                members: keys.clone(),
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Recipient-side check of the `dm_privacy` policy for a group invitation.
+fn group_invite_privacy_allows(
+    state: &AppState,
+    user: &UserDto,
+    owner_node_id: &str,
+) -> Result<(), ApiError> {
+    match user.dm_privacy.as_str() {
+        DM_PRIVACY_CONTACTS_ONLY => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "recipient_private",
+            "получатель принимает приглашения только от контактов".to_string(),
+        )),
+        DM_PRIVACY_TRUSTED_NODES if owner_node_id != state.node.node_id() => {
+            let allowed = state
+                .db
+                .federation_peer_by_node_id(owner_node_id)?
+                .map(|peer| peer.trust_state == federation::TRUST_ALLOWED)
+                .unwrap_or(false);
+            if allowed {
+                Ok(())
+            } else {
+                Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "recipient_private",
+                    "получатель принимает приглашения только с доверенных узлов".to_string(),
+                ))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Receiver-side gate for owner state: a local user who is not a member yet is
+/// never added against their `dm_privacy`, so a federated group cannot become a
+/// spam channel into someone's chat list.
+fn handle_group_state_event(
+    state: &Arc<AppState>,
+    payload: &GroupStatePayload,
+    new_chat_hint: bool,
+) -> Result<(), ApiError> {
+    let existing = state
+        .db
+        .chat_member_ids(&payload.chat_id)
+        .unwrap_or_default();
+    for member in &payload.members {
+        if member.node_id != state.node.node_id() {
+            continue;
+        }
+        let Some(user) = state.db.find_user_by_username(&member.username)? else {
+            continue;
+        };
+        if existing.contains(&user.id) {
+            continue;
+        }
+        group_invite_privacy_allows(state, &user, &payload.owner_node_id)?;
+    }
+    apply_group_state(state, payload, new_chat_hint)
+}
+
+/// Owner-side `group.leave`: a member's home node asks to remove one local user.
+/// The sender may only remove its own user, and the membership generation is
+/// bumped so every remaining member re-wraps future keys.
+fn handle_group_leave(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupLeavePayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    if payload.owner_node_id != state.node.node_id()
+        || state.db.chat_owner_node(&payload.chat_id)?.as_deref()
+            != Some(state.node.node_id().as_str())
+    {
+        return Err(federation_api_error(
+            federation::FederationError::GroupOwnerRequired,
+        ));
+    }
+    let handle = format!("{}@{}", payload.username, sender.node_id);
+    let Some(user) = state.db.find_user_by_username(&handle)? else {
+        return Ok(());
+    };
+    if state.db.remote_node_id_for_user(&user.id)?.as_deref() != Some(sender.node_id.as_str()) {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.username.clone()),
+        ));
+    }
+    if !state.db.is_member(&payload.chat_id, &user.id)? {
+        return Ok(());
+    }
+    state.db.remove_chat_member(&payload.chat_id, &user.id)?;
+    state.db.bump_chat_key_epoch(&payload.chat_id)?;
+    broadcast_group_state(
+        state,
+        &payload.chat_id,
+        &payload.username,
+        "removed",
+        None,
+        &[],
+    )?;
+    Ok(())
+}
+
+/// Build and fan one owner message out to every member node and every local
+/// member. `seq` must already be canonical on the owner.
+fn fanout_group_message(
+    state: &Arc<AppState>,
+    chat_id: &str,
+    message: &MessageDto,
+    media: Option<FederatedMediaRef>,
+    media_origin_node_id: Option<String>,
+    media_origin_id: Option<String>,
+    notify_local: bool,
+) -> Result<(), ApiError> {
+    let owner = state.node.node_id();
+    let sender = state
+        .db
+        .user_by_id(&message.sender_id)?
+        .ok_or_else(|| ApiError::internal("sender vanished"))?;
+    let (sender_username, sender_node_id, sender_display_name, sender_avatar_hash) =
+        match state.db.remote_user_row(&message.sender_id)? {
+            Some(row) => (row.username, row.node_id, row.display_name, row.avatar_hash),
+            None => (
+                sender.username.clone(),
+                owner.clone(),
+                sender.display_name.clone(),
+                sender.avatar_hash.clone(),
+            ),
+        };
+    let payload = GroupFanoutPayload {
+        chat_id: chat_id.to_string(),
+        owner_node_id: owner,
+        seq: message.seq,
+        message_id: message.id.clone(),
+        sender_node_id,
+        sender_username,
+        sender_display_name: sender_display_name.clone(),
+        sender_avatar_hash,
+        kind: message.kind.as_str().to_string(),
+        created_at: message.created_at,
+        e2e: message.e2e.clone(),
+        body: message.body.clone(),
+        reply_to_message_id: message.reply_to_message_id.clone(),
+        thread_root_id: message.thread_root_id.clone(),
+        media,
+        media_origin_node_id,
+        media_origin_id,
+    };
+    for node in group_remote_nodes(state, chat_id)? {
+        enqueue_group_event(state, &node, federation::EVENT_GROUP_FANOUT, &payload)?;
+    }
+    // Local members get the same live frame; a system line carries plaintext
+    // only for membership events, never for user content. The local API path
+    // already delivered its own frame, so it asks not to repeat it.
+    if notify_local {
+        for member in group_local_members(state, chat_id)? {
+            state.hub.send(
+                &member,
+                &ServerEvent::NewMessage {
+                    message: message.clone(),
+                    chat: chat_session_chat(state, chat_id, &member),
+                },
+            );
+            if message.kind != MessageKind::System {
+                push_offline(
+                    state,
+                    &member,
+                    PushKind::Message,
+                    chat_id,
+                    &sender_display_name,
+                );
+                push_web_offline(state, &member, "message", chat_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A chat snapshot for one local member, or `None` when the chat vanished.
+fn chat_session_chat(state: &AppState, chat_id: &str, user_id: &str) -> Option<ChatDto> {
+    chat_snapshot_for(state, chat_id, user_id)
+}
+
+/// A message sent by a local user in a federated group. The owner assigns the
+/// canonical `seq`; a member node queues `group.submit` and stores a local copy
+/// that is resequenced when the owner's fanout returns.
+fn dispatch_group_message(
+    state: &Arc<AppState>,
+    chat_id: &str,
+    message: &MessageDto,
+    notify_local: bool,
+) -> Result<(), ApiError> {
+    let Some(owner) = state.db.chat_owner_node(chat_id)? else {
+        return Ok(());
+    };
+    let me = state
+        .db
+        .user_by_id(&message.sender_id)?
+        .ok_or_else(|| ApiError::internal("sender vanished"))?;
+    let media = match &message.media {
+        Some(info) => Some(FederatedMediaRef {
+            media_id: info.media_id.clone(),
+            kind: info.kind,
+            mime: info.mime.clone(),
+            size_bytes: info.size_bytes,
+            sha256: info.sha256.clone(),
+            blake3: state.db.media_blake3(&info.media_id)?,
+            width: info.width,
+            height: info.height,
+            duration_ms: info.duration_ms,
+        }),
+        None => None,
+    };
+    if owner == state.node.node_id() {
+        // Recompute the canonical seq without counting the row we just wrote,
+        // then fan out. The local row keeps its id and envelope.
+        let seq = state.db.insert_federated_group_message(
+            &message.id,
+            chat_id,
+            &message.sender_id,
+            message.kind,
+            message.body.as_deref(),
+            message.media.as_ref().map(|m| m.media_id.as_str()),
+            message
+                .e2e
+                .as_ref()
+                .and_then(|e| serde_json::to_string(e).ok())
+                .as_deref(),
+            message.created_at,
+            message.reply_to_message_id.as_deref(),
+            message.thread_root_id.as_deref(),
+            None,
+        )?;
+        let stored = state
+            .db
+            .message_by_id(&message.id)?
+            .ok_or_else(|| ApiError::internal("message vanished"))?;
+        let mut stored = stored;
+        stored.seq = seq;
+        let origin_id = message.media.as_ref().map(|m| m.media_id.clone());
+        return fanout_group_message(
+            state,
+            chat_id,
+            &stored,
+            media,
+            None,
+            origin_id,
+            notify_local,
+        );
+    }
+    let envelope = message
+        .e2e
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("группа между узлами требует E2E"))?;
+    let devices = state
+        .db
+        .devices_for_user(&me.id)?
+        .into_iter()
+        .filter(|device| {
+            device
+                .public_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+        })
+        .collect();
+    let payload = GroupSubmitPayload {
+        chat_id: chat_id.to_string(),
+        owner_node_id: owner.clone(),
+        sender_node_id: state.node.node_id(),
+        sender_username: me.username,
+        message_id: message.id.clone(),
+        kind: message.kind.as_str().to_string(),
+        created_at: message.created_at,
+        e2e: envelope,
+        reply_to_message_id: message.reply_to_message_id.clone(),
+        thread_root_id: message.thread_root_id.clone(),
+        devices,
+        media: media.clone(),
+        media_origin_node_id: Some(state.node.node_id()),
+        media_origin_id: media.map(|media| media.media_id),
+    };
+    enqueue_group_event(state, &owner, federation::EVENT_GROUP_SUBMIT, &payload)
+}
+
+/// Owner-side handling of one submitted message: verify the member, assign the
+/// canonical seq and fan out. A non-member or a spoofed origin is refused before
+/// anything touches the database.
+fn handle_group_submit(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupSubmitPayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    if payload.owner_node_id != state.node.node_id() {
+        return Err(federation_api_error(
+            federation::FederationError::GroupOwnerRequired,
+        ));
+    }
+    if state.db.chat_owner_node(&payload.chat_id)?.as_deref()
+        != Some(payload.owner_node_id.as_str())
+    {
+        return Err(federation_api_error(
+            federation::FederationError::GroupOwnerRequired,
+        ));
+    }
+    let handle = format!("{}@{}", payload.sender_username, sender.node_id);
+    let member = state.db.find_user_by_username(&handle)?.ok_or_else(|| {
+        federation_api_error(federation::FederationError::NotGroupMember(
+            payload.sender_username.clone(),
+        ))
+    })?;
+    if state.db.remote_node_id_for_user(&member.id)?.as_deref() != Some(sender.node_id.as_str()) {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    if !state.db.is_member(&payload.chat_id, &member.id)? {
+        return Err(federation_api_error(
+            federation::FederationError::NotGroupMember(payload.sender_username.clone()),
+        ));
+    }
+    for device in &payload.devices {
+        if let Some(key) = device.public_key.as_deref() {
+            state.db.upsert_remote_device(
+                &member.id,
+                sender.node_id.as_str(),
+                &device.device_id,
+                &device.device_name,
+                key,
+            )?;
+        }
+    }
+    if state.db.message_by_id(&payload.message_id)?.is_some() {
+        return Ok(());
+    }
+    let kind = MessageKind::from_str_opt(&payload.kind).unwrap_or(MessageKind::Text);
+    if !matches!(
+        kind,
+        MessageKind::Text | MessageKind::Media | MessageKind::Call
+    ) {
+        return Err(ApiError::bad_request("неподдерживаемый тип сообщения"));
+    }
+    // A quote may only point inside this group.
+    if let Some(reply) = payload.reply_to_message_id.as_deref() {
+        match state.db.message_by_id(reply)? {
+            Some(row) if row.chat_id == payload.chat_id => {}
+            _ => return Err(ApiError::bad_request("цитата вне группы")),
+        }
+    }
+    let local_media_id = match (&payload.media, &payload.media_origin_id) {
+        (Some(media), Some(origin_id)) => {
+            let media_id = uuid::Uuid::new_v4().to_string();
+            let info = MediaInfo {
+                media_id: media_id.clone(),
+                kind: media.kind,
+                mime: media.mime.clone(),
+                size_bytes: media.size_bytes,
+                sha256: media.sha256.clone(),
+                width: media.width,
+                height: media.height,
+                duration_ms: media.duration_ms,
+            };
+            let origin_node = payload
+                .media_origin_node_id
+                .clone()
+                .unwrap_or_else(|| sender.node_id.clone());
+            state.db.insert_remote_media_blob(
+                &info,
+                &payload.message_id,
+                &payload.chat_id,
+                &member.id,
+                &origin_node,
+                origin_id,
+                media.blake3.as_deref(),
+                payload.created_at,
+            )?;
+            Some(media_id)
+        }
+        _ => None,
+    };
+    let e2e = serde_json::to_string(&payload.e2e)
+        .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?;
+    state.db.insert_federated_group_message(
+        &payload.message_id,
+        &payload.chat_id,
+        &member.id,
+        kind,
+        None,
+        local_media_id.as_deref(),
+        Some(&e2e),
+        payload.created_at,
+        payload.reply_to_message_id.as_deref(),
+        payload.thread_root_id.as_deref(),
+        None,
+    )?;
+    let message = state
+        .db
+        .message_by_id(&payload.message_id)?
+        .ok_or_else(|| ApiError::internal("сообщение исчезло после вставки"))?;
+    fanout_group_message(
+        state,
+        &payload.chat_id,
+        &message,
+        payload.media.clone(),
+        payload
+            .media_origin_node_id
+            .clone()
+            .or_else(|| Some(sender.node_id.clone())),
+        payload.media_origin_id.clone(),
+        true,
+    )
+}
+
+/// Member-side handling of the owner's fanout. `seq` is stored verbatim.
+fn handle_group_fanout(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupFanoutPayload,
+) -> Result<(), ApiError> {
+    if payload.owner_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedOwner(payload.owner_node_id.clone()),
+        ));
+    }
+    if state.db.chat_owner_node(&payload.chat_id)?.as_deref()
+        != Some(payload.owner_node_id.as_str())
+    {
+        return Err(ApiError::not_found("группа не найдена"));
+    }
+    let shadow = if payload.sender_node_id == state.node.node_id() {
+        state
+            .db
+            .find_user_by_username(&payload.sender_username)?
+            .ok_or_else(|| ApiError::not_found("отправитель не найден"))?
+    } else {
+        let peer = state
+            .db
+            .federation_peer_by_node_id(&payload.sender_node_id)?;
+        let (node_name, base_url) = match peer {
+            Some(peer) => (peer.node_name, peer.base_url),
+            None => (String::new(), String::new()),
+        };
+        state.db.ensure_remote_user(
+            &payload.sender_node_id,
+            &payload.sender_username,
+            &payload.sender_display_name,
+            payload.sender_avatar_hash.as_deref(),
+            &node_name,
+            &base_url,
+            now_ms(),
+        )?
+    };
+    if state.db.message_by_id(&payload.message_id)?.is_some() {
+        // The origin stored the row before submitting: move it onto the
+        // canonical seq and finish.
+        state.db.insert_federated_group_message(
+            &payload.message_id,
+            &payload.chat_id,
+            &shadow.id,
+            MessageKind::from_str_opt(&payload.kind).unwrap_or(MessageKind::Text),
+            payload.body.as_deref(),
+            None,
+            None,
+            payload.created_at,
+            payload.reply_to_message_id.as_deref(),
+            payload.thread_root_id.as_deref(),
+            Some(payload.seq),
+        )?;
+        return Ok(());
+    }
+    let kind = MessageKind::from_str_opt(&payload.kind).unwrap_or(MessageKind::Text);
+    let local_media_id = match (&payload.media, &payload.media_origin_id) {
+        (Some(media), Some(origin_id)) => {
+            let origin_node = match payload.media_origin_node_id.as_deref() {
+                Some(node) => node.to_string(),
+                None => sender.node_id.clone(),
+            };
+            if origin_node == state.node.node_id() {
+                // The bytes already exist locally under the origin id.
+                state
+                    .db
+                    .media_id_by_remote(&origin_node, origin_id)
+                    .ok()
+                    .flatten()
+                    .or_else(|| Some(origin_id.clone()))
+            } else {
+                let media_id = uuid::Uuid::new_v4().to_string();
+                let info = MediaInfo {
+                    media_id: media_id.clone(),
+                    kind: media.kind,
+                    mime: media.mime.clone(),
+                    size_bytes: media.size_bytes,
+                    sha256: media.sha256.clone(),
+                    width: media.width,
+                    height: media.height,
+                    duration_ms: media.duration_ms,
+                };
+                state.db.insert_remote_media_blob(
+                    &info,
+                    &payload.message_id,
+                    &payload.chat_id,
+                    &shadow.id,
+                    &origin_node,
+                    origin_id,
+                    media.blake3.as_deref(),
+                    payload.created_at,
+                )?;
+                Some(media_id)
+            }
+        }
+        _ => None,
+    };
+    let e2e = match &payload.e2e {
+        Some(envelope) => Some(
+            serde_json::to_string(envelope)
+                .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?,
+        ),
+        None => None,
+    };
+    state.db.insert_federated_group_message(
+        &payload.message_id,
+        &payload.chat_id,
+        &shadow.id,
+        kind,
+        payload.body.as_deref(),
+        local_media_id.as_deref(),
+        e2e.as_deref(),
+        payload.created_at,
+        payload.reply_to_message_id.as_deref(),
+        payload.thread_root_id.as_deref(),
+        Some(payload.seq),
+    )?;
+    let message = state
+        .db
+        .message_by_id(&payload.message_id)?
+        .ok_or_else(|| ApiError::internal("сообщение исчезло после вставки"))?;
+    for member in group_local_members(state, &payload.chat_id)? {
+        state.hub.send(
+            &member,
+            &ServerEvent::NewMessage {
+                message: message.clone(),
+                chat: chat_snapshot_for(state, &payload.chat_id, &member),
+            },
+        );
+        if kind != MessageKind::System {
+            push_offline(
+                state,
+                &member,
+                PushKind::Message,
+                &payload.chat_id,
+                &payload.sender_display_name,
+            );
+            push_web_offline(state, &member, "message", &payload.chat_id);
+        }
+    }
+    Ok(())
+}
+
+/// Notify every member node about a membership/metadata change. The full owner
+/// state travels with every event, so a node that missed one still converges.
+fn broadcast_group_state(
+    state: &Arc<AppState>,
+    chat_id: &str,
+    actor_username: &str,
+    action: &str,
+    member: Option<federation::GroupMemberPayload>,
+    extra_nodes: &[String],
+) -> Result<(), ApiError> {
+    let state_payload = group_state_payload(state, chat_id, actor_username)?;
+    let mut nodes = group_remote_nodes(state, chat_id)?;
+    for node in extra_nodes {
+        if !nodes.contains(node) {
+            nodes.push(node.clone());
+        }
+    }
+    let update = federation::GroupMemberUpdatedPayload {
+        state: state_payload.clone(),
+        action: action.to_string(),
+        member,
+        role: None,
+    };
+    for node in &nodes {
+        enqueue_group_event(state, node, federation::EVENT_GROUP_MEMBER_UPDATED, &update)?;
+        enqueue_group_event(
+            state,
+            node,
+            federation::EVENT_GROUP_KEY_DISTRIBUTION,
+            &state_payload,
+        )?;
+    }
+    Ok(())
+}
+
+/// A system line inside a federated group, generated by the owner, fanned out to
+/// every member node. Member nodes never invent system lines of their own.
+fn fanout_group_system(state: &AppState, chat_id: &str, message: &MessageDto) {
+    let Ok(Some(owner)) = state.db.chat_owner_node(chat_id) else {
+        return;
+    };
+    if owner != state.node.node_id() {
+        return;
+    }
+    let payload = GroupFanoutPayload {
+        chat_id: chat_id.to_string(),
+        owner_node_id: owner,
+        seq: message.seq,
+        message_id: message.id.clone(),
+        sender_node_id: state.node.node_id(),
+        sender_username: state.config.node_name.clone(),
+        sender_display_name: String::new(),
+        sender_avatar_hash: None,
+        kind: MessageKind::System.as_str().to_string(),
+        created_at: message.created_at,
+        e2e: None,
+        body: message.body.clone(),
+        reply_to_message_id: None,
+        thread_root_id: None,
+        media: None,
+        media_origin_node_id: None,
+        media_origin_id: None,
+    };
+    if let Ok(nodes) = group_remote_nodes(state, chat_id) {
+        for node in nodes {
+            let _ = enqueue_group_event(state, &node, federation::EVENT_GROUP_FANOUT, &payload);
+        }
+    }
+}
+
+/// Apply one message-lifecycle action broadcast by the owner.
+fn apply_group_action(
+    state: &Arc<AppState>,
+    payload: &GroupActionPayload,
+    actor_user_id: &str,
+) -> Result<(), ApiError> {
+    let Some(message_id) = payload.message_id.as_deref() else {
+        return Ok(());
+    };
+    match payload.action.as_str() {
+        "edit" => {
+            let Some(envelope) = payload.e2e.as_ref() else {
+                return Ok(());
+            };
+            let json = serde_json::to_string(envelope)
+                .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?;
+            state
+                .db
+                .edit_message(message_id, &json, payload.edited_at.unwrap_or_else(now_ms))?;
+            let message = state
+                .db
+                .message_by_id(message_id)?
+                .ok_or_else(|| ApiError::internal("message vanished after edit"))?;
+            for member in group_local_members(state, &payload.chat_id)? {
+                state.hub.send(
+                    &member,
+                    &ServerEvent::MessageEdited {
+                        message: message.clone(),
+                    },
+                );
+            }
+        }
+        "delete" => {
+            let deleted_at = state.db.delete_message_for_all(message_id)?;
+            let relay = state.relay.clone();
+            let stale = message_id.to_string();
+            tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || relay.delete_blobs_for_message(&stale))
+                    .await;
+            });
+            for member in group_local_members(state, &payload.chat_id)? {
+                state.hub.send(
+                    &member,
+                    &ServerEvent::MessageDeleted {
+                        message_id: message_id.to_string(),
+                        chat_id: payload.chat_id.clone(),
+                        deleted_by: actor_user_id.to_string(),
+                        deleted_at,
+                        thread_root_id: None,
+                    },
+                );
+            }
+        }
+        "reaction" => {
+            let Some(emoji) = payload.emoji.as_deref() else {
+                return Ok(());
+            };
+            if !QUICK_REACTIONS.contains(&emoji) {
+                return Ok(());
+            }
+            let reactions = state.db.toggle_reaction(message_id, actor_user_id, emoji)?;
+            for member in group_local_members(state, &payload.chat_id)? {
+                state.hub.send(
+                    &member,
+                    &ServerEvent::ReactionUpdated {
+                        chat_id: payload.chat_id.clone(),
+                        message_id: message_id.to_string(),
+                        reactions: reactions.clone(),
+                    },
+                );
+            }
+        }
+        "read" => {
+            let Some(seq) = payload.read_seq else {
+                return Ok(());
+            };
+            if state
+                .db
+                .mark_chat_read(&payload.chat_id, actor_user_id, seq)?
+            {
+                for member in group_local_members(state, &payload.chat_id)? {
+                    state.hub.send(
+                        &member,
+                        &ServerEvent::ReadReceiptUpdated {
+                            chat_id: payload.chat_id.clone(),
+                            user_id: actor_user_id.to_string(),
+                            last_read_seq: seq,
+                        },
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Resolve the canonical member a lifecycle action is attributed to, creating a
+/// shadow row for a remote actor when necessary.
+fn resolve_group_actor(
+    state: &AppState,
+    chat_id: &str,
+    node_id: &str,
+    username: &str,
+) -> Result<String, ApiError> {
+    if node_id == state.node.node_id() {
+        let user = state
+            .db
+            .find_user_by_username(username)?
+            .ok_or_else(|| ApiError::not_found("пользователь не найден"))?;
+        if !state.db.is_member(chat_id, &user.id)? {
+            return Err(federation_api_error(
+                federation::FederationError::NotGroupMember(username.to_string()),
+            ));
+        }
+        return Ok(user.id);
+    }
+    let handle = format!("{username}@{node_id}");
+    let user = state.db.find_user_by_username(&handle)?.ok_or_else(|| {
+        federation_api_error(federation::FederationError::NotGroupMember(
+            username.to_string(),
+        ))
+    })?;
+    if !state.db.is_member(chat_id, &user.id)? {
+        return Err(federation_api_error(
+            federation::FederationError::NotGroupMember(username.to_string()),
+        ));
+    }
+    Ok(user.id)
+}
+
+/// Forward one local lifecycle action to the group owner (member node) or
+/// broadcast it to every member node (owner).
+fn dispatch_group_action(
+    state: &Arc<AppState>,
+    payload: GroupActionPayload,
+) -> Result<(), ApiError> {
+    let Some(owner) = state.db.chat_owner_node(&payload.chat_id)? else {
+        return Ok(());
+    };
+    if owner == state.node.node_id() {
+        for node in group_remote_nodes(state, &payload.chat_id)? {
+            enqueue_group_event(state, &node, group_action_event(&payload.action), &payload)?;
+        }
+        Ok(())
+    } else {
+        enqueue_group_event(state, &owner, group_action_event(&payload.action), &payload)
+    }
+}
+
+fn group_action_event(action: &str) -> &'static str {
+    match action {
+        "edit" => federation::EVENT_GROUP_EDIT,
+        "delete" => federation::EVENT_GROUP_DELETE,
+        "reaction" => federation::EVENT_GROUP_REACTION,
+        _ => federation::EVENT_GROUP_READ_RECEIPT,
+    }
+}
+
+/// Member node → owner: ask for a membership change. The full local state
+/// travels along, the owner re-validates the actor before applying the delta.
+fn enqueue_group_member_request(
+    state: &AppState,
+    chat_id: &str,
+    me: &UserDto,
+    action: &str,
+    member: Option<federation::GroupMemberPayload>,
+    role: Option<String>,
+) -> Result<(), ApiError> {
+    let owner = state
+        .db
+        .chat_owner_node(chat_id)?
+        .ok_or_else(|| ApiError::bad_request("это не федеративная группа"))?;
+    if owner == state.node.node_id() {
+        return Err(ApiError::internal("membership request on the owner node"));
+    }
+    let state_payload = group_state_payload(state, chat_id, &me.username)?;
+    let update = GroupMemberUpdatedPayload {
+        state: state_payload,
+        action: action.to_string(),
+        member,
+        role,
+    };
+    enqueue_group_event(
+        state,
+        &owner,
+        federation::EVENT_GROUP_MEMBER_UPDATED,
+        &update,
+    )
+}
+
+/// Owner-side handling of a member node's membership request. The requester
+/// must be an admin of the group on their home node; the owner then performs
+/// the change and broadcasts the canonical state to everyone.
+fn handle_group_member_request(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupMemberUpdatedPayload,
+) -> Result<(), ApiError> {
+    let chat_id = payload.state.chat_id.as_str();
+    if payload.state.owner_node_id != state.node.node_id()
+        || state.db.chat_owner_node(chat_id)?.as_deref() != Some(state.node.node_id().as_str())
+    {
+        return Err(federation_api_error(
+            federation::FederationError::GroupOwnerRequired,
+        ));
+    }
+    let actor = resolve_group_actor(
+        state,
+        chat_id,
+        &sender.node_id,
+        &payload.state.actor_username,
+    )?;
+    if !state
+        .db
+        .chat_member_role(chat_id, &actor)?
+        .map(|role| role.is_admin())
+        .unwrap_or(false)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "только администратор группы может это сделать".to_string(),
+        ));
+    }
+    match payload.action.as_str() {
+        "request_add" => {
+            let member = payload
+                .member
+                .as_ref()
+                .ok_or_else(|| ApiError::bad_request("нет участника для добавления"))?;
+            let user_id = ensure_group_member(state, chat_id, member)?;
+            if state.db.is_member(chat_id, &user_id)? {
+                return Ok(());
+            }
+            state
+                .db
+                .add_chat_member_with_role(chat_id, &user_id, ChatMemberRole::Member)?;
+            broadcast_group_state(
+                state,
+                chat_id,
+                &payload.state.actor_username,
+                "added",
+                Some(member.clone()),
+                std::slice::from_ref(&sender.node_id),
+            )?;
+        }
+        "request_remove" => {
+            let member = payload
+                .member
+                .as_ref()
+                .ok_or_else(|| ApiError::bad_request("нет участника для удаления"))?;
+            let Some(user_id) = resolve_group_member_id(state, member)? else {
+                return Ok(());
+            };
+            if !state.db.is_member(chat_id, &user_id)? {
+                return Ok(());
+            }
+            state.db.remove_chat_member(chat_id, &user_id)?;
+            state.db.bump_chat_key_epoch(chat_id)?;
+            if state.db.remote_node_id_for_user(&user_id)?.is_none() {
+                send_chat_removed(state, chat_id, &user_id);
+            }
+            broadcast_group_state(
+                state,
+                chat_id,
+                &payload.state.actor_username,
+                "removed",
+                Some(member.clone()),
+                &[sender.node_id.clone(), member.node_id.clone()],
+            )?;
+        }
+        "request_role" => {
+            let member = payload
+                .member
+                .as_ref()
+                .ok_or_else(|| ApiError::bad_request("нет участника для смены роли"))?;
+            let new_role = payload
+                .role
+                .as_deref()
+                .and_then(ChatMemberRole::from_str_opt)
+                .ok_or_else(|| ApiError::bad_request("некорректная роль"))?;
+            let Some(user_id) = resolve_group_member_id(state, member)? else {
+                return Ok(());
+            };
+            if !state.db.is_member(chat_id, &user_id)? {
+                return Ok(());
+            }
+            state.db.set_chat_member_role(chat_id, &user_id, new_role)?;
+            broadcast_group_state(
+                state,
+                chat_id,
+                &payload.state.actor_username,
+                "role",
+                Some(member.clone()),
+                std::slice::from_ref(&sender.node_id),
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Canonical member payload of a locally known user (real or shadow).
+fn member_payload_for_user(
+    state: &AppState,
+    chat_id: &str,
+    user: &UserDto,
+) -> Result<federation::GroupMemberPayload, ApiError> {
+    let (node_id, username) = match state.db.remote_user_row(&user.id)? {
+        Some(row) => (row.node_id, row.username),
+        None => (state.node.node_id(), user.username.clone()),
+    };
+    let role = state
+        .db
+        .chat_member_role(chat_id, &user.id)?
+        .unwrap_or_default();
+    Ok(federation::GroupMemberPayload {
+        node_id,
+        username,
+        display_name: user.display_name.clone(),
+        avatar_hash: user.avatar_hash.clone(),
+        role: role.as_str().to_string(),
+        devices: state.db.devices_for_user(&user.id)?,
+    })
+}
+
+/// Local user id of a canonical member payload, or `None` when neither a real
+/// nor a shadow row exists yet.
+fn resolve_group_member_id(
+    state: &AppState,
+    member: &federation::GroupMemberPayload,
+) -> Result<Option<String>, ApiError> {
+    let name = if member.node_id == state.node.node_id() {
+        member.username.clone()
+    } else {
+        format!("{}@{}", member.username, member.node_id)
+    };
+    Ok(state.db.find_user_by_username(&name)?.map(|user| user.id))
+}
+
+/// Handle a `group.<action>` event. The owner's own broadcasts are applied; a
+/// member request is validated and then re-broadcast by the owner.
+fn handle_group_action(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupActionPayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    if sender.node_id == payload.owner_node_id {
+        if state.db.chat_owner_node(&payload.chat_id)?.as_deref()
+            != Some(payload.owner_node_id.as_str())
+        {
+            return Err(ApiError::not_found("группа не найдена"));
+        }
+        // The origin already applied its own action; do not toggle it twice.
+        if payload.sender_node_id == state.node.node_id() {
+            return Ok(());
+        }
+        let actor = resolve_group_actor(
+            state,
+            &payload.chat_id,
+            &payload.sender_node_id,
+            &payload.sender_username,
+        )?;
+        return apply_group_action(state, payload, &actor);
+    }
+    if state.node.node_id() != payload.owner_node_id {
+        return Err(federation_api_error(
+            federation::FederationError::GroupOwnerRequired,
+        ));
+    }
+    if state.db.chat_owner_node(&payload.chat_id)?.as_deref()
+        != Some(payload.owner_node_id.as_str())
+    {
+        return Err(federation_api_error(
+            federation::FederationError::GroupOwnerRequired,
+        ));
+    }
+    let actor = resolve_group_actor(
+        state,
+        &payload.chat_id,
+        &payload.sender_node_id,
+        &payload.sender_username,
+    )?;
+    apply_group_action(state, payload, &actor)?;
+    for node in group_remote_nodes(state, &payload.chat_id)? {
+        enqueue_group_event(state, &node, group_action_event(&payload.action), payload)?;
+    }
+    Ok(())
+}
+
+/// Build a lifecycle action from a local client operation and route it. The
+/// caller has already applied the action locally.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_group_action_event(
+    state: &Arc<AppState>,
+    me: &UserDto,
+    chat_id: &str,
+    action: &str,
+    message_id: Option<&str>,
+    e2e: Option<E2eEnvelope>,
+    emoji: Option<&str>,
+    read_seq: Option<i64>,
+) {
+    let Ok(Some(owner)) = state.db.chat_owner_node(chat_id) else {
+        return;
+    };
+    let payload = GroupActionPayload {
+        chat_id: chat_id.to_string(),
+        owner_node_id: owner,
+        sender_node_id: state.node.node_id(),
+        sender_username: me.username.clone(),
+        action: action.to_string(),
+        message_id: message_id.map(str::to_string),
+        e2e,
+        emoji: emoji.map(str::to_string),
+        edited_at: Some(now_ms()),
+        read_at: Some(now_ms()),
+        read_seq,
+    };
+    if let Err(e) = dispatch_group_action(state, payload) {
+        tracing::warn!("[group] dispatch {action} failed: {}", e.message);
     }
 }
 
@@ -5691,14 +7293,60 @@ async fn create_group_chat(
 
     let mut legacy_names = req.members.clone();
     legacy_names.extend(req.member_usernames.iter().cloned());
-    let invitees = resolve_invitees(&state, &me, &req.invitee_ids, &legacy_names)?;
+    // `name@node` invitees make the group federated: membership becomes
+    // authoritative on this node and every remote member is added directly
+    // (there is no cross-node “accept” round trip for a group invite).
+    let mut remote_handles: Vec<(String, String)> = Vec::new();
+    let mut local_names: Vec<String> = Vec::new();
+    for raw in &legacy_names {
+        match split_remote_handle(raw) {
+            Some((name, node)) => {
+                if !remote_handles
+                    .iter()
+                    .any(|(n, d)| n.eq_ignore_ascii_case(&name) && *d == node)
+                {
+                    remote_handles.push((name, node));
+                }
+            }
+            None => local_names.push(raw.clone()),
+        }
+    }
+    let invitees = resolve_invitees(&state, &me, &req.invitee_ids, &local_names)?;
+    // Resolve every remote member *before* creating anything: an unreachable
+    // node, a blocked peer or a recipient who accepts no invitations must not
+    // leave a half-created group behind.
+    let mut remote_members: Vec<(FederationPeer, FederatedUserKeys)> = Vec::new();
+    for (name, node) in &remote_handles {
+        if name.eq_ignore_ascii_case(&me.username) {
+            continue;
+        }
+        let (peer, keys) = resolve_remote_group_member(&state, name, node).await?;
+        if !remote_members.iter().any(|(p, k)| {
+            p.node_id == peer.node_id && k.username.eq_ignore_ascii_case(&keys.username)
+        }) {
+            remote_members.push((peer, keys));
+        }
+    }
+    let federated = !remote_members.is_empty();
 
     let is_channel = req.is_channel;
-    let chat_id = state.db.create_group_chat_with_flags(
-        title,
-        is_channel,
-        req.comments_enabled && is_channel,
-    )?;
+    let chat_id = if federated {
+        let id = format!("fedgrp-{}", uuid::Uuid::new_v4());
+        state.db.create_federated_group_chat(
+            &id,
+            title,
+            is_channel,
+            req.comments_enabled && is_channel,
+            &state.node.node_id(),
+        )?;
+        id
+    } else {
+        state.db.create_group_chat_with_flags(
+            title,
+            is_channel,
+            req.comments_enabled && is_channel,
+        )?
+    };
     state
         .db
         .add_chat_member_with_role(&chat_id, &me.id, ChatMemberRole::Admin)?;
@@ -5706,6 +7354,31 @@ async fn create_group_chat(
         state
             .db
             .update_chat_description(&chat_id, Some(description))?;
+    }
+
+    // Remote members join immediately; they receive the canonical state below.
+    for (peer, keys) in &remote_members {
+        let shadow = state.db.ensure_remote_user(
+            &peer.node_id,
+            &keys.username,
+            &keys.display_name,
+            keys.avatar_hash.as_deref(),
+            &peer.node_name,
+            &peer.base_url,
+            now_ms(),
+        )?;
+        for device in &keys.devices {
+            if let Some(key) = device.public_key.as_deref() {
+                state.db.upsert_remote_device(
+                    &shadow.id,
+                    &peer.node_id,
+                    &device.device_id,
+                    &device.device_name,
+                    key,
+                )?;
+            }
+        }
+        state.db.add_chat_member(&chat_id, &shadow.id)?;
     }
 
     // The creator may start a group alone; everyone here gets a pending invite.
@@ -5724,12 +7397,27 @@ async fn create_group_chat(
         }
     }
 
-    let chat = state
+    if federated {
+        let state_payload = group_state_payload(&state, &chat_id, &me.username)?;
+        for (peer, _) in &remote_members {
+            enqueue_group_event(
+                &state,
+                &peer.node_id,
+                federation::EVENT_GROUP_INVITE,
+                &state_payload,
+            )?;
+        }
+    }
+
+    let mut chat = state
         .db
         .chats_for_user(&me.id)?
         .into_iter()
         .find(|c| c.id == chat_id)
         .ok_or_else(|| ApiError::internal("group chat not found after creation"))?;
+    // The owner node has no `federation_peers` row for itself, so the label is
+    // filled from the node config before the client first renders the group.
+    decorate_chat(&state, &mut chat);
     info!(
         "[chats] group created id={} title={} invited={}",
         chat_id, title, invited
@@ -5820,6 +7508,55 @@ async fn clear_chat_history(
         .ok_or_else(|| ApiError::internal("chat vanished after clear"))
 }
 
+async fn chat_federation_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+) -> Result<Json<GroupFederationStatus>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    ensure_chat_member(&state, &chat_id, &me.id)?;
+    let Some(owner) = state.db.chat_owner_node(&chat_id)? else {
+        return Ok(Json(GroupFederationStatus {
+            federated: false,
+            owner_node_id: None,
+            owner_node_name: None,
+            reachable: true,
+            pending_events: 0,
+            last_error: None,
+        }));
+    };
+    // A local chat is owned by this very node: everything answers immediately.
+    if owner == state.node.node_id() {
+        return Ok(Json(GroupFederationStatus {
+            federated: true,
+            owner_node_id: Some(owner),
+            owner_node_name: Some(state.config.node_name.clone()),
+            reachable: true,
+            pending_events: 0,
+            last_error: None,
+        }));
+    }
+    // Passive check only: a silent owner shows as `reachable: false` when the
+    // last outbox delivery to it failed, without pinging it from a GET.
+    let peer = state.db.federation_peer_by_node_id(&owner)?;
+    let owner_node_name = peer.as_ref().map(|peer| peer.node_name.clone());
+    let (reachable, last_error) = match peer {
+        Some(peer) => (
+            peer.trust_state != federation::TRUST_BLOCKED && peer.last_error.is_none(),
+            peer.last_error,
+        ),
+        None => (true, None),
+    };
+    Ok(Json(GroupFederationStatus {
+        federated: true,
+        owner_node_id: Some(owner.clone()),
+        owner_node_name,
+        reachable,
+        pending_events: state.db.federation_outbox_pending_for(&owner)?,
+        last_error,
+    }))
+}
+
 async fn chat_member_keys(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -5848,6 +7585,14 @@ async fn update_chat(
         .db
         .chat_kind(&chat_id)?
         .ok_or_else(|| ApiError::not_found("chat not found"))?;
+
+    if kind == ChatKind::Group && is_foreign_group(&state, &chat_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "group_owner_required",
+            "настройки федеративной группы меняет узел-владелец".to_string(),
+        ));
+    }
 
     if let Some(raw_title) = req.title.as_deref() {
         // Renaming is reserved for group admins.
@@ -6135,9 +7880,73 @@ async fn add_member(
     let me = require_user(&state, &headers)?;
     require_group_admin(&state, &chat_id, &me)?;
     let username = req.username.trim();
+    if let Some((name, node_ref)) = split_remote_handle(username) {
+        if name.eq_ignore_ascii_case(&me.username) {
+            return Err(ApiError::bad_request("это вы"));
+        }
+        let (peer, keys) = resolve_remote_group_member(&state, &name, &node_ref).await?;
+        let member = federation::GroupMemberPayload {
+            node_id: peer.node_id.clone(),
+            username: keys.username.clone(),
+            display_name: keys.display_name.clone(),
+            avatar_hash: keys.avatar_hash.clone(),
+            role: ChatMemberRole::Member.as_str().to_string(),
+            devices: keys.devices.clone(),
+        };
+        if is_foreign_group(&state, &chat_id) {
+            // A member node only relays the request; the owner decides.
+            enqueue_group_member_request(&state, &chat_id, &me, "request_add", Some(member), None)?;
+            return Ok(Json(state.db.chat_member_keys(&chat_id)?));
+        }
+        let shadow = state.db.ensure_remote_user(
+            &peer.node_id,
+            &keys.username,
+            &keys.display_name,
+            keys.avatar_hash.as_deref(),
+            &peer.node_name,
+            &peer.base_url,
+            now_ms(),
+        )?;
+        if state.db.is_member(&chat_id, &shadow.id)? {
+            return Err(ApiError::bad_request("пользователь уже в группе"));
+        }
+        for device in &keys.devices {
+            if let Some(key) = device.public_key.as_deref() {
+                state.db.upsert_remote_device(
+                    &shadow.id,
+                    &peer.node_id,
+                    &device.device_id,
+                    &device.device_name,
+                    key,
+                )?;
+            }
+        }
+        state.db.add_chat_member(&chat_id, &shadow.id)?;
+        broadcast_group_state(
+            &state,
+            &chat_id,
+            &me.username,
+            "added",
+            Some(member),
+            std::slice::from_ref(&peer.node_id),
+        )?;
+        return Ok(Json(state.db.chat_member_keys(&chat_id)?));
+    }
     let Some(user) = state.db.find_user_by_username(username)? else {
         return Err(ApiError::not_found("пользователь не найден"));
     };
+    if is_foreign_group(&state, &chat_id) {
+        let member = federation::GroupMemberPayload {
+            node_id: state.node.node_id(),
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            avatar_hash: user.avatar_hash.clone(),
+            role: ChatMemberRole::Member.as_str().to_string(),
+            devices: state.db.devices_for_user(&user.id)?,
+        };
+        enqueue_group_member_request(&state, &chat_id, &me, "request_add", Some(member), None)?;
+        return Ok(Json(state.db.chat_member_keys(&chat_id)?));
+    }
     if state.db.is_member(&chat_id, &user.id)? {
         return Err(ApiError::bad_request("пользователь уже в группе"));
     }
@@ -6314,6 +8123,12 @@ async fn accept_group_invite(
         &chat_id,
         GroupInviteStatus::Accepted,
     );
+    // In a federated group the owner re-broadcasts the canonical membership so
+    // every member node learns about the accepted invite and re-wraps keys.
+    if state.db.chat_owner_node(&chat_id)?.as_deref() == Some(state.node.node_id().as_str()) {
+        let member = member_payload_for_user(&state, &chat_id, &me)?;
+        broadcast_group_state(&state, &chat_id, &me.username, "added", Some(member), &[])?;
+    }
     let inviter_id = state
         .db
         .group_invite(&invite_id)?
@@ -6396,6 +8211,11 @@ async fn kick_member(
     if !state.db.is_member(&chat_id, &user_id)? {
         return Err(ApiError::not_found("пользователь не в группе"));
     }
+    if is_foreign_group(&state, &chat_id) {
+        let member = member_payload_for_user(&state, &chat_id, &target)?;
+        enqueue_group_member_request(&state, &chat_id, &me, "request_remove", Some(member), None)?;
+        return Ok(Json(state.db.chat_member_keys(&chat_id)?));
+    }
     let target_is_admin = state
         .db
         .chat_member_role(&chat_id, &user_id)?
@@ -6411,12 +8231,31 @@ async fn kick_member(
         sfu.kick_user(&chat_id, &user_id);
     }
     send_chat_removed(&state, &chat_id, &user_id);
+    let member = member_payload_for_user(&state, &chat_id, &target)?;
     let line = format!("{} исключил(а) {}", me.username, target.username);
     let msg = state
         .db
         .insert_system_message(&chat_id, &me.id, &line, now_ms())?;
     broadcast_system(&state, &chat_id, &msg);
     broadcast_chat_state(&state, &chat_id);
+    if state.db.chat_owner_node(&chat_id)?.is_some() {
+        state.db.bump_chat_key_epoch(&chat_id)?;
+        // The kicked node is no longer in `group_remote_nodes`, yet it must learn
+        // that its user is gone — otherwise it keeps a ghost group.
+        let extra: Vec<String> = state
+            .db
+            .remote_node_id_for_user(&user_id)?
+            .into_iter()
+            .collect();
+        broadcast_group_state(
+            &state,
+            &chat_id,
+            &me.username,
+            "removed",
+            Some(member),
+            &extra,
+        )?;
+    }
     Ok(Json(state.db.chat_member_keys(&chat_id)?))
 }
 
@@ -6436,6 +8275,18 @@ async fn set_member_role(
         .chat_member_role(&chat_id, &user_id)?
         .ok_or_else(|| ApiError::not_found("пользователь не в группе"))?;
     if current == req.role {
+        return Ok(Json(state.db.chat_member_keys(&chat_id)?));
+    }
+    if is_foreign_group(&state, &chat_id) {
+        let member = member_payload_for_user(&state, &chat_id, &target)?;
+        enqueue_group_member_request(
+            &state,
+            &chat_id,
+            &me,
+            "request_role",
+            Some(member),
+            Some(req.role.as_str().to_string()),
+        )?;
         return Ok(Json(state.db.chat_member_keys(&chat_id)?));
     }
     if current.is_admin() && !req.role.is_admin() && state.db.admin_count(&chat_id)? <= 1 {
@@ -6462,6 +8313,10 @@ async fn set_member_role(
         .insert_system_message(&chat_id, &me.id, &line, now_ms())?;
     broadcast_system(&state, &chat_id, &msg);
     broadcast_chat_state(&state, &chat_id);
+    if state.db.chat_owner_node(&chat_id)?.is_some() {
+        let member = member_payload_for_user(&state, &chat_id, &target)?;
+        broadcast_group_state(&state, &chat_id, &me.username, "role", Some(member), &[])?;
+    }
     Ok(Json(state.db.chat_member_keys(&chat_id)?))
 }
 
@@ -6483,15 +8338,62 @@ async fn leave_chat(
         .chat_member_role(&chat_id, &me.id)?
         .ok_or_else(|| ApiError::not_found("chat not found"))?;
     let was_last_admin = role.is_admin() && state.db.admin_count(&chat_id)? <= 1;
+    let foreign = is_foreign_group(&state, &chat_id);
+    let leaving_member = if foreign {
+        None
+    } else {
+        Some(member_payload_for_user(&state, &chat_id, &me)?)
+    };
+    if foreign {
+        if let Some(owner) = state.db.chat_owner_node(&chat_id)? {
+            let leave = GroupLeavePayload {
+                chat_id: chat_id.clone(),
+                owner_node_id: owner.clone(),
+                sender_node_id: state.node.node_id(),
+                username: me.username.clone(),
+            };
+            enqueue_group_event(&state, &owner, federation::EVENT_GROUP_LEAVE, &leave)?;
+        }
+    }
     state.db.remove_chat_member(&chat_id, &me.id)?;
     if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
         sfu.kick_user(&chat_id, &me.id);
     }
     send_chat_removed(&state, &chat_id, &me.id);
 
+    if foreign {
+        // The owner keeps the canonical group; this node only drops its
+        // projection, so no orphaned ciphertext lingers locally.
+        state.db.delete_chat(&chat_id)?;
+        if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
+            sfu.leave_chat(&chat_id);
+        }
+        return Ok(Json(serde_json::json!({ "closed": false })));
+    }
+
     let remaining = state.db.member_count(&chat_id)?;
     if remaining == 0 {
-        // Nobody left: close the group entirely.
+        // Nobody left: the owner first tells every remaining member node that
+        // the group is gone (an empty member list makes their projection vanish
+        // too), then closes locally.
+        if state.db.chat_owner_node(&chat_id)?.as_deref() == Some(state.node.node_id().as_str()) {
+            if let Ok(payload) = group_state_payload(&state, &chat_id, &me.username) {
+                for node in group_remote_nodes(&state, &chat_id).unwrap_or_default() {
+                    let update = federation::GroupMemberUpdatedPayload {
+                        state: payload.clone(),
+                        action: "closed".to_string(),
+                        member: None,
+                        role: None,
+                    };
+                    let _ = enqueue_group_event(
+                        &state,
+                        &node,
+                        federation::EVENT_GROUP_MEMBER_UPDATED,
+                        &update,
+                    );
+                }
+            }
+        }
         state.db.delete_chat(&chat_id)?;
         if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
             sfu.leave_chat(&chat_id);
@@ -6512,6 +8414,17 @@ async fn leave_chat(
         .insert_system_message(&chat_id, &me.id, &line, now_ms())?;
     broadcast_system(&state, &chat_id, &msg);
     broadcast_chat_state(&state, &chat_id);
+    if state.db.chat_owner_node(&chat_id)?.is_some() {
+        state.db.bump_chat_key_epoch(&chat_id)?;
+        broadcast_group_state(
+            &state,
+            &chat_id,
+            &me.username,
+            "removed",
+            leaving_member,
+            &[],
+        )?;
+    }
     Ok(Json(serde_json::json!({ "closed": false })))
 }
 
@@ -6605,6 +8518,18 @@ async fn edit_message(
         "[messages] edited id={} chat={} by={} official={is_official}",
         message_id, existing.chat_id, me.username
     );
+    if state.db.chat_owner_node(&existing.chat_id)?.is_some() {
+        dispatch_group_action_event(
+            &state,
+            &me,
+            &existing.chat_id,
+            "edit",
+            Some(&message_id),
+            req.envelope.clone(),
+            None,
+            None,
+        );
+    }
     Ok(Json(message))
 }
 
@@ -6671,6 +8596,18 @@ async fn delete_message(
         me.username,
         is_group_admin && !is_author
     );
+    if state.db.chat_owner_node(&existing.chat_id)?.is_some() {
+        dispatch_group_action_event(
+            &state,
+            &me,
+            &existing.chat_id,
+            "delete",
+            Some(&message_id),
+            None,
+            None,
+            None,
+        );
+    }
     if let Some(root_id) = existing.thread_root_id.clone() {
         let count = state.db.comments_count(&existing.chat_id, &root_id)?;
         broadcast_thread_update(&state, &existing.chat_id, &root_id, count);
@@ -6698,6 +8635,21 @@ async fn toggle_reaction(
     }
     if existing.deleted {
         return Err(ApiError::bad_request("сообщение удалено"));
+    }
+    if is_foreign_group(&state, &existing.chat_id) {
+        // Reactions are owner-ordered too: the owner applies the toggle and
+        // broadcasts the canonical list back, so nothing is toggled twice.
+        dispatch_group_action_event(
+            &state,
+            &me,
+            &existing.chat_id,
+            "reaction",
+            Some(&message_id),
+            None,
+            Some(emoji),
+            None,
+        );
+        return Ok(Json(existing.reactions.clone()));
     }
     let reactions = state.db.toggle_reaction(&message_id, &me.id, emoji)?;
     for member in state.db.chat_member_ids(&existing.chat_id)? {
@@ -6954,6 +8906,12 @@ async fn send_text(
             "переписка с другим узлом требует сквозного шифрования",
         ));
     }
+    let federated_group = state.db.chat_owner_node(&req.chat_id)?.is_some();
+    if federated_group && req.envelope.is_none() {
+        return Err(ApiError::bad_request(
+            "группа между узлами требует сквозного шифрования",
+        ));
+    }
     let thread_root_id = match &target {
         SendTarget::Comment { root_id } => Some(root_id.as_str()),
         _ => None,
@@ -7068,10 +9026,17 @@ async fn send_text(
             push_web_offline(&state, member, "message", &req.chat_id);
         }
     }
-    if let Some((shadow_id, _node)) = &remote_member {
-        if let Some(remote) = state.db.remote_user_row(shadow_id)? {
-            enqueue_dm_message(&state, &me, &req.chat_id, &msg, &remote)?;
+    if !federated_group {
+        if let Some((shadow_id, _node)) = &remote_member {
+            if let Some(remote) = state.db.remote_user_row(shadow_id)? {
+                enqueue_dm_message(&state, &me, &req.chat_id, &msg, &remote)?;
+            }
         }
+    }
+    if federated_group {
+        // The loop above already delivered the live frame to every local
+        // member, so the fanout path must not repeat it.
+        dispatch_group_message(&state, &req.chat_id, &msg, false)?;
     }
     Ok(Json(msg))
 }
@@ -7703,6 +9668,12 @@ async fn publish_accepted_media(
             "переписка с другим узлом требует сквозного шифрования",
         ));
     }
+    let federated_group = state.db.chat_owner_node(chat_id)?.is_some();
+    if federated_group && accepted.message.e2e.is_none() {
+        return Err(ApiError::bad_request(
+            "группа между узлами требует сквозного шифрования",
+        ));
+    }
     touch_presence(state, &me.id);
     if let Some(root_id) = accepted.message.thread_root_id.clone() {
         let count = state.db.comments_count(chat_id, &root_id)?;
@@ -7748,10 +9719,17 @@ async fn publish_accepted_media(
             state.hub.send(recipient, &event);
         }
     }
-    if let Some((shadow_id, _node)) = &remote_member {
-        if let Some(remote) = state.db.remote_user_row(shadow_id)? {
-            enqueue_dm_message(state, me, chat_id, &accepted.message, &remote)?;
+    if !federated_group {
+        if let Some((shadow_id, _node)) = &remote_member {
+            if let Some(remote) = state.db.remote_user_row(shadow_id)? {
+                enqueue_dm_message(state, me, chat_id, &accepted.message, &remote)?;
+            }
         }
+    }
+    if federated_group {
+        // Local members already received the frame above; only remote nodes
+        // need the fanout, so the local notify step is skipped.
+        dispatch_group_message(state, chat_id, &accepted.message, false)?;
     }
     Ok(accepted.message)
 }
@@ -8256,34 +10234,54 @@ async fn ws_session(
                                 {
                                     match state.db.mark_chat_read(&chat_id, &user.id, last_read_seq) {
                                         Ok(true) => {
-                                            if let Some((shadow_id, node_id)) = state
+                                            let federated_group = state
                                                 .db
-                                                .chat_remote_member(&chat_id)
+                                                .chat_owner_node(&chat_id)
                                                 .ok()
                                                 .flatten()
-                                            {
-                                                if let Some(remote) = state
+                                                .is_some();
+                                            if !federated_group {
+                                                if let Some((shadow_id, node_id)) = state
                                                     .db
-                                                    .remote_user_row(&shadow_id)
+                                                    .chat_remote_member(&chat_id)
                                                     .ok()
                                                     .flatten()
                                                 {
-                                                    let message_id = state
+                                                    if let Some(remote) = state
                                                         .db
-                                                        .message_id_at_seq(&chat_id, last_read_seq)
+                                                        .remote_user_row(&shadow_id)
                                                         .ok()
-                                                        .flatten();
-                                                    let _ = enqueue_dm_receipt(
-                                                        &state,
-                                                        &node_id,
-                                                        &user.username,
-                                                        &remote.username,
-                                                        &chat_id,
-                                                        "read",
-                                                        message_id.as_deref(),
-                                                        Some(now_ms()),
-                                                    );
+                                                        .flatten()
+                                                    {
+                                                        let message_id = state
+                                                            .db
+                                                            .message_id_at_seq(&chat_id, last_read_seq)
+                                                            .ok()
+                                                            .flatten();
+                                                        let _ = enqueue_dm_receipt(
+                                                            &state,
+                                                            &node_id,
+                                                            &user.username,
+                                                            &remote.username,
+                                                            &chat_id,
+                                                            "read",
+                                                            message_id.as_deref(),
+                                                            Some(now_ms()),
+                                                        );
+                                                    }
                                                 }
+                                            }
+                                            if federated_group {
+                                                dispatch_group_action_event(
+                                                    &state,
+                                                    &user,
+                                                    &chat_id,
+                                                    "read",
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    Some(last_read_seq),
+                                                );
                                             }
                                             let members = state
                                                 .db

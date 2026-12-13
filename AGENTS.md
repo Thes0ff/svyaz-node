@@ -34,7 +34,7 @@
 | **0** | Изоляция форка: свои идентификаторы, порты, каталоги, схема deep link; `BOOSTY_URL` одной константой; личные скрипты и домены убраны | **сделано** |
 | **1** | Установка узла одной командой: bootstrap-скрипт, TLS, systemd, первый админ, инвайты | **1A, 1B, 1C сделано**: узел, `install.sh`, Docker, QR-настройка; клиент — проверка подписи узла, TOFU, экран подключения и мастер первого админа; 1C — встроенный узел на ПК (sidecar), 3 карточки первого запуска, UPnP/LAN-статус и точки Boosty |
 | **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | **2A, 2B, 2C, 2D сделано**: S2S-транспорт, discovery, allowlist/open, админ-API и outbox; E2E-переписка `name@узел`, медиа через S2S-прокси и receipts; gossip-каталог никнеймов, папка «Запросы» и PoW против спама; постоянный BlobStore с политикой хранения и шифрованными превью |
-| **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | — |
+| **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | **3A сделано**: федеративные E2EE-группы по модели Owner-Node (владелец-узел, `group.*`, ротация ключей, медиа между узлами); админ-панель — далее |
 | **4** | Обновления: подписанные релизы, автообновление сервера и клиентов, `latest.json` на самом узле | — |
 | **5** | Мобильный паритет и звонки: настройка SFU/TURN, пуши iOS/Android, групповые звонки | — |
 | **6** | Публичный релиз: сайт и документация, миграция с чужих серверов, аудит безопасности | — |
@@ -560,6 +560,83 @@ pnpm build:web      # dist-web/ для PWA
   `apps/client/tests/localServerStart.test.mjs` — 3 карточки, десктопный
   гейт, `showStartScreen`, нормализация домена, reachability, единственный
   `BOOSTY_URL`.
+
+### 7.7 Федеративные E2EE-группы (stage 3A)
+
+* Модель **Owner-Node**: у группы ровно один `owner_node_id`. Он
+  авторитетен для состава, ролей (`owner`/`admin`/`member`), метаданных и
+  `seq`; остальные узлы держат только проекцию. Клиент всегда ходит на свой
+  узел и никогда — на чужого владельца.
+* `chats.owner_node_id: Option<String>` (`NULL` — локальный чат,
+  `Some(node_id)` — федеративная группа) и `chats.key_epoch` (поколение
+  состава). Канонический `chat_id` новой федеративной группы —
+  `fedgrp-<uuid>`; перевод локальной группы в федеративную сохраняет
+  прежний `chat_id`, иначе `xor_key(shared, chat_id)` разойдётся.
+  `ChatDto.owner_node_id`/`owner_node_name` заполняются в списке чатов.
+* Удалённые участники — теневые `users` (`remote_node_id`) и `user_devices` с
+  префиксом `<node_id>/<device_id>`; наружу отдаётся исходный `device_id`.
+  `chat_member_keys` собирает устройства всех участников, включая
+  удалённые, чтобы клиент заворачивал `msg_key` на каждое устройство.
+* `group.*`-конверты S2S (подписанный Ed25519 транспорт из 7.2,
+  `federation_outbox`/`federation_inbox`): `group.invite`,
+  `group.state_sync`, `group.member_updated`, `group.key_distribution`,
+  `group.submit`, `group.fanout`, `group.leave`, `group.edit`,
+  `group.delete_for_everyone`, `group.reaction`, `group.read_receipt`.
+  `GroupStatePayload` несёт канонические метаданные и весь список
+  участников с ролями и устройствами; воркер outbox повторяет доставку с
+  backoff и переживает рестарт.
+* Анти-спуфинг: `group.submit` принимается только если
+  `payload.sender_node_id == X-Svyaz-Node-Id` (иначе
+  `403 federation_spoofed_sender`) и отправитель — активный участник
+  (иначе `403 group_member_required`); `group.fanout` принимается только
+  если `payload.owner_node_id == X-Svyaz-Node-Id` (иначе
+  `403 federation_spoofed_owner`). `group.submit` проверяется **до**
+  `accept_event`, чтобы подделка получила реальный 403, а не тихий
+  `duplicate`. Forged `sender_username` сверяется с теневым
+  `remote_node_id`.
+* Владелец назначает монотонный `seq`; вставка идемпотентна по
+  `message_id`, повторный `group.fanout` только переставляет `seq` у уже
+  существующей строки. `reply_to` обязан принадлежать этой же группе.
+* Приглашение уважает `dm_privacy` получателя: `contacts_only` →
+  `403 recipient_private`; `trusted_nodes` — только свой узел и
+  allowlist-пиры (`403 recipient_private`). Проверка стоит и на узле
+  владельца, и на узле получателя (`group_invite_privacy_allows`).
+* Медиа: `GET /api/federation/v1/blobs/:blob_id` разрешён, если у
+  запрашивающего узла есть активный участник в группе-владельце blob;
+  домашний узел скачивает по S2S, сверяет BLAKE3 и кэширует в локальный
+  `BlobStore` по политике 2D. `relay::read_blob_for_node` пускает и
+  федеративных участников группы (`node_has_chat_member`), по-прежнему
+  запрещая прямые разведки чужих личных чатов.
+* Кик/выход: владелец ставит `key_epoch + 1` и рассылает новое состояние;
+  у исключённого узла удаляется вся проекция (`delete_chat`), у остальных
+  следующее сообщение заворачивается только на оставшиеся устройства
+  (долговременного group key нет — ключ живёт в per-message `E2eEnvelope`).
+  Выход с member-узла идёт как `group.leave`; владелец сверяет
+  `sender_node_id` и `username`.
+* Настройки/переименование федеративной группы может менять только узел
+  владельца: member-узел получает `403 group_owner_required`.
+* `GET /api/chats/:id/federation-status` (`GroupFederationStatus`):
+  `federated`, `owner_node_id`, `owner_node_name`, `reachable`,
+  `pending_events`, `last_error`. Проверка пассивная — чужой узел не
+  пингуется; `reachable=false`, когда последняя доставка в outbox
+  провалилась или пир заблокирован. UI показывает неблокирующую подсказку
+  «узел-владелец недоступен», а сообщения ждут в outbox.
+* UI: `UserPicker` ищет одновременно локальных пользователей
+  (`/api/users/search`) и gossip-каталог (`directory_search`) и показывает
+  бейдж узла; выбранные `name@node` едут в `create_group_chat` как
+  `memberHandles`/`members`, а `CreateGroupModal` разделяет локальные
+  `inviteeIds` и удалённые handles. `GroupInfoModal` показывает
+  «Владелец группы: …» и статус доступности; `Sidebar`/`ChatView` рисуют
+  бейдж узла владельца (тот же `federation-mark`/`chat-head-node`, что и у
+  федеративных DM). PWA (`WebEngine.createGroupChat`/`chatFederationStatus`)
+  и Tauri повторяют те же команды.
+* Тесты: `crates/server/tests/federation_groups.rs` — 3 узла (A владелец,
+  B/C участники): create+sync с одним `chat_id`, обмен A/B/C с одинаковым
+  `seq` и только шифртекстом во всех трёх БД, анти-спуфинг fanout/submit,
+  приватность и отказ приглашения, кик с ротацией и удалением проекции,
+  медиа B → A/C с проверкой BLAKE3 и `BlobStore`, недоступный C → outbox →
+  рестарт → доставка; плюс существующие `group_e2e.rs`, `group_avatar.rs`,
+  `delete_for_everyone.rs`.
 
 ## 8. Подсистемы
 

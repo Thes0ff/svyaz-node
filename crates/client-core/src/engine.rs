@@ -33,22 +33,23 @@ use messeger_shared::{
     ChatMemberKey, ChatMemberRole, ClientEvent, CreateChatRequest, CreateGroupChatRequest,
     CreateInviteRequest, CreateInvitesRequest, DeclineRequest, DirectorySearchResult,
     EditMessageRequest, FederatedUserInfo, FeedbackCreated, FeedbackReportDto, FeedbackRequest,
-    FeedbackStatusRequest, GroupCallInfo, GroupCallParticipant, GroupInviteDto, GroupInviteInfo,
-    GroupInviteStatus, IceConfigResponse, IceServerConfig, IdentityBackupDto,
-    IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge, LoginRequest,
-    LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind, MediaUploadInitRequest,
-    MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto, MessageDto, MessageKind,
-    NodeSettings, PasswordConfirmRequest, PowParamsResponse, PowStamp, PresenceStatus,
-    PreviewUploadResponse, PrivacySettings, PublishDeviceKeyRequest, PushTokenRequest, ReactionDto,
-    RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo,
-    RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo,
-    ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
-    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
-    StoragePruneResult, StorageStats as ServerStorageStats, SyncBundleDto, SyncBundleRequest,
-    TotpEnableRequest, TotpEnableResponse, TotpSetupResponse, UpdateChannelSettingsRequest,
-    UpdateChatRequest, UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest,
-    UserDto, UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES,
-    E2E_VERSION, MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
+    FeedbackStatusRequest, GroupCallInfo, GroupCallParticipant, GroupFederationStatus,
+    GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse, IceServerConfig,
+    IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge,
+    LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
+    MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto,
+    MessageDto, MessageKind, NodeSettings, PasswordConfirmRequest, PowParamsResponse, PowStamp,
+    PresenceStatus, PreviewUploadResponse, PrivacySettings, PublishDeviceKeyRequest,
+    PushTokenRequest, ReactionDto, RebindDeviceRequest, RecoverWithAdminCodeRequest,
+    RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
+    RegisterRequest, ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest,
+    SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest,
+    SetRoleRequest, SetupClaimRequest, StoragePruneResult, StorageStats as ServerStorageStats,
+    SyncBundleDto, SyncBundleRequest, TotpEnableRequest, TotpEnableResponse, TotpSetupResponse,
+    UpdateChannelSettingsRequest, UpdateChatRequest, UpdateNodeSettingsRequest,
+    UpdatePrivacyRequest, UpdateProfileRequest, UserDto, UserSearchResult,
+    DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES, E2E_VERSION,
+    MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -2442,6 +2443,31 @@ impl Engine {
         is_channel: bool,
         comments_enabled: bool,
     ) -> Result<ChatView, EngineError> {
+        self.create_group_chat_with_handles(
+            title,
+            description,
+            invitee_ids,
+            &[],
+            is_channel,
+            comments_enabled,
+        )
+        .await
+    }
+
+    /// Create a group that may also contain members of other nodes. Each entry
+    /// of `remote_handles` is a `username@node` address; the home node resolves
+    /// the peer's device keys and the group becomes federated (Owner-Node model)
+    /// without the client ever talking to the foreign node.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_group_chat_with_handles(
+        &self,
+        title: &str,
+        description: Option<&str>,
+        invitee_ids: &[String],
+        remote_handles: &[String],
+        is_channel: bool,
+        comments_enabled: bool,
+    ) -> Result<ChatView, EngineError> {
         let resp = self
             .authed(self.http.post(self.url("/api/chats/group")))?
             .json(&CreateGroupChatRequest {
@@ -2449,7 +2475,7 @@ impl Engine {
                 description: description.map(|d| d.to_string()),
                 invitee_ids: invitee_ids.to_vec(),
                 members: Vec::new(),
-                member_usernames: Vec::new(),
+                member_usernames: remote_handles.to_vec(),
                 is_channel,
                 comments_enabled: comments_enabled && is_channel,
             })
@@ -2488,6 +2514,24 @@ impl Engine {
         self.db
             .chat(&chat.id)?
             .ok_or_else(|| EngineError::Other("канал не сохранился".into()))
+    }
+
+    /// Passive federation status of a group. A local group answers with
+    /// `federated: false`; a federated one names the owner node and reports
+    /// whether the last delivery to it succeeded. It never pings the owner, so
+    /// a silent peer does not block the UI.
+    pub async fn chat_federation_status(
+        &self,
+        chat_id: &str,
+    ) -> Result<GroupFederationStatus, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .get(self.url(&format!("/api/chats/{chat_id}/federation-status"))),
+            )?
+            .send()
+            .await?;
+        parse_json(resp).await
     }
 
     /// Registered users matching `query` (username or display name).
@@ -2542,6 +2586,8 @@ impl Engine {
                     display_name: key.display_name,
                     avatar_id: key.avatar_id,
                     avatar_hash: key.avatar_hash,
+                    node_id: None,
+                    node_name: None,
                 });
                 if out.len() >= limit {
                     break;

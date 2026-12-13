@@ -54,6 +54,9 @@ export interface ChatDto {
   /** Direct chat with a user of another node (stage 2B federation badge). */
   peer_node_id?: string | null;
   peer_node_name?: string | null;
+  /** Stage 3A: node that owns a federated group (absent/None = local group). */
+  owner_node_id?: string | null;
+  owner_node_name?: string | null;
   created_at: number;
   last_message_at: number;
   last_message: string | null;

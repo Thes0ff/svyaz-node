@@ -4,6 +4,7 @@ import type {
   ChatE2eInfo,
   ChatMemberRole,
   ChatView,
+  GroupFederationStatus,
   GroupInviteInfo,
   UserSearchResult,
 } from "../types";
@@ -46,6 +47,27 @@ export default function GroupInfoModal({
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [channelBusy, setChannelBusy] = useState(false);
   const [channelError, setChannelError] = useState<string | null>(null);
+  const [federation, setFederation] = useState<GroupFederationStatus | null>(null);
+
+  // Passive owner-node status: a dark owner is a hint, never a blocking error.
+  useEffect(() => {
+    const id = chat?.id;
+    if (!open || !id || !chat?.owner_node_id) {
+      setFederation(null);
+      return;
+    }
+    let cancelled = false;
+    void invoke<GroupFederationStatus>("chat_federation_status", { chatId: id })
+      .then((status) => {
+        if (!cancelled) setFederation(status);
+      })
+      .catch(() => {
+        if (!cancelled) setFederation(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, chat?.id, chat?.owner_node_id]);
 
   useEffect(() => {
     if (open) setTitle(chat?.title ?? "");
@@ -110,11 +132,20 @@ export default function GroupInfoModal({
     setInviteBusy(true);
     setInviteError(null);
     try {
-      const rows = await invoke<GroupInviteInfo[]>("invite_to_group", {
-        chatId: chat.id,
-        userIds: inviteSelected.map((user) => user.user_id),
-      });
-      setInvites(rows);
+      // Remote directory rows are added directly on the owner node; local
+      // accounts keep the pending-invite flow.
+      const remote = inviteSelected.filter((user) => Boolean(user.node_id));
+      for (const user of remote) {
+        await invoke("add_member", { chatId: chat.id, username: user.username });
+      }
+      const local = inviteSelected.filter((user) => !user.node_id);
+      if (local.length > 0) {
+        const rows = await invoke<GroupInviteInfo[]>("invite_to_group", {
+          chatId: chat.id,
+          userIds: local.map((user) => user.user_id),
+        });
+        setInvites(rows);
+      }
       setInviteSelected([]);
       setInviteOpen(false);
     } catch (err) {
@@ -178,6 +209,24 @@ export default function GroupInfoModal({
             <Icon name="x" size={18} />
           </button>
         </div>
+
+        {chat.owner_node_id && (
+          <div className="group-federation">
+            <span className="node-badge">
+              <Icon name="globe" size={12} /> Федеративная группа
+            </span>
+            <div className="muted small">
+              Владелец группы: {chat.owner_node_name || chat.owner_node_id}
+            </div>
+            {federation && !federation.reachable && (
+              <div className="notice small">
+                Узел-владелец сейчас недоступен. Новые сообщения и изменения будут отправлены
+                автоматически, когда он вернётся в сеть.
+                {federation.pending_events > 0 && ` Ожидает: ${federation.pending_events}.`}
+              </div>
+            )}
+          </div>
+        )}
 
         {isAdmin && !chat.is_official ? (
           <form className="group-rename" onSubmit={submitRename}>

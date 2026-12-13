@@ -666,6 +666,14 @@ pub struct ChatDto {
     /// Human name of the remote node (`/api/node/info`), for the federated badge.
     #[serde(default)]
     pub peer_node_name: Option<String>,
+    /// Stage 3A: the node that owns a federated group. `None` for a local chat;
+    /// `Some(node_id)` means membership, roles, metadata and message sequence
+    /// are authoritative on that node and reached over S2S `group.*` events.
+    #[serde(default)]
+    pub owner_node_id: Option<String>,
+    /// Human name of the owning node, for «Владелец группы: …».
+    #[serde(default)]
+    pub owner_node_name: Option<String>,
     pub created_at: i64,
     pub last_message_at: i64,
     pub last_message: Option<String>,
@@ -726,6 +734,25 @@ pub struct ChatDto {
     /// awaits the peer's decision).
     #[serde(default = "default_request_state")]
     pub request_state: String,
+}
+
+/// Live status of a federated group as seen by a member: who owns it and
+/// whether the owner node is currently reachable. `pending_events` is how many
+/// actions/messages of this node still wait in the federation outbox.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupFederationStatus {
+    /// `false` for a fully local group (no owner node).
+    pub federated: bool,
+    #[serde(default)]
+    pub owner_node_id: Option<String>,
+    #[serde(default)]
+    pub owner_node_name: Option<String>,
+    /// `true` unless the last delivery to the owner failed or the peer is
+    /// blocked. The check is passive: it never pings the foreign node.
+    pub reachable: bool,
+    pub pending_events: i64,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 pub const REQUEST_STATE_NONE: &str = "none";
@@ -878,6 +905,13 @@ pub struct UserSearchResult {
     pub avatar_id: Option<String>,
     #[serde(default)]
     pub avatar_hash: Option<String>,
+    /// Stage 3A: filled only for a row that came from the cross-node nickname
+    /// directory. `username` then holds the canonical `name@node` address, so a
+    /// picker can add the person to a federated group directly.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub node_name: Option<String>,
 }
 
 /// One incoming group invitation as seen by the invitee.

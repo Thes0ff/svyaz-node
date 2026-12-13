@@ -15,9 +15,9 @@ use messeger_shared::{
     AdminRecoveryCodeResponse, AdminUserDto, AvatarUploadResponse, BackupCodesResponse,
     BlockedUserDto, CallDto, CallKind, CallSignal, ChatMemberKey, ChatMemberRole,
     DirectorySearchResult, FederatedUserInfo, FeedbackCreated, FeedbackReportDto, FeedbackRequest,
-    GroupCallInfo, GroupInviteDto, GroupInviteInfo, IceConfigResponse, InviteCodeInfo,
-    InviteValidation, MediaKind, NodeSettings, PresenceStatus, PrivacySettings, ReactionDto,
-    ReleaseInfo, SecurityStatus, ServerInfoResponse, SessionInfo, StoragePruneResult,
+    GroupCallInfo, GroupFederationStatus, GroupInviteDto, GroupInviteInfo, IceConfigResponse,
+    InviteCodeInfo, InviteValidation, MediaKind, NodeSettings, PresenceStatus, PrivacySettings,
+    ReactionDto, ReleaseInfo, SecurityStatus, ServerInfoResponse, SessionInfo, StoragePruneResult,
     StorageStats as AdminStorageStats, TotpEnableResponse, TotpSetupResponse, UserDto,
     UserSearchResult, AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
 };
@@ -679,6 +679,15 @@ async fn chat_e2e_info(
 }
 
 #[tauri::command]
+async fn chat_federation_status(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+) -> Result<GroupFederationStatus, String> {
+    let engine = state.engine.clone();
+    engine.chat_federation_status(&chat_id).await.map_err(err)
+}
+
+#[tauri::command]
 async fn media_payload(
     state: tauri::State<'_, AppState>,
     message_id: String,
@@ -1302,15 +1311,17 @@ async fn create_group_chat(
     title: String,
     description: Option<String>,
     invitee_ids: Vec<String>,
+    member_handles: Option<Vec<String>>,
     is_channel: Option<bool>,
     comments_enabled: Option<bool>,
 ) -> Result<ChatView, String> {
     let engine = state.engine.clone();
     engine
-        .create_group_chat_with_flags(
+        .create_group_chat_with_handles(
             &title,
             description.as_deref(),
             &invitee_ids,
+            &member_handles.unwrap_or_default(),
             is_channel.unwrap_or(false),
             comments_enabled.unwrap_or(false),
         )
@@ -4290,6 +4301,7 @@ pub fn run() {
             message_location,
             storage_stats,
             chat_e2e_info,
+            chat_federation_status,
             media_payload,
             media_payload_meta,
             media_bytes,

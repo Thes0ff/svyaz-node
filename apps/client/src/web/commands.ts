@@ -304,6 +304,7 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
         list(args, "inviteeIds"),
         bool(args, "isChannel"),
         bool(args, "commentsEnabled"),
+        list(args, "memberHandles"),
       );
     case "update_channel_settings":
       return engine.updateChannelSettings(
@@ -369,6 +370,8 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
     // -- members / invites ---------------------------------------------------
     case "chat_e2e_info":
       return engine.chatE2eInfo(str(args, "chatId")) satisfies Promise<ChatE2eInfo>;
+    case "chat_federation_status":
+      return engine.chatFederationStatus(str(args, "chatId"));
     case "add_member":
       return engine.addMember(str(args, "chatId"), str(args, "username")) satisfies Promise<
         ChatMemberKeyDto[]

@@ -171,6 +171,14 @@ const ChatRow = memo(
               <Icon name="globe" size={12} />
             </span>
           )}
+          {!chat.peer_node_id && chat.owner_node_id && (
+            <span
+              className="federation-mark"
+              title={`Федеративная группа · владелец: ${chat.owner_node_name || chat.owner_node_id}`}
+            >
+              <Icon name="globe" size={12} />
+            </span>
+          )}
           {fixed && (
             <span className="pin-mark" title={chat.is_official ? "Всегда сверху" : "Закреплён"}>
               <Icon name="pin" size={13} />

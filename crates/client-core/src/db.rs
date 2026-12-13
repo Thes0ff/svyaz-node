@@ -40,6 +40,11 @@ pub struct ChatView {
     pub peer_node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_node_name: Option<String>,
+    /// Stage 3A: the node that owns a federated group (`None` for local chats).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_node_name: Option<String>,
     /// Stage 2C: `none` | `incoming_request` | `outgoing_request`. A pending
     /// federated chat lives in the quiet «Запросы» folder.
     #[serde(default = "default_request_state")]
@@ -691,6 +696,8 @@ impl ClientDb {
         // Stage 2B: a direct chat with a user of another node carries the peer's
         // node id and name for the compact federation badge.
         ensure_column(&conn, "chats", "peer_node_id", "TEXT")?;
+        ensure_column(&conn, "chats", "owner_node_id", "TEXT")?;
+        ensure_column(&conn, "chats", "owner_node_name", "TEXT")?;
         ensure_column(&conn, "chats", "peer_node_name", "TEXT")?;
         // Stage 2C: federated first-contact chats wait in the «Запросы» folder.
         ensure_column(
@@ -828,8 +835,8 @@ impl ClientDb {
             "INSERT INTO chats (id, kind, peer_id, title, last_message_at, unread, last_seq, role,
                     peer_online, peer_presence_status, peer_last_seen_at, pinned_message_id, avatar_id,
                     avatar_hash, description, peer_read_seq, is_channel, comments_enabled, is_official,
-                    peer_node_id, peer_node_name, request_state)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                    peer_node_id, peer_node_name, request_state, owner_node_id, owner_node_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
              ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 peer_id = excluded.peer_id,
@@ -867,7 +874,9 @@ impl ClientDb {
                 comments_enabled = excluded.comments_enabled,
                 is_official = excluded.is_official,
                 peer_node_id = excluded.peer_node_id,
-                peer_node_name = excluded.peer_node_name,
+                peer_node_name = COALESCE(excluded.peer_node_name, chats.peer_node_name),
+                owner_node_id = COALESCE(excluded.owner_node_id, chats.owner_node_id),
+                owner_node_name = COALESCE(excluded.owner_node_name, chats.owner_node_name),
                 request_state = excluded.request_state,
                 -- The official channel can never be archived; heal a stale row.
                 is_archived = CASE
@@ -895,7 +904,9 @@ impl ClientDb {
                 if chat.is_official { 1 } else { 0 },
                 chat.peer_node_id,
                 chat.peer_node_name,
-                chat.request_state
+                chat.request_state,
+                chat.owner_node_id,
+                chat.owner_node_name
             ],
         )?;
         // Refresh the preview line from the newest surviving stored message.
@@ -936,7 +947,8 @@ impl ClientDb {
                      WHERE m.chat_id = c.id AND m.deleted = 0
                        AND m.thread_root_id IS NULL
                      ORDER BY m.created_at DESC, m.seq DESC LIMIT 1),
-                    c.peer_node_id, c.peer_node_name, c.request_state
+                    c.peer_node_id, c.peer_node_name, c.request_state,
+                    c.owner_node_id, c.owner_node_name
              FROM chats c
              -- A DM deleted from this device stays hidden until it gets a message.
              WHERE c.hidden = 0
@@ -985,6 +997,8 @@ impl ClientDb {
                     peer_node_id: r.get(28)?,
                     peer_node_name: r.get(29)?,
                     request_state: r.get(30)?,
+                    owner_node_id: r.get(31)?,
+                    owner_node_name: r.get(32)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2088,8 +2102,9 @@ impl ClientDb {
             "INSERT INTO chats
                 (id, kind, peer_id, title, last_message_at, unread, last_seq, role,
                  peer_online, peer_last_seen_at, pinned_message_id, avatar_id, avatar_hash,
-                 description, peer_read_seq, peer_node_id, peer_node_name, request_state)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 description, peer_read_seq, peer_node_id, peer_node_name, request_state,
+                 owner_node_id, owner_node_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 peer_id = excluded.peer_id,
@@ -2103,6 +2118,8 @@ impl ClientDb {
                 peer_read_seq = MAX(chats.peer_read_seq, excluded.peer_read_seq),
                 peer_node_id = COALESCE(excluded.peer_node_id, chats.peer_node_id),
                 peer_node_name = COALESCE(excluded.peer_node_name, chats.peer_node_name),
+                owner_node_id = COALESCE(excluded.owner_node_id, chats.owner_node_id),
+                owner_node_name = COALESCE(excluded.owner_node_name, chats.owner_node_name),
                 request_state = excluded.request_state,
                 last_seq = MAX(chats.last_seq, excluded.last_seq),
                 last_message_at = MAX(chats.last_message_at, excluded.last_message_at)",
@@ -2123,6 +2140,8 @@ impl ClientDb {
                 chat.peer_node_id,
                 chat.peer_node_name,
                 chat.request_state,
+                chat.owner_node_id,
+                chat.owner_node_name,
             ],
         )?;
         Ok(())
@@ -3631,6 +3650,8 @@ mod tests {
             peer_id: Some("u2".into()),
             peer_node_id: None,
             peer_node_name: None,
+            owner_node_id: None,
+            owner_node_name: None,
             request_state: "none".into(),
             created_at: 0,
             last_message_at: 0,

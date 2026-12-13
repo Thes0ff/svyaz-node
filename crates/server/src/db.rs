@@ -104,10 +104,23 @@ pub struct RemoteUserRow {
     pub base_url: String,
 }
 
+/// One federated group row as stored on this node. `owner_node_id = None` is a
+/// purely local chat; the owner node is the only writer of membership and seq.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederatedChatRow {
+    pub id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub is_channel: bool,
+    pub comments_enabled: bool,
+    pub created_at: i64,
+    pub key_epoch: i64,
+    pub owner_node_id: Option<String>,
+}
+
 /// Where a media blob really lives when it arrived from another node. The blob
 /// is fetched lazily through the S2S endpoint, verified by BLAKE3 and cached in
-/// the local relay before the client ever sees the bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// the local relay before the client ever sees the bytes.#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteMediaRow {
     pub media_id: String,
     pub remote_node_id: String,
@@ -757,6 +770,12 @@ impl Db {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS node_settings (\n                 key        TEXT PRIMARY KEY,\n                 value      TEXT NOT NULL,\n                 updated_at INTEGER NOT NULL\n             );\n             CREATE TABLE IF NOT EXISTS federation_directory_cache (\n                 node_id           TEXT NOT NULL,\n                 username          TEXT NOT NULL,\n                 display_name      TEXT NOT NULL DEFAULT '',\n                 avatar_hash       TEXT,\n                 node_name         TEXT NOT NULL DEFAULT '',\n                 node_public_key   TEXT NOT NULL,\n                 node_fingerprint  TEXT NOT NULL DEFAULT '',\n                 endpoints         TEXT NOT NULL DEFAULT '',\n                 canonical_address TEXT NOT NULL DEFAULT '',\n                 updated_at        INTEGER NOT NULL,\n                 expires_at        INTEGER NOT NULL,\n                 signature         TEXT NOT NULL,\n                 PRIMARY KEY (node_id, username)\n             );\n             CREATE INDEX IF NOT EXISTS idx_directory_expires\n                 ON federation_directory_cache(expires_at);\n             CREATE INDEX IF NOT EXISTS idx_directory_username\n                 ON federation_directory_cache(username);\n             -- One first-contact proof of work is accepted exactly once.\n             CREATE TABLE IF NOT EXISTS federation_pow_used (\n                 sender    TEXT NOT NULL,\n                 recipient TEXT NOT NULL,\n                 nonce     TEXT NOT NULL,\n                 used_at   INTEGER NOT NULL,\n                 PRIMARY KEY (sender, recipient, nonce)\n             );",
         )?;
+        // Stage 3A: federated groups owned by one node. `owner_node_id` is NULL
+        // for every local chat, so the migration changes nothing until a group
+        // actually gains a remote member. `key_epoch` counts membership
+        // generations and is bumped on kick/leave (clients re-wrap per message).
+        ensure_column(&conn, "chats", "owner_node_id", "TEXT")?;
+        ensure_column(&conn, "chats", "key_epoch", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(())
     }
 
@@ -2166,6 +2185,8 @@ impl Db {
                     display_name: r.get(2)?,
                     avatar_id: r.get(3)?,
                     avatar_hash: r.get(4)?,
+                    node_id: None,
+                    node_name: None,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2532,7 +2553,97 @@ impl Db {
         Ok(chat_id)
     }
 
-    /// Direct chat between exactly two users, reusing an existing one.
+    /// Stage 3A: create a group whose canonical id and owner are chosen by the
+    /// owner node. Every member node stores exactly this id, so the per-message
+    /// key wrapping (`xor_key(shared, chat_id)`) agrees everywhere.
+    pub fn create_federated_group_chat(
+        &self,
+        chat_id: &str,
+        title: &str,
+        is_channel: bool,
+        comments_enabled: bool,
+        owner_node_id: &str,
+    ) -> DbResult<()> {
+        let now = now_ms();
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO chats (id, kind, title, created_at, last_message_at,
+                    is_channel, comments_enabled, owner_node_id, key_epoch)
+             VALUES (?1, 'group', ?2, ?3, ?3, ?4, ?5, ?6, 1)",
+            params![
+                chat_id,
+                title,
+                now,
+                i64::from(is_channel),
+                i64::from(comments_enabled && is_channel),
+                owner_node_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Node that owns a federated group, or `None` for a local chat.
+    pub fn chat_owner_node(&self, chat_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT owner_node_id FROM chats WHERE id = ?1",
+                params![chat_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Promote a local group into a federated one whose owner is this node.
+    /// The existing id and message history stay untouched; only new messages
+    /// are routed through the Owner-Node protocol.
+    pub fn set_chat_owner_node(&self, chat_id: &str, node_id: Option<&str>) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE chats SET owner_node_id = ?2 WHERE id = ?1",
+            params![chat_id, node_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_key_epoch(&self, chat_id: &str) -> DbResult<i64> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT key_epoch FROM chats WHERE id = ?1",
+            params![chat_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Bump the membership generation after a kick/leave and return the new one.
+    pub fn bump_chat_key_epoch(&self, chat_id: &str) -> DbResult<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE chats SET key_epoch = key_epoch + 1 WHERE id = ?1",
+            params![chat_id],
+        )?;
+        let epoch: i64 = conn.query_row(
+            "SELECT key_epoch FROM chats WHERE id = ?1",
+            params![chat_id],
+            |r| r.get(0),
+        )?;
+        Ok(epoch)
+    }
+
+    /// `true` when a verified peer node still has an active member in the chat.
+    /// Used by the blob endpoint: a node may only fetch media of a group it is
+    /// (still) part of.
+    pub fn node_has_chat_member(&self, chat_id: &str, node_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chat_members cm JOIN users u ON u.id = cm.user_id
+              WHERE cm.chat_id = ?1 AND u.remote_node_id = ?2",
+            params![chat_id, node_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
     pub fn get_or_create_direct_chat(&self, a: &str, b: &str) -> DbResult<String> {
         let conn = self.conn();
         let existing: Option<String> = conn
@@ -2639,7 +2750,9 @@ impl Db {
             "SELECT c.id, c.kind, c.title, c.created_at, c.last_message_at,
                     c.pinned_message_id, c.avatar_id, c.avatar_hash, c.description,
                     cm.last_read_seq, cm.cleared_before_seq,
-                    c.is_channel, c.comments_enabled, c.is_official, cm.request_state
+                    c.is_channel, c.comments_enabled, c.is_official, cm.request_state,
+                    c.owner_node_id,
+                    (SELECT node_name FROM federation_peers p WHERE p.node_id = c.owner_node_id)
              FROM chats c JOIN chat_members cm ON cm.chat_id = c.id
              WHERE cm.user_id = ?1
              ORDER BY c.last_message_at DESC, c.created_at DESC",
@@ -2663,6 +2776,8 @@ impl Db {
                     r.get::<_, i64>(12)? != 0,
                     r.get::<_, i64>(13)? != 0,
                     r.get::<_, String>(14)?,
+                    r.get::<_, Option<String>>(15)?,
+                    r.get::<_, Option<String>>(16)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2684,6 +2799,8 @@ impl Db {
             comments_enabled,
             is_official,
             request_state,
+            owner_node_id,
+            owner_node_name,
         ) in rows
         {
             let kind = ChatKind::from_str_opt(&kind_s).unwrap_or(ChatKind::Direct);
@@ -2805,6 +2922,8 @@ impl Db {
                 comments_enabled,
                 is_official,
                 request_state,
+                owner_node_id,
+                owner_node_name,
             });
         }
         Ok(out)
@@ -3412,6 +3531,58 @@ impl Db {
         Ok(kind.and_then(|s| ChatKind::from_str_opt(&s)))
     }
 
+    /// Everything the Owner-Node protocol needs from the `chats` row.
+    pub fn federated_chat_row(&self, chat_id: &str) -> DbResult<Option<FederatedChatRow>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, title, description, is_channel, comments_enabled,
+                        created_at, key_epoch, owner_node_id
+                   FROM chats WHERE id = ?1",
+                params![chat_id],
+                |r| {
+                    Ok(FederatedChatRow {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        description: r.get(2)?,
+                        is_channel: r.get::<_, i64>(3)? != 0,
+                        comments_enabled: r.get::<_, i64>(4)? != 0,
+                        created_at: r.get(5)?,
+                        key_epoch: r.get(6)?,
+                        owner_node_id: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Apply the owner's metadata to a local projection of the chat.
+    pub fn apply_federated_chat_meta(
+        &self,
+        chat_id: &str,
+        title: &str,
+        description: Option<&str>,
+        is_channel: bool,
+        comments_enabled: bool,
+        key_epoch: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE chats SET title = ?2, description = ?3, is_channel = ?4,
+                    comments_enabled = ?5, key_epoch = MAX(key_epoch, ?6)
+              WHERE id = ?1",
+            params![
+                chat_id,
+                title,
+                description,
+                i64::from(is_channel),
+                i64::from(comments_enabled && is_channel),
+                key_epoch
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn is_member(&self, chat_id: &str, user_id: &str) -> DbResult<bool> {
         let conn = self.conn();
         let n: i64 = conn.query_row(
@@ -3831,6 +4002,81 @@ impl Db {
             params![chat_id],
             |r| r.get(0),
         )?;
+        tx.execute(
+            "INSERT INTO messages
+                (id, chat_id, sender_id, seq, kind, body, media_id, e2e_envelope, created_at,
+                 reply_to_message_id, thread_root_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                chat_id,
+                sender_id,
+                next_seq,
+                kind.as_str(),
+                body,
+                media_id,
+                e2e_envelope,
+                created_at,
+                reply_to_message_id,
+                thread_root_id
+            ],
+        )?;
+        if thread_root_id.is_none() {
+            tx.execute(
+                "UPDATE chats SET last_message_at = ?1 WHERE id = ?2",
+                params![created_at, chat_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(next_seq)
+    }
+
+    /// Stage 3A: insert a message with the sequence number chosen by the group
+    /// owner. `canonical_seq = Some(seq)` stores exactly the owner's number (the
+    /// fanout path); `None` means this node *is* the owner and assigns the next
+    /// one. Member nodes never invent their own seq, so every node agrees on the
+    /// order. Idempotent by message id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_federated_group_message(
+        &self,
+        id: &str,
+        chat_id: &str,
+        sender_id: &str,
+        kind: MessageKind,
+        body: Option<&str>,
+        media_id: Option<&str>,
+        e2e_envelope: Option<&str>,
+        created_at: i64,
+        reply_to_message_id: Option<&str>,
+        thread_root_id: Option<&str>,
+        canonical_seq: Option<i64>,
+    ) -> DbResult<i64> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let next_seq = match canonical_seq {
+            Some(seq) => seq,
+            None => tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages
+                  WHERE chat_id = ?1 AND id <> ?2",
+                params![chat_id, id],
+                |r| r.get(0),
+            )?,
+        };
+        let existing: Option<i64> = tx
+            .query_row("SELECT seq FROM messages WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if existing.is_some() {
+            // The origin stored an optimistic copy before submitting it; moving
+            // it onto the owner's seq is what makes all nodes converge.
+            tx.execute(
+                "UPDATE messages SET seq = ?2 WHERE id = ?1",
+                params![id, next_seq],
+            )?;
+            tx.commit()?;
+            return Ok(next_seq);
+        }
         tx.execute(
             "INSERT INTO messages
                 (id, chat_id, sender_id, seq, kind, body, media_id, e2e_envelope, created_at,
@@ -4526,6 +4772,25 @@ impl Db {
             )
             .optional()?;
         Ok(row)
+    }
+
+    /// Local media id of a blob that arrived from `(remote_node_id,
+    /// remote_media_id)`. The origin node keeps the original id, so its own
+    /// fanout can resolve the already-stored row.
+    pub fn media_id_by_remote(
+        &self,
+        remote_node_id: &str,
+        remote_media_id: &str,
+    ) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT media_id FROM media_blobs
+                  WHERE remote_node_id = ?1 AND remote_media_id = ?2 LIMIT 1",
+                params![remote_node_id, remote_media_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// A fetched remote blob is now a normal local relay blob with a real path
@@ -5269,6 +5534,18 @@ impl Db {
             }
         }
         Ok(stats)
+    }
+
+    /// Events still waiting for one peer. Used by the member-visible group
+    /// status: a federated group with a silent owner queues messages here.
+    pub fn federation_outbox_pending_for(&self, target_node_id: &str) -> DbResult<i64> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM federation_outbox
+              WHERE target_node_id = ?1 AND status = 'pending'",
+            params![target_node_id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn mark_federation_outbox_delivered(

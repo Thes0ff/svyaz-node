@@ -20,6 +20,7 @@ export default function CreateGroupModal({
     inviteeIds: string[],
     isChannel: boolean,
     commentsEnabled: boolean,
+    memberHandles: string[],
   ) => Promise<void>;
 }) {
   const [kind, setKind] = useState<CreateChatKind>("group");
@@ -66,12 +67,21 @@ export default function CreateGroupModal({
     setError(null);
     try {
       const cleanDescription = description.trim();
+      // Local accounts go through the pending-invite flow; `name@node` rows
+      // become federated members of the group owned by this node.
+      const inviteeIds = selected
+        .filter((user) => !user.node_id)
+        .map((user) => user.user_id);
+      const memberHandles = selected
+        .filter((user) => Boolean(user.node_id))
+        .map((user) => user.username);
       await onCreate(
         cleanTitle,
         cleanDescription || null,
-        selected.map((user) => user.user_id),
+        inviteeIds,
         isChannel,
         isChannel ? commentsEnabled : false,
+        memberHandles,
       );
       onClose();
     } catch (err) {
@@ -138,7 +148,7 @@ export default function CreateGroupModal({
         <p className="muted small">
           {isChannel
             ? "Публиковать посты смогут только администраторы, участники — комментировать."
-            : "Групповые сообщения и медиа защищены для каждого участника отдельно. Приглашённые увидят группу только после того, как примут приглашение."}
+            : "Групповые сообщения и медиа защищены для каждого участника отдельно. Можно добавить человека из другого узла — введите его адрес вида имя@узел. Приглашённые увидят группу только после того, как примут приглашение."}
         </p>
 
         <label className="field">

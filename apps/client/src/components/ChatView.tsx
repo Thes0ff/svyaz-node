@@ -1007,6 +1007,17 @@ export default function ChatView({
                 </span>
               </span>
             )}
+            {!chat.peer_node_id && chat.owner_node_id && (
+              <span
+                className="chat-head-node"
+                title={`Владелец группы: ${chat.owner_node_name || chat.owner_node_id}`}
+              >
+                <Icon name="globe" size={11} />
+                <span className="chat-head-node-label">
+                  {chat.owner_node_name || "другой узел"}
+                </span>
+              </span>
+            )}
             {chat.is_official ? (
               <span
                 className="chat-head-official"

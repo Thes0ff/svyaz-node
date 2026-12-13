@@ -519,9 +519,10 @@ impl RelayStore {
         Ok(media)
     }
 
-    /// Read a full blob for a peer node. Only allowed when the blob belongs to a
-    /// federated direct chat with exactly that node — a peer can never probe
-    /// blobs of local or other peers' chats. Returns `(bytes, BLAKE3 hex)`.
+    /// Read a full blob for a peer node. A blob is visible only to the node that
+    /// hosts the other side of a federated direct chat, or to a node that still
+    /// has an active member in the federated group owning the blob (original or
+    /// preview). A peer can never probe local or other peers' blobs.
     pub fn read_blob_for_node(&self, media_id: &str, node_id: &str) -> DbResult<(Vec<u8>, String)> {
         let (path, status, chat_id) = self
             .db
@@ -530,9 +531,13 @@ impl RelayStore {
         if status == "deleted" || status == "remote" {
             return Err(DbError::Gone(format!("media {media_id} expired")));
         }
-        match self.db.chat_remote_node(&chat_id)? {
-            Some(owner) if owner == node_id => {}
-            _ => return Err(DbError::NotFound(format!("media {media_id}"))),
+        let direct_peer =
+            matches!(self.db.chat_remote_node(&chat_id)?, Some(owner) if owner == node_id);
+        let group_member = !direct_peer
+            && self.db.chat_owner_node(&chat_id)?.is_some()
+            && self.db.node_has_chat_member(&chat_id, node_id)?;
+        if !direct_peer && !group_member {
+            return Err(DbError::NotFound(format!("media {media_id}")));
         }
         let bytes = self.read_bytes(media_id, &path)?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
