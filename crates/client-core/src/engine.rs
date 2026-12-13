@@ -31,21 +31,24 @@ use messeger_shared::{
     BackupCodesResponse, BlockedUserDto, CallDto, CallKind, CallSignal, ChangePasswordRequest,
     ChannelViewCount, ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatMemberDevice,
     ChatMemberKey, ChatMemberRole, ClientEvent, CreateChatRequest, CreateGroupChatRequest,
-    CreateInviteRequest, CreateInvitesRequest, EditMessageRequest, FederatedUserInfo,
-    FeedbackCreated, FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
-    GroupCallParticipant, GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse,
-    IceServerConfig, IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation,
-    LoginChallenge, LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
-    MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto,
-    MessageDto, MessageKind, PasswordConfirmRequest, PresenceStatus, PublishDeviceKeyRequest,
-    PushTokenRequest, ReactionDto, RebindDeviceRequest, RecoverWithAdminCodeRequest,
-    RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
-    RegisterRequest, ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest,
-    SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest,
-    SetRoleRequest, SetupClaimRequest, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
-    TotpEnableResponse, TotpSetupResponse, UpdateChannelSettingsRequest, UpdateChatRequest,
-    UpdateProfileRequest, UserDto, UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES,
-    DEFAULT_CACHE_LIMIT_BYTES, E2E_VERSION, MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
+    CreateInviteRequest, CreateInvitesRequest, DeclineRequest, DirectorySearchResult,
+    EditMessageRequest, FederatedUserInfo, FeedbackCreated, FeedbackReportDto, FeedbackRequest,
+    FeedbackStatusRequest, GroupCallInfo, GroupCallParticipant, GroupInviteDto, GroupInviteInfo,
+    GroupInviteStatus, IceConfigResponse, IceServerConfig, IdentityBackupDto,
+    IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge, LoginRequest,
+    LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind, MediaUploadInitRequest,
+    MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto, MessageDto, MessageKind,
+    NodeSettings, PasswordConfirmRequest, PowParamsResponse, PowStamp, PresenceStatus,
+    PrivacySettings, PublishDeviceKeyRequest, PushTokenRequest, ReactionDto, RebindDeviceRequest,
+    RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode,
+    RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo, ResolveUserRequest,
+    SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent, ServerInfoResponse,
+    SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest, SyncBundleDto,
+    SyncBundleRequest, TotpEnableRequest, TotpEnableResponse, TotpSetupResponse,
+    UpdateChannelSettingsRequest, UpdateChatRequest, UpdateNodeSettingsRequest,
+    UpdatePrivacyRequest, UpdateProfileRequest, UserDto, UserSearchResult,
+    DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES, E2E_VERSION,
+    MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -2211,11 +2214,126 @@ impl Engine {
     }
 
     pub async fn create_chat(&self, peer_username: &str) -> Result<ChatView, EngineError> {
+        let chat = match self.post_create_chat(peer_username, None).await {
+            Ok(chat) => chat,
+            Err(EngineError::Api { code, .. }) if code == "pow_required" => {
+                // First contact with a stranger: solve the node's proof of work
+                // once and retry. Existing chats never ask for it.
+                let params = self.pow_params(peer_username).await?;
+                let stamp = solve_pow(params, now_ms()).await?;
+                self.post_create_chat(peer_username, Some(stamp)).await?
+            }
+            Err(error) => return Err(error),
+        };
+        self.db.upsert_chat(&chat)?;
+        self.emit_chats();
+        self.db
+            .chat(&chat.id)?
+            .ok_or_else(|| EngineError::Other("чат не сохранился".into()))
+    }
+
+    async fn post_create_chat(
+        &self,
+        peer_username: &str,
+        pow: Option<PowStamp>,
+    ) -> Result<ChatDto, EngineError> {
         let resp = self
             .authed(self.http.post(self.url("/api/chats")))?
             .json(&CreateChatRequest {
                 peer_username: peer_username.to_string(),
+                pow,
             })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Exactly which canonical strings a first-contact stamp must hash.
+    pub async fn pow_params(&self, handle: &str) -> Result<PowParamsResponse, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url(&format!(
+                "/api/federation/pow/params?handle={}",
+                urlencoding(handle)
+            ))))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Cross-node nickname search over the locally verified gossip cache.
+    pub async fn directory_search(
+        &self,
+        query: &str,
+    ) -> Result<Vec<DirectorySearchResult>, EngineError> {
+        if query.trim().chars().count() < 2 {
+            return Ok(Vec::new());
+        }
+        let resp = self
+            .authed(self.http.get(self.url(&format!(
+                "/api/federation/directory/search?q={}",
+                urlencoding(query.trim())
+            ))))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// The owner's directory and direct-message policy.
+    pub async fn privacy(&self) -> Result<PrivacySettings, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/profile/privacy")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn update_privacy(
+        &self,
+        discoverable: Option<bool>,
+        dm_privacy: Option<&str>,
+    ) -> Result<PrivacySettings, EngineError> {
+        let resp = self
+            .authed(self.http.patch(self.url("/api/profile/privacy")))?
+            .json(&UpdatePrivacyRequest {
+                discoverable,
+                dm_privacy: dm_privacy.map(str::to_string),
+            })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// `GET /api/admin/node/settings` — operator-level switches.
+    pub async fn admin_node_settings(&self) -> Result<NodeSettings, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/admin/node/settings")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// `PATCH /api/admin/node/settings` — takes effect without a restart.
+    pub async fn admin_set_node_settings(
+        &self,
+        directory_public: bool,
+    ) -> Result<NodeSettings, EngineError> {
+        let resp = self
+            .authed(self.http.patch(self.url("/api/admin/node/settings")))?
+            .json(&UpdateNodeSettingsRequest {
+                directory_public: Some(directory_public),
+            })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Accept an incoming federated message request: unlocks media and calls.
+    pub async fn accept_chat_request(&self, chat_id: &str) -> Result<ChatView, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/chats/{chat_id}/accept"))),
+            )?
             .send()
             .await?;
         let chat: ChatDto = parse_json(resp).await?;
@@ -2224,6 +2342,26 @@ impl Engine {
         self.db
             .chat(&chat.id)?
             .ok_or_else(|| EngineError::Other("чат не сохранился".into()))
+    }
+
+    /// Declining drops the request locally; `block_user` also blocks the sender.
+    pub async fn decline_chat_request(
+        &self,
+        chat_id: &str,
+        block_user: bool,
+    ) -> Result<(), EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/chats/{chat_id}/decline"))),
+            )?
+            .json(&DeclineRequest { block_user })
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        self.db.hide_chat(chat_id).ok();
+        self.emit_chats();
+        Ok(())
     }
 
     /// Resolve `name` or `name@node` on the home node. A remote handle returns
@@ -3016,6 +3154,8 @@ impl Engine {
                 display_name: display_name.map(|s| s.to_string()),
                 bio: bio.map(|s| s.to_string()),
                 read_receipts_enabled: None,
+                discoverable: None,
+                dm_privacy: None,
             })
             .send()
             .await?;
@@ -3033,6 +3173,8 @@ impl Engine {
                 display_name: None,
                 bio: None,
                 read_receipts_enabled: Some(enabled),
+                discoverable: None,
+                dm_privacy: None,
             })
             .send()
             .await?;
@@ -5795,6 +5937,44 @@ pub async fn fetch_server_info(server_url: &str) -> Result<ServerInfoResponse, E
     parse_json(resp).await
 }
 
+/// Brute-force a first-contact stamp on a blocking thread so the UI keeps
+/// responding. Difficulty is leading zero bits of BLAKE3 over the canonical
+/// `sender|recipient|timestamp|nonce` string (about 0.5–1.5 s at 19 bits).
+async fn solve_pow(params: PowParamsResponse, timestamp: i64) -> Result<PowStamp, EngineError> {
+    tokio::task::spawn_blocking(move || {
+        let required = params.difficulty_bits.clamp(1, 32);
+        let mut attempt: u64 = 0;
+        loop {
+            let nonce = format!("{attempt:x}");
+            let payload = PowStamp::payload(&params.sender, &params.recipient, timestamp, &nonce);
+            let digest = blake3::hash(payload.as_bytes());
+            if leading_zero_bits(digest.as_bytes()) >= required {
+                return PowStamp {
+                    nonce,
+                    difficulty: required,
+                    timestamp,
+                };
+            }
+            attempt += 1;
+        }
+    })
+    .await
+    .map_err(|error| EngineError::Other(format!("proof-of-work: {error}")))
+}
+
+fn leading_zero_bits(bytes: &[u8]) -> u32 {
+    let mut bits = 0u32;
+    for byte in bytes {
+        if *byte == 0 {
+            bits += 8;
+            continue;
+        }
+        bits += byte.leading_zeros();
+        break;
+    }
+    bits
+}
+
 /// A message needs a newer build when a peer introduced an unknown kind, a
 /// newer E2E envelope version, or explicitly raised `min_protocol_version`
 /// inside the (already decrypted) payload.
@@ -8125,6 +8305,8 @@ mod tests {
             avatar_hash: None,
             bio: None,
             read_receipts_enabled: true,
+            discoverable: false,
+            dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
         };
         *engine.token.write().unwrap() = Some(token.clone());
         *engine.me.write().unwrap() = Some(user);

@@ -127,6 +127,46 @@ export interface ChatView {
   is_official: boolean;
   /** Local boundary: messages with `seq <= cleared_before_seq` were cleared. */
   cleared_before_seq: number;
+  /** Stage 2C: `none` | `incoming_request` | `outgoing_request`. */
+  request_state: RequestState;
+}
+
+export type RequestState = "none" | "incoming_request" | "outgoing_request";
+
+/** One first-contact proof-of-work stamp solved by this device. */
+export interface PowStamp {
+  nonce: string;
+  difficulty: number;
+  timestamp: number;
+}
+
+/** Exactly which canonical strings a first-contact stamp must hash. */
+export interface PowParams {
+  sender: string;
+  recipient: string;
+  difficulty_bits: number;
+}
+
+/** One row of the cross-node nickname directory search. */
+export interface DirectorySearchResult {
+  username: string;
+  display_name: string;
+  node_id: string;
+  node_name: string;
+  node_fingerprint: string;
+  canonical_address: string;
+  avatar_hash?: string | null;
+}
+
+/** The owner's directory and direct-message policy. */
+export interface PrivacySettings {
+  discoverable: boolean;
+  dm_privacy: string;
+}
+
+/** Runtime operator-level switches. */
+export interface NodeSettings {
+  directory_public: boolean;
 }
 
 export type MediaState =

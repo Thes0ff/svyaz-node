@@ -63,6 +63,7 @@ fn stale_dto(chat_id: &str, peer_id: &str, seen_at: i64) -> ChatDto {
         is_channel: false,
         comments_enabled: false,
         is_official: false,
+        request_state: "none".to_string(),
     }
 }
 

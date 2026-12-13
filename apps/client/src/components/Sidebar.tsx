@@ -9,7 +9,13 @@ import { chatRowEqual } from "../chatAvatar";
 import { showsOwnPrefix } from "../chatPreview";
 import { showsManualUnreadDot, type ChatMenuActionId } from "../chatMenu";
 import { formatTime, plainPreview } from "../format";
-import type { ChatView, GroupInviteDto, SearchHit, UserDto } from "../types";
+import type {
+  ChatView,
+  DirectorySearchResult,
+  GroupInviteDto,
+  SearchHit,
+  UserDto,
+} from "../types";
 import { chatPresenceStatus } from "../presence";
 import Avatar from "./Avatar";
 import ChatActionMenu, { chatMenuSurface, type ChatMenuTarget } from "./ChatActionMenu";
@@ -240,6 +246,7 @@ export default function Sidebar({
   onSettings,
   onSearch,
   onJumpToHit,
+  onDirectorySearch,
 }: {
   me: UserDto;
   online: boolean;
@@ -263,6 +270,8 @@ export default function Sidebar({
   onSettings: () => void;
   onSearch: (query: string) => Promise<SearchHit[]>;
   onJumpToHit: (hit: SearchHit) => void;
+  /** Stage 2C: nicknames of other nodes from the verified gossip cache. */
+  onDirectorySearch: (query: string) => Promise<DirectorySearchResult[]>;
 }) {
   const [peer, setPeer] = useState("");
   const [query, setQuery] = useState("");
@@ -270,6 +279,9 @@ export default function Sidebar({
   const [searching, setSearching] = useState(false);
   const [filter, setFilter] = useState<ChatFilter>("all");
   const [pendingInvite, setPendingInvite] = useState<string | null>(null);
+  const [directoryHits, setDirectoryHits] = useState<DirectorySearchResult[]>([]);
+  const [directorySearching, setDirectorySearching] = useState(false);
+  const [requestsOpen, setRequestsOpen] = useState(true);
   const [supportOpen, setSupportOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeMode, setComposeMode] = useState<"menu" | "direct">("menu");
@@ -314,14 +326,48 @@ export default function Sidebar({
 
   const needle = query.trim();
   const savedChat = chats.find((chat) => chat.kind === "saved") ?? null;
+  const requestChats = chats.filter(
+    (chat) => chat.kind !== "saved" && chat.request_state !== "none",
+  );
   const visibleChats = useMemo(() => {
-    const base = chats.filter((chat) => chat.kind !== "saved");
+    // Pending message requests live in their own quiet folder, never in the
+    // main list, however new their last message is.
+    const base = chats.filter((chat) => chat.kind !== "saved" && chat.request_state === "none");
     // Tab and name search on general grounds: the official channel is hidden
     // in “Личные” and found by title like any other chat.
     const filtered = base.filter((chat) => chatPassesFilter(chat, filter, needle));
     // Official channel first, then user pins, then the newest activity.
     return sortChats(filtered);
   }, [chats, needle, filter]);
+
+  // Cross-node nickname search: a debounce keeps one request per pause, not per
+  // keystroke, and two characters match the server-side minimum.
+  useEffect(() => {
+    const value = query.trim();
+    if (value.length < 2) {
+      setDirectoryHits([]);
+      setDirectorySearching(false);
+      return;
+    }
+    let cancelled = false;
+    setDirectorySearching(true);
+    const timer = window.setTimeout(() => {
+      void onDirectorySearch(value)
+        .then((rows) => {
+          if (!cancelled) setDirectoryHits(rows);
+        })
+        .catch(() => {
+          if (!cancelled) setDirectoryHits([]);
+        })
+        .finally(() => {
+          if (!cancelled) setDirectorySearching(false);
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, onDirectorySearch]);
   // “Избранное” is a fixed row of its own; the official channel must render
   // strictly above it, so both groups are rendered around that row.
   const officialChats = visibleChats.filter((chat) => chat.is_official);
@@ -531,6 +577,35 @@ export default function Sidebar({
         </div>
       )}
 
+      {requestChats.length > 0 && (
+        <div className="sidebar-requests">
+          <button
+            type="button"
+            className="sidebar-requests-head"
+            onClick={() => setRequestsOpen((open) => !open)}
+            aria-expanded={requestsOpen}
+          >
+            <span className="sidebar-requests-label">
+              <Icon name="user-plus" size={15} /> Запросы ({requestChats.length})
+            </span>
+            <span className="muted small">{requestsOpen ? "Свернуть" : "Показать"}</span>
+          </button>
+          {requestsOpen &&
+            requestChats.map((chat) => (
+              <ChatRow
+                key={chat.id}
+                chat={chat}
+                meId={me.id}
+                active={chat.id === activeId}
+                typing={undefined}
+                needle={needle}
+                onSelect={selectChat}
+                onRequestMenu={requestMenu}
+              />
+            ))}
+        </div>
+      )}
+
       <div className="sidebar-search">
         <span className="sidebar-search-icon" aria-hidden="true">
           <Icon name="search" size={16} />
@@ -662,11 +737,38 @@ export default function Sidebar({
 
       {needle.length >= 2 && (
         <div className="sidebar-results">
+          {directoryHits.length > 0 && (
+            <div className="sidebar-directory">
+              <div className="sidebar-results-head">
+                <span>В других узлах сети</span>
+                {directorySearching && <span className="muted small">…</span>}
+              </div>
+              {directoryHits.map((row) => (
+                <button
+                  type="button"
+                  className="sidebar-directory-row"
+                  key={row.canonical_address}
+                  onClick={() => void onCreateChat(row.canonical_address)}
+                  title={`Написать ${row.canonical_address}`}
+                >
+                  <span className="sidebar-directory-name">
+                    @{row.username}
+                    {row.display_name && row.display_name !== row.username
+                      ? ` · ${row.display_name}`
+                      : ""}
+                  </span>
+                  <span className="node-badge">
+                    {row.node_name || "другой узел"} · {row.node_fingerprint}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
           <div className="sidebar-results-head">
             <span>Сообщения</span>
             {searching && <span className="muted small">…</span>}
           </div>
-          {!searching && hits.length === 0 && (
+          {!searching && hits.length === 0 && directoryHits.length === 0 && (
             <div className="muted small">Ничего не найдено.</div>
           )}
           {hits.map((hit) => (

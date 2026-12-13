@@ -81,6 +81,7 @@ async fn create_chat(client: &reqwest::Client, base: &str, token: &str, peer: &s
         .bearer_auth(token)
         .json(&messeger_shared::CreateChatRequest {
             peer_username: peer.to_string(),
+            pow: None,
         })
         .send()
         .await

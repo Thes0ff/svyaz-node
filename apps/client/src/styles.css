@@ -14218,3 +14218,136 @@ html.desktop-titlebar .login {
   flex-direction: column;
   gap: 10px;
 }
+
+/* -- Stage 2C: message requests and the cross-node nickname directory ------ */
+
+.sidebar-requests {
+  border-top: 1px solid var(--line);
+  padding: 6px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sidebar-requests-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  padding: 6px 6px;
+  border-radius: 9px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.sidebar-requests-head:hover {
+  background: var(--bg-hover);
+}
+
+.sidebar-requests-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--accent);
+}
+
+.sidebar-directory {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.sidebar-directory-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+  background: transparent;
+  border-color: transparent;
+  padding: 7px 8px;
+  border-radius: 9px;
+}
+
+.sidebar-directory-row:hover {
+  background: var(--bg-hover);
+}
+
+.sidebar-directory-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.node-badge {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-radius: 6px;
+  padding: 1px 6px;
+}
+
+.request-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  margin: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.request-card-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.request-card-title {
+  font-size: 14px;
+}
+
+.request-card-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.request-pending-hint {
+  margin: 6px 12px 0;
+  padding: 7px 11px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border: 1px solid var(--line);
+}
+
+.privacy-select {
+  flex: 0 0 auto;
+  max-width: 46%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-hover);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}

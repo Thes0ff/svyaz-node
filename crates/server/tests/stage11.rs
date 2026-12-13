@@ -261,6 +261,7 @@ async fn dead_subscription_is_deleted_after_a_blind_push() {
         .bearer_auth(&alice.token)
         .json(&CreateChatRequest {
             peer_username: "bob".to_string(),
+            pow: None,
         })
         .send()
         .await

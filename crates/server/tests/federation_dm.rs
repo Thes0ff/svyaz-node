@@ -26,7 +26,8 @@ use messeger_server::{spawn_test_server_with_state, AppState, ServerConfig};
 use messeger_shared::{
     now_ms, ChatDto, ChatMemberKey, CreateChatRequest, E2eEnvelope, FederatedUserInfo,
     LoginResponse, MediaKind, MediaUploadInitRequest, MediaUploadInitResponse, MessageDto,
-    RegisterRequest, ResolveUserRequest, SendTextRequest, SetupClaimRequest,
+    PowParamsResponse, PowStamp, RegisterRequest, ResolveUserRequest, SendTextRequest,
+    SetupClaimRequest,
 };
 use reqwest::StatusCode;
 use sha2::Digest;
@@ -83,6 +84,9 @@ fn config(dir: &Path, mode: FederationMode, port: u16) -> ServerConfig {
     config.federation_allow_private_net = true;
     config.federation_outbox_retry_base_ms = 100;
     config.federation_outbox_max_attempts = 200;
+    // A real stamp at 19 bits would dominate the test runtime; 8 bits still
+    // exercises the exact hash, freshness and replay rules.
+    config.pow_difficulty_bits = 8;
     config
 }
 
@@ -240,17 +244,82 @@ async fn error_code(response: reqwest::Response) -> String {
         .to_string()
 }
 
+fn leading_zero_bits(bytes: &[u8]) -> u32 {
+    let mut bits = 0;
+    for byte in bytes {
+        if *byte == 0 {
+            bits += 8;
+        } else {
+            bits += byte.leading_zeros();
+            break;
+        }
+    }
+    bits
+}
+
+/// Solve the node's first-contact stamp exactly as a client would. The node
+/// returns the canonical `sender|recipient` pair, so the test never guesses it.
+async fn pow_for(client: &reqwest::Client, node: &TestNode, token: &str, handle: &str) -> PowStamp {
+    let params: PowParamsResponse = client
+        .get(format!("{}/api/federation/pow/params", node.base))
+        .bearer_auth(token)
+        .query(&[("handle", handle)])
+        .send()
+        .await
+        .expect("pow params request")
+        .json()
+        .await
+        .expect("pow params json");
+    let timestamp = now_ms();
+    for attempt in 0u64.. {
+        let nonce = format!("{attempt:x}");
+        let payload = PowStamp::payload(&params.sender, &params.recipient, timestamp, &nonce);
+        if leading_zero_bits(blake3::hash(payload.as_bytes()).as_bytes()) >= params.difficulty_bits
+        {
+            return PowStamp {
+                nonce,
+                difficulty: params.difficulty_bits,
+                timestamp,
+            };
+        }
+    }
+    unreachable!()
+}
+
+async fn accept_request(
+    client: &reqwest::Client,
+    node: &TestNode,
+    token: &str,
+    chat_id: &str,
+) -> ChatDto {
+    let response = client
+        .post(format!("{}/api/chats/{chat_id}/accept", node.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("accept request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "accept: {}",
+        response.text().await.unwrap_or_default()
+    );
+    response.json().await.expect("accept json")
+}
+
 async fn create_remote_chat(
     client: &reqwest::Client,
     node: &TestNode,
     token: &str,
     handle: &str,
 ) -> ChatDto {
+    let pow = pow_for(client, node, token, handle).await;
     let response = client
         .post(format!("{}/api/chats", node.base))
         .bearer_auth(token)
         .json(&CreateChatRequest {
             peer_username: handle.to_string(),
+            pow: Some(pow),
         })
         .send()
         .await
@@ -563,6 +632,7 @@ async fn bidirectional_e2e_messages_are_ciphertext_only() {
     );
     assert_eq!(chat.peer_node_id.as_deref(), Some(b.node_id().as_str()));
     assert!(chat.peer_node_name.is_some());
+    assert_eq!(chat.request_state, "outgoing_request");
 
     let keys = member_keys(&client, &a, &alice.login.token, &chat.id).await;
     assert_eq!(keys.len(), 2, "alice + shadow bob");
@@ -600,6 +670,10 @@ async fn bidirectional_e2e_messages_are_ciphertext_only() {
         .find(|chat_row| chat_row.id == chat.id)
         .expect("bob sees the chat");
     assert_eq!(b_chat.peer_node_id.as_deref(), Some(a.node_id().as_str()));
+    assert_eq!(
+        b_chat.request_state, "incoming_request",
+        "a stranger lands in the quiet «Запросы» folder"
+    );
 
     // Bob decrypts with his own device identity.
     assert_eq!(
@@ -612,6 +686,19 @@ async fn bidirectional_e2e_messages_are_ciphertext_only() {
         ),
         text
     );
+
+    // The introduction is not a conversation yet: Bob must accept before he
+    // can answer.
+    let accepted = accept_request(&client, &b, &bob.login.token, &chat.id).await;
+    assert_eq!(accepted.request_state, "none");
+    let unlocked = wait_until(15, || async {
+        chats(&client, &a, &alice.login.token)
+            .await
+            .iter()
+            .any(|row| row.id == chat.id && row.request_state == "none")
+    })
+    .await;
+    assert!(unlocked, "the accept decision must unlock the initiator");
 
     // Reply: Bob encrypts for Alice's device, the same chat id travels back.
     let b_keys = member_keys(&client, &b, &bob.login.token, &chat.id).await;
@@ -815,6 +902,29 @@ async fn federated_blob_is_proxied_verified_and_acknowledged() {
     )
     .await;
     let keys = member_keys(&client, &a, &alice.login.token, &chat.id).await;
+
+    // Media is locked while the first contact is only a request: the opening
+    // move must be a text introduction, which Bob accepts.
+    let intro = encrypt(&chat.id, "здравствуйте", &recipients(&keys, &bob.device_id));
+    let response = send_envelope(&client, &a, &alice.login.token, &chat.id, intro).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let arrived = wait_until(15, || async {
+        !messages(&client, &b, &bob.login.token, &chat.id)
+            .await
+            .is_empty()
+    })
+    .await;
+    assert!(arrived, "the introduction must reach the peer");
+    accept_request(&client, &b, &bob.login.token, &chat.id).await;
+    let unlocked = wait_until(15, || async {
+        chats(&client, &a, &alice.login.token)
+            .await
+            .iter()
+            .any(|row| row.id == chat.id && row.request_state == "none")
+    })
+    .await;
+    assert!(unlocked, "accept unlocks media on the initiator");
+
     let envelope = encrypt(&chat.id, "", &recipients(&keys, &bob.device_id));
 
     // Opaque “ciphertext” bytes: the relay never parses the container.
@@ -891,13 +1001,18 @@ async fn federated_blob_is_proxied_verified_and_acknowledged() {
 
     // The peer receives the media reference (bytes stay on A for now).
     let delivered = wait_until(15, || async {
-        let list = messages(&client, &b, &bob.login.token, &chat.id).await;
-        list.len() == 1
+        messages(&client, &b, &bob.login.token, &chat.id)
+            .await
+            .iter()
+            .any(|row| row.id == uploaded.id)
     })
     .await;
     assert!(delivered, "media message must reach B");
     let on_b = messages(&client, &b, &bob.login.token, &chat.id).await;
-    let media_id_b = on_b[0]
+    let media_id_b = on_b
+        .iter()
+        .find(|row| row.id == uploaded.id)
+        .expect("the media message on B")
         .media
         .as_ref()
         .expect("media info on the receiver")

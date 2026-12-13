@@ -146,6 +146,18 @@ pub struct ServerConfig {
     pub federation_outbox_retry_base_ms: u64,
     /// Attempts before a queued event is marked `dead`.
     pub federation_outbox_max_attempts: i64,
+    /// Stage 2C: publish this node's discoverable accounts to the cross-node
+    /// nickname directory (`SVYAZ_DIRECTORY_PUBLIC`, default off). The runtime
+    /// value lives in `node_settings` and can be toggled by an administrator.
+    pub directory_public: bool,
+    /// How often the background worker gossips peer directories, seconds.
+    pub directory_sync_interval_secs: u64,
+    /// Lifetime of one cached directory record, seconds (default 24 h).
+    pub directory_ttl_secs: i64,
+    /// Hard cap of cached directory rows; the oldest expire out first.
+    pub directory_cache_max: i64,
+    /// Leading zero bits a first-contact proof of work must have.
+    pub pow_difficulty_bits: u32,
 }
 
 impl Default for ServerConfig {
@@ -199,6 +211,11 @@ impl Default for ServerConfig {
             federation_allow_private_net: false,
             federation_outbox_retry_base_ms: 5_000,
             federation_outbox_max_attempts: 20,
+            directory_public: false,
+            directory_sync_interval_secs: 3_600,
+            directory_ttl_secs: 24 * 60 * 60,
+            directory_cache_max: 50_000,
+            pow_difficulty_bits: 19,
         }
     }
 }
@@ -452,6 +469,39 @@ impl ServerConfig {
         ]) {
             if let Ok(value) = raw.trim().parse::<i64>() {
                 cfg.federation_outbox_max_attempts = value.clamp(1, 1_000);
+            }
+        }
+        if let Ok(raw) = env_any(&[
+            "SVYAZ_DIRECTORY_PUBLIC",
+            "MESSEGER_DIRECTORY_PUBLIC",
+            "MESSENGER_DIRECTORY_PUBLIC",
+        ]) {
+            cfg.directory_public = matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+        if let Ok(raw) = env_any(&[
+            "SVYAZ_DIRECTORY_SYNC_INTERVAL_SECS",
+            "MESSEGER_DIRECTORY_SYNC_INTERVAL_SECS",
+        ]) {
+            if let Ok(value) = raw.trim().parse::<u64>() {
+                cfg.directory_sync_interval_secs = value.clamp(30, 7 * 24 * 3_600);
+            }
+        }
+        if let Ok(raw) = env_any(&["SVYAZ_DIRECTORY_TTL_SECS", "MESSEGER_DIRECTORY_TTL_SECS"]) {
+            if let Ok(value) = raw.trim().parse::<i64>() {
+                cfg.directory_ttl_secs = value.clamp(300, 30 * 24 * 3_600);
+            }
+        }
+        if let Ok(raw) = env_any(&["SVYAZ_DIRECTORY_CACHE_MAX", "MESSEGER_DIRECTORY_CACHE_MAX"]) {
+            if let Ok(value) = raw.trim().parse::<i64>() {
+                cfg.directory_cache_max = value.clamp(100, 1_000_000);
+            }
+        }
+        if let Ok(raw) = env_any(&["SVYAZ_POW_DIFFICULTY_BITS", "MESSEGER_POW_DIFFICULTY_BITS"]) {
+            if let Ok(value) = raw.trim().parse::<u32>() {
+                cfg.pow_difficulty_bits = value.clamp(1, 32);
             }
         }
         Ok(cfg)
@@ -738,6 +788,7 @@ pub async fn run(config: ServerConfig) -> Result<()> {
     media::spawn(&state);
     media::spawn_events(state.clone());
     federation::spawn(state.clone());
+    federation::spawn_directory_sync(state.clone());
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -862,6 +913,7 @@ pub async fn spawn_test_server_with_state(
     media::spawn(&state);
     media::spawn_events(state.clone());
     federation::spawn(state.clone());
+    federation::spawn_directory_sync(state.clone());
     let handle = tokio::spawn(async move {
         let _ = axum::serve(
             listener,

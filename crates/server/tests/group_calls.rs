@@ -94,6 +94,7 @@ async fn create_direct_chat(
         .bearer_auth(token)
         .json(&messeger_shared::CreateChatRequest {
             peer_username: peer.to_string(),
+            pow: None,
         })
         .send()
         .await

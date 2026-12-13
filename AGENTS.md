@@ -33,7 +33,7 @@
 | --- | --- | --- |
 | **0** | Изоляция форка: свои идентификаторы, порты, каталоги, схема deep link; `BOOSTY_URL` одной константой; личные скрипты и домены убраны | **сделано** |
 | **1** | Установка узла одной командой: bootstrap-скрипт, TLS, systemd, первый админ, инвайты | **1A, 1B сделано**: узел, `install.sh`, Docker, QR-настройка; клиент — проверка подписи узла, TOFU, экран подключения и мастер первого админа; 1C — sidecar |
-| **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | **2A, 2B сделано**: S2S-транспорт, discovery, allowlist/open, админ-API и outbox; E2E-переписка `name@узел`, медиа через S2S-прокси и receipts |
+| **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | **2A, 2B, 2C сделано**: S2S-транспорт, discovery, allowlist/open, админ-API и outbox; E2E-переписка `name@узел`, медиа через S2S-прокси и receipts; gossip-каталог никнеймов, папка «Запросы» и PoW против спама |
 | **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | — |
 | **4** | Обновления: подписанные релизы, автообновление сервера и клиентов, `latest.json` на самом узле | — |
 | **5** | Мобильный паритет и звонки: настройка SFU/TURN, пуши iOS/Android, групповые звонки | — |
@@ -370,6 +370,73 @@ pnpm build:web      # dist-web/ для PWA
   двусторонняя E2E (в обеих БД только шифртекст), анти-спуфинг, доставка
   из outbox после рестарта пира, проксирование/кэш/ack медиа.
 
+### 7.4 Каталог никнеймов и «Запросы» (stage 2C)
+
+* Каталог децентрализован: узлы обмениваются подписанными записями и
+  кэшируют их, центрального каталога нет. Настройка узла `directory_public`
+  (таблица `node_settings`, дефолт `SVYAZ_DIRECTORY_PUBLIC=false`) —
+  `GET/PATCH /api/admin/node/settings` (поле `directory_public`),
+  `GET /api/admin/federation/directory/status`,
+  `POST /api/admin/federation/directory/sync`.
+* Приватность пользователя: `discoverable` (по умолчанию `false`) и
+  `dm_privacy` (`everyone` по умолчанию / `trusted_nodes` /
+  `contacts_only`); `GET/PATCH /api/profile/privacy` (patch — поля по
+  отдельности), поля есть в `UserDto`.
+* `DirectoryEntry`: `username`, `display_name`, `avatar_hash?`, `node_id`,
+  `node_name`, `node_public_key`, `endpoints`, `updated_at`, `expires_at`
+  (TTL 24 ч). Канонический payload `svyaz-directory-entry-v1` (без
+  `signature`); запись подписана Ed25519-ключом узла, получатель
+  пересчитывает `node_id`/отпечаток из `node_public_key`, проверяет TTL и
+  подпись — запись самоподписанная и кэш можно проверять независимо.
+* S2S `GET /api/federation/v1/directory` отдаёт свои discoverable-записи
+  только при `directory_public=true` (иначе пусто) плюс свежие валидные
+  записи известных публичных узлов. Фоновый `spawn_directory_sync` ходит по
+  пирам раз в `SVYAZ_DIRECTORY_SYNC_INTERVAL_SECS` (3600), кэш
+  `federation_directory_cache` ограничен `directory_cache_max` (50 000),
+  чистится по `expires_at`; заблокированные `node_id` не запрашиваются и не
+  кэшируются. Подпись каждого gossiped-записи перепроверяется, битые записи
+  считаются `rejected` в `DirectorySyncReport`.
+* Поиск клиента `GET /api/federation/directory/search?q=` (≥2 символа,
+  лимит 20) по локальному кэшу и своим discoverable-пользователям:
+  `username`, `display_name`, `node_id`, `node_name`, `node_fingerprint`,
+  `canonical_address`. UI — блок «В других узлах сети» над списком чатов с
+  бейджем `node_name · короткий отпечаток`; выбор строки открывает
+  `name@node_id`.
+* «Запросы»: `chat_members.request_state` — `none` /
+  `incoming_request` / `outgoing_request` (`ChatDto.request_state`).
+  Входящие запросы не попадают в основной список, не шлют громких пушей и
+  не звенят; клиент группирует их в папку «Запросы (N)».
+* PoW первого контакта: `GET /api/federation/pow/params?handle=` отдаёт
+  `sender`, `recipient`, `difficulty_bits` (19; тесты — 8). Клиент подбирает
+  `nonce`, пока BLAKE3(`sender|recipient|timestamp|nonce`) не даст нужное
+  число ведущих нулевых бит, и отправляет `PowStamp { nonce, difficulty,
+  timestamp }`. Принимающая сторона проверяет сложность, свежесть ±10 минут
+  и одноразовость (`federation_pow_used`). `POST /api/chats` без штампа —
+  403 `pow_required`; клиент решает и повторяет один раз, штамп едет в
+  `dm.message`.
+* Пока `incoming_request`/`outgoing_request`: ровно одно текстовое
+  сообщение (клиент ограничивает 400 символов), второе сообщение, медиа,
+  аудио/видео и звонки → 403 `request_pending`. `contacts_only` → 403
+  `recipient_private`; `trusted_nodes` — только свой узел и allowlist-пиры.
+  Проверки стоят на обоих узлах: отправитель получает понятный код, а
+  получатель перепроверяет политику на сыром S2S-событии.
+* `POST /api/chats/:id/accept` — `request_state=none`, открывает переписку,
+  медиа и звонки, шлёт S2S `dm.request_decision` `accepted`; инициатор
+  выходит из `outgoing_request` (входящий ответ на `outgoing_request` тоже
+  снимает блокировку и чистит `chats.request_pow`).
+* `POST /api/chats/:id/decline` (`block_user`) — удаляет запрос локально,
+  шлёт `declined` (инициатор теряет чат), при `block_user` блокирует
+  отправителя; админ может заблокировать весь удалённый узел
+  `POST /api/admin/federation/peers/:node_id/block`.
+* Клиент (Tauri/Android/PWA): поиск в Sidebar, баннер «Запросы (N)»,
+  карточка запроса «Принять/Отклонить/Заблокировать», подсказка исходящего
+  запроса над композером, настройки приватности (discoverable + три режима
+  DM) и админ-тумблер «Публичный узел».
+* Тесты: `crates/server/tests/federation_directory_and_requests.rs` —
+  gossip/фильтрация/подделка подписи, поиск между узлами, PoW и повтор
+  nonce, один текст/медиа/звонки до accept, обмен после accept,
+  `contacts_only` на обоих узлах, decline + block.
+
 ## 8. Подсистемы
 
 **Транспорт.** Пакеты `[salt][AEAD(pad_len‖payload‖padding)]` ≤1240 байт
@@ -513,7 +580,11 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
   `SVYAZ_ANNOUNCEMENTS_ENABLED`, `SVYAZ_PUBLIC_URL`, `SVYAZ_WEB_DIR`
   (всегда читается первым; `MESSEGER_WEB_DIR`/`MESSENGER_WEB_DIR` — алиасы),
   `SVYAZ_FEDERATION_MODE` (`off`/`allowlist`/`open`),
-  `SVYAZ_FEDERATION_ALLOW_PRIVATE_NET` (только для разработки/tests);
+  `SVYAZ_FEDERATION_ALLOW_PRIVATE_NET` (только для разработки/tests),
+  `SVYAZ_DIRECTORY_PUBLIC` (дефолт `false`; дальше переключается в админке),
+  `SVYAZ_DIRECTORY_SYNC_INTERVAL_SECS` (3600), `SVYAZ_DIRECTORY_TTL_SECS`
+  (86400), `SVYAZ_DIRECTORY_CACHE_MAX` (50000), `SVYAZ_POW_DIFFICULTY_BITS`
+  (19);
   алиасы `MESSEGER_*` (`PUBLIC_URL`, `WEB_DIR`, `REQUIRE_INVITE`, `TURN_*`,
   `APNS_*`, `VAPID_*`, `BOOTSTRAP_INVITE`, `SUPER_ADMIN_USERNAMES`). Секреты —
   только в `server.env` на узле. При старте сервер пишет `web UI : <path>`

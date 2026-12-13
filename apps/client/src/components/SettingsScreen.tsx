@@ -7,6 +7,8 @@ import type {
   AdminUserDto,
   BlockedUserDto,
   InviteCodeInfo,
+  NodeSettings,
+  PrivacySettings,
   ReleaseInfo,
   ServerInfoResponse,
   SessionInfo,
@@ -410,6 +412,145 @@ function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
 
 function inviteLink(invite: InviteCodeInfo): string {
   return invite.invite_url || invite.deep_link || invite.code;
+}
+
+/** Stage 2C: whether strangers may find this account and write first. */
+function DirectoryPrivacyCard() {
+  const [settings, setSettings] = useState<PrivacySettings | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<PrivacySettings>("get_privacy")
+      .then((next) => {
+        if (!cancelled) setSettings(next);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function save(discoverable?: boolean, dmPrivacy?: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      setSettings(await invoke<PrivacySettings>("update_privacy", { discoverable, dmPrivacy }));
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const discoverable = settings?.discoverable ?? false;
+  const dmPrivacy = settings?.dm_privacy ?? "everyone";
+  return (
+    <div className="card">
+      <div className="settings-row">
+        <div>
+          <div className="setting-title">Меня можно найти в других узлах</div>
+          <div className="muted small">
+            Ник записи в общей сети узлов, которые включили публичный справочник.
+            Выключено — вас не видно никому, кроме своего узла.
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={discoverable}
+          className={`switch ${discoverable ? "on" : ""}`}
+          disabled={busy || !settings}
+          onClick={() => void save(!discoverable, undefined)}
+        >
+          <span className="switch-knob" />
+        </button>
+      </div>
+      <div className="settings-row">
+        <div>
+          <div className="setting-title">Кто может писать первым</div>
+          <div className="muted small">
+            Незнакомцы всё равно попадают в тихую папку «Запросы» и могут
+            отправить только одно сообщение, пока вы не примете запрос.
+          </div>
+        </div>
+        <select
+          className="privacy-select"
+          value={dmPrivacy}
+          disabled={busy || !settings}
+          onChange={(event) => void save(undefined, event.target.value)}
+        >
+          <option value="everyone">Все из сети</option>
+          <option value="trusted_nodes">Только доверенные узлы</option>
+          <option value="contacts_only">Только мои контакты</option>
+        </select>
+      </div>
+      {error && <div className="muted small">{error}</div>}
+    </div>
+  );
+}
+
+/** Stage 2C: operator switch that publishes this node to the nickname gossip. */
+function DirectoryNodeCard() {
+  const [settings, setSettings] = useState<NodeSettings | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<NodeSettings>("admin_node_settings")
+      .then((next) => {
+        if (!cancelled) setSettings(next);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function toggle(directoryPublic: boolean) {
+    setBusy(true);
+    setError(null);
+    try {
+      setSettings(await invoke<NodeSettings>("admin_set_node_settings", { directoryPublic }));
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const enabled = settings?.directory_public ?? false;
+  return (
+    <div className="card">
+      <div className="settings-row">
+        <div>
+          <div className="setting-title">Публичный узел</div>
+          <div className="muted small">
+            Публиковать ники своих пользователей (только тех, кто разрешил
+            поиск) в общей сети узлов и принимать чужие записи. Выключено —
+            узел не участвует в справочнике.
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          className={`switch ${enabled ? "on" : ""}`}
+          disabled={busy || !settings}
+          onClick={() => void toggle(!enabled)}
+        >
+          <span className="switch-knob" />
+        </button>
+      </div>
+      {error && <div className="muted small">{error}</div>}
+    </div>
+  );
 }
 
 function AdminAccess() {
@@ -1315,6 +1456,9 @@ export default function SettingsScreen({
         </div>
       </div>
 
+      <h3 className="section-title">Приватность</h3>
+      <DirectoryPrivacyCard />
+
       <h3 className="section-title">Уведомления</h3>
       <div className="card">
         <div className="settings-row">
@@ -1712,6 +1856,7 @@ export default function SettingsScreen({
       {me?.is_server_admin && (
         <>
           <h3 className="section-title">Приглашения и доступ</h3>
+          <DirectoryNodeCard />
           <AdminAccess />
           <AdminFeedback />
         </>

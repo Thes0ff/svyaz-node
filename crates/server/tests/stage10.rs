@@ -912,6 +912,7 @@ async fn strangers_cannot_read_or_mutate_foreign_chats() {
         .bearer_auth(&alice.token)
         .json(&CreateChatRequest {
             peer_username: "bob".to_string(),
+            pow: None,
         })
         .send()
         .await

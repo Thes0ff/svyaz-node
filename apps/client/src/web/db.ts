@@ -228,6 +228,7 @@ export class WebStore {
       is_channel: dto.is_channel ?? existing?.is_channel ?? false,
       comments_enabled: dto.comments_enabled ?? existing?.comments_enabled ?? false,
       is_official: isOfficial,
+      request_state: (dto.request_state as ChatView["request_state"]) ?? existing?.request_state ?? "none",
     };
     this.chats.set(view.id, view);
     await this.put(STORE_CHATS, view);

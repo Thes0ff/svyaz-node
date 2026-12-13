@@ -273,6 +273,20 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return engine.createChat(str(args, "peerUsername")) satisfies Promise<ChatView>;
     case "resolve_federated_user":
       return engine.resolveFederatedUser(str(args, "handle"));
+    case "directory_search":
+      return engine.directorySearch(str(args, "query"));
+    case "get_privacy":
+      return engine.privacy();
+    case "update_privacy":
+      return engine.updatePrivacy(optBool(args, "discoverable") ?? undefined, optStr(args, "dmPrivacy") ?? undefined);
+    case "accept_chat_request":
+      return engine.acceptChatRequest(str(args, "chatId"));
+    case "decline_chat_request":
+      return engine.declineChatRequest(str(args, "chatId"), bool(args, "blockUser"));
+    case "admin_node_settings":
+      return engine.adminNodeSettings();
+    case "admin_set_node_settings":
+      return engine.adminSetNodeSettings(bool(args, "directoryPublic"));
     case "create_group_chat":
       return engine.createGroupChat(
         str(args, "title"),

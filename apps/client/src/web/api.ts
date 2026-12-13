@@ -76,6 +76,8 @@ export interface ChatDto {
   is_channel?: boolean;
   comments_enabled?: boolean;
   is_official?: boolean;
+  /** Stage 2C: `none` | `incoming_request` | `outgoing_request`. */
+  request_state?: string;
 }
 
 export interface MessageDto {

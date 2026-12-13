@@ -38,6 +38,7 @@ fn chat(id: &str) -> ChatView {
         is_channel: false,
         comments_enabled: false,
         is_official: false,
+        request_state: "none".to_string(),
     }
 }
 

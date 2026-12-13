@@ -4,8 +4,8 @@ use crate::apns::PushKind;
 use crate::auth::{client_ip, human_retry, valid_account_username, validate_password, AttemptKind};
 use crate::db::{DbError, DbResult, FederationPeer, MediaUploadRow};
 use crate::federation::{
-    self, DmMessagePayload, DmReceiptPayload, FederatedMediaRef, FederationAddPeerRequest,
-    FederationEventEnvelope, FederationMode,
+    self, DmMessagePayload, DmReceiptPayload, DmRequestDecisionPayload, FederatedMediaRef,
+    FederationAddPeerRequest, FederationEventEnvelope, FederationMode,
 };
 use crate::relay::{AcceptMedia, ByteRange};
 use crate::security;
@@ -26,25 +26,29 @@ use messeger_shared::{
     AvatarUploadResponse, BackupCodesResponse, BlockedUserDto, ChangePasswordRequest,
     ChannelViewCount, ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatKind, ChatMemberKey,
     ChatMemberRole, ClearChatHistoryRequest, ClientEvent, CreateChatRequest,
-    CreateGroupChatRequest, CreateInviteRequest, CreateInvitesRequest, DeliveredResponse,
-    E2eEnvelope, EditMessageRequest, EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys,
+    CreateGroupChatRequest, CreateInviteRequest, CreateInvitesRequest, DeclineRequest,
+    DeliveredResponse, DirectoryEntry, DirectorySearchResult, DirectoryStatus, E2eEnvelope,
+    EditMessageRequest, EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys,
     FeedbackCreated, FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
     GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse, IceServerConfig,
     IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge,
     LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
     MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto,
-    MessageDto, MessageKind, NodeCapabilities, NodeInfoResponse, OfficialNewsRequest,
-    OfficialNewsResponse, PasswordConfirmRequest, PinMessageRequest, PresenceStatus,
-    PublishDeviceKeyRequest, PushTokenRequest, RebindDeviceRequest, RecoverWithAdminCodeRequest,
-    RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
-    RegisterRequest, ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest,
-    SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest,
-    SetRoleRequest, SetupClaimRequest, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
-    TotpEnableResponse, TotpSetupResponse, TransportInfo, UpdateChannelSettingsRequest,
-    UpdateChatRequest, UpdateProfileRequest, UserDto, UserSearchResult, VapidPublicKeyResponse,
-    WebPushSubscribeRequest, WebPushSubscribeResponse, E2E_VERSION, FEEDBACK_MAX_CONTACT,
-    FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS,
-    QUICK_REACTIONS, SERVER_VERSION, TURN_TTL_SECS,
+    MessageDto, MessageKind, NodeCapabilities, NodeInfoResponse, NodeSettings, OfficialNewsRequest,
+    OfficialNewsResponse, PasswordConfirmRequest, PinMessageRequest, PowParamsResponse, PowStamp,
+    PresenceStatus, PrivacySettings, PublishDeviceKeyRequest, PushTokenRequest,
+    RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo,
+    RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo,
+    ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
+    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
+    SyncBundleDto, SyncBundleRequest, TotpEnableRequest, TotpEnableResponse, TotpSetupResponse,
+    TransportInfo, UpdateChannelSettingsRequest, UpdateChatRequest, UpdateNodeSettingsRequest,
+    UpdatePrivacyRequest, UpdateProfileRequest, UserDto, UserSearchResult, VapidPublicKeyResponse,
+    WebPushSubscribeRequest, WebPushSubscribeResponse, DM_PRIVACY_CONTACTS_ONLY,
+    DM_PRIVACY_TRUSTED_NODES, E2E_VERSION, FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS,
+    FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS,
+    REQUEST_STATE_INCOMING, REQUEST_STATE_NONE, REQUEST_STATE_OUTGOING, SERVER_VERSION,
+    TURN_TTL_SECS,
 };
 use serde::Deserialize;
 use sha1::Sha1;
@@ -77,9 +81,17 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/federation/v1/blobs/{media_id}/ack",
             post(federation_blob_ack),
         )
+        .route("/api/federation/v1/directory", get(federation_directory))
         .route(
             "/api/federation/users/resolve",
             post(federation_resolve_user),
+        )
+        .route("/api/federation/directory/search", get(directory_search))
+        .route("/api/federation/directory/status", get(directory_status))
+        .route("/api/federation/pow/params", get(pow_params))
+        .route(
+            "/api/profile/privacy",
+            get(get_privacy).patch(update_privacy),
         )
         .route("/api/admin/federation/status", get(admin_federation_status))
         .route(
@@ -101,6 +113,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/admin/federation/peers/{node_id}/test-event",
             post(admin_test_federation_event),
+        )
+        .route(
+            "/api/admin/federation/directory/sync",
+            post(admin_directory_sync),
+        )
+        .route(
+            "/api/admin/node/settings",
+            get(admin_node_settings).patch(update_admin_node_settings),
         )
         .route("/api/setup/claim", post(setup_claim))
         .route("/api/transport", get(transport_info))
@@ -235,6 +255,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             delete(cancel_group_invite),
         )
         .route("/api/chats/{chat_id}/leave", post(leave_chat))
+        .route("/api/chats/{chat_id}/accept", post(accept_chat_request))
+        .route("/api/chats/{chat_id}/decline", post(decline_chat_request))
         .route(
             "/api/chats/{chat_id}/avatar",
             post(upload_chat_avatar).delete(delete_chat_avatar),
@@ -977,6 +999,10 @@ fn federation_api_error(error: federation::FederationError) -> ApiError {
             (StatusCode::FORBIDDEN, "federation_bad_signature")
         }
         F::SpoofedSender(_) => (StatusCode::FORBIDDEN, "federation_spoofed_sender"),
+        F::PowRequired => (StatusCode::FORBIDDEN, "pow_required"),
+        F::PowInvalid(_) => (StatusCode::FORBIDDEN, "pow_invalid"),
+        F::RecipientPrivate => (StatusCode::FORBIDDEN, "recipient_private"),
+        F::RequestPending => (StatusCode::FORBIDDEN, "request_pending"),
         F::UserNotFound(_) => (StatusCode::NOT_FOUND, "federation_user_not_found"),
         F::BadHeader(_) => (StatusCode::BAD_REQUEST, "federation_bad_request"),
         F::StaleTimestamp(_) => (StatusCode::FORBIDDEN, "federation_stale_request"),
@@ -1124,6 +1150,10 @@ async fn federation_events(
                     "chat_id не совпадает с каноническим id переписки".to_string(),
                 ));
             }
+            // Privacy, proof of work and the one-message rule are checked
+            // *before* the event enters the inbox: a rejected request must give
+            // the sender a real 403 code, not an accepted-but-dropped event.
+            validate_incoming_dm(&state, &sender, &payload, &recipient)?;
             let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
                 .map_err(federation_api_error)?;
             if inserted {
@@ -1157,6 +1187,31 @@ async fn federation_events(
                 if let Err(e) = handle_incoming_receipt(&state, &sender.node_id, &payload) {
                     tracing::warn!(
                         "[federation] dm.receipt dropped: {} ({})",
+                        e.message,
+                        e.code
+                    );
+                }
+            }
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
+        federation::EVENT_DM_REQUEST_DECISION => {
+            let payload: DmRequestDecisionPayload =
+                serde_json::from_value(envelope.payload.clone())
+                    .map_err(|e| ApiError::bad_request(format!("dm.request_decision: {e}")))?;
+            if payload.sender_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedSender(payload.sender_node_id),
+                ));
+            }
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            if inserted {
+                if let Err(e) = handle_incoming_decision(&state, &sender.node_id, &payload) {
+                    tracing::warn!(
+                        "[federation] dm.request_decision dropped: {} ({})",
                         e.message,
                         e.code
                     );
@@ -1307,6 +1362,7 @@ async fn federation_user_keys(
         display_name: user.display_name,
         avatar_hash: user.avatar_hash,
         public_key: user.public_key,
+        dm_privacy: user.dm_privacy,
         devices,
     }))
 }
@@ -1449,6 +1505,623 @@ async fn federation_resolve_user(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Stage 2C: nickname directory, privacy and message requests
+// ---------------------------------------------------------------------------
+
+/// Envelope ceiling of the single first-contact message. 400 characters of
+/// Cyrillic fit several times over even with per-device wrapped keys.
+const REQUEST_ENVELOPE_MAX_BYTES: usize = 16 * 1024;
+
+/// Runtime `directory_public` switch: the value an administrator saved in
+/// `node_settings` wins over the environment seed.
+fn directory_public(state: &AppState) -> bool {
+    match state.db.node_setting("directory_public") {
+        Ok(Some(raw)) => matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => state.config.directory_public,
+    }
+}
+
+fn request_pending_error() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "request_pending",
+        "пока запрос не принят, можно отправить только одно короткое сообщение без медиа и звонков"
+            .to_string(),
+    )
+}
+
+fn recipient_private_error() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "recipient_private",
+        "пользователь принимает сообщения только от контактов или доверенных узлов".to_string(),
+    )
+}
+
+/// `true` while this user's chat is still a message request.
+fn chat_request_pending(state: &AppState, chat_id: &str, user_id: &str) -> bool {
+    state
+        .db
+        .request_state(chat_id, user_id)
+        .ok()
+        .flatten()
+        .is_some_and(|current| current != REQUEST_STATE_NONE)
+}
+
+/// Enforce the request restrictions on a send attempt.
+fn request_send_guard(state: &AppState, chat_id: &str, me: &UserDto) -> Result<(), ApiError> {
+    let Some(current) = state.db.request_state(chat_id, &me.id)? else {
+        return Ok(());
+    };
+    match current.as_str() {
+        // The recipient may not answer before accepting: that would let a
+        // stranger turn a request into a full conversation.
+        REQUEST_STATE_INCOMING => Err(request_pending_error()),
+        // The initiator gets exactly one introduction.
+        REQUEST_STATE_OUTGOING => {
+            if state.db.count_chat_messages(chat_id)? > 0 {
+                Err(request_pending_error())
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The remote account's own policy, checked by the sender's node before a chat
+/// is created so the initiator gets a real `recipient_private` error.
+fn peer_privacy_allows(
+    state: &AppState,
+    me: &UserDto,
+    peer: &FederationPeer,
+    peer_privacy: &str,
+    shadow_id: &str,
+) -> Result<(), ApiError> {
+    match peer_privacy {
+        DM_PRIVACY_CONTACTS_ONLY => {
+            if state.db.direct_contact_exists(&me.id, shadow_id)? {
+                Ok(())
+            } else {
+                Err(recipient_private_error())
+            }
+        }
+        DM_PRIVACY_TRUSTED_NODES => {
+            let trusted = peer.trust_state == federation::TRUST_ALLOWED;
+            if trusted || state.db.direct_contact_exists(&me.id, shadow_id)? {
+                Ok(())
+            } else {
+                Err(recipient_private_error())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The recipient's policy, re-checked on the first incoming message so a
+/// misbehaving sender cannot bypass it by skipping the client flow.
+fn incoming_privacy_allows(
+    state: &AppState,
+    recipient: &UserDto,
+    sender_node_id: &str,
+    sender_username: &str,
+) -> Result<(), ApiError> {
+    if recipient.dm_privacy == DM_PRIVACY_TRUSTED_NODES
+        || recipient.dm_privacy == DM_PRIVACY_CONTACTS_ONLY
+    {
+        let contact = match state
+            .db
+            .remote_user_by_handle(sender_node_id, sender_username)?
+        {
+            Some(shadow) => state
+                .db
+                .direct_contact_exists(&recipient.id, &shadow.user_id)?,
+            None => false,
+        };
+        if contact {
+            return Ok(());
+        }
+        if recipient.dm_privacy == DM_PRIVACY_TRUSTED_NODES {
+            let trusted = state
+                .db
+                .federation_peer_by_node_id(sender_node_id)?
+                .map(|peer| peer.trust_state == federation::TRUST_ALLOWED)
+                .unwrap_or(false);
+            if trusted {
+                return Ok(());
+            }
+        }
+        return Err(recipient_private_error());
+    }
+    Ok(())
+}
+
+fn envelope_len(payload: &DmMessagePayload) -> usize {
+    serde_json::to_string(&payload.e2e)
+        .map(|json| json.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Everything a node must reject *before* the event enters the inbox: a
+/// duplicate shortcut, the recipient's privacy, first-contact proof of work and
+/// the one-message rule. Returning an error here gives the sender a real 403
+/// instead of a silently dropped message.
+fn validate_incoming_dm(
+    state: &AppState,
+    sender: &federation::VerifiedSender,
+    payload: &DmMessagePayload,
+    recipient: &UserDto,
+) -> Result<(), ApiError> {
+    if state.db.message_by_id(&payload.message_id)?.is_some() {
+        return Ok(());
+    }
+    let kind = MessageKind::from_str_opt(&payload.kind).unwrap_or(MessageKind::Text);
+    let sender_handle = format!("{}@{}", payload.sender_username, sender.node_id);
+    let recipient_handle = format!("{}@{}", recipient.username, state.node.node_id());
+    let chat_id = federation::federated_chat_id(&sender_handle, &recipient_handle);
+    let exists = state.db.chat_kind(&chat_id)?.is_some();
+    if !exists {
+        incoming_privacy_allows(state, recipient, &sender.node_id, &payload.sender_username)?;
+        let stamp = payload.pow.as_ref().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "pow_required",
+                "первое сообщение незнакомому собеседнику требует proof-of-work".to_string(),
+            )
+        })?;
+        federation::verify_pow(state, &sender_handle, &recipient_handle, stamp).map_err(
+            |error| {
+                let reason = match error {
+                    federation::FederationError::PowInvalid(reason) => reason,
+                    other => other.to_string(),
+                };
+                ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "pow_invalid",
+                    format!("proof-of-work отклонён: {reason}"),
+                )
+            },
+        )?;
+        // A stranger's first-contact message is a text introduction, never a
+        // file or a call card.
+        if kind != MessageKind::Text || payload.media.is_some() {
+            return Err(request_pending_error());
+        }
+        if envelope_len(payload) > REQUEST_ENVELOPE_MAX_BYTES {
+            return Err(request_pending_error());
+        }
+        return Ok(());
+    }
+    if state.db.request_state(&chat_id, &recipient.id)?.as_deref() == Some(REQUEST_STATE_INCOMING) {
+        if kind != MessageKind::Text || payload.media.is_some() {
+            return Err(request_pending_error());
+        }
+        if state.db.count_chat_messages(&chat_id)? > 0 {
+            return Err(request_pending_error());
+        }
+        if envelope_len(payload) > REQUEST_ENVELOPE_MAX_BYTES {
+            return Err(request_pending_error());
+        }
+    }
+    Ok(())
+}
+
+/// `GET /api/federation/v1/directory` — own discoverable accounts (only when
+/// this node publishes them) plus every fresh, signature-checked record it has
+/// gossiped from peers.
+async fn federation_directory(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+) -> Result<Json<messeger_shared::DirectoryResponse>, ApiError> {
+    if !state.config.federation_mode.enabled() {
+        return Err(federation_api_error(federation::FederationError::Disabled));
+    }
+    let path_and_query = signed_path_and_query(&uri);
+    federation::verify_s2s_request(&state, &headers, "GET", &path_and_query, b"")
+        .await
+        .map_err(federation_api_error)?;
+    let now = now_ms();
+    let mut entries: Vec<DirectoryEntry> = Vec::new();
+    if directory_public(&state) {
+        for user in state.db.discoverable_users(10_000)? {
+            entries.push(federation::directory_entry_for(&state, &user, now));
+        }
+    }
+    for row in state
+        .db
+        .directory_entries(now, state.config.directory_cache_max.max(1))?
+    {
+        entries.push(DirectoryEntry {
+            node_id: row.node_id,
+            node_name: row.node_name,
+            node_public_key: row.node_public_key,
+            username: row.username,
+            display_name: row.display_name,
+            avatar_hash: row.avatar_hash,
+            endpoints: row.endpoints,
+            updated_at: row.updated_at,
+            expires_at: row.expires_at,
+            signature: row.signature,
+        });
+    }
+    Ok(Json(messeger_shared::DirectoryResponse {
+        node_id: state.node.node_id(),
+        entries,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectorySearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// `GET /api/federation/directory/search?q=` — local discoverable accounts and
+/// the verified cross-node cache. Two characters minimum, blocked people and
+/// blocked nodes never appear.
+async fn directory_search(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<DirectorySearchQuery>,
+) -> Result<Json<Vec<DirectorySearchResult>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let needle = q.q.trim();
+    if needle.chars().count() < 2 {
+        return Ok(Json(Vec::new()));
+    }
+    let limit = q.limit.unwrap_or(20).clamp(1, 50);
+    let now = now_ms();
+    let _ = state
+        .db
+        .purge_directory_cache(now, state.config.directory_cache_max);
+    let mut out: Vec<DirectorySearchResult> = Vec::new();
+    let own_node = state.node.node_id();
+    for user in state.db.search_discoverable_users(needle, &me.id, limit)? {
+        out.push(DirectorySearchResult {
+            canonical_address: format!("{}@{own_node}", user.username),
+            username: user.username,
+            display_name: user.display_name,
+            node_id: own_node.clone(),
+            node_name: state.config.node_name.clone(),
+            node_fingerprint: state.node.fingerprint(),
+            avatar_hash: user.avatar_hash,
+        });
+    }
+    for row in state.db.search_directory(needle, now, limit)? {
+        if out
+            .iter()
+            .any(|entry| entry.canonical_address == row.canonical_address)
+        {
+            continue;
+        }
+        if let Ok(Some(peer)) = state.db.federation_peer_by_node_id(&row.node_id) {
+            if peer.trust_state == federation::TRUST_BLOCKED {
+                continue;
+            }
+        }
+        if let Ok(Some(shadow)) = state.db.remote_user_by_handle(&row.node_id, &row.username) {
+            if state.db.is_blocked(&me.id, &shadow.user_id)?
+                || state.db.is_blocked(&shadow.user_id, &me.id)?
+            {
+                continue;
+            }
+        }
+        out.push(DirectorySearchResult {
+            username: row.username,
+            display_name: row.display_name,
+            node_id: row.node_id,
+            node_name: row.node_name,
+            node_fingerprint: row.node_fingerprint,
+            canonical_address: row.canonical_address,
+            avatar_hash: row.avatar_hash,
+        });
+        if out.len() >= limit as usize {
+            break;
+        }
+    }
+    Ok(Json(out))
+}
+
+/// `GET /api/federation/directory/status` — does this node publish accounts and
+/// how many verified peer records are cached.
+async fn directory_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<DirectoryStatus>, ApiError> {
+    let _me = require_user(&state, &headers)?;
+    Ok(Json(DirectoryStatus {
+        enabled: directory_state_enabled(&state),
+        cached_entries: state.db.directory_cache_count(now_ms())?,
+    }))
+}
+
+fn directory_state_enabled(state: &AppState) -> bool {
+    state.config.federation_mode.enabled() && directory_public(state)
+}
+
+#[derive(Debug, Deserialize)]
+struct PowParamsQuery {
+    #[serde(default)]
+    handle: String,
+}
+
+/// `GET /api/federation/pow/params?handle=name@node` — exactly which canonical
+/// strings the client must hash and how many zero bits are required.
+async fn pow_params(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<PowParamsQuery>,
+) -> Result<Json<PowParamsResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let Some((name, node_ref)) = split_remote_handle(&q.handle) else {
+        return Err(ApiError::bad_request(
+            "укажите никнейм в виде имя@узел".to_string(),
+        ));
+    };
+    if node_ref_is_self(&state, &node_ref) {
+        return Err(ApiError::bad_request(
+            "локальному собеседнику proof-of-work не нужен".to_string(),
+        ));
+    }
+    let peer = resolve_peer(&state, &node_ref)
+        .await
+        .map_err(federation_resolve_error)?;
+    let sender = state
+        .db
+        .canonical_user_handle(&me.id, &state.node.node_id())?
+        .ok_or_else(|| ApiError::internal("own handle missing"))?;
+    Ok(Json(PowParamsResponse {
+        sender,
+        recipient: format!("{name}@{}", peer.node_id),
+        difficulty_bits: state.config.pow_difficulty_bits,
+    }))
+}
+
+/// `GET /api/profile/privacy` — the owner's directory and DM policy.
+async fn get_privacy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<PrivacySettings>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    Ok(Json(PrivacySettings {
+        discoverable: me.discoverable,
+        dm_privacy: me.dm_privacy,
+    }))
+}
+
+/// `PATCH /api/profile/privacy`.
+async fn update_privacy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdatePrivacyRequest>,
+) -> Result<Json<PrivacySettings>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let dm_privacy = match req.dm_privacy.as_deref() {
+        Some(raw) => Some(
+            messeger_shared::parse_dm_privacy(raw)
+                .ok_or_else(|| ApiError::bad_request("неизвестный режим приёма сообщений"))?,
+        ),
+        None => None,
+    };
+    let user = state
+        .db
+        .update_user_privacy(&me.id, req.discoverable, dm_privacy)?;
+    Ok(Json(PrivacySettings {
+        discoverable: user.discoverable,
+        dm_privacy: user.dm_privacy,
+    }))
+}
+
+/// `GET /api/admin/node/settings`.
+async fn admin_node_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<NodeSettings>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    Ok(Json(NodeSettings {
+        directory_public: directory_public(&state),
+    }))
+}
+
+/// `PATCH /api/admin/node/settings` — toggles take effect immediately.
+async fn update_admin_node_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateNodeSettingsRequest>,
+) -> Result<Json<NodeSettings>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    if let Some(value) = req.directory_public {
+        state
+            .db
+            .set_node_setting("directory_public", if value { "1" } else { "0" }, now_ms())?;
+    }
+    Ok(Json(NodeSettings {
+        directory_public: directory_public(&state),
+    }))
+}
+
+/// `POST /api/admin/federation/directory/sync` — one manual gossip pass.
+async fn admin_directory_sync(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<federation::DirectorySyncReport>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    if !state.config.federation_mode.enabled() {
+        return Err(federation_api_error(federation::FederationError::Disabled));
+    }
+    Ok(Json(federation::sync_directory(&state).await))
+}
+
+/// `POST /api/chats/:id/accept` — leave the «Запросы» folder and unlock the chat
+/// for media, calls and unlimited messages.
+async fn accept_chat_request(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+) -> Result<Json<ChatDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    if state.db.request_state(&chat_id, &me.id)?.as_deref() != Some(REQUEST_STATE_INCOMING) {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    let Some((shadow_id, _node_id)) = state.db.chat_remote_member(&chat_id)? else {
+        return Err(ApiError::bad_request(
+            "принять можно только запрос из другого узла".to_string(),
+        ));
+    };
+    state
+        .db
+        .set_request_state(&chat_id, &me.id, REQUEST_STATE_NONE)?;
+    state
+        .db
+        .set_request_state(&chat_id, &shadow_id, REQUEST_STATE_NONE)?;
+    state.db.set_chat_request_pow(&chat_id, None)?;
+    if let Some(remote) = state.db.remote_user_row(&shadow_id)? {
+        enqueue_dm_decision(
+            &state,
+            &remote.node_id,
+            &me.username,
+            &remote.username,
+            &chat_id,
+            federation::REQUEST_DECISION_ACCEPTED,
+        )?;
+    }
+    broadcast_chat_state(&state, &chat_id);
+    let mut chat = chat_snapshot_for(&state, &chat_id, &me.id)
+        .ok_or_else(|| ApiError::internal("chat not found after accept"))?;
+    decorate_chat(&state, &mut chat);
+    Ok(Json(chat))
+}
+
+/// `POST /api/chats/:id/decline` — drop the request (optionally block the
+/// sender) and tell the initiator's node.
+async fn decline_chat_request(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+    Json(req): Json<DeclineRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    if state.db.request_state(&chat_id, &me.id)?.as_deref() != Some(REQUEST_STATE_INCOMING) {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    let Some((shadow_id, _node_id)) = state.db.chat_remote_member(&chat_id)? else {
+        return Err(ApiError::bad_request(
+            "отклонить можно только запрос из другого узла".to_string(),
+        ));
+    };
+    let remote = state.db.remote_user_row(&shadow_id)?;
+    if req.block_user {
+        state.db.block_user(&me.id, &shadow_id)?;
+    }
+    if let Some(remote) = &remote {
+        enqueue_dm_decision(
+            &state,
+            &remote.node_id,
+            &me.username,
+            &remote.username,
+            &chat_id,
+            federation::REQUEST_DECISION_DECLINED,
+        )?;
+    }
+    state.db.delete_chat(&chat_id)?;
+    send_chat_removed(&state, &chat_id, &me.id);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "blocked": req.block_user,
+    })))
+}
+
+/// Queue one `dm.request_decision` for the initiator's node.
+fn enqueue_dm_decision(
+    state: &Arc<AppState>,
+    target_node_id: &str,
+    decider_username: &str,
+    initiator_username: &str,
+    chat_id: &str,
+    decision: &str,
+) -> Result<(), ApiError> {
+    let payload = DmRequestDecisionPayload {
+        sender_node_id: state.node.node_id(),
+        sender_username: decider_username.to_string(),
+        recipient_username: initiator_username.to_string(),
+        chat_id: chat_id.to_string(),
+        decision: decision.to_string(),
+    };
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|e| ApiError::internal(format!("dm.request_decision: {e}")))?;
+    let now = now_ms();
+    state.db.enqueue_federation_event(
+        &uuid::Uuid::new_v4().to_string(),
+        target_node_id,
+        federation::EVENT_DM_REQUEST_DECISION,
+        &payload_json,
+        now,
+        now,
+    )?;
+    Ok(())
+}
+
+/// Apply a peer's accept/decline decision on the initiator's node.
+fn handle_incoming_decision(
+    state: &Arc<AppState>,
+    sender_node_id: &str,
+    payload: &DmRequestDecisionPayload,
+) -> Result<(), ApiError> {
+    let Some(initiator) = state
+        .db
+        .find_user_by_username(&payload.recipient_username)?
+    else {
+        return Ok(());
+    };
+    if state.db.remote_node_id_for_user(&initiator.id)?.is_some() {
+        return Ok(());
+    }
+    if state
+        .db
+        .remote_user_by_handle(sender_node_id, &payload.sender_username)?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let chat_id = federation::federated_chat_id(
+        &format!("{}@{sender_node_id}", payload.sender_username),
+        &format!("{}@{}", payload.recipient_username, state.node.node_id()),
+    );
+    if payload.chat_id != chat_id || state.db.chat_kind(&chat_id)?.is_none() {
+        return Ok(());
+    }
+    match payload.decision.as_str() {
+        federation::REQUEST_DECISION_ACCEPTED => {
+            if let Some((shadow_id, _)) = state.db.chat_remote_member(&chat_id)? {
+                state
+                    .db
+                    .set_request_state(&chat_id, &shadow_id, REQUEST_STATE_NONE)?;
+            }
+            state
+                .db
+                .set_request_state(&chat_id, &initiator.id, REQUEST_STATE_NONE)?;
+            state.db.set_chat_request_pow(&chat_id, None)?;
+            broadcast_chat_state(state, &chat_id);
+        }
+        federation::REQUEST_DECISION_DECLINED => {
+            state.db.delete_chat(&chat_id)?;
+            send_chat_removed(state, &chat_id, &initiator.id);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Bind an incoming `dm.message` to this node: shadow sender + devices, a
 /// deterministic shared direct chat, the opaque row itself and live delivery.
 fn handle_incoming_dm(
@@ -1498,6 +2171,7 @@ fn handle_incoming_dm(
         &format!("{}@{}", payload.sender_username, sender.node_id),
         &format!("{}@{}", recipient.username, state.node.node_id()),
     );
+    let chat_existed = state.db.chat_kind(&chat_id)?.is_some();
     state
         .db
         .get_or_create_direct_chat_with_id(&chat_id, &shadow.id, &recipient.id)?;
@@ -1508,6 +2182,29 @@ fn handle_incoming_dm(
     if state.db.message_by_id(&payload.message_id)?.is_some() {
         return Ok(());
     }
+    // First contact: a validated proof of work put the stranger's chat into the
+    // recipient's «Запросы» folder with exactly one introduction inside.
+    if !chat_existed {
+        state
+            .db
+            .set_request_state(&chat_id, &recipient.id, REQUEST_STATE_INCOMING)?;
+        state
+            .db
+            .set_request_state(&chat_id, &shadow.id, REQUEST_STATE_OUTGOING)?;
+    } else if state.db.request_state(&chat_id, &recipient.id)?.as_deref()
+        == Some(REQUEST_STATE_OUTGOING)
+    {
+        // The peer answered the request we sent: their reply is the decision.
+        state
+            .db
+            .set_request_state(&chat_id, &recipient.id, REQUEST_STATE_NONE)?;
+        state
+            .db
+            .set_request_state(&chat_id, &shadow.id, REQUEST_STATE_NONE)?;
+        state.db.set_chat_request_pow(&chat_id, None)?;
+    }
+    let request_pending =
+        state.db.request_state(&chat_id, &recipient.id)?.as_deref() == Some(REQUEST_STATE_INCOMING);
     let e2e_json = serde_json::to_string(&payload.e2e)
         .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?;
     let media_id = match &payload.media {
@@ -1570,14 +2267,18 @@ fn handle_incoming_dm(
             chat,
         },
     );
-    push_offline(
-        state,
-        &recipient.id,
-        PushKind::Message,
-        &chat_id,
-        &payload.sender_display_name,
-    );
-    push_web_offline(state, &recipient.id, "message", &chat_id);
+    // A message request stays quiet: the chat badge updates over the live
+    // socket, but no push, toast or ringtone interrupts the recipient.
+    if !request_pending {
+        push_offline(
+            state,
+            &recipient.id,
+            PushKind::Message,
+            &chat_id,
+            &payload.sender_display_name,
+        );
+        push_web_offline(state, &recipient.id, "message", &chat_id);
+    }
     let _ = seq;
     // Delivery receipt back to the sender's node: it proves the message is no
     // longer only in flight (the outbox marks itself delivered anyway).
@@ -1719,6 +2420,10 @@ fn enqueue_dm_message(
         }),
         None => None,
     };
+    let pow = state
+        .db
+        .chat_request_pow(chat_id)?
+        .and_then(|raw| serde_json::from_str::<PowStamp>(&raw).ok());
     let payload = DmMessagePayload {
         sender_node_id: state.node.node_id(),
         sender_username: me.username.clone(),
@@ -1733,6 +2438,7 @@ fn enqueue_dm_message(
         reply_to_message_id: message.reply_to_message_id.clone(),
         devices,
         media,
+        pow,
     };
     let payload_json = serde_json::to_string(&payload)
         .map_err(|e| ApiError::internal(format!("dm.message: {e}")))?;
@@ -4075,12 +4781,22 @@ async fn update_profile(
             return Err(ApiError::bad_request("описание длиннее 300 символов"));
         }
     }
-    let updated = state.db.update_user_profile(
+    let dm_privacy = match req.dm_privacy.as_deref() {
+        Some(raw) => Some(
+            messeger_shared::parse_dm_privacy(raw)
+                .ok_or_else(|| ApiError::bad_request("неизвестный режим приёма сообщений"))?,
+        ),
+        None => None,
+    };
+    state.db.update_user_profile(
         &me.id,
         display_name,
         req.bio.as_deref(),
         req.read_receipts_enabled,
     )?;
+    let updated = state
+        .db
+        .update_user_privacy(&me.id, req.discoverable, dm_privacy)?;
     Ok(Json(updated))
 }
 
@@ -4645,9 +5361,51 @@ async fn create_chat(
                 .ok_or_else(|| ApiError::internal("own handle missing"))?;
             let remote_handle = format!("{}@{}", name, peer.node_id);
             let chat_id = federation::federated_chat_id(&my_handle, &remote_handle);
+            let is_new = state.db.chat_kind(&chat_id)?.is_none();
+            if is_new {
+                // The remote account's own policy is checked here so the UI
+                // can show a real `recipient_private` instead of a failed send.
+                peer_privacy_allows(&state, &me, &peer, &keys.dm_privacy, &shadow.id)?;
+                let stamp = req.pow.as_ref().ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "pow_required",
+                        "для первого сообщения незнакомому собеседнику нужен proof-of-work"
+                            .to_string(),
+                    )
+                })?;
+                federation::verify_pow(&state, &my_handle, &remote_handle, stamp).map_err(
+                    |error| {
+                        let reason = match error {
+                            federation::FederationError::PowInvalid(reason) => reason,
+                            other => other.to_string(),
+                        };
+                        ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            "pow_invalid",
+                            format!("proof-of-work отклонён: {reason}"),
+                        )
+                    },
+                )?;
+            }
             state
                 .db
                 .get_or_create_direct_chat_with_id(&chat_id, &me.id, &shadow.id)?;
+            if is_new {
+                // The initiator sees «запрос отправлен», the peer's reply (or
+                // explicit decision) is what opens the chat.
+                state
+                    .db
+                    .set_request_state(&chat_id, &me.id, REQUEST_STATE_OUTGOING)?;
+                state
+                    .db
+                    .set_request_state(&chat_id, &shadow.id, REQUEST_STATE_INCOMING)?;
+                if let Some(stamp) = &req.pow {
+                    if let Ok(raw) = serde_json::to_string(stamp) {
+                        state.db.set_chat_request_pow(&chat_id, Some(&raw))?;
+                    }
+                }
+            }
             let mut chat = state
                 .db
                 .chats_for_user(&me.id)?
@@ -6060,6 +6818,9 @@ async fn send_text(
     if !state.db.is_member(&req.chat_id, &me.id)? {
         return Err(ApiError::not_found("chat not found"));
     }
+    // A pending message request carries exactly one introduction and nothing
+    // else; the recipient may not answer before accepting.
+    request_send_guard(&state, &req.chat_id, &me)?;
     let target = resolve_send_target(
         &state,
         &req.chat_id,
@@ -6380,6 +7141,10 @@ async fn media_upload_init(
     let (me, session_id, device_id) = require_auth_device(&state, &headers)?;
     if !state.db.is_member(&req.chat_id, &me.id)? {
         return Err(ApiError::not_found("chat not found"));
+    }
+    // No media of any kind inside a message request.
+    if chat_request_pending(&state, &req.chat_id, &me.id) {
+        return Err(request_pending_error());
     }
     if req.size_bytes <= 0 || req.chunk_count == 0 {
         return Err(ApiError::bad_request("пустой файл"));
@@ -7116,6 +7881,14 @@ async fn ws_session(
                                 }
                             }
                             Ok(ClientEvent::StartCall { chat_id, kind, invitee_ids }) => {
+                                // Calls stay locked until the request is accepted.
+                                if chat_request_pending(&state, &chat_id, &user.id) {
+                                    let _ = send_event(&mut socket, &ServerEvent::Error {
+                                        code: request_pending_error().code.into(),
+                                        message: request_pending_error().message,
+                                    }).await;
+                                    continue;
+                                }
                                 match state.calls.start(
                                     &state.hub,
                                     &state.db,
@@ -7515,6 +8288,11 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
         // this per config to assert 429 without disturbing anyone else.
         require_invite: false,
         node_name: crate::DEFAULT_NODE_NAME.to_string(),
+        directory_public: false,
+        directory_sync_interval_secs: 3_600,
+        directory_ttl_secs: 24 * 60 * 60,
+        directory_cache_max: 50_000,
+        pow_difficulty_bits: 19,
         bootstrap_invite: false,
         public_url: "http://127.0.0.1:8088".to_string(),
         auth_rate_limit_max: 10_000,

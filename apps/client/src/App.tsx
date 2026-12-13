@@ -95,6 +95,7 @@ import type {
   ChatMemberRole,
   ChatView as Chat,
   ConnectionState,
+  DirectorySearchResult,
   EngineEvent,
   FederatedUserInfo,
   FileDownloadState,
@@ -2212,6 +2213,34 @@ export default function App() {
     }
   }
 
+  async function acceptChatRequest(chatId: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      const chat = await invoke<Chat>("accept_chat_request", { chatId });
+      await refreshChats();
+      await openChat(chat.id);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function declineChatRequest(chatId: string, block: boolean) {
+    setBusy(true);
+    setError(null);
+    try {
+      await invoke("decline_chat_request", { chatId, blockUser: block });
+      closeChat();
+      await refreshChats();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function doCreateGroup(
     title: string,
     description: string | null,
@@ -3342,6 +3371,9 @@ export default function App() {
           composeSignal={composeSignal}
           onSelect={(chatId) => void openChat(chatId)}
           onCreateChat={doCreateChat}
+          onDirectorySearch={async (query) =>
+            invoke<DirectorySearchResult[]>("directory_search", { query })
+          }
           onCreateGroup={() => setGroupOpen(true)}
           onCreateSaved={doCreateSaved}
           onAcceptInvite={acceptInvite}
@@ -3465,6 +3497,8 @@ export default function App() {
               groupCallState={groupCallCtl.state}
               onStartGroupCall={() => void startGroupCall()}
               onJoinGroupCall={() => void startGroupCall()}
+              onAcceptRequest={() => acceptChatRequest(activeChat.id)}
+              onDeclineRequest={(block) => declineChatRequest(activeChat.id, block)}
               onReply={(message) => setReplyTo(message)}
               onCancelReply={() => setReplyTo(null)}
               onEdit={(message) => setEditTarget(message)}

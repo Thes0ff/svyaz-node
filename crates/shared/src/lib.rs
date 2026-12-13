@@ -642,6 +642,15 @@ pub struct UserDto {
     /// not send `MarkChatRead` and peers never learn the read position.
     #[serde(default = "default_true")]
     pub read_receipts_enabled: bool,
+    /// Opt-in: show this account in the cross-node nickname directory when the
+    /// node itself is public (`directory_public`). Off by default.
+    #[serde(default)]
+    pub discoverable: bool,
+    /// Who may start a direct conversation first: `everyone` (through the
+    /// «Запросы» folder), `trusted_nodes` (own and allowlisted nodes only) or
+    /// `contacts_only` (only an already accepted chat / personal link).
+    #[serde(default = "default_dm_privacy")]
+    pub dm_privacy: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -712,6 +721,37 @@ pub struct ChatDto {
     /// enrolled automatically and it accepts node-administrator publications.
     #[serde(default)]
     pub is_official: bool,
+    /// `none` (normal/accepted chat), `incoming_request` (a stranger's first
+    /// message is waiting in «Запросы») or `outgoing_request` (our first message
+    /// awaits the peer's decision).
+    #[serde(default = "default_request_state")]
+    pub request_state: String,
+}
+
+pub const REQUEST_STATE_NONE: &str = "none";
+pub const REQUEST_STATE_INCOMING: &str = "incoming_request";
+pub const REQUEST_STATE_OUTGOING: &str = "outgoing_request";
+
+pub const DM_PRIVACY_EVERYONE: &str = "everyone";
+pub const DM_PRIVACY_TRUSTED_NODES: &str = "trusted_nodes";
+pub const DM_PRIVACY_CONTACTS_ONLY: &str = "contacts_only";
+
+fn default_dm_privacy() -> String {
+    DM_PRIVACY_EVERYONE.to_string()
+}
+
+fn default_request_state() -> String {
+    REQUEST_STATE_NONE.to_string()
+}
+
+/// Parse and validate `dm_privacy` values from the wire.
+pub fn parse_dm_privacy(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        DM_PRIVACY_EVERYONE => Some(DM_PRIVACY_EVERYONE),
+        DM_PRIVACY_TRUSTED_NODES => Some(DM_PRIVACY_TRUSTED_NODES),
+        DM_PRIVACY_CONTACTS_ONLY => Some(DM_PRIVACY_CONTACTS_ONLY),
+        _ => None,
+    }
 }
 
 /// One account shown in the server administrator's access list.
@@ -1687,6 +1727,154 @@ pub struct IceConfigResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateChatRequest {
     pub peer_username: String,
+    /// Proof of work for a *new* federated chat with a stranger. The home node
+    /// validates and stores it; the first `dm.message` forwards it to the peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pow: Option<PowStamp>,
+}
+
+/// One proof-of-work stamp attached to the first message of a federated chat.
+/// The client finds `nonce` such that BLAKE3 over
+/// `<sender_canonical>|<recipient_canonical>|<timestamp>|<nonce>` has at least
+/// `difficulty` leading zero bits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PowStamp {
+    pub nonce: String,
+    pub difficulty: u32,
+    pub timestamp: i64,
+}
+
+impl PowStamp {
+    /// The exact byte string a client hashes. Both nodes and every client use
+    /// this helper, so the canonical form cannot drift between platforms.
+    pub fn payload(sender: &str, recipient: &str, timestamp: i64, nonce: &str) -> String {
+        format!("{sender}|{recipient}|{timestamp}|{nonce}")
+    }
+}
+
+/// `GET /api/federation/pow/params` — what the client must solve for a new
+/// federated chat, and the exact canonical strings the hash is bound to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PowParamsResponse {
+    pub sender: String,
+    pub recipient: String,
+    pub difficulty_bits: u32,
+}
+
+/// `POST /api/federation/directory/search` result row. Deliberately carries
+/// only public profile data and the node badge, never E2E keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectorySearchResult {
+    pub username: String,
+    pub display_name: String,
+    pub node_id: String,
+    pub node_name: String,
+    pub node_fingerprint: String,
+    pub canonical_address: String,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+}
+
+/// `GET/PATCH /api/profile/privacy` — the owner's directory and DM policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrivacySettings {
+    pub discoverable: bool,
+    pub dm_privacy: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdatePrivacyRequest {
+    #[serde(default)]
+    pub discoverable: Option<bool>,
+    #[serde(default)]
+    pub dm_privacy: Option<String>,
+}
+
+/// `GET/PATCH /api/admin/node/settings` — operator-level switches.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeSettings {
+    /// Publish `discoverable` accounts to the cross-node nickname directory.
+    pub directory_public: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateNodeSettingsRequest {
+    #[serde(default)]
+    pub directory_public: Option<bool>,
+}
+
+/// `GET /api/federation/directory/status` — whether the directory is enabled
+/// and how many verified peer records are cached locally.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectoryStatus {
+    pub enabled: bool,
+    pub cached_entries: i64,
+}
+
+/// One self-certifying nickname-directory record. The home node signs it with
+/// its Ed25519 node key; any node can recompute `node_id` from
+/// `node_public_key` and verify `signature` without trusting the gossip source.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub node_id: String,
+    #[serde(default)]
+    pub node_name: String,
+    /// Standard base64 of the 32-byte Ed25519 public key of the home node.
+    pub node_public_key: String,
+    pub username: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+    /// Transport addresses of the home node (`https://host`), never trusted on
+    /// their own: discovery re-validates the signed `/api/node/info` answer.
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    pub updated_at: i64,
+    pub expires_at: i64,
+    /// Ed25519 signature by the home node over [`Self::signing_payload`].
+    #[serde(default)]
+    pub signature: String,
+}
+
+impl DirectoryEntry {
+    /// Domain separator of the canonical signed payload (versioned).
+    pub const SIGNING_DOMAIN: &'static str = "svyaz-directory-entry-v1";
+
+    /// Stable payload every field except `signature`, in a fixed order.
+    pub fn signing_payload(&self) -> String {
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            Self::SIGNING_DOMAIN,
+            self.node_id,
+            self.username,
+            self.display_name,
+            self.avatar_hash.as_deref().unwrap_or(""),
+            self.node_name,
+            self.node_public_key,
+            self.endpoints.join(","),
+            self.updated_at,
+            self.expires_at,
+        )
+    }
+}
+
+/// `GET /api/federation/v1/directory` — one node's own discoverable accounts
+/// plus every fresh record it has gossiped from other public nodes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectoryResponse {
+    /// Identity of the answering node (checked against the pinned peer).
+    pub node_id: String,
+    #[serde(default)]
+    pub entries: Vec<DirectoryEntry>,
+}
+
+/// `POST /api/chats/:id/accept` result is the updated chat; the decline request
+/// optionally blocks the requester as well.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeclineRequest {
+    #[serde(default)]
+    pub block_user: bool,
 }
 
 /// `POST /api/federation/users/resolve` — turn `username@node` into a local
@@ -1712,6 +1900,11 @@ pub struct FederatedUserKeys {
     /// Legacy account-level key; devices carry the per-installation keys.
     #[serde(default)]
     pub public_key: Option<String>,
+    /// Who may start a direct conversation first. The sender's home node checks
+    /// it before creating a request, and the recipient's node re-checks it on
+    /// the first `dm.message`.
+    #[serde(default = "default_dm_privacy")]
+    pub dm_privacy: String,
     #[serde(default)]
     pub devices: Vec<ChatMemberDevice>,
 }
@@ -1885,6 +2078,10 @@ pub struct UpdateProfileRequest {
     pub bio: Option<String>,
     #[serde(default)]
     pub read_receipts_enabled: Option<bool>,
+    #[serde(default)]
+    pub discoverable: Option<bool>,
+    #[serde(default)]
+    pub dm_privacy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

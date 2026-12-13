@@ -14,11 +14,11 @@ use messeger_shared::CallParticipantState;
 use messeger_shared::{
     AdminRecoveryCodeResponse, AdminUserDto, AvatarUploadResponse, BackupCodesResponse,
     BlockedUserDto, CallDto, CallKind, CallSignal, ChatMemberKey, ChatMemberRole,
-    FederatedUserInfo, FeedbackCreated, FeedbackReportDto, FeedbackRequest, GroupCallInfo,
-    GroupInviteDto, GroupInviteInfo, IceConfigResponse, InviteCodeInfo, InviteValidation,
-    MediaKind, PresenceStatus, ReactionDto, ReleaseInfo, SecurityStatus, ServerInfoResponse,
-    SessionInfo, TotpEnableResponse, TotpSetupResponse, UserDto, UserSearchResult,
-    AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
+    DirectorySearchResult, FederatedUserInfo, FeedbackCreated, FeedbackReportDto, FeedbackRequest,
+    GroupCallInfo, GroupInviteDto, GroupInviteInfo, IceConfigResponse, InviteCodeInfo,
+    InviteValidation, MediaKind, NodeSettings, PresenceStatus, PrivacySettings, ReactionDto,
+    ReleaseInfo, SecurityStatus, ServerInfoResponse, SessionInfo, TotpEnableResponse,
+    TotpSetupResponse, UserDto, UserSearchResult, AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1126,6 +1126,75 @@ async fn resolve_federated_user(
 ) -> Result<FederatedUserInfo, String> {
     let engine = state.engine.clone();
     engine.resolve_federated_user(&handle).await.map_err(err)
+}
+
+/// Stage 2C: search the verified cross-node nickname directory.
+#[tauri::command]
+async fn directory_search(
+    state: tauri::State<'_, AppState>,
+    query: String,
+) -> Result<Vec<DirectorySearchResult>, String> {
+    let engine = state.engine.clone();
+    engine.directory_search(&query).await.map_err(err)
+}
+
+#[tauri::command]
+async fn get_privacy(state: tauri::State<'_, AppState>) -> Result<PrivacySettings, String> {
+    let engine = state.engine.clone();
+    engine.privacy().await.map_err(err)
+}
+
+#[tauri::command]
+async fn update_privacy(
+    state: tauri::State<'_, AppState>,
+    discoverable: Option<bool>,
+    dm_privacy: Option<String>,
+) -> Result<PrivacySettings, String> {
+    let engine = state.engine.clone();
+    engine
+        .update_privacy(discoverable, dm_privacy.as_deref())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn accept_chat_request(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+) -> Result<ChatView, String> {
+    let engine = state.engine.clone();
+    engine.accept_chat_request(&chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn decline_chat_request(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    block_user: bool,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine
+        .decline_chat_request(&chat_id, block_user)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn admin_node_settings(state: tauri::State<'_, AppState>) -> Result<NodeSettings, String> {
+    let engine = state.engine.clone();
+    engine.admin_node_settings().await.map_err(err)
+}
+
+#[tauri::command]
+async fn admin_set_node_settings(
+    state: tauri::State<'_, AppState>,
+    directory_public: bool,
+) -> Result<NodeSettings, String> {
+    let engine = state.engine.clone();
+    engine
+        .admin_set_node_settings(directory_public)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -4144,6 +4213,13 @@ pub fn run() {
             set_server_url,
             create_chat,
             resolve_federated_user,
+            directory_search,
+            get_privacy,
+            update_privacy,
+            accept_chat_request,
+            decline_chat_request,
+            admin_node_settings,
+            admin_set_node_settings,
             create_saved_chat,
             create_group_chat,
             search_users,

@@ -23,6 +23,10 @@ pub enum ClientDbError {
 
 pub type ClientDbResult<T> = Result<T, ClientDbError>;
 
+fn default_request_state() -> String {
+    "none".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatView {
     pub id: String,
@@ -36,6 +40,10 @@ pub struct ChatView {
     pub peer_node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_node_name: Option<String>,
+    /// Stage 2C: `none` | `incoming_request` | `outgoing_request`. A pending
+    /// federated chat lives in the quiet «Запросы» folder.
+    #[serde(default = "default_request_state")]
+    pub request_state: String,
     pub last_message: Option<String>,
     /// Sender of the previewed message (drives «Вы:» in the chat list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -652,6 +660,13 @@ impl ClientDb {
         // node id and name for the compact federation badge.
         ensure_column(&conn, "chats", "peer_node_id", "TEXT")?;
         ensure_column(&conn, "chats", "peer_node_name", "TEXT")?;
+        // Stage 2C: federated first-contact chats wait in the «Запросы» folder.
+        ensure_column(
+            &conn,
+            "chats",
+            "request_state",
+            "TEXT NOT NULL DEFAULT 'none'",
+        )?;
         ensure_column(&conn, "chats", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&conn, "messages", "thread_root_id", "TEXT")?;
         ensure_column(
@@ -780,8 +795,8 @@ impl ClientDb {
             "INSERT INTO chats (id, kind, peer_id, title, last_message_at, unread, last_seq, role,
                     peer_online, peer_presence_status, peer_last_seen_at, pinned_message_id, avatar_id,
                     avatar_hash, description, peer_read_seq, is_channel, comments_enabled, is_official,
-                    peer_node_id, peer_node_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                    peer_node_id, peer_node_name, request_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 peer_id = excluded.peer_id,
@@ -820,6 +835,7 @@ impl ClientDb {
                 is_official = excluded.is_official,
                 peer_node_id = excluded.peer_node_id,
                 peer_node_name = excluded.peer_node_name,
+                request_state = excluded.request_state,
                 -- The official channel can never be archived; heal a stale row.
                 is_archived = CASE
                     WHEN excluded.is_official = 1 THEN 0
@@ -845,7 +861,8 @@ impl ClientDb {
                 if chat.comments_enabled { 1 } else { 0 },
                 if chat.is_official { 1 } else { 0 },
                 chat.peer_node_id,
-                chat.peer_node_name
+                chat.peer_node_name,
+                chat.request_state
             ],
         )?;
         // Refresh the preview line from the newest surviving stored message.
@@ -886,7 +903,7 @@ impl ClientDb {
                      WHERE m.chat_id = c.id AND m.deleted = 0
                        AND m.thread_root_id IS NULL
                      ORDER BY m.created_at DESC, m.seq DESC LIMIT 1),
-                    c.peer_node_id, c.peer_node_name
+                    c.peer_node_id, c.peer_node_name, c.request_state
              FROM chats c
              -- A DM deleted from this device stays hidden until it gets a message.
              WHERE c.hidden = 0
@@ -934,6 +951,7 @@ impl ClientDb {
                     last_message_sender_id: r.get(27)?,
                     peer_node_id: r.get(28)?,
                     peer_node_name: r.get(29)?,
+                    request_state: r.get(30)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2037,8 +2055,8 @@ impl ClientDb {
             "INSERT INTO chats
                 (id, kind, peer_id, title, last_message_at, unread, last_seq, role,
                  peer_online, peer_last_seen_at, pinned_message_id, avatar_id, avatar_hash,
-                 description, peer_read_seq, peer_node_id, peer_node_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 description, peer_read_seq, peer_node_id, peer_node_name, request_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 peer_id = excluded.peer_id,
@@ -2052,6 +2070,7 @@ impl ClientDb {
                 peer_read_seq = MAX(chats.peer_read_seq, excluded.peer_read_seq),
                 peer_node_id = COALESCE(excluded.peer_node_id, chats.peer_node_id),
                 peer_node_name = COALESCE(excluded.peer_node_name, chats.peer_node_name),
+                request_state = excluded.request_state,
                 last_seq = MAX(chats.last_seq, excluded.last_seq),
                 last_message_at = MAX(chats.last_message_at, excluded.last_message_at)",
             params![
@@ -2070,6 +2089,7 @@ impl ClientDb {
                 chat.peer_read_seq,
                 chat.peer_node_id,
                 chat.peer_node_name,
+                chat.request_state,
             ],
         )?;
         Ok(())
@@ -3499,6 +3519,7 @@ mod tests {
             peer_id: Some("u2".into()),
             peer_node_id: None,
             peer_node_name: None,
+            request_state: "none".into(),
             created_at: 0,
             last_message_at: 0,
             last_message: None,

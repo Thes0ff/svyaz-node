@@ -79,6 +79,7 @@ async fn create_direct(client: &reqwest::Client, base: &str, token: &str, peer: 
         .bearer_auth(token)
         .json(&CreateChatRequest {
             peer_username: peer.to_string(),
+            pow: None,
         })
         .send()
         .await

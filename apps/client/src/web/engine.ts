@@ -34,8 +34,13 @@ import type {
   MediaState,
   MessageLocation,
   MessageView,
+  DirectorySearchResult,
   DownloadedFile,
+  NodeSettings,
+  PowParams,
+  PowStamp,
   PresenceStatus,
+  PrivacySettings,
   ProfileInfo,
   ReactionDto,
   RecoveryResultUi,
@@ -117,6 +122,35 @@ interface Identity {
 
 function nowMs(): number {
   return Date.now();
+}
+
+/** Leading zero bits of a hex BLAKE3 digest (the PoW strength). */
+function leadingZeroBits(digestHex: string): number {
+  let bits = 0;
+  for (let i = 0; i < digestHex.length; i += 2) {
+    const byte = parseInt(digestHex.slice(i, i + 2), 16);
+    if (byte === 0) {
+      bits += 8;
+      continue;
+    }
+    bits += Math.clz32(byte) - 24;
+    break;
+  }
+  return bits;
+}
+
+/** Brute-force a first-contact stamp (about 0.5–1.5 s at 19 bits). */
+async function solvePow(params: PowParams): Promise<PowStamp> {
+  const difficulty = Math.min(Math.max(params.difficulty_bits, 1), 32);
+  const timestamp = nowMs();
+  for (let attempt = 0; ; attempt += 1) {
+    const nonce = attempt.toString(16);
+    const payload = `${params.sender}|${params.recipient}|${timestamp}|${nonce}`;
+    const digest = await crypto.blake3Hex(new TextEncoder().encode(payload));
+    if (leadingZeroBits(digest) >= difficulty) {
+      return { nonce, difficulty, timestamp };
+    }
+  }
 }
 
 function newId(): string {
@@ -2837,8 +2871,62 @@ export class WebEngine {
   }
 
   async createChat(peerUsername: string): Promise<ChatView> {
-    const dto = await this.api.post<ChatDto>("/api/chats", { peer_username: peerUsername });
+    try {
+      const dto = await this.api.post<ChatDto>("/api/chats", { peer_username: peerUsername });
+      return this.storeChat(dto);
+    } catch (error) {
+      // First contact with a stranger: solve the node's proof of work and
+      // retry once. Existing chats never ask for it.
+      if (!isApiFailure(error) || error.code !== "pow_required") throw error;
+    }
+    const params = await this.api.get<PowParams>(
+      `/api/federation/pow/params?handle=${encodeURIComponent(peerUsername)}`,
+    );
+    const pow = await solvePow(params);
+    const dto = await this.api.post<ChatDto>("/api/chats", { peer_username: peerUsername, pow });
     return this.storeChat(dto);
+  }
+
+  /** Cross-node nickname search over the verified gossip cache. */
+  async directorySearch(query: string): Promise<DirectorySearchResult[]> {
+    if (query.trim().length < 2) return [];
+    return this.api.get<DirectorySearchResult[]>(
+      `/api/federation/directory/search?q=${encodeURIComponent(query.trim())}`,
+    );
+  }
+
+  async privacy(): Promise<PrivacySettings> {
+    return this.api.get<PrivacySettings>("/api/profile/privacy");
+  }
+
+  async updatePrivacy(discoverable?: boolean, dmPrivacy?: string): Promise<PrivacySettings> {
+    return this.api.patch<PrivacySettings>("/api/profile/privacy", {
+      discoverable,
+      dm_privacy: dmPrivacy,
+    });
+  }
+
+  async adminNodeSettings(): Promise<NodeSettings> {
+    return this.api.get<NodeSettings>("/api/admin/node/settings");
+  }
+
+  async adminSetNodeSettings(directoryPublic: boolean): Promise<NodeSettings> {
+    return this.api.patch<NodeSettings>("/api/admin/node/settings", {
+      directory_public: directoryPublic,
+    });
+  }
+
+  /** Accept an incoming federated message request. */
+  async acceptChatRequest(chatId: string): Promise<ChatView> {
+    const dto = await this.api.post<ChatDto>(`/api/chats/${chatId}/accept`);
+    return this.storeChat(dto);
+  }
+
+  /** Decline a request; `blockUser` also blocks the sender. */
+  async declineChatRequest(chatId: string, blockUser: boolean): Promise<void> {
+    await this.api.post(`/api/chats/${chatId}/decline`, { block_user: blockUser });
+    await this.store.setChatHidden(chatId, true).catch(() => undefined);
+    this.emitChats();
   }
 
   /** Resolve `name` or `name@node` on the home node (federation stage 2B). */

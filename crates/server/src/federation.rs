@@ -27,15 +27,16 @@ use std::time::{Duration, Instant};
 use axum::http::HeaderMap;
 use base64::Engine as _;
 use messeger_shared::{
-    now_ms, ChatMemberDevice, E2eEnvelope, FederatedUserKeys, MediaKind, NodeInfoResponse,
-    FEDERATION_MODE_ALLOWLIST, FEDERATION_MODE_OFF, FEDERATION_MODE_OPEN,
+    now_ms, ChatMemberDevice, DirectoryEntry, DirectoryResponse, E2eEnvelope, FederatedUserKeys,
+    MediaKind, NodeInfoResponse, PowStamp, UserDto, FEDERATION_MODE_ALLOWLIST, FEDERATION_MODE_OFF,
+    FEDERATION_MODE_OPEN,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
-use crate::db::{Db, DbError, FederationOutboxRow, FederationPeer};
+use crate::db::{Db, DbError, DirectoryRow, FederationOutboxRow, FederationPeer};
 use crate::node::{fingerprint_for_public_key, node_id_for_public_key, verify_signature};
 use crate::{security, AppState};
 
@@ -103,6 +104,14 @@ pub const TRUST_BLOCKED: &str = "blocked";
 pub const PING_PATH: &str = "/api/federation/v1/ping";
 pub const EVENTS_PATH: &str = "/api/federation/v1/events";
 pub const BLOBS_PATH: &str = "/api/federation/v1/blobs";
+pub const DIRECTORY_PATH: &str = "/api/federation/v1/directory";
+
+/// Stage 2C: how the recipient answered a first-contact message request.
+pub const EVENT_DM_REQUEST_DECISION: &str = "dm.request_decision";
+pub const REQUEST_DECISION_ACCEPTED: &str = "accepted";
+pub const REQUEST_DECISION_DECLINED: &str = "declined";
+/// Accepted clock difference of a first-contact proof of work, milliseconds.
+pub const POW_CLOCK_SKEW_MS: i64 = 10 * 60 * 1000;
 
 /// Stage 2B federated direct messages. The payload is opaque to the transport:
 /// the E2E envelope inside is exactly what the sender's client produced, and a
@@ -154,6 +163,24 @@ pub struct DmMessagePayload {
     pub devices: Vec<ChatMemberDevice>,
     #[serde(default)]
     pub media: Option<FederatedMediaRef>,
+    /// First-contact proof of work. Required while the peer's chat is still a
+    /// message request; a node never accepts a stranger on a bare message.
+    #[serde(default)]
+    pub pow: Option<PowStamp>,
+}
+
+/// `dm.request_decision` payload: the recipient of a first-contact request tells
+/// the initiator's node whether the chat is open or refused.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DmRequestDecisionPayload {
+    pub sender_node_id: String,
+    /// The decider (who received the request).
+    pub sender_username: String,
+    /// The initiator on the other node.
+    pub recipient_username: String,
+    pub chat_id: String,
+    /// `accepted` | `declined`.
+    pub decision: String,
 }
 
 /// `dm.receipt` payload. `message_id` is the last-read message id, not a seq:
@@ -231,6 +258,14 @@ pub enum FederationError {
     SpoofedSender(String),
     #[error("события типа `{0}` этап 2A не принимает")]
     UnsupportedEvent(String),
+    #[error("для первого сообщения незнакомому собеседнику нужен proof-of-work")]
+    PowRequired,
+    #[error("proof-of-work отклонён: {0}")]
+    PowInvalid(String),
+    #[error("получатель принимает сообщения только от контактов или доверенных узлов")]
+    RecipientPrivate,
+    #[error("в ожидании решения по запросу можно отправить только одно сообщение")]
+    RequestPending,
     #[error("внутренняя ошибка федерации: {0}")]
     Internal(String),
     #[error(transparent)]
@@ -922,6 +957,270 @@ pub fn federated_chat_id(a_handle: &str, b_handle: &str) -> String {
     handles.sort_unstable();
     let digest = blake3::hash(handles.join("\n").as_bytes());
     format!("fed-{}", digest.to_hex())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2C: proof of work and the gossip nickname directory
+// ---------------------------------------------------------------------------
+
+/// BLAKE3 of the canonical first-contact stamp, lowercase hex.
+pub fn pow_digest(sender: &str, recipient: &str, stamp: &PowStamp) -> String {
+    let payload = PowStamp::payload(sender, recipient, stamp.timestamp, &stamp.nonce);
+    blake3::hash(payload.as_bytes()).to_hex().to_string()
+}
+
+/// Number of leading zero bits in a hex-encoded 32-byte digest.
+pub fn leading_zero_bits(digest_hex: &str) -> u32 {
+    let Ok(bytes) = hex::decode(digest_hex) else {
+        return 0;
+    };
+    let mut bits = 0u32;
+    for byte in bytes {
+        if byte == 0 {
+            bits += 8;
+            continue;
+        }
+        bits += byte.leading_zeros();
+        break;
+    }
+    bits
+}
+
+/// Validate a first-contact stamp and burn its nonce. A stamp is bound to the
+/// exact `sender|recipient|timestamp|nonce` string, fresh within ten minutes and
+/// at least as strong as this node's configured difficulty.
+pub fn verify_pow(
+    state: &AppState,
+    sender: &str,
+    recipient: &str,
+    stamp: &PowStamp,
+) -> Result<(), FederationError> {
+    let now = now_ms();
+    if (now - stamp.timestamp).abs() > POW_CLOCK_SKEW_MS {
+        return Err(FederationError::PowInvalid("timestamp".into()));
+    }
+    let required = state.config.pow_difficulty_bits.clamp(1, 32);
+    if stamp.difficulty < required {
+        return Err(FederationError::PowInvalid("difficulty".into()));
+    }
+    let bits = leading_zero_bits(&pow_digest(sender, recipient, stamp));
+    if bits < stamp.difficulty || bits < required {
+        return Err(FederationError::PowInvalid("hash".into()));
+    }
+    if !state.db.consume_pow(sender, recipient, &stamp.nonce, now)? {
+        return Err(FederationError::PowInvalid("replay".into()));
+    }
+    Ok(())
+}
+
+/// Build the signed record of one discoverable local account.
+pub fn directory_entry_for(state: &AppState, user: &UserDto, now: i64) -> DirectoryEntry {
+    let mut entry = DirectoryEntry {
+        node_id: state.node.node_id(),
+        node_name: state.config.node_name.clone(),
+        node_public_key: state.node.public_key_b64(),
+        username: user.username.clone(),
+        display_name: user.display_name.clone(),
+        avatar_hash: user.avatar_hash.clone(),
+        endpoints: vec![state.config.public_url.trim_end_matches('/').to_string()],
+        updated_at: now,
+        expires_at: now + state.config.directory_ttl_secs.max(300) * 1000,
+        signature: String::new(),
+    };
+    entry.signature = state.node.sign(&entry.signing_payload());
+    entry
+}
+
+fn valid_directory_username(raw: &str) -> bool {
+    let name = raw.trim();
+    (2..=32).contains(&name.chars().count())
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Verify one gossiped record without trusting its source: recompute `node_id`
+/// from the embedded public key and check the Ed25519 signature over every
+/// field. Returns the recomputed fingerprint for the UI badge.
+pub fn verify_directory_entry(entry: &DirectoryEntry, now: i64) -> Result<String, FederationError> {
+    if !valid_directory_username(&entry.username) {
+        return Err(FederationError::Internal("некорректный никнейм".into()));
+    }
+    if entry.expires_at <= now {
+        return Err(FederationError::Internal("запись просрочена".into()));
+    }
+    if entry.updated_at > now + POW_CLOCK_SKEW_MS {
+        return Err(FederationError::ClockSkew);
+    }
+    if entry.endpoints.len() > 8 {
+        return Err(FederationError::Internal("слишком много адресов".into()));
+    }
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(entry.node_public_key.trim())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+        .ok_or(FederationError::NodeIdMismatch)?;
+    if node_id_for_public_key(&key) != entry.node_id {
+        return Err(FederationError::NodeIdMismatch);
+    }
+    if !verify_signature(
+        &entry.node_public_key,
+        &entry.signing_payload(),
+        &entry.signature,
+    ) {
+        return Err(FederationError::BadSignature);
+    }
+    Ok(fingerprint_for_public_key(&key))
+}
+
+/// `GET /api/federation/v1/directory` on a pinned peer.
+pub async fn fetch_directory(
+    state: &AppState,
+    peer: &FederationPeer,
+) -> Result<DirectoryResponse, FederationError> {
+    let headers = sign_s2s_request(
+        &state.node,
+        "GET",
+        DIRECTORY_PATH,
+        b"",
+        &state.config.public_url,
+    );
+    let url = format!("{}{}", peer.base_url.trim_end_matches('/'), DIRECTORY_PATH);
+    let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
+    ensure_public_address(&parsed, state.config.federation_allow_private_net).await?;
+    let response = headers
+        .apply(state.federation.http.get(url))
+        .send()
+        .await
+        .map_err(|e| FederationError::Network(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(FederationError::BadStatus {
+            base_url: peer.base_url.clone(),
+            status: response.status().as_u16(),
+        });
+    }
+    let body: DirectoryResponse = response
+        .json()
+        .await
+        .map_err(|e| FederationError::Internal(format!("directory: {e}")))?;
+    if body.node_id != peer.node_id {
+        return Err(FederationError::NodeIdMismatch);
+    }
+    Ok(body)
+}
+
+/// Outcome of one gossip pass (admin trigger and tests read it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DirectorySyncReport {
+    pub peers: usize,
+    pub entries: usize,
+    pub rejected: usize,
+}
+
+/// Pull the directory of every known peer, verify every record independently
+/// and cache what is fresh. Blocked nodes are neither queried nor cached.
+pub async fn sync_directory(state: &AppState) -> DirectorySyncReport {
+    let mut report = DirectorySyncReport::default();
+    let now = now_ms();
+    let _ = state
+        .db
+        .purge_directory_cache(now, state.config.directory_cache_max);
+    let peers = match state.db.federation_peers() {
+        Ok(peers) => peers,
+        Err(error) => {
+            warn!("[federation] directory peers query failed: {error}");
+            return report;
+        }
+    };
+    let blocked: std::collections::HashSet<String> = peers
+        .iter()
+        .filter(|peer| peer.trust_state == TRUST_BLOCKED)
+        .map(|peer| peer.node_id.clone())
+        .collect();
+    let own_node = state.node.node_id();
+    for peer in peers
+        .iter()
+        .filter(|peer| peer.trust_state != TRUST_BLOCKED)
+    {
+        let response = match fetch_directory(state, peer).await {
+            Ok(response) => response,
+            Err(error) => {
+                warn!(
+                    "[federation] directory of {} unavailable: {error}",
+                    peer.node_id
+                );
+                continue;
+            }
+        };
+        report.peers += 1;
+        for entry in response.entries {
+            if entry.node_id == own_node || blocked.contains(&entry.node_id) {
+                report.rejected += 1;
+                continue;
+            }
+            let fingerprint = match verify_directory_entry(&entry, now) {
+                Ok(fingerprint) => fingerprint,
+                Err(error) => {
+                    report.rejected += 1;
+                    warn!(
+                        "[federation] directory record {}/{} rejected: {error}",
+                        entry.node_id, entry.username
+                    );
+                    continue;
+                }
+            };
+            let row = DirectoryRow {
+                canonical_address: format!("{}@{}", entry.username, entry.node_id),
+                node_id: entry.node_id,
+                username: entry.username,
+                display_name: entry.display_name,
+                avatar_hash: entry.avatar_hash,
+                node_name: entry.node_name,
+                node_public_key: entry.node_public_key,
+                node_fingerprint: fingerprint,
+                endpoints: entry.endpoints,
+                updated_at: entry.updated_at,
+                expires_at: entry.expires_at,
+                signature: entry.signature,
+            };
+            match state.db.upsert_directory_entry(&row) {
+                Ok(()) => report.entries += 1,
+                Err(error) => warn!("[federation] directory cache write failed: {error}"),
+            }
+        }
+    }
+    let _ = state
+        .db
+        .purge_directory_cache(now_ms(), state.config.directory_cache_max);
+    report
+}
+
+/// Background gossip worker. No-op with federation off; every pass is also
+/// reachable manually from the admin API, which is what tests use.
+pub fn spawn_directory_sync(state: Arc<AppState>) {
+    if !state.config.federation_mode.enabled() {
+        return;
+    }
+    let period = Duration::from_secs(
+        state
+            .config
+            .directory_sync_interval_secs
+            .clamp(30, 7 * 24 * 3_600),
+    );
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let report = sync_directory(&state).await;
+            if report.entries > 0 || report.rejected > 0 {
+                info!(
+                    "[federation] directory sync: {} peers, {} entries, {} rejected",
+                    report.peers, report.entries, report.rejected
+                );
+            }
+        }
+    });
 }
 
 /// Percent-encode one UTF-8 path segment. The signature covers the exact

@@ -115,6 +115,25 @@ pub struct RemoteMediaRow {
     pub tmp_path: String,
 }
 
+/// One cached record of the cross-node nickname directory. It is stored only
+/// after its Ed25519 signature has been checked against the home node key baked
+/// into the row, so a gossip source can never forge an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryRow {
+    pub node_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_hash: Option<String>,
+    pub node_name: String,
+    pub node_public_key: String,
+    pub node_fingerprint: String,
+    pub endpoints: Vec<String>,
+    pub canonical_address: String,
+    pub updated_at: i64,
+    pub expires_at: i64,
+    pub signature: String,
+}
+
 /// One resumable upload session (metadata fixed at `init`).
 #[derive(Debug, Clone)]
 pub struct MediaUploadRow {
@@ -671,6 +690,26 @@ impl Db {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS remote_users (\n                 node_id      TEXT NOT NULL,\n                 username     TEXT NOT NULL,\n                 user_id      TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,\n                 display_name TEXT NOT NULL DEFAULT '',\n                 avatar_hash  TEXT,\n                 node_name    TEXT NOT NULL DEFAULT '',\n                 base_url     TEXT NOT NULL DEFAULT '',\n                 created_at   INTEGER NOT NULL,\n                 updated_at   INTEGER NOT NULL,\n                 PRIMARY KEY (node_id, username)\n             );\n             CREATE INDEX IF NOT EXISTS idx_remote_users_user\n                 ON remote_users(user_id);\n             CREATE INDEX IF NOT EXISTS idx_users_remote_node\n                 ON users(remote_node_id);",
         )?;
+        // Stage 2C: cross-node nickname directory, message requests and the
+        // proof-of-work replay memory. Additive and idempotent; an old database
+        // keeps working with the feature switched off.
+        ensure_column(&conn, "users", "discoverable", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(
+            &conn,
+            "users",
+            "dm_privacy",
+            "TEXT NOT NULL DEFAULT 'everyone'",
+        )?;
+        ensure_column(
+            &conn,
+            "chat_members",
+            "request_state",
+            "TEXT NOT NULL DEFAULT 'none'",
+        )?;
+        ensure_column(&conn, "chats", "request_pow", "TEXT")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS node_settings (\n                 key        TEXT PRIMARY KEY,\n                 value      TEXT NOT NULL,\n                 updated_at INTEGER NOT NULL\n             );\n             CREATE TABLE IF NOT EXISTS federation_directory_cache (\n                 node_id           TEXT NOT NULL,\n                 username          TEXT NOT NULL,\n                 display_name      TEXT NOT NULL DEFAULT '',\n                 avatar_hash       TEXT,\n                 node_name         TEXT NOT NULL DEFAULT '',\n                 node_public_key   TEXT NOT NULL,\n                 node_fingerprint  TEXT NOT NULL DEFAULT '',\n                 endpoints         TEXT NOT NULL DEFAULT '',\n                 canonical_address TEXT NOT NULL DEFAULT '',\n                 updated_at        INTEGER NOT NULL,\n                 expires_at        INTEGER NOT NULL,\n                 signature         TEXT NOT NULL,\n                 PRIMARY KEY (node_id, username)\n             );\n             CREATE INDEX IF NOT EXISTS idx_directory_expires\n                 ON federation_directory_cache(expires_at);\n             CREATE INDEX IF NOT EXISTS idx_directory_username\n                 ON federation_directory_cache(username);\n             -- One first-contact proof of work is accepted exactly once.\n             CREATE TABLE IF NOT EXISTS federation_pow_used (\n                 sender    TEXT NOT NULL,\n                 recipient TEXT NOT NULL,\n                 nonce     TEXT NOT NULL,\n                 used_at   INTEGER NOT NULL,\n                 PRIMARY KEY (sender, recipient, nonce)\n             );",
+        )?;
         Ok(())
     }
 
@@ -681,7 +720,7 @@ impl Db {
         let row = conn
             .query_row(
                 "SELECT id, username, display_name, created_at, public_key, is_server_admin,
-                        avatar_id, avatar_hash, bio, read_receipts_enabled
+                        avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy
                  FROM users WHERE username = ?1",
                 params![username],
                 map_user,
@@ -699,10 +738,10 @@ impl Db {
         let row = conn
             .query_row(
                 "SELECT id, username, display_name, created_at, public_key, is_server_admin,
-                        avatar_id, avatar_hash, bio, read_receipts_enabled, password_hash
+                        avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy, password_hash
                  FROM users WHERE username = ?1",
                 params![username],
-                |r| Ok((map_user(r)?, r.get(10)?)),
+                |r| Ok((map_user(r)?, r.get(12)?)),
             )
             .optional()?;
         Ok(row)
@@ -713,7 +752,7 @@ impl Db {
         let row = conn
             .query_row(
                 "SELECT id, username, display_name, created_at, public_key, is_server_admin,
-                        avatar_id, avatar_hash, bio, read_receipts_enabled
+                        avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy
                  FROM users WHERE id = ?1",
                 params![id],
                 map_user,
@@ -761,6 +800,8 @@ impl Db {
             avatar_hash: None,
             bio: None,
             read_receipts_enabled: true,
+            discoverable: false,
+            dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
         };
         tx.execute(
             "INSERT INTO users
@@ -1162,6 +1203,8 @@ impl Db {
             avatar_hash: None,
             bio: None,
             read_receipts_enabled: true,
+            discoverable: false,
+            dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
         };
         tx.execute(
             "INSERT INTO users
@@ -1231,6 +1274,8 @@ impl Db {
             avatar_hash: None,
             bio: None,
             read_receipts_enabled: true,
+            discoverable: false,
+            dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
         };
         let conn = self.conn();
         conn.execute(
@@ -1346,7 +1391,7 @@ impl Db {
             .query_row(
                 "SELECT u.id, u.username, u.display_name, u.created_at, u.public_key,
                         u.is_server_admin, u.avatar_id, u.avatar_hash, u.bio,
-                        u.read_receipts_enabled
+                        u.read_receipts_enabled, u.discoverable, u.dm_privacy
                  FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.token = ?1 AND (s.expires_at IS NULL OR s.expires_at > ?2)",
                 params![token, now_ms()],
@@ -2547,7 +2592,7 @@ impl Db {
             "SELECT c.id, c.kind, c.title, c.created_at, c.last_message_at,
                     c.pinned_message_id, c.avatar_id, c.avatar_hash, c.description,
                     cm.last_read_seq, cm.cleared_before_seq,
-                    c.is_channel, c.comments_enabled, c.is_official
+                    c.is_channel, c.comments_enabled, c.is_official, cm.request_state
              FROM chats c JOIN chat_members cm ON cm.chat_id = c.id
              WHERE cm.user_id = ?1
              ORDER BY c.last_message_at DESC, c.created_at DESC",
@@ -2570,6 +2615,7 @@ impl Db {
                     r.get::<_, i64>(11)? != 0,
                     r.get::<_, i64>(12)? != 0,
                     r.get::<_, i64>(13)? != 0,
+                    r.get::<_, String>(14)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2590,6 +2636,7 @@ impl Db {
             is_channel,
             comments_enabled,
             is_official,
+            request_state,
         ) in rows
         {
             let kind = ChatKind::from_str_opt(&kind_s).unwrap_or(ChatKind::Direct);
@@ -2710,6 +2757,7 @@ impl Db {
                 is_channel,
                 comments_enabled,
                 is_official,
+                request_state,
             });
         }
         Ok(out)
@@ -3415,6 +3463,33 @@ impl Db {
         // on the same thread deadlocks the whole relay forever (this exact
         // pattern froze production on a 1 vCPU VPS).
         drop(conn);
+        self.user_by_id(user_id)?
+            .ok_or_else(|| DbError::NotFound("user not found".into()))
+    }
+
+    /// Update the owner's directory and direct-message policy. `None` leaves a
+    /// field alone.
+    pub fn update_user_privacy(
+        &self,
+        user_id: &str,
+        discoverable: Option<bool>,
+        dm_privacy: Option<&str>,
+    ) -> DbResult<UserDto> {
+        {
+            let conn = self.conn();
+            if let Some(value) = discoverable {
+                conn.execute(
+                    "UPDATE users SET discoverable = ?2 WHERE id = ?1",
+                    params![user_id, i64::from(value)],
+                )?;
+            }
+            if let Some(value) = dm_privacy {
+                conn.execute(
+                    "UPDATE users SET dm_privacy = ?2 WHERE id = ?1",
+                    params![user_id, value],
+                )?;
+            }
+        }
         self.user_by_id(user_id)?
             .ok_or_else(|| DbError::NotFound("user not found".into()))
     }
@@ -5030,6 +5105,304 @@ impl Db {
         )?;
         Ok(())
     }
+
+    // -- stage 2C: node settings, nickname directory and requests -----------
+
+    /// Runtime operator switches (`node_settings`). The environment value is
+    /// only the seed: an administrator may flip a switch without a restart.
+    pub fn node_setting(&self, key: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT value FROM node_settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_node_setting(&self, key: &str, value: &str, now: i64) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO node_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now],
+        )?;
+        Ok(())
+    }
+
+    /// Store one verified directory record (newest `updated_at` wins).
+    pub fn upsert_directory_entry(&self, row: &DirectoryRow) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO federation_directory_cache
+                (node_id, username, display_name, avatar_hash, node_name, node_public_key,
+                 node_fingerprint, endpoints, canonical_address, updated_at, expires_at, signature)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(node_id, username) DO UPDATE SET
+                display_name = excluded.display_name,
+                avatar_hash = excluded.avatar_hash,
+                node_name = excluded.node_name,
+                node_public_key = excluded.node_public_key,
+                node_fingerprint = excluded.node_fingerprint,
+                endpoints = excluded.endpoints,
+                canonical_address = excluded.canonical_address,
+                updated_at = excluded.updated_at,
+                expires_at = excluded.expires_at,
+                signature = excluded.signature
+             WHERE excluded.updated_at >= federation_directory_cache.updated_at",
+            params![
+                row.node_id,
+                row.username,
+                row.display_name,
+                row.avatar_hash,
+                row.node_name,
+                row.node_public_key,
+                row.node_fingerprint,
+                row.endpoints.join(","),
+                row.canonical_address,
+                row.updated_at,
+                row.expires_at,
+                row.signature,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Drop expired records and keep the table under its hard cap (oldest
+    /// expiry first). Called by the gossip worker and before every search.
+    pub fn purge_directory_cache(&self, now: i64, cap: i64) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM federation_directory_cache WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM federation_directory_cache", [], |r| {
+                r.get(0)
+            })?;
+        let excess = count.saturating_sub(cap.max(0));
+        if excess > 0 {
+            conn.execute(
+                "DELETE FROM federation_directory_cache WHERE rowid IN (
+                    SELECT rowid FROM federation_directory_cache
+                     ORDER BY expires_at ASC, updated_at ASC LIMIT ?1)",
+                params![excess],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every fresh cached record (used to answer a peer's gossip request).
+    pub fn directory_entries(&self, now: i64, limit: i64) -> DbResult<Vec<DirectoryRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT node_id, username, display_name, avatar_hash, node_name, node_public_key,
+                    node_fingerprint, endpoints, canonical_address, updated_at, expires_at, signature
+               FROM federation_directory_cache
+              WHERE expires_at > ?1
+              ORDER BY updated_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![now, limit], map_directory_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn directory_cache_count(&self, now: i64) -> DbResult<i64> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM federation_directory_cache WHERE expires_at > ?1",
+            params![now],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Every local account that opted into the cross-node nickname directory.
+    pub fn discoverable_users(&self, limit: i64) -> DbResult<Vec<UserDto>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT u.id, u.username, u.display_name, u.created_at, u.public_key,
+                    u.is_server_admin, u.avatar_id, u.avatar_hash, u.bio,
+                    u.read_receipts_enabled, u.discoverable, u.dm_privacy
+               FROM users u
+              WHERE u.remote_node_id IS NULL AND u.discoverable = 1
+              ORDER BY u.username LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], map_user)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Search the cache by nickname or display name. Blocked users and blocked
+    /// nodes are filtered by the caller (the API layer knows the block list).
+    pub fn search_directory(
+        &self,
+        query: &str,
+        now: i64,
+        limit: i64,
+    ) -> DbResult<Vec<DirectoryRow>> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let escaped = needle
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT node_id, username, display_name, avatar_hash, node_name, node_public_key,
+                    node_fingerprint, endpoints, canonical_address, updated_at, expires_at, signature
+               FROM federation_directory_cache
+              WHERE expires_at > ?1
+                AND (LOWER(username) LIKE ?2 ESCAPE '\\'
+                     OR LOWER(display_name) LIKE ?2 ESCAPE '\\')
+              ORDER BY username LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![now, pattern, limit], map_directory_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Local accounts that opted into the cross-node nickname directory.
+    pub fn search_discoverable_users(
+        &self,
+        query: &str,
+        exclude_id: &str,
+        limit: i64,
+    ) -> DbResult<Vec<UserDto>> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let escaped = needle
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT u.id, u.username, u.display_name, u.created_at, u.public_key,
+                    u.is_server_admin, u.avatar_id, u.avatar_hash, u.bio,
+                    u.read_receipts_enabled, u.discoverable, u.dm_privacy
+               FROM users u
+              WHERE u.id <> ?1
+                AND u.remote_node_id IS NULL
+                AND u.discoverable = 1
+                AND (LOWER(u.username) LIKE ?2 ESCAPE '\\'
+                     OR LOWER(u.display_name) LIKE ?2 ESCAPE '\\')
+                AND NOT EXISTS (
+                    SELECT 1 FROM blocked_users b
+                     WHERE (b.blocker_id = ?1 AND b.blocked_id = u.id)
+                        OR (b.blocker_id = u.id AND b.blocked_id = ?1))
+              ORDER BY u.username LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![exclude_id, pattern, limit], map_user)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Burn one first-contact proof of work. `false` means the nonce was
+    /// already used for this pair (replay) or lost a race.
+    pub fn consume_pow(
+        &self,
+        sender: &str,
+        recipient: &str,
+        nonce: &str,
+        now: i64,
+    ) -> DbResult<bool> {
+        let conn = self.conn();
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO federation_pow_used (sender, recipient, nonce, used_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![sender, recipient, nonce, now],
+        )?;
+        if inserted > 0 {
+            // A stamp is only accepted inside a ±10 min window; an hour of
+            // history is plenty and keeps the table from growing forever.
+            conn.execute(
+                "DELETE FROM federation_pow_used WHERE used_at < ?1",
+                params![now - 3_600_000],
+            )?;
+        }
+        Ok(inserted > 0)
+    }
+
+    /// One member's message-request state (`none` for normal chats).
+    pub fn request_state(&self, chat_id: &str, user_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT request_state FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+                params![chat_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_request_state(&self, chat_id: &str, user_id: &str, state: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE chat_members SET request_state = ?3 WHERE chat_id = ?1 AND user_id = ?2",
+            params![chat_id, user_id, state],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_request_pow(&self, chat_id: &str, pow: Option<&str>) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE chats SET request_pow = ?2 WHERE id = ?1",
+            params![chat_id, pow],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_request_pow(&self, chat_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT request_pow FROM chats WHERE id = ?1",
+                params![chat_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Live (non-deleted, non-system) messages of one chat. A pending message
+    /// request may carry exactly one of them.
+    pub fn count_chat_messages(&self, chat_id: &str) -> DbResult<i64> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM messages
+              WHERE chat_id = ?1 AND deleted = 0 AND kind <> 'system'",
+            params![chat_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// `true` when the two accounts already share an accepted direct chat.
+    /// This is what `contacts_only` privacy means.
+    pub fn direct_contact_exists(&self, a: &str, b: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chats c
+              WHERE c.kind = 'direct'
+                AND EXISTS (SELECT 1 FROM chat_members x
+                             WHERE x.chat_id = c.id AND x.user_id = ?1 AND x.request_state = 'none')
+                AND EXISTS (SELECT 1 FROM chat_members y
+                             WHERE y.chat_id = c.id AND y.user_id = ?2 AND y.request_state = 'none')",
+            params![a, b],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
 }
 
 fn map_federation_peer(r: &Row<'_>) -> rusqlite::Result<FederationPeer> {
@@ -5044,6 +5417,29 @@ fn map_federation_peer(r: &Row<'_>) -> rusqlite::Result<FederationPeer> {
         updated_at: r.get(7)?,
         last_seen_at: r.get(8)?,
         last_error: r.get(9)?,
+    })
+}
+
+fn map_directory_row(r: &Row<'_>) -> rusqlite::Result<DirectoryRow> {
+    let endpoints: String = r.get(7)?;
+    Ok(DirectoryRow {
+        node_id: r.get(0)?,
+        username: r.get(1)?,
+        display_name: r.get(2)?,
+        avatar_hash: r.get(3)?,
+        node_name: r.get(4)?,
+        node_public_key: r.get(5)?,
+        node_fingerprint: r.get(6)?,
+        endpoints: endpoints
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect(),
+        canonical_address: r.get(8)?,
+        updated_at: r.get(9)?,
+        expires_at: r.get(10)?,
+        signature: r.get(11)?,
     })
 }
 
@@ -5169,6 +5565,10 @@ fn map_user(r: &Row<'_>) -> rusqlite::Result<UserDto> {
         avatar_hash: r.get(7)?,
         bio: r.get(8)?,
         read_receipts_enabled: r.get(9)?,
+        discoverable: r.get::<_, i64>(10)? != 0,
+        dm_privacy: r
+            .get::<_, Option<String>>(11)?
+            .unwrap_or_else(|| messeger_shared::DM_PRIVACY_EVERYONE.to_string()),
     })
 }
 

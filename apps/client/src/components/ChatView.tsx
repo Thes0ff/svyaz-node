@@ -288,6 +288,8 @@ export default function ChatView({
   groupCallState = "idle",
   onStartGroupCall,
   onJoinGroupCall,
+  onAcceptRequest,
+  onDeclineRequest,
 }: {
   chat: Chat;
   meId: string;
@@ -349,6 +351,10 @@ export default function ChatView({
   groupCallState?: GroupCallState;
   onStartGroupCall?: () => void;
   onJoinGroupCall?: () => void;
+  /** Accept an incoming federated message request. */
+  onAcceptRequest: () => Promise<void>;
+  /** Decline the request; `block` also blocks the sender on this node. */
+  onDeclineRequest: (block: boolean) => Promise<void>;
 }) {
   const isGroup = chat.kind === "group";
   const isSaved = chat.kind === "saved";
@@ -1264,7 +1270,43 @@ export default function ChatView({
         )}
       </div>
 
-      {isChannel && chat.role !== "admin" ? (
+      {chat.request_state === "incoming_request" ? (
+        <div className="request-card" role="region" aria-label="Запрос на переписку">
+          <div className="request-card-text">
+            <strong className="request-card-title">Запрос на переписку</strong>
+            <span className="muted small">
+              {chat.title} хочет написать вам. Пока вы не примете запрос, в чате
+              доступно только одно сообщение — без медиа и звонков.
+            </span>
+          </div>
+          <div className="request-card-actions">
+            <button
+              type="button"
+              className="primary small-btn"
+              disabled={busy}
+              onClick={() => void onAcceptRequest()}
+            >
+              Принять
+            </button>
+            <button
+              type="button"
+              className="ghost small-btn"
+              disabled={busy}
+              onClick={() => void onDeclineRequest(false)}
+            >
+              Отклонить
+            </button>
+            <button
+              type="button"
+              className="ghost small-btn danger"
+              disabled={busy}
+              onClick={() => void onDeclineRequest(true)}
+            >
+              Заблокировать
+            </button>
+          </div>
+        </div>
+      ) : isChannel && chat.role !== "admin" ? (
         <div className="channel-subscribe-bar">
           <button
             type="button"
@@ -1276,6 +1318,13 @@ export default function ChatView({
           </button>
         </div>
       ) : (
+        <>
+        {chat.request_state === "outgoing_request" && (
+          <div className="request-pending-hint">
+            Запрос отправлен. Пока собеседник не примет его, можно отправить
+            только одно сообщение — без медиа и звонков.
+          </div>
+        )}
         <Composer
           busy={busy}
           replyTo={replyTo}
@@ -1296,6 +1345,7 @@ export default function ChatView({
           draftKey={chat.id}
           onSaveDraft={onSaveDraft}
         />
+        </>
       )}
 
       {actionTarget && (
