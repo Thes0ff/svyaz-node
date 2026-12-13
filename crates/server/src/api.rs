@@ -2,8 +2,11 @@
 
 use crate::apns::PushKind;
 use crate::auth::{client_ip, human_retry, valid_account_username, validate_password, AttemptKind};
-use crate::db::{DbError, DbResult, MediaUploadRow};
-use crate::federation::{self, FederationAddPeerRequest, FederationEventEnvelope};
+use crate::db::{DbError, DbResult, FederationPeer, MediaUploadRow};
+use crate::federation::{
+    self, DmMessagePayload, DmReceiptPayload, FederatedMediaRef, FederationAddPeerRequest,
+    FederationEventEnvelope, FederationMode,
+};
 use crate::relay::{AcceptMedia, ByteRange};
 use crate::security;
 use crate::{AppState, ServerConfig};
@@ -24,23 +27,24 @@ use messeger_shared::{
     ChannelViewCount, ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatKind, ChatMemberKey,
     ChatMemberRole, ClearChatHistoryRequest, ClientEvent, CreateChatRequest,
     CreateGroupChatRequest, CreateInviteRequest, CreateInvitesRequest, DeliveredResponse,
-    E2eEnvelope, EditMessageRequest, EditOfficialNewsRequest, FeedbackCreated, FeedbackReportDto,
-    FeedbackRequest, FeedbackStatusRequest, GroupCallInfo, GroupInviteDto, GroupInviteInfo,
-    GroupInviteStatus, IceConfigResponse, IceServerConfig, IdentityBackupDto,
-    IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge, LoginRequest,
-    LoginResponse, LoginTwoFactorRequest, MediaKind, MediaUploadInitRequest,
-    MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto, MessageDto, MessageKind,
-    NodeCapabilities, NodeInfoResponse, OfficialNewsRequest, OfficialNewsResponse,
-    PasswordConfirmRequest, PinMessageRequest, PresenceStatus, PublishDeviceKeyRequest,
-    PushTokenRequest, RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest,
-    RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest,
-    ReleaseInfo, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
-    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
-    SyncBundleDto, SyncBundleRequest, TotpEnableRequest, TotpEnableResponse, TotpSetupResponse,
-    TransportInfo, UpdateChannelSettingsRequest, UpdateChatRequest, UpdateProfileRequest, UserDto,
-    UserSearchResult, VapidPublicKeyResponse, WebPushSubscribeRequest, WebPushSubscribeResponse,
-    E2E_VERSION, FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT,
-    MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS, SERVER_VERSION, TURN_TTL_SECS,
+    E2eEnvelope, EditMessageRequest, EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys,
+    FeedbackCreated, FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
+    GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse, IceServerConfig,
+    IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge,
+    LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
+    MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto,
+    MessageDto, MessageKind, NodeCapabilities, NodeInfoResponse, OfficialNewsRequest,
+    OfficialNewsResponse, PasswordConfirmRequest, PinMessageRequest, PresenceStatus,
+    PublishDeviceKeyRequest, PushTokenRequest, RebindDeviceRequest, RecoverWithAdminCodeRequest,
+    RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
+    RegisterRequest, ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest,
+    SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest,
+    SetRoleRequest, SetupClaimRequest, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
+    TotpEnableResponse, TotpSetupResponse, TransportInfo, UpdateChannelSettingsRequest,
+    UpdateChatRequest, UpdateProfileRequest, UserDto, UserSearchResult, VapidPublicKeyResponse,
+    WebPushSubscribeRequest, WebPushSubscribeResponse, E2E_VERSION, FEEDBACK_MAX_CONTACT,
+    FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS,
+    QUICK_REACTIONS, SERVER_VERSION, TURN_TTL_SECS,
 };
 use serde::Deserialize;
 use sha1::Sha1;
@@ -64,6 +68,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/node/info", get(node_info))
         .route("/api/federation/v1/ping", post(federation_ping))
         .route("/api/federation/v1/events", post(federation_events))
+        .route(
+            "/api/federation/v1/users/{username}/keys",
+            get(federation_user_keys),
+        )
+        .route("/api/federation/v1/blobs/{media_id}", get(federation_blob))
+        .route(
+            "/api/federation/v1/blobs/{media_id}/ack",
+            post(federation_blob_ack),
+        )
+        .route(
+            "/api/federation/users/resolve",
+            post(federation_resolve_user),
+        )
         .route("/api/admin/federation/status", get(admin_federation_status))
         .route(
             "/api/admin/federation/peers",
@@ -959,6 +976,8 @@ fn federation_api_error(error: federation::FederationError) -> ApiError {
         F::BadSignature | F::NodeIdMismatch | F::KeyChanged { .. } => {
             (StatusCode::FORBIDDEN, "federation_bad_signature")
         }
+        F::SpoofedSender(_) => (StatusCode::FORBIDDEN, "federation_spoofed_sender"),
+        F::UserNotFound(_) => (StatusCode::NOT_FOUND, "federation_user_not_found"),
         F::BadHeader(_) => (StatusCode::BAD_REQUEST, "federation_bad_request"),
         F::StaleTimestamp(_) => (StatusCode::FORBIDDEN, "federation_stale_request"),
         F::Replayed => (StatusCode::FORBIDDEN, "federation_replay"),
@@ -973,6 +992,42 @@ fn federation_api_error(error: federation::FederationError) -> ApiError {
         F::Internal(_) | F::Db(_) => (StatusCode::INTERNAL_SERVER_ERROR, "federation_internal"),
     };
     ApiError::new(status, code, error.to_string())
+}
+
+/// Client-facing resolve errors carry actionable codes the UI can translate:
+/// federation is off, the peer is not in the allowlist, the user does not
+/// exist, or the node key changed and needs an explicit decision.
+fn federation_resolve_error(error: federation::FederationError) -> ApiError {
+    use federation::FederationError as F;
+    match &error {
+        F::Disabled => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "federation_disabled",
+            error.to_string(),
+        ),
+        F::Blocked(_) => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "federation_peer_blocked",
+            error.to_string(),
+        ),
+        F::NotAllowed(_) => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "federation_not_allowed",
+            error.to_string(),
+        ),
+        F::KeyChanged { .. } => ApiError::new(
+            StatusCode::CONFLICT,
+            "federation_key_changed",
+            error.to_string(),
+        ),
+        F::UserNotFound(_) => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "federation_user_not_found",
+            "пользователь с таким никнеймом не найден на узле".to_string(),
+        ),
+        F::PeerNotFound(_) => ApiError::not_found("узел не найден в списке пиров"),
+        _ => federation_api_error(error),
+    }
 }
 
 /// The exact `path?query` the sender signed. `OriginalUri` keeps the bytes the
@@ -1021,20 +1076,675 @@ async fn federation_events(
         .map_err(federation_api_error)?;
     let envelope: FederationEventEnvelope = serde_json::from_slice(&body)
         .map_err(|e| ApiError::bad_request(format!("некорректный конверт: {e}")))?;
-    if !matches!(
-        envelope.event_type.as_str(),
-        "federation.ping" | "federation.echo"
-    ) {
+    match envelope.event_type.as_str() {
+        "federation.ping" | "federation.echo" => {
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
+        federation::EVENT_DM_MESSAGE => {
+            let payload: DmMessagePayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("dm.message: {e}")))?;
+            // Anti-spoof: the payload may not claim another origin than the one
+            // the Ed25519 signature just proved.
+            if payload.sender_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedSender(payload.sender_node_id),
+                ));
+            }
+            // A real account name is plain: a canonical `name@node` here would
+            // forge a shadow identity of a third node.
+            if valid_username(&payload.sender_username).is_none() {
+                return Err(ApiError::bad_request("некорректный никнейм отправителя"));
+            }
+            let recipient = state
+                .db
+                .find_user_by_username(&payload.recipient_username)?
+                .ok_or_else(|| {
+                    federation_api_error(federation::FederationError::UserNotFound(
+                        payload.recipient_username.clone(),
+                    ))
+                })?;
+            // `dm.message` is addressed to a local account, never to another
+            // node's shadow user this node happens to cache.
+            if state.db.remote_node_id_for_user(&recipient.id)?.is_some() {
+                return Err(federation_api_error(
+                    federation::FederationError::UserNotFound(payload.recipient_username.clone()),
+                ));
+            }
+            let expected_chat = federation::federated_chat_id(
+                &format!("{}@{}", payload.sender_username, sender.node_id),
+                &format!("{}@{}", recipient.username, state.node.node_id()),
+            );
+            if payload.chat_id != expected_chat {
+                return Err(ApiError::bad_request(
+                    "chat_id не совпадает с каноническим id переписки".to_string(),
+                ));
+            }
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            if inserted {
+                // Once the event is in the inbox it is consumed: a handler
+                // error must not turn into an endless outbox retry.
+                if let Err(e) = handle_incoming_dm(&state, &sender, &payload, &recipient) {
+                    tracing::warn!(
+                        "[federation] dm.message {} dropped: {} ({})",
+                        payload.message_id,
+                        e.message,
+                        e.code
+                    );
+                }
+            }
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
+        federation::EVENT_DM_RECEIPT => {
+            let payload: DmReceiptPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("dm.receipt: {e}")))?;
+            if payload.sender_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedSender(payload.sender_node_id),
+                ));
+            }
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            if inserted {
+                if let Err(e) = handle_incoming_receipt(&state, &sender.node_id, &payload) {
+                    tracing::warn!(
+                        "[federation] dm.receipt dropped: {} ({})",
+                        e.message,
+                        e.code
+                    );
+                }
+            }
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
+        other => Err(federation_api_error(
+            federation::FederationError::UnsupportedEvent(other.to_string()),
+        )),
+    }
+}
+
+/// Split `<username>@<node>` into the plain username and the node reference
+/// (domain, base URL or canonical `node_id`). Usernames never contain `@`, so
+/// the first one is always the separator.
+fn split_remote_handle(raw: &str) -> Option<(String, String)> {
+    let raw = raw.trim();
+    let (name, node) = raw.split_once('@')?;
+    let name = valid_username(name)?;
+    let node = node.trim().trim_end_matches('/');
+    (!node.is_empty()).then(|| (name, node.to_string()))
+}
+
+/// `true` when a node reference points back at this very node, so the caller
+/// treats the handle as a local account instead of a peer.
+fn node_ref_is_self(state: &AppState, node_ref: &str) -> bool {
+    if node_ref == state.node.node_id() {
+        return true;
+    }
+    let Ok(candidate) = federation::normalize_base_url(node_ref) else {
+        return false;
+    };
+    federation::normalize_base_url(&state.config.public_url)
+        .map(|own| own == candidate)
+        .unwrap_or(false)
+}
+
+/// Outbound trust check of an already known peer. `allowlist` only admits
+/// explicitly approved nodes; `open` admits `tofu` as well; `blocked` is final.
+fn check_peer_trust(
+    mode: FederationMode,
+    peer: &FederationPeer,
+) -> Result<(), federation::FederationError> {
+    use federation::FederationError as F;
+    if peer.trust_state == federation::TRUST_BLOCKED {
+        return Err(F::Blocked(peer.node_id.clone()));
+    }
+    match mode {
+        FederationMode::Off => Err(F::Disabled),
+        FederationMode::Allowlist if peer.trust_state != federation::TRUST_ALLOWED => {
+            Err(F::NotAllowed(peer.node_id.clone()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Resolve a node reference to a pinned peer, discovering it on demand only in
+/// `open` mode (the same policy the S2S receiver applies).
+async fn resolve_peer(
+    state: &Arc<AppState>,
+    node_ref: &str,
+) -> Result<FederationPeer, federation::FederationError> {
+    use federation::FederationError as F;
+    let mode = state.config.federation_mode;
+    if !mode.enabled() {
+        return Err(F::Disabled);
+    }
+    if node_ref.starts_with("svyaz1") {
+        let peer = match state.db.federation_peer_by_node_id(node_ref)? {
+            Some(peer) => peer,
+            // Nothing to discover from a bare node id: the caller must supply
+            // the address. In `allowlist` the honest answer is “not approved”.
+            None if mode == FederationMode::Allowlist => {
+                return Err(F::NotAllowed(node_ref.to_string()))
+            }
+            None => return Err(F::PeerNotFound(node_ref.to_string())),
+        };
+        check_peer_trust(mode, &peer)?;
+        return Ok(peer);
+    }
+    let base_url = federation::normalize_base_url(node_ref)?;
+    if let Some(peer) = state.db.federation_peer_by_base_url(&base_url)? {
+        check_peer_trust(mode, &peer)?;
+        return Ok(peer);
+    }
+    match mode {
+        FederationMode::Off => Err(F::Disabled),
+        FederationMode::Allowlist => Err(F::NotAllowed(base_url)),
+        FederationMode::Open => {
+            let discovered = federation::discover(
+                &state.federation.http,
+                &base_url,
+                state.config.federation_allow_private_net,
+            )
+            .await?;
+            Ok(federation::remember_discovered_peer(
+                &state.db,
+                &discovered,
+                federation::TRUST_TOFU,
+                now_ms(),
+            )?)
+        }
+    }
+}
+
+/// `GET /api/federation/v1/users/:username/keys` — public profile and E2E
+/// keys of one local account, for a verified peer node.
+async fn federation_user_keys(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    Path(username): Path<String>,
+) -> Result<Json<FederatedUserKeys>, ApiError> {
+    if !state.config.federation_mode.enabled() {
+        return Err(federation_api_error(federation::FederationError::Disabled));
+    }
+    let path_and_query = signed_path_and_query(&uri);
+    federation::verify_s2s_request(&state, &headers, "GET", &path_and_query, b"")
+        .await
+        .map_err(federation_api_error)?;
+    let user = state.db.find_user_by_username(&username)?.ok_or_else(|| {
+        federation_api_error(federation::FederationError::UserNotFound(username.clone()))
+    })?;
+    if state.db.remote_node_id_for_user(&user.id)?.is_some() {
         return Err(federation_api_error(
-            federation::FederationError::UnsupportedEvent(envelope.event_type.clone()),
+            federation::FederationError::UserNotFound(username),
         ));
     }
-    let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+    let devices = state
+        .db
+        .devices_for_user(&user.id)?
+        .into_iter()
+        .filter(|device| {
+            device
+                .public_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+        })
+        .collect();
+    Ok(Json(FederatedUserKeys {
+        node_id: state.node.node_id(),
+        node_name: state.config.node_name.clone(),
+        username: user.username,
+        display_name: user.display_name,
+        avatar_hash: user.avatar_hash,
+        public_key: user.public_key,
+        devices,
+    }))
+}
+
+/// `GET /api/federation/v1/blobs/:media_id` — bytes of a relay blob that a
+/// verified peer needs for a direct chat the two nodes share.
+async fn federation_blob(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    Path(media_id): Path<String>,
+) -> Result<Response, ApiError> {
+    if !state.config.federation_mode.enabled() {
+        return Err(federation_api_error(federation::FederationError::Disabled));
+    }
+    let path_and_query = signed_path_and_query(&uri);
+    let sender = federation::verify_s2s_request(&state, &headers, "GET", &path_and_query, b"")
+        .await
         .map_err(federation_api_error)?;
+    let relay = state.relay.clone();
+    let node_id = sender.node_id.clone();
+    let media = media_id.clone();
+    let (bytes, hash) = blocking(move || relay.read_blob_for_node(&media, &node_id)).await?;
+    let mut response = (StatusCode::OK, bytes).into_response();
+    let out = response.headers_mut();
+    out.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(value) = HeaderValue::from_str(&hash) {
+        out.insert(axum::http::HeaderName::from_static("x-media-blake3"), value);
+    }
+    Ok(response)
+}
+
+/// `POST /api/federation/v1/blobs/:media_id/ack` — the peer stored the blob,
+/// so this node's Zero-Server Media relay may unlink it.
+async fn federation_blob_ack(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    Path(media_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.config.federation_mode.enabled() {
+        return Err(federation_api_error(federation::FederationError::Disabled));
+    }
+    let path_and_query = signed_path_and_query(&uri);
+    let sender = federation::verify_s2s_request(&state, &headers, "POST", &path_and_query, b"")
+        .await
+        .map_err(federation_api_error)?;
+    let relay = state.relay.clone();
+    let node_id = sender.node_id.clone();
+    let media = media_id.clone();
+    let outcome = blocking(move || relay.ack_node(&media, &node_id)).await?;
     Ok(Json(serde_json::json!({
         "ok": true,
-        "status": if inserted { "accepted" } else { "duplicate" },
+        "deleted": outcome.deleted,
+        "remaining": outcome.remaining,
     })))
+}
+
+/// `POST /api/federation/users/resolve` — turn `username` or
+/// `username@node` into a user this node can chat with, plus its device keys.
+async fn federation_resolve_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ResolveUserRequest>,
+) -> Result<Json<FederatedUserInfo>, ApiError> {
+    let _me = require_user(&state, &headers)?;
+    let raw = req.handle.trim();
+    if raw.is_empty() {
+        return Err(ApiError::bad_request("укажите никнейм или никнейм@узел"));
+    }
+    if let Some((name, node_ref)) = split_remote_handle(raw) {
+        if !node_ref_is_self(&state, &node_ref) {
+            let peer = resolve_peer(&state, &node_ref)
+                .await
+                .map_err(federation_resolve_error)?;
+            let keys = federation::fetch_user_keys(&state, &peer, &name)
+                .await
+                .map_err(federation_resolve_error)?;
+            let user = state.db.ensure_remote_user(
+                &peer.node_id,
+                &name,
+                &keys.display_name,
+                keys.avatar_hash.as_deref(),
+                &peer.node_name,
+                &peer.base_url,
+                now_ms(),
+            )?;
+            for device in &keys.devices {
+                if let Some(key) = device.public_key.as_deref() {
+                    state.db.upsert_remote_device(
+                        &user.id,
+                        &peer.node_id,
+                        &device.device_id,
+                        &device.device_name,
+                        key,
+                    )?;
+                }
+            }
+            let canonical = format!("{name}@{}", peer.node_id);
+            return Ok(Json(FederatedUserInfo {
+                local: false,
+                user,
+                node_id: peer.node_id,
+                node_name: peer.node_name,
+                base_url: peer.base_url,
+                canonical_handle: canonical,
+                devices: keys.devices,
+            }));
+        }
+    }
+    // Plain local username (`alice` or `alice@<this node>`).
+    let name = split_remote_handle(raw)
+        .map(|(name, _)| name)
+        .or_else(|| valid_username(raw))
+        .ok_or_else(|| ApiError::bad_request("некорректный никнейм"))?;
+    let user = state
+        .db
+        .find_user_by_username(&name)?
+        .ok_or_else(|| ApiError::not_found(format!("пользователь {name} ещё не входил")))?;
+    if state.db.remote_node_id_for_user(&user.id)?.is_some() {
+        return Err(ApiError::not_found(format!(
+            "пользователь {name} ещё не входил"
+        )));
+    }
+    let devices = state.db.devices_for_user(&user.id)?;
+    let node_id = state.node.node_id();
+    let canonical = format!("{}@{node_id}", user.username);
+    Ok(Json(FederatedUserInfo {
+        local: true,
+        user,
+        node_id: node_id.clone(),
+        node_name: state.config.node_name.clone(),
+        base_url: state.config.public_url.clone(),
+        canonical_handle: canonical,
+        devices,
+    }))
+}
+
+/// Bind an incoming `dm.message` to this node: shadow sender + devices, a
+/// deterministic shared direct chat, the opaque row itself and live delivery.
+fn handle_incoming_dm(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &DmMessagePayload,
+    recipient: &UserDto,
+) -> Result<(), ApiError> {
+    let now = now_ms();
+    let kind = MessageKind::from_str_opt(&payload.kind).unwrap_or(MessageKind::Text);
+    if !matches!(
+        kind,
+        MessageKind::Text | MessageKind::Media | MessageKind::Call
+    ) {
+        return Err(ApiError::bad_request("неподдерживаемый тип сообщения"));
+    }
+    let peer = state.db.federation_peer_by_node_id(&sender.node_id)?;
+    let node_name = peer
+        .as_ref()
+        .map(|peer| peer.node_name.clone())
+        .unwrap_or_default();
+    let base_url = peer
+        .as_ref()
+        .map(|peer| peer.base_url.clone())
+        .unwrap_or_default();
+    let shadow = state.db.ensure_remote_user(
+        &sender.node_id,
+        &payload.sender_username,
+        &payload.sender_display_name,
+        payload.sender_avatar_hash.as_deref(),
+        &node_name,
+        &base_url,
+        now,
+    )?;
+    for device in &payload.devices {
+        if let Some(key) = device.public_key.as_deref() {
+            state.db.upsert_remote_device(
+                &shadow.id,
+                &sender.node_id,
+                &device.device_id,
+                &device.device_name,
+                key,
+            )?;
+        }
+    }
+    let chat_id = federation::federated_chat_id(
+        &format!("{}@{}", payload.sender_username, sender.node_id),
+        &format!("{}@{}", recipient.username, state.node.node_id()),
+    );
+    state
+        .db
+        .get_or_create_direct_chat_with_id(&chat_id, &shadow.id, &recipient.id)?;
+    // A chat that already exists must still point at this very peer.
+    if state.db.chat_remote_node(&chat_id)?.as_deref() != Some(sender.node_id.as_str()) {
+        return Err(ApiError::forbidden("переписка принадлежит другому узлу"));
+    }
+    if state.db.message_by_id(&payload.message_id)?.is_some() {
+        return Ok(());
+    }
+    let e2e_json = serde_json::to_string(&payload.e2e)
+        .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?;
+    let media_id = match &payload.media {
+        Some(media) => {
+            let media_id = uuid::Uuid::new_v4().to_string();
+            let info = MediaInfo {
+                media_id: media_id.clone(),
+                kind: media.kind,
+                mime: media.mime.clone(),
+                size_bytes: media.size_bytes,
+                sha256: media.sha256.clone(),
+                width: media.width,
+                height: media.height,
+                duration_ms: media.duration_ms,
+            };
+            state.db.insert_remote_media_blob(
+                &info,
+                &payload.message_id,
+                &chat_id,
+                &shadow.id,
+                &sender.node_id,
+                &media.media_id,
+                media.blake3.as_deref(),
+                payload.created_at,
+            )?;
+            Some(media_id)
+        }
+        None => None,
+    };
+    // A quote may only point inside this very chat: never trust a peer to
+    // reference a message of another conversation.
+    let reply_to = match payload.reply_to_message_id.as_deref() {
+        Some(id) => match state.db.message_by_id(id)? {
+            Some(row) if row.chat_id == chat_id => Some(id),
+            _ => None,
+        },
+        None => None,
+    };
+    let seq = state.db.insert_thread_message(
+        &payload.message_id,
+        &chat_id,
+        &shadow.id,
+        kind,
+        None,
+        media_id.as_deref(),
+        Some(&e2e_json),
+        payload.created_at,
+        reply_to,
+        None,
+    )?;
+    let message = state
+        .db
+        .message_by_id(&payload.message_id)?
+        .ok_or_else(|| ApiError::internal("сообщение исчезло после вставки"))?;
+    let chat = chat_snapshot_for(state, &chat_id, &recipient.id);
+    state.hub.send(
+        &recipient.id,
+        &ServerEvent::NewMessage {
+            message: message.clone(),
+            chat,
+        },
+    );
+    push_offline(
+        state,
+        &recipient.id,
+        PushKind::Message,
+        &chat_id,
+        &payload.sender_display_name,
+    );
+    push_web_offline(state, &recipient.id, "message", &chat_id);
+    let _ = seq;
+    // Delivery receipt back to the sender's node: it proves the message is no
+    // longer only in flight (the outbox marks itself delivered anyway).
+    enqueue_dm_receipt(
+        state,
+        &sender.node_id,
+        &recipient.username,
+        &payload.sender_username,
+        &chat_id,
+        "delivered",
+        Some(&payload.message_id),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Apply a `dm.receipt` from a peer: `read` moves the shadow member's read
+/// position, which is what the peer sees as `✓✓`.
+fn handle_incoming_receipt(
+    state: &Arc<AppState>,
+    sender_node_id: &str,
+    payload: &DmReceiptPayload,
+) -> Result<(), ApiError> {
+    if payload.status != "read" {
+        return Ok(());
+    }
+    let Some(message_id) = payload.message_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(row) = state
+        .db
+        .remote_user_by_handle(sender_node_id, &payload.sender_username)?
+    else {
+        return Ok(());
+    };
+    let Some(recipient) = state
+        .db
+        .find_user_by_username(&payload.recipient_username)?
+    else {
+        return Ok(());
+    };
+    if state.db.remote_node_id_for_user(&recipient.id)?.is_some() {
+        return Ok(());
+    }
+    let chat_id = federation::federated_chat_id(
+        &format!("{}@{sender_node_id}", payload.sender_username),
+        &format!("{}@{}", recipient.username, state.node.node_id()),
+    );
+    if payload.chat_id != chat_id {
+        return Ok(());
+    }
+    let Some(seq) = state.db.message_seq(&chat_id, message_id)? else {
+        return Ok(());
+    };
+    if state.db.mark_chat_read(&chat_id, &row.user_id, seq)? {
+        state.hub.send(
+            &recipient.id,
+            &ServerEvent::ReadReceiptUpdated {
+                chat_id,
+                user_id: row.user_id,
+                last_read_seq: seq,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Queue one `dm.receipt` for the node that hosts the other side of the chat.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_dm_receipt(
+    state: &Arc<AppState>,
+    target_node_id: &str,
+    sender_username: &str,
+    recipient_username: &str,
+    chat_id: &str,
+    status: &str,
+    message_id: Option<&str>,
+    read_at: Option<i64>,
+) -> Result<(), ApiError> {
+    let payload = DmReceiptPayload {
+        sender_node_id: state.node.node_id(),
+        sender_username: sender_username.to_string(),
+        recipient_username: recipient_username.to_string(),
+        chat_id: chat_id.to_string(),
+        status: status.to_string(),
+        message_id: message_id.map(str::to_string),
+        read_at,
+    };
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|e| ApiError::internal(format!("dm.receipt: {e}")))?;
+    state.db.enqueue_federation_event(
+        &uuid::Uuid::new_v4().to_string(),
+        target_node_id,
+        federation::EVENT_DM_RECEIPT,
+        &payload_json,
+        now_ms(),
+        now_ms(),
+    )?;
+    Ok(())
+}
+
+/// Build and queue one `dm.message` for the remote side of a federated chat.
+/// The server never inspects or rewrites the E2E envelope: it is forwarded
+/// byte for byte, and only routing metadata is added.
+fn enqueue_dm_message(
+    state: &Arc<AppState>,
+    me: &UserDto,
+    chat_id: &str,
+    message: &MessageDto,
+    remote: &crate::db::RemoteUserRow,
+) -> Result<(), ApiError> {
+    let Some(envelope) = message.e2e.clone() else {
+        return Err(ApiError::bad_request(
+            "переписка с другим узлом требует сквозного шифрования",
+        ));
+    };
+    let devices = state
+        .db
+        .devices_for_user(&me.id)?
+        .into_iter()
+        .filter(|device| {
+            device
+                .public_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+        })
+        .collect();
+    let media = match &message.media {
+        Some(info) => Some(FederatedMediaRef {
+            media_id: info.media_id.clone(),
+            kind: info.kind,
+            mime: info.mime.clone(),
+            size_bytes: info.size_bytes,
+            sha256: info.sha256.clone(),
+            blake3: state.db.media_blake3(&info.media_id)?,
+            width: info.width,
+            height: info.height,
+            duration_ms: info.duration_ms,
+        }),
+        None => None,
+    };
+    let payload = DmMessagePayload {
+        sender_node_id: state.node.node_id(),
+        sender_username: me.username.clone(),
+        sender_display_name: me.display_name.clone(),
+        sender_avatar_hash: me.avatar_hash.clone(),
+        recipient_username: remote.username.clone(),
+        chat_id: chat_id.to_string(),
+        message_id: message.id.clone(),
+        kind: message.kind.as_str().to_string(),
+        created_at: message.created_at,
+        e2e: envelope,
+        reply_to_message_id: message.reply_to_message_id.clone(),
+        devices,
+        media,
+    };
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|e| ApiError::internal(format!("dm.message: {e}")))?;
+    state.db.enqueue_federation_event(
+        &uuid::Uuid::new_v4().to_string(),
+        &remote.node_id,
+        federation::EVENT_DM_MESSAGE,
+        &payload_json,
+        now_ms(),
+        now_ms(),
+    )?;
+    Ok(())
 }
 
 /// `GET /api/admin/federation/status` — policy, own identity and queue depth.
@@ -3896,11 +4606,73 @@ async fn create_chat(
     Json(req): Json<CreateChatRequest>,
 ) -> Result<Json<ChatDto>, ApiError> {
     let me = require_user(&state, &headers)?;
-    let peer_name = valid_username(&req.peer_username)
+    let raw = req.peer_username.trim();
+    // `name@node` opens (or reuses) a direct chat with a user of another node.
+    if let Some((name, node_ref)) = split_remote_handle(raw) {
+        if !node_ref_is_self(&state, &node_ref) {
+            let peer = resolve_peer(&state, &node_ref)
+                .await
+                .map_err(federation_resolve_error)?;
+            let keys = federation::fetch_user_keys(&state, &peer, &name)
+                .await
+                .map_err(federation_resolve_error)?;
+            let shadow = state.db.ensure_remote_user(
+                &peer.node_id,
+                &name,
+                &keys.display_name,
+                keys.avatar_hash.as_deref(),
+                &peer.node_name,
+                &peer.base_url,
+                now_ms(),
+            )?;
+            for device in &keys.devices {
+                if let Some(key) = device.public_key.as_deref() {
+                    state.db.upsert_remote_device(
+                        &shadow.id,
+                        &peer.node_id,
+                        &device.device_id,
+                        &device.device_name,
+                        key,
+                    )?;
+                }
+            }
+            if shadow.id == me.id {
+                return Err(ApiError::bad_request("нельзя создать чат с самим собой"));
+            }
+            let my_handle = state
+                .db
+                .canonical_user_handle(&me.id, &state.node.node_id())?
+                .ok_or_else(|| ApiError::internal("own handle missing"))?;
+            let remote_handle = format!("{}@{}", name, peer.node_id);
+            let chat_id = federation::federated_chat_id(&my_handle, &remote_handle);
+            state
+                .db
+                .get_or_create_direct_chat_with_id(&chat_id, &me.id, &shadow.id)?;
+            let mut chat = state
+                .db
+                .chats_for_user(&me.id)?
+                .into_iter()
+                .find(|c| c.id == chat_id)
+                .ok_or_else(|| ApiError::internal("chat not found after creation"))?;
+            decorate_chat(&state, &mut chat);
+            return Ok(Json(chat));
+        }
+    }
+    let peer_name = split_remote_handle(raw)
+        .map(|(name, _)| name)
+        .or_else(|| valid_username(raw))
         .ok_or_else(|| ApiError::bad_request("некорректный никнейм собеседника"))?;
     let peer = state
         .db
         .find_user_by_username(&peer_name)?
+        .filter(|peer| {
+            state
+                .db
+                .remote_node_id_for_user(&peer.id)
+                .ok()
+                .flatten()
+                .is_none()
+        })
         .ok_or_else(|| ApiError::not_found(format!("пользователь {peer_name} ещё не входил")))?;
     if peer.id == me.id {
         return Err(ApiError::bad_request("нельзя создать чат с самим собой"));
@@ -5295,6 +6067,14 @@ async fn send_text(
         req.thread_root_id.as_deref(),
         req.envelope.is_some(),
     )?;
+    // A message that crosses nodes never leaves the sender's device in
+    // plaintext: the remote relay would otherwise see the body.
+    let remote_member = state.db.chat_remote_member(&req.chat_id)?;
+    if remote_member.is_some() && req.envelope.is_none() {
+        return Err(ApiError::bad_request(
+            "переписка с другим узлом требует сквозного шифрования",
+        ));
+    }
     let thread_root_id = match &target {
         SendTarget::Comment { root_id } => Some(root_id.as_str()),
         _ => None,
@@ -5407,6 +6187,11 @@ async fn send_text(
                 &me.display_name,
             );
             push_web_offline(&state, member, "message", &req.chat_id);
+        }
+    }
+    if let Some((shadow_id, _node)) = &remote_member {
+        if let Some(remote) = state.db.remote_user_row(shadow_id)? {
+            enqueue_dm_message(&state, &me, &req.chat_id, &msg, &remote)?;
         }
     }
     Ok(Json(msg))
@@ -5926,6 +6711,12 @@ async fn publish_accepted_media(
     accepted: crate::relay::AcceptResult,
 ) -> Result<MessageDto, ApiError> {
     let message_id = accepted.message.id.clone();
+    let remote_member = state.db.chat_remote_member(chat_id)?;
+    if remote_member.is_some() && accepted.message.e2e.is_none() {
+        return Err(ApiError::bad_request(
+            "переписка с другим узлом требует сквозного шифрования",
+        ));
+    }
     touch_presence(state, &me.id);
     if let Some(root_id) = accepted.message.thread_root_id.clone() {
         let count = state.db.comments_count(chat_id, &root_id)?;
@@ -5971,7 +6762,99 @@ async fn publish_accepted_media(
             state.hub.send(recipient, &event);
         }
     }
+    if let Some((shadow_id, _node)) = &remote_member {
+        if let Some(remote) = state.db.remote_user_row(shadow_id)? {
+            enqueue_dm_message(state, me, chat_id, &accepted.message, &remote)?;
+        }
+    }
     Ok(accepted.message)
+}
+
+/// A blob that still lives on the sender's node is fetched over S2S on the
+/// first local download, verified against the advertised BLAKE3 root and only
+/// then cached in the local relay. The client never talks to the foreign node.
+async fn ensure_remote_blob_cached(
+    state: &Arc<AppState>,
+    media_id: &str,
+    user_id: &str,
+) -> Result<(), ApiError> {
+    let Some(row) = state.db.remote_media(media_id)? else {
+        return Ok(());
+    };
+    if row.status != "remote" {
+        return Ok(());
+    }
+    let Some((_, _, chat_id)) = state.db.media_location(media_id)? else {
+        return Ok(());
+    };
+    if !state.db.is_member(&chat_id, user_id)? {
+        return Err(ApiError::not_found("медиа не найдено"));
+    }
+    let peer = state
+        .db
+        .federation_peer_by_node_id(&row.remote_node_id)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "federation_peer_missing",
+                "узел-источник медиа недоступен",
+            )
+        })?;
+    let (bytes, advertised) = federation::fetch_blob(state, &peer, &row.remote_media_id)
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "federation_blob_failed",
+                e.to_string(),
+            )
+        })?;
+    if bytes.len() as u64 > MAX_MEDIA_BYTES {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "federation_blob_too_large",
+            "полученный файл больше допустимого размера",
+        ));
+    }
+    let actual = blake3::hash(&bytes).to_hex().to_string();
+    for expected in [row.remote_blake3.as_deref(), advertised.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if !expected.eq_ignore_ascii_case(&actual) {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "federation_blob_corrupt",
+                "полученный файл не совпал по контрольной сумме",
+            ));
+        }
+    }
+    let members = state.db.chat_member_ids(&chat_id)?;
+    let mut recipients = Vec::new();
+    for member in members {
+        if state.db.remote_node_id_for_user(&member)?.is_some() {
+            continue;
+        }
+        for device in state.db.devices_for_user(&member)? {
+            recipients.push((device.device_id, member.clone()));
+        }
+    }
+    let relay = state.relay.clone();
+    let media = media_id.to_string();
+    let bytes_for_cache = bytes.clone();
+    blocking(move || relay.cache_remote_blob(&media, &bytes_for_cache, &recipients)).await?;
+    state.db.set_media_blake3(media_id, &actual)?;
+    // Tell the owning node that this copy is stored, so its relay can release
+    // the blob once every recipient confirmed (Zero-Server Media).
+    let owner = state.clone();
+    let owner_peer = peer.clone();
+    let remote_media = row.remote_media_id.clone();
+    tokio::spawn(async move {
+        if let Err(e) = federation::ack_blob(&owner, &owner_peer, &remote_media).await {
+            tracing::warn!("[federation] blob ack {remote_media} failed: {e}");
+        }
+    });
+    Ok(())
 }
 
 async fn download_media(
@@ -5980,6 +6863,7 @@ async fn download_media(
     Path(media_id): Path<String>,
 ) -> Result<Response, ApiError> {
     let me = require_user(&state, &headers)?;
+    ensure_remote_blob_cached(&state, &media_id, &me.id).await?;
     let requested = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
@@ -6378,6 +7262,35 @@ async fn ws_session(
                                 {
                                     match state.db.mark_chat_read(&chat_id, &user.id, last_read_seq) {
                                         Ok(true) => {
+                                            if let Some((shadow_id, node_id)) = state
+                                                .db
+                                                .chat_remote_member(&chat_id)
+                                                .ok()
+                                                .flatten()
+                                            {
+                                                if let Some(remote) = state
+                                                    .db
+                                                    .remote_user_row(&shadow_id)
+                                                    .ok()
+                                                    .flatten()
+                                                {
+                                                    let message_id = state
+                                                        .db
+                                                        .message_id_at_seq(&chat_id, last_read_seq)
+                                                        .ok()
+                                                        .flatten();
+                                                    let _ = enqueue_dm_receipt(
+                                                        &state,
+                                                        &node_id,
+                                                        &user.username,
+                                                        &remote.username,
+                                                        &chat_id,
+                                                        "read",
+                                                        message_id.as_deref(),
+                                                        Some(now_ms()),
+                                                    );
+                                                }
+                                            }
                                             let members = state
                                                 .db
                                                 .chat_member_ids(&chat_id)

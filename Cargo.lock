@@ -3553,6 +3553,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "messeger-crypto",
  "messeger-media-sfu",
  "messeger-shared",
  "messeger-transport",

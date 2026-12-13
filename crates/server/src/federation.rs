@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use axum::http::HeaderMap;
 use base64::Engine as _;
 use messeger_shared::{
-    now_ms, NodeInfoResponse, FEDERATION_MODE_ALLOWLIST, FEDERATION_MODE_OFF, FEDERATION_MODE_OPEN,
+    now_ms, ChatMemberDevice, E2eEnvelope, FederatedUserKeys, MediaKind, NodeInfoResponse,
+    FEDERATION_MODE_ALLOWLIST, FEDERATION_MODE_OFF, FEDERATION_MODE_OPEN,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -101,6 +102,75 @@ pub const TRUST_BLOCKED: &str = "blocked";
 
 pub const PING_PATH: &str = "/api/federation/v1/ping";
 pub const EVENTS_PATH: &str = "/api/federation/v1/events";
+pub const BLOBS_PATH: &str = "/api/federation/v1/blobs";
+
+/// Stage 2B federated direct messages. The payload is opaque to the transport:
+/// the E2E envelope inside is exactly what the sender's client produced, and a
+/// node never decrypts, rewrites or drops it.
+pub const EVENT_DM_MESSAGE: &str = "dm.message";
+pub const EVENT_DM_RECEIPT: &str = "dm.receipt";
+
+/// One media reference carried by `dm.message`. Only metadata travels here; the
+/// bytes stay on the sender's node until the recipient's node fetches them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FederatedMediaRef {
+    pub media_id: String,
+    pub kind: MediaKind,
+    pub mime: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    #[serde(default)]
+    pub blake3: Option<String>,
+    #[serde(default)]
+    pub width: Option<i64>,
+    #[serde(default)]
+    pub height: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+/// `dm.message` payload. `sender_node_id` repeats the authenticated S2S header
+/// on purpose: a node must reject any event whose payload claims a different
+/// origin (anti-spoof), even if the signature itself is valid.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DmMessagePayload {
+    pub sender_node_id: String,
+    pub sender_username: String,
+    #[serde(default)]
+    pub sender_display_name: String,
+    #[serde(default)]
+    pub sender_avatar_hash: Option<String>,
+    pub recipient_username: String,
+    pub chat_id: String,
+    pub message_id: String,
+    pub kind: String,
+    pub created_at: i64,
+    pub e2e: E2eEnvelope,
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    /// Sender's own devices, so the recipient can encrypt a reply without an
+    /// extra round trip (and without asking the sender's node again).
+    #[serde(default)]
+    pub devices: Vec<ChatMemberDevice>,
+    #[serde(default)]
+    pub media: Option<FederatedMediaRef>,
+}
+
+/// `dm.receipt` payload. `message_id` is the last-read message id, not a seq:
+/// sequence numbers are per-node and only meaningful locally.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DmReceiptPayload {
+    pub sender_node_id: String,
+    pub sender_username: String,
+    pub recipient_username: String,
+    pub chat_id: String,
+    /// `delivered` | `read`.
+    pub status: String,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub read_at: Option<i64>,
+}
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -155,6 +225,10 @@ pub enum FederationError {
     Replayed,
     #[error("неизвестный пир {0}")]
     PeerNotFound(String),
+    #[error("пользователь {0} не найден на узле-получателе")]
+    UserNotFound(String),
+    #[error("событие {0} заявляет отправителем другой узел")]
+    SpoofedSender(String),
     #[error("события типа `{0}` этап 2A не принимает")]
     UnsupportedEvent(String),
     #[error("внутренняя ошибка федерации: {0}")]
@@ -833,6 +907,136 @@ pub async fn deliver_outbox_event(
     if !response.status().is_success() {
         return Err(FederationError::BadStatus {
             base_url: peer.base_url,
+            status: response.status().as_u16(),
+        });
+    }
+    Ok(())
+}
+
+/// Deterministic id of a direct chat between two canonical cross-node
+/// identities. Both nodes must derive the exact same value: the E2E wrapping
+/// key is mixed with `chat_id`, so a mismatch would make every message
+/// undecryptable for the other side.
+pub fn federated_chat_id(a_handle: &str, b_handle: &str) -> String {
+    let mut handles = [a_handle, b_handle];
+    handles.sort_unstable();
+    let digest = blake3::hash(handles.join("\n").as_bytes());
+    format!("fed-{}", digest.to_hex())
+}
+
+/// Percent-encode one UTF-8 path segment. The signature covers the exact
+/// `path?query` bytes, so the same encoded string is signed and sent.
+pub fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        let byte = *byte;
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn user_keys_path(username: &str) -> String {
+    format!(
+        "/api/federation/v1/users/{}/keys",
+        encode_path_segment(username)
+    )
+}
+
+/// Fetch the profile and E2E device keys of one user from its home node.
+/// The answer is only trusted after its `node_id` matches the pinned peer.
+pub async fn fetch_user_keys(
+    state: &AppState,
+    peer: &FederationPeer,
+    username: &str,
+) -> Result<FederatedUserKeys, FederationError> {
+    let path = user_keys_path(username);
+    let headers = sign_s2s_request(&state.node, "GET", &path, b"", &state.config.public_url);
+    let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
+    let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
+    ensure_public_address(&parsed, state.config.federation_allow_private_net).await?;
+    let response = headers
+        .apply(state.federation.http.get(url))
+        .send()
+        .await
+        .map_err(|e| FederationError::Network(e.to_string()))?;
+    if response.status().as_u16() == 404 {
+        return Err(FederationError::UserNotFound(username.to_string()));
+    }
+    if !response.status().is_success() {
+        return Err(FederationError::BadStatus {
+            base_url: peer.base_url.clone(),
+            status: response.status().as_u16(),
+        });
+    }
+    let keys: FederatedUserKeys = response
+        .json()
+        .await
+        .map_err(|e| FederationError::InvalidNodeInfo(format!("ключи пользователя: {e}")))?;
+    if keys.node_id != peer.node_id {
+        return Err(FederationError::NodeIdMismatch);
+    }
+    Ok(keys)
+}
+
+/// Download a relay blob from the node that owns it. Only the bytes and the
+/// advertised BLAKE3 root travel; the caller verifies the hash before caching.
+pub async fn fetch_blob(
+    state: &AppState,
+    peer: &FederationPeer,
+    media_id: &str,
+) -> Result<(Vec<u8>, Option<String>), FederationError> {
+    let path = format!("{BLOBS_PATH}/{media_id}");
+    let headers = sign_s2s_request(&state.node, "GET", &path, b"", &state.config.public_url);
+    let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
+    let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
+    ensure_public_address(&parsed, state.config.federation_allow_private_net).await?;
+    let response = headers
+        .apply(state.federation.http.get(url))
+        .send()
+        .await
+        .map_err(|e| FederationError::Network(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(FederationError::BadStatus {
+            base_url: peer.base_url.clone(),
+            status: response.status().as_u16(),
+        });
+    }
+    let blake3 = response
+        .headers()
+        .get("x-media-blake3")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| FederationError::Network(e.to_string()))?;
+    Ok((bytes.to_vec(), blake3))
+}
+
+/// Tell the owning node that this node stored the blob, so its Zero-Server
+/// Media relay can unlink its copy once every recipient confirmed.
+pub async fn ack_blob(
+    state: &AppState,
+    peer: &FederationPeer,
+    media_id: &str,
+) -> Result<(), FederationError> {
+    let path = format!("{BLOBS_PATH}/{media_id}/ack");
+    let headers = sign_s2s_request(&state.node, "POST", &path, b"", &state.config.public_url);
+    let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
+    let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
+    ensure_public_address(&parsed, state.config.federation_allow_private_net).await?;
+    let response = headers
+        .apply(state.federation.http.post(url))
+        .send()
+        .await
+        .map_err(|e| FederationError::Network(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(FederationError::BadStatus {
+            base_url: peer.base_url.clone(),
             status: response.status().as_u16(),
         });
     }

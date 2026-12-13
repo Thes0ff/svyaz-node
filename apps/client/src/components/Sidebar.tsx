@@ -157,6 +157,14 @@ const ChatRow = memo(
               <Icon name={chat.is_official ? "badge-check" : "megaphone"} size={13} />
             </span>
           )}
+          {chat.peer_node_id && (
+            <span
+              className="federation-mark"
+              title={`Собеседник на узле: ${chat.peer_node_name || chat.peer_node_id}`}
+            >
+              <Icon name="globe" size={12} />
+            </span>
+          )}
           {fixed && (
             <span className="pin-mark" title={chat.is_official ? "Всегда сверху" : "Закреплён"}>
               <Icon name="pin" size={13} />
@@ -459,10 +467,10 @@ export default function Sidebar({
                   ref={peerInputRef}
                   value={peer}
                   onChange={(event) => setPeer(event.target.value)}
-                  placeholder="Никнейм собеседника"
+                  placeholder="Никнейм или никнейм@узел"
                   spellCheck={false}
                   autoCapitalize="none"
-                  aria-label="Никнейм собеседника"
+                  aria-label="Никнейм собеседника или никнейм@узел"
                 />
                 <button type="submit" className="primary" disabled={busy || !peer.trim()}>
                   Начать

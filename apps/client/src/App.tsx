@@ -96,6 +96,7 @@ import type {
   ChatView as Chat,
   ConnectionState,
   EngineEvent,
+  FederatedUserInfo,
   FileDownloadState,
   GroupInviteDto,
   LoadedMedia,
@@ -2190,7 +2191,17 @@ export default function App() {
     setBusy(true);
     setError(null);
     try {
-      const chat = await invoke<Chat>("create_chat", { peerUsername: peer });
+      let handle = peer.trim();
+      if (handle.includes("@")) {
+        // Resolve on the home node first: it checks federation mode, peer trust
+        // and the remote keys, so a typo or a blocked node fails clearly
+        // before any chat row is created.
+        const resolved = await invoke<FederatedUserInfo>("resolve_federated_user", {
+          handle,
+        });
+        handle = resolved.local ? resolved.user.username : resolved.canonical_handle;
+      }
+      const chat = await invoke<Chat>("create_chat", { peerUsername: handle });
       await refreshChats();
       await openChat(chat.id);
     } catch (err) {

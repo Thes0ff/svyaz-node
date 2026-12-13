@@ -86,6 +86,7 @@ export type IconName =
   | "copy"
   | "ban"
   | "eraser"
+  | "globe"
   | "mail";
 
 const PATHS: Record<IconName, ReactNode> = {
@@ -93,6 +94,13 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <circle cx="11" cy="11" r="7" />
       <path d="m20 20-3.6-3.6" />
+    </>
+  ),
+  globe: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18" />
+      <path d="M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18Z" />
     </>
   ),
   plus: (

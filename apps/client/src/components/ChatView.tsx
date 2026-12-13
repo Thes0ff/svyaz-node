@@ -952,6 +952,17 @@ export default function ChatView({
               </span>
             )}
             <span className="chat-title-text">{chat.title}</span>
+            {chat.peer_node_id && (
+              <span
+                className="chat-head-node"
+                title={`Собеседник на узле ${chat.peer_node_name || chat.peer_node_id}`}
+              >
+                <Icon name="globe" size={11} />
+                <span className="chat-head-node-label">
+                  {chat.peer_node_name || "другой узел"}
+                </span>
+              </span>
+            )}
             {chat.is_official ? (
               <span
                 className="chat-head-official"

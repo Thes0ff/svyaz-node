@@ -70,3 +70,6 @@ reqwest = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 base64 = { workspace = true }
+# Real X25519/XChaCha20 envelopes in the federation DM tests: the wire must
+# carry ciphertext that a device on the other node can actually decrypt.
+messeger-crypto = { workspace = true }

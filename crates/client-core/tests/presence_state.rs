@@ -42,6 +42,8 @@ fn stale_dto(chat_id: &str, peer_id: &str, seen_at: i64) -> ChatDto {
         kind: ChatKind::Direct,
         title: "bob".to_string(),
         peer_id: Some(peer_id.to_string()),
+        peer_node_id: None,
+        peer_node_name: None,
         created_at: 0,
         last_message_at: 0,
         last_message: None,

@@ -30,6 +30,12 @@ pub struct ChatView {
     pub kind: String,
     pub title: String,
     pub peer_id: Option<String>,
+    /// Direct chat with a user of another node: the peer's canonical node id and
+    /// a human name for the compact federation badge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_node_name: Option<String>,
     pub last_message: Option<String>,
     /// Sender of the previewed message (drives «Вы:» in the chat list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -642,6 +648,10 @@ impl ClientDb {
             "cleared_before_seq",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        // Stage 2B: a direct chat with a user of another node carries the peer's
+        // node id and name for the compact federation badge.
+        ensure_column(&conn, "chats", "peer_node_id", "TEXT")?;
+        ensure_column(&conn, "chats", "peer_node_name", "TEXT")?;
         ensure_column(&conn, "chats", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&conn, "messages", "thread_root_id", "TEXT")?;
         ensure_column(
@@ -769,8 +779,9 @@ impl ClientDb {
         conn.execute(
             "INSERT INTO chats (id, kind, peer_id, title, last_message_at, unread, last_seq, role,
                     peer_online, peer_presence_status, peer_last_seen_at, pinned_message_id, avatar_id,
-                    avatar_hash, description, peer_read_seq, is_channel, comments_enabled, is_official)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                    avatar_hash, description, peer_read_seq, is_channel, comments_enabled, is_official,
+                    peer_node_id, peer_node_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 peer_id = excluded.peer_id,
@@ -807,6 +818,8 @@ impl ClientDb {
                 is_channel = excluded.is_channel,
                 comments_enabled = excluded.comments_enabled,
                 is_official = excluded.is_official,
+                peer_node_id = excluded.peer_node_id,
+                peer_node_name = excluded.peer_node_name,
                 -- The official channel can never be archived; heal a stale row.
                 is_archived = CASE
                     WHEN excluded.is_official = 1 THEN 0
@@ -830,7 +843,9 @@ impl ClientDb {
                 chat.peer_read_seq,
                 if chat.is_channel { 1 } else { 0 },
                 if chat.comments_enabled { 1 } else { 0 },
-                if chat.is_official { 1 } else { 0 }
+                if chat.is_official { 1 } else { 0 },
+                chat.peer_node_id,
+                chat.peer_node_name
             ],
         )?;
         // Refresh the preview line from the newest surviving stored message.
@@ -870,7 +885,8 @@ impl ClientDb {
                     (SELECT m.sender_id FROM messages m
                      WHERE m.chat_id = c.id AND m.deleted = 0
                        AND m.thread_root_id IS NULL
-                     ORDER BY m.created_at DESC, m.seq DESC LIMIT 1)
+                     ORDER BY m.created_at DESC, m.seq DESC LIMIT 1),
+                    c.peer_node_id, c.peer_node_name
              FROM chats c
              -- A DM deleted from this device stays hidden until it gets a message.
              WHERE c.hidden = 0
@@ -916,6 +932,8 @@ impl ClientDb {
                     marked_unread: r.get::<_, i64>(24)? != 0,
                     cleared_before_seq: r.get(25)?,
                     last_message_sender_id: r.get(27)?,
+                    peer_node_id: r.get(28)?,
+                    peer_node_name: r.get(29)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2019,8 +2037,8 @@ impl ClientDb {
             "INSERT INTO chats
                 (id, kind, peer_id, title, last_message_at, unread, last_seq, role,
                  peer_online, peer_last_seen_at, pinned_message_id, avatar_id, avatar_hash,
-                 description, peer_read_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13)
+                 description, peer_read_seq, peer_node_id, peer_node_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 peer_id = excluded.peer_id,
@@ -2032,6 +2050,8 @@ impl ClientDb {
                 avatar_hash = excluded.avatar_hash,
                 description = excluded.description,
                 peer_read_seq = MAX(chats.peer_read_seq, excluded.peer_read_seq),
+                peer_node_id = COALESCE(excluded.peer_node_id, chats.peer_node_id),
+                peer_node_name = COALESCE(excluded.peer_node_name, chats.peer_node_name),
                 last_seq = MAX(chats.last_seq, excluded.last_seq),
                 last_message_at = MAX(chats.last_message_at, excluded.last_message_at)",
             params![
@@ -2048,6 +2068,8 @@ impl ClientDb {
                 chat.avatar_hash,
                 chat.description,
                 chat.peer_read_seq,
+                chat.peer_node_id,
+                chat.peer_node_name,
             ],
         )?;
         Ok(())
@@ -3475,6 +3497,8 @@ mod tests {
             kind: ChatKind::Direct,
             title: "peer".into(),
             peer_id: Some("u2".into()),
+            peer_node_id: None,
+            peer_node_name: None,
             created_at: 0,
             last_message_at: 0,
             last_message: None,

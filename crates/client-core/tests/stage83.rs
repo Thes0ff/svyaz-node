@@ -12,6 +12,8 @@ fn chat(id: &str) -> ChatView {
         kind: "direct".to_string(),
         title: "Test".to_string(),
         peer_id: Some("peer".to_string()),
+        peer_node_id: None,
+        peer_node_name: None,
         last_message: None,
         last_message_sender_id: None,
         last_message_at: 0,

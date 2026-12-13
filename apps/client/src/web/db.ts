@@ -199,6 +199,8 @@ export class WebStore {
       kind: dto.kind,
       title: dto.title,
       peer_id: dto.peer_id ?? null,
+      peer_node_id: dto.peer_node_id ?? existing?.peer_node_id ?? null,
+      peer_node_name: dto.peer_node_name ?? existing?.peer_node_name ?? null,
       last_message: existing?.last_message ?? dto.last_message ?? null,
       last_message_sender_id:
         existing?.last_message_sender_id ??

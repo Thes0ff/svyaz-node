@@ -46,6 +46,9 @@ pub struct AcceptResult {
     /// `(device_id, user_id)` pairs that must confirm delivery — every active
     /// device of every member except the uploading device.
     pub recipients: Vec<(String, String)>,
+    /// BLAKE3 root of the stored bytes. Advertised to a federated peer so its
+    /// copy can be verified before caching.
+    pub blake3: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,11 +189,11 @@ impl RelayStore {
         let media_id = uuid::Uuid::new_v4().to_string();
         let path = self.blob_path(&media_id);
 
-        let (sha256, size_bytes) = match source {
+        let (sha256, size_bytes, computed_blake3) = match source {
             Some(src) => {
-                let (sha, size) = hash_file(&src)?;
+                let (sha, size, b3) = hash_file(&src)?;
                 move_into_place(&src, &path)?;
-                (sha, size)
+                (sha, size, b3)
             }
             None => {
                 let sha256 = hex::encode(Sha256::digest(&req.bytes));
@@ -206,9 +209,15 @@ impl RelayStore {
                 }
                 std::fs::rename(&part, &path)
                     .map_err(|e| DbError::Invalid(format!("rename {part:?}: {e}")))?;
-                (sha256, size_bytes)
+                let b3 = blake3::hash(&req.bytes).to_hex().to_string();
+                (sha256, size_bytes, b3)
             }
         };
+        if let Some(expected) = req.blake3.as_deref() {
+            if !expected.eq_ignore_ascii_case(&computed_blake3) {
+                return Err(DbError::Invalid("blake3 загрузки не совпадает".into()));
+            }
+        }
 
         let media = MediaInfo {
             media_id: media_id.clone(),
@@ -233,6 +242,7 @@ impl RelayStore {
         if let Some(hash) = req.blake3.as_deref() {
             self.db.set_media_blake3(&media_id, hash)?;
         }
+        self.db.set_media_blake3(&media_id, &computed_blake3)?;
         let seq = self.db.insert_thread_message(
             &req.message_id,
             &req.chat_id,
@@ -249,6 +259,15 @@ impl RelayStore {
         let members = self.db.chat_member_ids(&req.chat_id)?;
         let mut recipients = Vec::new();
         for member in members {
+            // A remote (shadow) member is one node, not a list of devices: the
+            // peer acknowledges the blob once it cached it locally.
+            if let Some(node_id) = self.db.remote_node_id_for_user(&member)? {
+                let device_id = format!("node:{node_id}");
+                self.db
+                    .add_media_recipient(&media_id, &device_id, &member)?;
+                recipients.push((device_id, member));
+                continue;
+            }
             let devices = self.db.devices_for_user(&member)?;
             if devices.is_empty() {
                 // Legacy account that never logged in with a device-aware
@@ -322,7 +341,64 @@ impl RelayStore {
             media,
             message,
             recipients,
+            blake3: computed_blake3,
         })
+    }
+
+    /// Read a full blob for a peer node. Only allowed when the blob belongs to a
+    /// federated direct chat with exactly that node — a peer can never probe
+    /// blobs of local or other peers' chats. Returns `(bytes, BLAKE3 hex)`.
+    pub fn read_blob_for_node(&self, media_id: &str, node_id: &str) -> DbResult<(Vec<u8>, String)> {
+        let (path, status, chat_id) = self
+            .db
+            .media_location(media_id)?
+            .ok_or_else(|| DbError::NotFound(format!("media {media_id}")))?;
+        if status == "deleted" || status == "remote" {
+            return Err(DbError::NotFound(format!("media {media_id} expired")));
+        }
+        match self.db.chat_remote_node(&chat_id)? {
+            Some(owner) if owner == node_id => {}
+            _ => return Err(DbError::NotFound(format!("media {media_id}"))),
+        }
+        let bytes = std::fs::read(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                DbError::NotFound(format!("media {media_id} expired"))
+            } else {
+                DbError::Invalid(format!("read {path:?}: {e}"))
+            }
+        })?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        Ok((bytes, hash))
+    }
+
+    /// Store a blob fetched from a peer into the local relay and arm the acks of
+    /// every local device that still needs it. Returns the computed BLAKE3 root.
+    pub fn cache_remote_blob(
+        &self,
+        media_id: &str,
+        bytes: &[u8],
+        recipients: &[(String, String)],
+    ) -> DbResult<String> {
+        let path = self.blob_path(media_id);
+        let part = path.with_extension("part");
+        std::fs::write(&part, bytes)
+            .map_err(|e| DbError::Invalid(format!("write {part:?}: {e}")))?;
+        std::fs::rename(&part, &path)
+            .map_err(|e| DbError::Invalid(format!("rename {path:?}: {e}")))?;
+        let now = now_ms();
+        let expires_at = now + self.ttl_secs * 1000;
+        self.db
+            .mark_remote_media_cached(media_id, path.to_string_lossy().as_ref(), expires_at)?;
+        for (device_id, user_id) in recipients {
+            self.db.add_media_recipient(media_id, device_id, user_id)?;
+        }
+        Ok(blake3::hash(bytes).to_hex().to_string())
+    }
+
+    /// A peer node confirmed it stored the blob: treat `node:<id>` as one
+    /// recipient and let the normal last-ack unlink run.
+    pub fn ack_node(&self, media_id: &str, node_id: &str) -> DbResult<DeliveryOutcome> {
+        self.mark_delivered(media_id, &format!("node:{node_id}"))
     }
 
     /// Confirm local storage by one device. When the last device acks, the file
@@ -677,10 +753,11 @@ fn read_range(file: &mut std::fs::File, path: &str, start: u64, end: u64) -> DbR
     Ok(bytes)
 }
 
-fn hash_file(path: &Path) -> DbResult<(String, i64)> {
+fn hash_file(path: &Path) -> DbResult<(String, i64, String)> {
     let mut file =
         std::fs::File::open(path).map_err(|e| DbError::Invalid(format!("open {path:?}: {e}")))?;
     let mut hasher = Sha256::new();
+    let mut b3 = blake3::Hasher::new();
     let mut buf = vec![0u8; 1024 * 1024];
     let mut total: i64 = 0;
     loop {
@@ -691,9 +768,14 @@ fn hash_file(path: &Path) -> DbResult<(String, i64)> {
             break;
         }
         hasher.update(&buf[..read]);
+        b3.update(&buf[..read]);
         total += read as i64;
     }
-    Ok((hex::encode(hasher.finalize()), total))
+    Ok((
+        hex::encode(hasher.finalize()),
+        total,
+        b3.finalize().to_hex().to_string(),
+    ))
 }
 
 fn move_into_place(source: &Path, destination: &Path) -> DbResult<()> {

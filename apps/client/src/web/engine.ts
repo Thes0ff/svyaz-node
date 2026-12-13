@@ -20,6 +20,7 @@ import type {
   ConnectionState,
   E2eDeviceInfo,
   E2eMemberInfo,
+  FederatedUserInfo,
   FileDownloadStage,
   GroupCallInfo,
   GroupCallParticipant,
@@ -2838,6 +2839,11 @@ export class WebEngine {
   async createChat(peerUsername: string): Promise<ChatView> {
     const dto = await this.api.post<ChatDto>("/api/chats", { peer_username: peerUsername });
     return this.storeChat(dto);
+  }
+
+  /** Resolve `name` or `name@node` on the home node (federation stage 2B). */
+  async resolveFederatedUser(handle: string): Promise<FederatedUserInfo> {
+    return this.api.post<FederatedUserInfo>("/api/federation/users/resolve", { handle });
   }
 
   async createGroupChat(

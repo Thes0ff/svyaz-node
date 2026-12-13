@@ -13,11 +13,12 @@ use messeger_client_core::{
 use messeger_shared::CallParticipantState;
 use messeger_shared::{
     AdminRecoveryCodeResponse, AdminUserDto, AvatarUploadResponse, BackupCodesResponse,
-    BlockedUserDto, CallDto, CallKind, CallSignal, ChatMemberKey, ChatMemberRole, FeedbackCreated,
-    FeedbackReportDto, FeedbackRequest, GroupCallInfo, GroupInviteDto, GroupInviteInfo,
-    IceConfigResponse, InviteCodeInfo, InviteValidation, MediaKind, PresenceStatus, ReactionDto,
-    ReleaseInfo, SecurityStatus, ServerInfoResponse, SessionInfo, TotpEnableResponse,
-    TotpSetupResponse, UserDto, UserSearchResult, AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
+    BlockedUserDto, CallDto, CallKind, CallSignal, ChatMemberKey, ChatMemberRole,
+    FederatedUserInfo, FeedbackCreated, FeedbackReportDto, FeedbackRequest, GroupCallInfo,
+    GroupInviteDto, GroupInviteInfo, IceConfigResponse, InviteCodeInfo, InviteValidation,
+    MediaKind, PresenceStatus, ReactionDto, ReleaseInfo, SecurityStatus, ServerInfoResponse,
+    SessionInfo, TotpEnableResponse, TotpSetupResponse, UserDto, UserSearchResult,
+    AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1114,6 +1115,17 @@ async fn create_chat(
 ) -> Result<ChatView, String> {
     let engine = state.engine.clone();
     engine.create_chat(&peer_username).await.map_err(err)
+}
+
+/// Resolve `name` or `name@node` on the home node; remote peers come back with
+/// their device keys so the normal E2E send path works unchanged.
+#[tauri::command]
+async fn resolve_federated_user(
+    state: tauri::State<'_, AppState>,
+    handle: String,
+) -> Result<FederatedUserInfo, String> {
+    let engine = state.engine.clone();
+    engine.resolve_federated_user(&handle).await.map_err(err)
 }
 
 #[tauri::command]
@@ -4131,6 +4143,7 @@ pub fn run() {
             ice_config,
             set_server_url,
             create_chat,
+            resolve_federated_user,
             create_saved_chat,
             create_group_chat,
             search_users,

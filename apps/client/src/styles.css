@@ -11692,6 +11692,41 @@ button.danger:hover:not(:disabled) {
   color: var(--accent, #2f66e6);
 }
 
+/* -- federation of nodes (0.6.2, stage 2B) -------------------------------- */
+
+.federation-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  color: var(--accent, #2f66e6);
+  background: color-mix(in srgb, var(--accent, #2f66e6) 14%, transparent);
+}
+
+.chat-head-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 34vw;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--accent, #2f66e6);
+  background: color-mix(in srgb, var(--accent, #2f66e6) 12%, transparent);
+  font-size: 11px;
+  line-height: 16px;
+  vertical-align: 1px;
+}
+
+.chat-head-node-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .official-inline {
   display: inline-flex;
   align-items: center;

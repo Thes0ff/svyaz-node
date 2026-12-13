@@ -271,6 +271,8 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return undefined;
     case "create_chat":
       return engine.createChat(str(args, "peerUsername")) satisfies Promise<ChatView>;
+    case "resolve_federated_user":
+      return engine.resolveFederatedUser(str(args, "handle"));
     case "create_group_chat":
       return engine.createGroupChat(
         str(args, "title"),

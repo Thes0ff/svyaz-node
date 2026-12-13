@@ -88,6 +88,33 @@ pub struct FederationOutboxStats {
     pub dead: i64,
 }
 
+/// Registry row of a remote (shadow) user (`remote_users`). The local `users`
+/// row carries the canonical `<username>@<node_id>` login name and is never
+/// able to authenticate; this row remembers where that person really lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteUserRow {
+    pub node_id: String,
+    pub username: String,
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_hash: Option<String>,
+    pub node_name: String,
+    pub base_url: String,
+}
+
+/// Where a media blob really lives when it arrived from another node. The blob
+/// is fetched lazily through the S2S endpoint, verified by BLAKE3 and cached in
+/// the local relay before the client ever sees the bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteMediaRow {
+    pub media_id: String,
+    pub remote_node_id: String,
+    pub remote_media_id: String,
+    pub remote_blake3: Option<String>,
+    pub status: String,
+    pub tmp_path: String,
+}
+
 /// One resumable upload session (metadata fixed at `init`).
 #[derive(Debug, Clone)]
 pub struct MediaUploadRow {
@@ -633,6 +660,17 @@ impl Db {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS federation_peers (\n                 node_id       TEXT PRIMARY KEY,\n                 public_key    TEXT NOT NULL UNIQUE,\n                 fingerprint   TEXT NOT NULL,\n                 base_url      TEXT NOT NULL,\n                 node_name     TEXT NOT NULL,\n                 trust_state   TEXT NOT NULL DEFAULT 'tofu',\n                 created_at    INTEGER NOT NULL,\n                 updated_at    INTEGER NOT NULL,\n                 last_seen_at  INTEGER,\n                 last_error    TEXT\n             );\n             -- One address, one identity: a domain may never point at two keys.\n             CREATE UNIQUE INDEX IF NOT EXISTS idx_federation_peers_base_url\n                 ON federation_peers(base_url);\n             CREATE TABLE IF NOT EXISTS federation_inbox (\n                 id             INTEGER PRIMARY KEY AUTOINCREMENT,\n                 sender_node_id TEXT NOT NULL,\n                 event_id       TEXT NOT NULL,\n                 event_type     TEXT NOT NULL,\n                 created_at     INTEGER NOT NULL,\n                 payload_json   TEXT NOT NULL,\n                 received_at    INTEGER NOT NULL,\n                 UNIQUE(sender_node_id, event_id)\n             );\n             CREATE TABLE IF NOT EXISTS federation_outbox (\n                 event_id       TEXT NOT NULL,\n                 target_node_id TEXT NOT NULL,\n                 event_type     TEXT NOT NULL,\n                 payload_json   TEXT NOT NULL,\n                 status         TEXT NOT NULL DEFAULT 'pending',\n                 attempts       INTEGER NOT NULL DEFAULT 0,\n                 next_retry_at  INTEGER NOT NULL,\n                 last_error     TEXT,\n                 created_at     INTEGER NOT NULL,\n                 delivered_at   INTEGER,\n                 PRIMARY KEY (event_id, target_node_id)\n             );\n             CREATE INDEX IF NOT EXISTS idx_federation_outbox_due\n                 ON federation_outbox(status, next_retry_at);",
         )?;
+        // Stage 2B: federated direct messages. A remote contact is a shadow
+        // `users` row (canonical username `<username>@<node_id>`, no password,
+        // never able to log in) so chats, members, devices and messages keep
+        // working unchanged. The registry below maps the remote identity to it.
+        ensure_column(&conn, "users", "remote_node_id", "TEXT")?;
+        ensure_column(&conn, "media_blobs", "remote_node_id", "TEXT")?;
+        ensure_column(&conn, "media_blobs", "remote_media_id", "TEXT")?;
+        ensure_column(&conn, "media_blobs", "remote_blake3", "TEXT")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS remote_users (\n                 node_id      TEXT NOT NULL,\n                 username     TEXT NOT NULL,\n                 user_id      TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,\n                 display_name TEXT NOT NULL DEFAULT '',\n                 avatar_hash  TEXT,\n                 node_name    TEXT NOT NULL DEFAULT '',\n                 base_url     TEXT NOT NULL DEFAULT '',\n                 created_at   INTEGER NOT NULL,\n                 updated_at   INTEGER NOT NULL,\n                 PRIMARY KEY (node_id, username)\n             );\n             CREATE INDEX IF NOT EXISTS idx_remote_users_user\n                 ON remote_users(user_id);\n             CREATE INDEX IF NOT EXISTS idx_users_remote_node\n                 ON users(remote_node_id);",
+        )?;
         Ok(())
     }
 
@@ -784,7 +822,221 @@ impl Db {
 
     pub fn count_users(&self) -> DbResult<i64> {
         let conn = self.conn();
-        Ok(conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?)
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE remote_node_id IS NULL",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    // -- federated (shadow) users ----------------------------------------
+
+    /// The remote node a local `users` row acts as a shadow for.
+    pub fn remote_node_id_for_user(&self, user_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT remote_node_id FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Registry row of a shadow user, if `user_id` is one.
+    pub fn remote_user_row(&self, user_id: &str) -> DbResult<Option<RemoteUserRow>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT node_id, username, user_id, display_name, avatar_hash, node_name, base_url
+                   FROM remote_users WHERE user_id = ?1",
+                params![user_id],
+                map_remote_user,
+            )
+            .optional()?)
+    }
+
+    /// Registry row of a shadow user by its real home node and plain username.
+    pub fn remote_user_by_handle(
+        &self,
+        node_id: &str,
+        username: &str,
+    ) -> DbResult<Option<RemoteUserRow>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT node_id, username, user_id, display_name, avatar_hash, node_name, base_url
+                   FROM remote_users WHERE node_id = ?1 AND username = ?2",
+                params![node_id, username],
+                map_remote_user,
+            )
+            .optional()?)
+    }
+
+    /// Create or refresh the shadow `users` row and its `remote_users` registry
+    /// entry. The canonical login name is `<username>@<node_id>`: it can never
+    /// collide with a real account (`@` is not allowed in usernames) and makes
+    /// the remote identity visible in every chat/member query unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_remote_user(
+        &self,
+        node_id: &str,
+        username: &str,
+        display_name: &str,
+        avatar_hash: Option<&str>,
+        node_name: &str,
+        base_url: &str,
+        now: i64,
+    ) -> DbResult<UserDto> {
+        let display = display_name.trim();
+        let display = if display.is_empty() {
+            username
+        } else {
+            display
+        };
+        let user_id = {
+            let conn = self.conn();
+            let tx = conn.unchecked_transaction()?;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT user_id FROM remote_users WHERE node_id = ?1 AND username = ?2",
+                    params![node_id, username],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let id = match existing {
+                Some(id) => {
+                    tx.execute(
+                        "UPDATE remote_users
+                            SET display_name = ?3, avatar_hash = COALESCE(?4, avatar_hash),
+                                node_name = ?5, base_url = ?6, updated_at = ?7
+                          WHERE node_id = ?1 AND username = ?2",
+                        params![
+                            node_id,
+                            username,
+                            display,
+                            avatar_hash,
+                            node_name,
+                            base_url,
+                            now
+                        ],
+                    )?;
+                    tx.execute(
+                        "UPDATE users
+                            SET display_name = ?2, avatar_hash = COALESCE(?3, avatar_hash)
+                          WHERE id = ?1",
+                        params![id, display, avatar_hash],
+                    )?;
+                    id
+                }
+                None => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let canonical = format!("{username}@{node_id}");
+                    tx.execute(
+                        "INSERT INTO users
+                            (id, username, display_name, created_at, last_seen_at, remote_node_id)
+                         VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                        params![id, canonical, display, now, node_id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO remote_users
+                            (node_id, username, user_id, display_name, avatar_hash, node_name,
+                             base_url, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                        params![
+                            node_id,
+                            username,
+                            id,
+                            display,
+                            avatar_hash,
+                            node_name,
+                            base_url,
+                            now
+                        ],
+                    )?;
+                    id
+                }
+            };
+            tx.commit()?;
+            id
+        };
+        // The transaction guard is gone: `user_by_id` may lock again.
+        self.user_by_id(&user_id)?
+            .ok_or_else(|| DbError::NotFound("shadow user vanished".into()))
+    }
+
+    /// Remember (or refresh) one device of a remote person. The stored device id
+    /// is namespaced with the node id, so a hostile peer cannot hijack a local
+    /// device row through `publish_device_key`'s upsert-by-device-id.
+    pub fn upsert_remote_device(
+        &self,
+        user_id: &str,
+        node_id: &str,
+        device_id: &str,
+        device_name: &str,
+        public_key: &str,
+    ) -> DbResult<()> {
+        let device_id = device_id.trim();
+        if device_id.is_empty() || public_key.trim().is_empty() {
+            return Ok(());
+        }
+        let stored = format!("{node_id}/{device_id}");
+        self.publish_device_key(user_id, &stored, "", device_name, public_key)?;
+        Ok(())
+    }
+
+    /// Canonical cross-node identity of a user: `<username>@<node_id>`. For a
+    /// shadow row the stored username already is that string.
+    pub fn canonical_user_handle(
+        &self,
+        user_id: &str,
+        own_node_id: &str,
+    ) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT username, remote_node_id FROM users WHERE id = ?1",
+                params![user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(username, remote)| match remote {
+            Some(_) => username,
+            None => format!("{username}@{own_node_id}"),
+        }))
+    }
+
+    /// Home node of a federated direct chat, if it has a remote member.
+    pub fn chat_remote_node(&self, chat_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT u.remote_node_id
+                   FROM chat_members cm JOIN users u ON u.id = cm.user_id
+                  WHERE cm.chat_id = ?1 AND u.remote_node_id IS NOT NULL
+                  LIMIT 1",
+                params![chat_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// `(shadow_user_id, node_id)` of the remote member of a federated chat.
+    pub fn chat_remote_member(&self, chat_id: &str) -> DbResult<Option<(String, String)>> {
+        let conn = self.conn();
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT u.id, u.remote_node_id
+                   FROM chat_members cm JOIN users u ON u.id = cm.user_id
+                  WHERE cm.chat_id = ?1 AND u.remote_node_id IS NOT NULL
+                  LIMIT 1",
+                params![chat_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(id, node)| node.map(|node| (id, node))))
     }
 
     /// `true` once the node has an administrator, i.e. first-run setup is done.
@@ -1350,6 +1602,7 @@ impl Db {
                     u.is_server_admin, COALESCE(s.totp_enabled, 0),
                     COALESCE(s.backup_mode, 'server')
              FROM users u LEFT JOIN user_security s ON s.user_id = u.id
+             WHERE u.remote_node_id IS NULL
              ORDER BY u.created_at ASC",
         )?;
         let rows = stmt
@@ -1801,8 +2054,9 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT u.id, u.username, u.display_name, u.avatar_id, u.avatar_hash
              FROM users u
-             WHERE u.id <> ?1
-               AND (LOWER(u.username) LIKE ?2 ESCAPE '\\'
+              WHERE u.id <> ?1
+                AND u.remote_node_id IS NULL
+                AND (LOWER(u.username) LIKE ?2 ESCAPE '\\'
                     OR LOWER(u.display_name) LIKE ?2 ESCAPE '\\')
                AND NOT EXISTS (
                     SELECT 1 FROM blocked_users b
@@ -2217,6 +2471,45 @@ impl Db {
         Ok(chat_id)
     }
 
+    /// Same as [`Self::get_or_create_direct_chat`], but a new chat gets the
+    /// deterministic `chat_id` shared with the remote node. The E2E wrapping key
+    /// is derived from `chat_id`, so both sides must agree on it byte for byte.
+    pub fn get_or_create_direct_chat_with_id(
+        &self,
+        chat_id: &str,
+        a: &str,
+        b: &str,
+    ) -> DbResult<String> {
+        let conn = self.conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT c.id FROM chats c
+                 JOIN chat_members m1 ON m1.chat_id = c.id AND m1.user_id = ?1
+                 JOIN chat_members m2 ON m2.chat_id = c.id AND m2.user_id = ?2
+                 WHERE c.kind = 'direct'
+                   AND (SELECT COUNT(*) FROM chat_members m3 WHERE m3.chat_id = c.id) = 2
+                 LIMIT 1",
+                params![a, b],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let now = now_ms();
+        conn.execute(
+            "INSERT OR IGNORE INTO chats (id, kind, title, created_at, last_message_at)
+             VALUES (?1, 'direct', '', ?2, ?2)",
+            params![chat_id, now],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_members (chat_id, user_id, joined_at)
+             VALUES (?1, ?2, ?3), (?1, ?4, ?3)",
+            params![chat_id, a, now, b],
+        )?;
+        Ok(chat_id.to_string())
+    }
+
     /// The owner's single “Saved messages” chat, created on first use.
     pub fn get_or_create_saved_chat(&self, user_id: &str) -> DbResult<String> {
         let conn = self.conn();
@@ -2314,8 +2607,13 @@ impl Db {
             )?;
             let peer = if kind == ChatKind::Direct {
                 conn.query_row(
-                    "SELECT u.id, u.username, u.last_seen_at, u.avatar_id, u.avatar_hash
+                    "SELECT u.id,
+                            CASE WHEN u.remote_node_id IS NOT NULL AND u.display_name <> ''
+                                 THEN u.display_name ELSE u.username END,
+                            u.last_seen_at, u.avatar_id, u.avatar_hash,
+                            u.remote_node_id, ru.node_name
                      FROM chat_members cm JOIN users u ON u.id = cm.user_id
+                     LEFT JOIN remote_users ru ON ru.user_id = u.id
                      WHERE cm.chat_id = ?1 AND cm.user_id <> ?2 LIMIT 1",
                     params![chat_id, user_id],
                     |r| {
@@ -2325,6 +2623,8 @@ impl Db {
                             r.get::<_, i64>(2)?,
                             r.get::<_, Option<String>>(3)?,
                             r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
                         ))
                     },
                 )
@@ -2374,11 +2674,17 @@ impl Db {
                 id: chat_id,
                 kind,
                 title: match &peer {
-                    Some((_, name, _, _, _)) => name.clone(),
+                    Some((_, name, _, _, _, _, _)) => name.clone(),
                     // Group chats keep the title chosen by the creator.
                     None => chat_title,
                 },
-                peer_id: peer.as_ref().map(|(id, _, _, _, _)| id.clone()),
+                peer_id: peer.as_ref().map(|(id, _, _, _, _, _, _)| id.clone()),
+                peer_node_id: peer
+                    .as_ref()
+                    .and_then(|(_, _, _, _, _, node, _)| node.clone()),
+                peer_node_name: peer
+                    .as_ref()
+                    .and_then(|(_, _, _, _, _, _, node_name)| node_name.clone()),
                 created_at,
                 last_message_at,
                 last_message,
@@ -2387,15 +2693,15 @@ impl Db {
                 role,
                 peer_online: false,
                 peer_presence_status: None,
-                peer_last_seen_at: peer.as_ref().map(|(_, _, seen, _, _)| *seen),
+                peer_last_seen_at: peer.as_ref().map(|(_, _, seen, _, _, _, _)| *seen),
                 pinned_message_id: pinned,
                 avatar_id: peer
                     .as_ref()
-                    .and_then(|(_, _, _, avatar, _)| avatar.clone())
+                    .and_then(|(_, _, _, avatar, _, _, _)| avatar.clone())
                     .or(chat_avatar_id),
                 avatar_hash: peer
                     .as_ref()
-                    .and_then(|(_, _, _, _, hash)| hash.clone())
+                    .and_then(|(_, _, _, _, hash, _, _)| hash.clone())
                     .or(chat_avatar_hash),
                 description: chat_description,
                 last_read_seq: my_read_seq,
@@ -2599,13 +2905,23 @@ impl Db {
 
     /// Devices of one user, newest session first. Rows are removed when their
     /// session is revoked, so this is the set that can still decrypt new data.
+    /// Devices of a shadow user are stored with a `<node_id>/` prefix; the
+    /// prefix is stripped so the wire format stays the remote's real device id.
     pub fn devices_for_user(&self, user_id: &str) -> DbResult<Vec<ChatMemberDevice>> {
         let conn = self.conn();
+        let remote_node: Option<String> = conn
+            .query_row(
+                "SELECT remote_node_id FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
         let mut stmt = conn.prepare(
             "SELECT device_id, device_name, public_key FROM user_devices
              WHERE user_id = ?1 ORDER BY last_seen_at DESC, created_at DESC",
         )?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(params![user_id], |r| {
                 Ok(ChatMemberDevice {
                     device_id: r.get(0)?,
@@ -2614,6 +2930,14 @@ impl Db {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(node) = remote_node {
+            let prefix = format!("{node}/");
+            for device in &mut rows {
+                if let Some(stripped) = device.device_id.strip_prefix(&prefix) {
+                    device.device_id = stripped.to_string();
+                }
+            }
+        }
         Ok(rows)
     }
 
@@ -4012,6 +4336,118 @@ impl Db {
         Ok(())
     }
 
+    /// Register a blob that still belongs to another node. The local row has a
+    /// fresh `media_id` and no file yet: [`crate::api`] fetches the bytes lazily
+    /// over S2S, verifies the BLAKE3 root and only then caches them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_remote_media_blob(
+        &self,
+        media: &MediaInfo,
+        message_id: &str,
+        chat_id: &str,
+        sender_id: &str,
+        remote_node_id: &str,
+        remote_media_id: &str,
+        remote_blake3: Option<&str>,
+        created_at: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO media_blobs
+                (media_id, message_id, chat_id, sender_id, type, mime, size_bytes, tmp_path,
+                 sha256, status, created_at, expires_at, width, height, duration_ms,
+                 remote_node_id, remote_media_id, remote_blake3)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, 'remote', ?9, 0, ?10, ?11, ?12,
+                     ?13, ?14, ?15)",
+            params![
+                media.media_id,
+                message_id,
+                chat_id,
+                sender_id,
+                media.kind.as_str(),
+                media.mime,
+                media.size_bytes,
+                media.sha256,
+                created_at,
+                media.width,
+                media.height,
+                media.duration_ms,
+                remote_node_id,
+                remote_media_id,
+                remote_blake3,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remote provenance of a blob (`None` for a normal relay blob).
+    pub fn remote_media(&self, media_id: &str) -> DbResult<Option<RemoteMediaRow>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT media_id, remote_node_id, remote_media_id, remote_blake3, status, tmp_path
+                   FROM media_blobs
+                  WHERE media_id = ?1 AND remote_node_id IS NOT NULL",
+                params![media_id],
+                |r| {
+                    Ok(RemoteMediaRow {
+                        media_id: r.get(0)?,
+                        remote_node_id: r.get(1)?,
+                        remote_media_id: r.get(2)?,
+                        remote_blake3: r.get(3)?,
+                        status: r.get(4)?,
+                        tmp_path: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// A fetched remote blob is now a normal local relay blob with a real path
+    /// and a fresh TTL; its device acks are armed by the caller.
+    pub fn mark_remote_media_cached(
+        &self,
+        media_id: &str,
+        tmp_path: &str,
+        expires_at: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE media_blobs SET tmp_path = ?2, expires_at = ?3, status = 'relay'
+              WHERE media_id = ?1",
+            params![media_id, tmp_path, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// Id of the newest live top-level message at or before `seq` (read-receipt
+    /// payloads carry a message id because seqs differ between nodes).
+    pub fn message_id_at_seq(&self, chat_id: &str, seq: i64) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT id FROM messages
+                  WHERE chat_id = ?1 AND seq <= ?2 AND deleted = 0
+                  ORDER BY seq DESC LIMIT 1",
+                params![chat_id, seq],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Local sequence number of one message id inside a chat.
+    pub fn message_seq(&self, chat_id: &str, message_id: &str) -> DbResult<Option<i64>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT seq FROM messages WHERE chat_id = ?1 AND id = ?2",
+                params![chat_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn add_media_recipient(
         &self,
         media_id: &str,
@@ -4733,6 +5169,18 @@ fn map_user(r: &Row<'_>) -> rusqlite::Result<UserDto> {
         avatar_hash: r.get(7)?,
         bio: r.get(8)?,
         read_receipts_enabled: r.get(9)?,
+    })
+}
+
+fn map_remote_user(r: &Row<'_>) -> rusqlite::Result<RemoteUserRow> {
+    Ok(RemoteUserRow {
+        node_id: r.get(0)?,
+        username: r.get(1)?,
+        user_id: r.get(2)?,
+        display_name: r.get(3)?,
+        avatar_hash: r.get(4)?,
+        node_name: r.get(5)?,
+        base_url: r.get(6)?,
     })
 }
 

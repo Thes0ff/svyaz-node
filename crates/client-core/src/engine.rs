@@ -31,21 +31,21 @@ use messeger_shared::{
     BackupCodesResponse, BlockedUserDto, CallDto, CallKind, CallSignal, ChangePasswordRequest,
     ChannelViewCount, ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatMemberDevice,
     ChatMemberKey, ChatMemberRole, ClientEvent, CreateChatRequest, CreateGroupChatRequest,
-    CreateInviteRequest, CreateInvitesRequest, EditMessageRequest, FeedbackCreated,
-    FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo, GroupCallParticipant,
-    GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse, IceServerConfig,
-    IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge,
-    LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
+    CreateInviteRequest, CreateInvitesRequest, EditMessageRequest, FederatedUserInfo,
+    FeedbackCreated, FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
+    GroupCallParticipant, GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse,
+    IceServerConfig, IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation,
+    LoginChallenge, LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
     MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto,
     MessageDto, MessageKind, PasswordConfirmRequest, PresenceStatus, PublishDeviceKeyRequest,
     PushTokenRequest, ReactionDto, RebindDeviceRequest, RecoverWithAdminCodeRequest,
     RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
-    RegisterRequest, ReleaseInfo, SecurityStatus, SendReactionRequest, SendTextRequest,
-    ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest,
-    SetupClaimRequest, SyncBundleDto, SyncBundleRequest, TotpEnableRequest, TotpEnableResponse,
-    TotpSetupResponse, UpdateChannelSettingsRequest, UpdateChatRequest, UpdateProfileRequest,
-    UserDto, UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES,
-    E2E_VERSION, MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
+    RegisterRequest, ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest,
+    SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest,
+    SetRoleRequest, SetupClaimRequest, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
+    TotpEnableResponse, TotpSetupResponse, UpdateChannelSettingsRequest, UpdateChatRequest,
+    UpdateProfileRequest, UserDto, UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES,
+    DEFAULT_CACHE_LIMIT_BYTES, E2E_VERSION, MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -2224,6 +2224,23 @@ impl Engine {
         self.db
             .chat(&chat.id)?
             .ok_or_else(|| EngineError::Other("чат не сохранился".into()))
+    }
+
+    /// Resolve `name` or `name@node` on the home node. A remote handle returns
+    /// the shadow user and its device keys, so the caller can immediately open
+    /// a chat and encrypt to it; a local one is just a lookup.
+    pub async fn resolve_federated_user(
+        &self,
+        handle: &str,
+    ) -> Result<FederatedUserInfo, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/federation/users/resolve")))?
+            .json(&ResolveUserRequest {
+                handle: handle.to_string(),
+            })
+            .send()
+            .await?;
+        parse_json(resp).await
     }
 
     /// Create a group chat. The creator becomes the admin immediately; every

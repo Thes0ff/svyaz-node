@@ -22,6 +22,23 @@ export interface BlockedUserDto {
   created_at: number;
 }
 
+/** One resolved `name@node` handle, returned by the home node. */
+export interface FederatedUserDevice {
+  device_id: string;
+  device_name?: string;
+  public_key?: string | null;
+}
+
+export interface FederatedUserInfo {
+  local: boolean;
+  user: UserDto;
+  node_id: string;
+  node_name: string;
+  base_url: string;
+  canonical_handle: string;
+  devices: FederatedUserDevice[];
+}
+
 /** One row of `GET /api/users/search` — never carries secrets. */
 export interface UserSearchResult {
   user_id: string;
@@ -74,6 +91,10 @@ export interface ChatView {
   kind: "direct" | "group" | "saved";
   title: string;
   peer_id: string | null;
+  /** Direct chat with a user of another node: canonical node id for the badge. */
+  peer_node_id?: string | null;
+  /** Human node name shown next to the federation badge. */
+  peer_node_name?: string | null;
   last_message: string | null;
   /** Sender of the previewed message when known locally (drives «Вы:»). */
   last_message_sender_id?: string | null;

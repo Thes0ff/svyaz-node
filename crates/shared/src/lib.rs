@@ -650,6 +650,13 @@ pub struct ChatDto {
     pub kind: ChatKind,
     pub title: String,
     pub peer_id: Option<String>,
+    /// Direct chat with a user of another node: the peer's canonical node id.
+    /// `None` for local chats, so an old relay and a local chat stay unchanged.
+    #[serde(default)]
+    pub peer_node_id: Option<String>,
+    /// Human name of the remote node (`/api/node/info`), for the federated badge.
+    #[serde(default)]
+    pub peer_node_name: Option<String>,
     pub created_at: i64,
     pub last_message_at: i64,
     pub last_message: Option<String>,
@@ -1680,6 +1687,52 @@ pub struct IceConfigResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateChatRequest {
     pub peer_username: String,
+}
+
+/// `POST /api/federation/users/resolve` — turn `username@node` into a local
+/// (shadow) user and, for remote peers, the E2E keys needed to write to them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolveUserRequest {
+    pub handle: String,
+}
+
+/// Public profile and E2E device keys of one user of a node. Served over S2S at
+/// `GET /api/federation/v1/users/:username/keys` and reused by the client
+/// resolve endpoint, so both paths always agree on the wire shape.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FederatedUserKeys {
+    pub node_id: String,
+    #[serde(default)]
+    pub node_name: String,
+    pub username: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+    /// Legacy account-level key; devices carry the per-installation keys.
+    #[serde(default)]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub devices: Vec<ChatMemberDevice>,
+}
+
+/// Result of resolving a handle on the home node: either a local account or a
+/// cached remote (shadow) user plus its node and device keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FederatedUserInfo {
+    /// `true` when the handle points at an account of this very node.
+    pub local: bool,
+    pub user: UserDto,
+    /// Canonical node id of the user.
+    pub node_id: String,
+    #[serde(default)]
+    pub node_name: String,
+    #[serde(default)]
+    pub base_url: String,
+    /// `<username>@<node_id>` — the stable cross-node identity.
+    pub canonical_handle: String,
+    #[serde(default)]
+    pub devices: Vec<ChatMemberDevice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
