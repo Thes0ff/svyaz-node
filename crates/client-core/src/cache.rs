@@ -102,6 +102,57 @@ impl MediaCache {
         &self.media_dir
     }
 
+    /// Stage 2D: previews live beside the evictable cache, so “clear cache”
+    /// keeps the tiny thumbnails that make a placeholder useful.
+    pub fn preview_dir(&self) -> PathBuf {
+        self.media_dir.join("previews")
+    }
+
+    fn preview_file(&self, preview_media_id: &str, mime: &str) -> PathBuf {
+        let safe: String = preview_media_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        self.preview_dir()
+            .join(format!("{safe}.{}", ext_for_mime(mime)))
+    }
+
+    /// Write a decrypted preview thumbnail and return its path. Previews are not
+    /// part of the LRU accounting: they are tiny and must survive eviction.
+    pub fn store_preview(
+        &self,
+        preview_media_id: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> ClientDbResult<PathBuf> {
+        let dir = self.preview_dir();
+        std::fs::create_dir_all(&dir)?;
+        let final_path = self.preview_file(preview_media_id, mime);
+        let part_path = final_path.with_extension("part");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&part_path)?;
+            f.write_all(bytes)?;
+            f.sync_all().ok();
+        }
+        std::fs::rename(&part_path, &final_path)?;
+        Ok(final_path)
+    }
+
+    /// Existing preview for one message, if its file still exists.
+    pub fn preview_bytes(&self, preview_media_id: &str, mime: &str) -> Option<Vec<u8>> {
+        let path = self.preview_file(preview_media_id, mime);
+        std::fs::read(path).ok()
+    }
+
+    pub fn remove_preview_at(&self, path: &str) {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!("cache: cannot delete preview {path}: {e}"),
+        }
+    }
+
     pub fn db(&self) -> &Arc<ClientDb> {
         &self.db
     }
@@ -375,6 +426,9 @@ impl MediaCache {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => tracing::warn!("cache: cannot delete {path}: {e}"),
             }
+        }
+        if let Some(path) = self.db.take_media_preview_path(message_id)? {
+            self.remove_preview_at(&path);
         }
         Ok(())
     }

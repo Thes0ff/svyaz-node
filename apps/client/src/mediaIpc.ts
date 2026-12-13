@@ -26,6 +26,43 @@ function statusEntry(payload: MediaPayload): LoadedMedia {
   return { status: "missing" };
 }
 
+/**
+ * Stage 2D: the encrypted preview as a display entry. `baseStatus` describes
+ * the original (`deferred`, `evicted`, `expired`, `missing`) so the bubble can
+ * still show the honest reason while the thumbnail is on screen.
+ */
+async function previewEntry(
+  message: MessageView,
+  baseStatus: LoadedMedia["status"],
+): Promise<LoadedMedia | null> {
+  if (message.media_kind !== "photo") return null;
+  let payload: MediaPayload;
+  try {
+    payload = await invoke<MediaPayload>("media_preview_payload", { messageId: message.id });
+  } catch {
+    return null;
+  }
+  if (payload.status !== "local" || !payload.data_b64) {
+    // The thumbnail vanished with the local storage (iOS PWA wipe): repair it
+    // lazily instead of leaving a bare placeholder.
+    try {
+      payload = await invoke<MediaPayload>("download_media_preview", { messageId: message.id });
+    } catch {
+      return null;
+    }
+  }
+  if (payload.status !== "local" || !payload.data_b64) return null;
+  const bytes = base64ToBytes(payload.data_b64);
+  if (bytes.byteLength === 0) return null;
+  return {
+    status: baseStatus,
+    mime: payload.mime || "image/jpeg",
+    size: payload.size_bytes || bytes.length,
+    url: URL.createObjectURL(new Blob([bytesBlobPart(bytes)], { type: payload.mime || "image/jpeg" })),
+    preview: true,
+  };
+}
+
 function buildEntry(
   payload: MediaPayload,
   message: MessageView,
@@ -91,7 +128,9 @@ export async function fetchMedia(message: MessageView): Promise<LoadedMedia> {
     const meta = await invoke<MediaPayload>("media_payload_meta", {
       messageId: message.id,
     });
-    if (meta.status !== "local") return statusEntry(meta);
+    if (meta.status !== "local") {
+      return (await previewEntry(message, statusEntry(meta).status)) ?? statusEntry(meta);
+    }
     const raw = await invoke<ArrayBuffer>("media_bytes", { messageId: message.id });
     const bytes = new Uint8Array(raw);
     // An empty body means the cached file vanished between the stat and the
@@ -105,5 +144,5 @@ export async function fetchMedia(message: MessageView): Promise<LoadedMedia> {
   if (payload.status === "local" && payload.data_b64) {
     return buildEntry(payload, message, base64ToBytes(payload.data_b64));
   }
-  return statusEntry(payload);
+  return (await previewEntry(message, statusEntry(payload).status)) ?? statusEntry(payload);
 }

@@ -264,8 +264,9 @@ async fn streams_a_remote_file_with_real_progress_and_never_saves_it_twice() {
         "re-opening must not re-download"
     );
 
-    // The relay blob was acked away after the first save, so deleting the local
-    // file honestly ends at `expired` — no dead «открыть» and no silent 404.
+    // The blob survives the ack now (stage 2D retention), so delete it from the
+    // permanent store the way a retention sweep would. The retry must end at
+    // `expired` — no dead «открыть» and no silent 404.
     std::fs::remove_file(&path).expect("delete saved file");
     assert!(
         bob.downloaded_file(&message.id)
@@ -279,6 +280,15 @@ async fn streams_a_remote_file_with_real_progress_and_never_saves_it_twice() {
         .expect("db read")
         .expect("message row");
     assert!(!view.file_downloaded, "the card falls back to «Скачать»");
+
+    // Server-side retention removed the ciphertext from the permanent store.
+    if let Ok(entries) = std::fs::read_dir(server_dir.path().join("blobs")) {
+        for entry in entries.flatten() {
+            if entry.path().is_file() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 
     let error = bob
         .download_file_to(&message.id, download_dir.path())

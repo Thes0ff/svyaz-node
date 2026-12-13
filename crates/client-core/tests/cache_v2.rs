@@ -26,7 +26,7 @@ fn find(list: Vec<MessageView>, id: &str) -> Option<MessageView> {
 }
 
 fn relay_files(server_dir: &Path) -> usize {
-    std::fs::read_dir(server_dir.join("tmp_relay"))
+    std::fs::read_dir(server_dir.join("blobs"))
         .map(|it| it.flatten().filter(|e| e.path().is_file()).count())
         .unwrap_or(0)
 }
@@ -89,8 +89,8 @@ async fn deferred_media_needs_manual_download_and_expires_when_blob_is_gone() {
     assert_eq!(got.status, "local");
     assert_eq!(
         relay_files(server_dir.path()),
-        0,
-        "acknowledging the only device frees the blob"
+        1,
+        "the blob stays in the permanent store after the ack"
     );
     assert_eq!(
         find(alice.messages(&chat.id, 100).unwrap(), &media.id)
@@ -120,8 +120,8 @@ async fn deferred_media_needs_manual_download_and_expires_when_blob_is_gone() {
         "deferred"
     );
 
-    // Simulate the relay GC / TTL deleting the blob.
-    if let Ok(entries) = std::fs::read_dir(server_dir.path().join("tmp_relay")) {
+    // Simulate a storage wipe / retention deletion of the blob.
+    if let Ok(entries) = std::fs::read_dir(server_dir.path().join("blobs")) {
         for entry in entries.flatten() {
             if entry.path().is_file() {
                 let _ = std::fs::remove_file(entry.path());

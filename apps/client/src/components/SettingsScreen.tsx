@@ -4,6 +4,7 @@ import { invoke } from "../bridge";
 import { diag } from "../diagnostics";
 import { formatBytes } from "../format";
 import type {
+  AdminStorageStats,
   AdminUserDto,
   BlockedUserDto,
   InviteCodeInfo,
@@ -12,6 +13,7 @@ import type {
   ReleaseInfo,
   ServerInfoResponse,
   SessionInfo,
+  StoragePruneResult,
   StorageStats,
   Theme,
   UserDto,
@@ -548,6 +550,160 @@ function DirectoryNodeCard() {
           <span className="switch-knob" />
         </button>
       </div>
+      {error && <div className="muted small">{error}</div>}
+    </div>
+  );
+}
+
+/** Stage 2D: node-side media retention policy and BlobStore usage. */
+function MediaStorageCard() {
+  const [settings, setSettings] = useState<NodeSettings | null>(null);
+  const [stats, setStats] = useState<AdminStorageStats | null>(null);
+  const [mode, setMode] = useState("max_disk_gb");
+  const [maxDiskGb, setMaxDiskGb] = useState(10);
+  const [ttlDays, setTtlDays] = useState(90);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const apply = useCallback((next: NodeSettings) => {
+    setSettings(next);
+    setMode(next.media_retention_mode);
+    setMaxDiskGb(next.media_max_disk_gb);
+    setTtlDays(next.media_ttl_days);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      invoke<NodeSettings>("admin_node_settings"),
+      invoke<AdminStorageStats>("admin_storage_stats"),
+    ])
+      .then(([next, usage]) => {
+        if (cancelled) return;
+        apply(next);
+        setStats(usage);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [apply]);
+
+  async function save() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await invoke<NodeSettings>("admin_set_media_retention", {
+        mode,
+        maxDiskGb,
+        ttlDays,
+      });
+      apply(next);
+      setStats(await invoke<AdminStorageStats>("admin_storage_stats"));
+      setNotice("Политика хранения обновлена");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function prune() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await invoke<StoragePruneResult>("admin_storage_prune");
+      setStats(result.stats);
+      setNotice(
+        `Удалено оригиналов: ${result.removed_originals}, превью: ${result.removed_previews} · ` +
+          `освобождено ${formatBytes(result.freed_bytes)}`,
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const used = stats?.used_bytes ?? 0;
+  const limit = stats?.limit_bytes ?? 0;
+  const percent = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const modeHelp =
+    mode === "forever"
+      ? "Файлы хранятся на узле, пока их не удалит администратор."
+      : mode === "ttl_days"
+        ? "Файлы старше указанного срока удаляются автоматически."
+        : "При переполнении квоты первыми удаляются самые старые тяжёлые оригиналы, превью остаются.";
+
+  return (
+    <div className="card">
+      <div className="setting-title">Хранилище медиа</div>
+      <p className="muted small">
+        Сервер видит только шифртекст: ни имён файлов, ни типа содержимого. Медиа
+        хранится на узле по выбранной политике.
+      </p>
+      <div className="usage-line">
+        <span className="usage-value">{formatBytes(used)}</span>
+        <span className="muted"> / {limit > 0 ? formatBytes(limit) : "без квоты"}</span>
+      </div>
+      <div className="storage-bar" role="img" aria-label={`Занято ${percent}% хранилища`}>
+        <span
+          className="storage-seg"
+          style={{ width: `${limit > 0 ? percent : used > 0 ? 100 : 0}%` }}
+        />
+      </div>
+      <div className="muted small">
+        Оригиналов: {stats?.originals_count ?? 0} ({formatBytes(stats?.originals_bytes ?? 0)}) · превью:{" "}
+        {stats?.previews_count ?? 0} ({formatBytes(stats?.previews_bytes ?? 0)})
+      </div>
+
+      <label className="field">
+        <span className="muted small">Политика хранения</span>
+        <select value={mode} onChange={(event) => setMode(event.target.value)}>
+          <option value="max_disk_gb">Ограничить размер (безопасно)</option>
+          <option value="ttl_days">Хранить N дней</option>
+          <option value="forever">Хранить всегда</option>
+        </select>
+      </label>
+      <p className="muted small">{modeHelp}</p>
+      {mode === "max_disk_gb" && (
+        <label className="field">
+          <span className="muted small">Максимум, ГБ</span>
+          <input
+            type="number"
+            min={1}
+            value={maxDiskGb}
+            onChange={(event) => setMaxDiskGb(Math.max(1, Number(event.target.value) || 1))}
+          />
+        </label>
+      )}
+      {mode === "ttl_days" && (
+        <label className="field">
+          <span className="muted small">Срок хранения, дней</span>
+          <input
+            type="number"
+            min={1}
+            value={ttlDays}
+            onChange={(event) => setTtlDays(Math.max(1, Number(event.target.value) || 1))}
+          />
+        </label>
+      )}
+      <div className="row-actions">
+        {!settings && <span className="muted small">Загрузка настроек узла…</span>}
+        <button type="button" disabled={busy || !settings} onClick={() => void save()}>
+          {busy ? "Сохранение…" : "Сохранить политику"}
+        </button>
+        <button type="button" className="ghost" disabled={busy} onClick={() => void prune()}>
+          Запустить очистку сейчас
+        </button>
+      </div>
+      {notice && <div className="muted small">{notice}</div>}
       {error && <div className="muted small">{error}</div>}
     </div>
   );
@@ -1857,6 +2013,7 @@ export default function SettingsScreen({
         <>
           <h3 className="section-title">Приглашения и доступ</h3>
           <DirectoryNodeCard />
+          <MediaStorageCard />
           <AdminAccess />
           <AdminFeedback />
         </>

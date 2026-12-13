@@ -449,8 +449,18 @@ export default function App() {
       const pending: MessageView[] = [];
       for (const message of list) {
         if (message.kind !== "media" || message.media_kind === "file") continue;
-        if (message.media_state !== "local" || lru.has(message.id)) continue;
+        // Stage 2D: photos also load when the original is missing — the queue
+        // then resolves their encrypted preview thumbnail.
+        if (message.media_kind !== "photo" && message.media_state !== "local") continue;
         if (mediaQueueItemsRef.current.has(message.id)) continue;
+        if (message.media_state === "local") {
+          // A thumbnail placeholder must not shadow the original that just
+          // landed in the cache.
+          const existing = lru.peek(message.id);
+          if (existing?.preview) lru.delete(message.id);
+        } else if (lru.has(message.id)) {
+          continue;
+        }
         pending.push(message);
       }
       if (pending.length === 0) return;

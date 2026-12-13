@@ -210,6 +210,22 @@ pub struct MediaRow {
     pub protected: bool,
 }
 
+/// Stage 2D: locally cached encrypted-preview thumbnail. It lives outside the
+/// evictable media cache so a cleared cache or an evicted original can still
+/// render a lightweight placeholder.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaPreviewRow {
+    pub message_id: String,
+    pub preview_media_id: String,
+    pub local_path: String,
+    pub mime: String,
+    pub size_bytes: i64,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub sha256: String,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KindUsage {
     pub kind: String,
@@ -268,6 +284,10 @@ pub struct PendingUploadRow {
     pub chunk_count: i64,
     pub container_path: String,
     pub envelope_json: String,
+    /// Stage 2D: encrypted thumbnail uploaded before the original. Persisted so
+    /// a resumed upload still links the preview to its message.
+    #[serde(default)]
+    pub preview_media_id: Option<String>,
     pub state: String,
     pub attempts: i64,
     pub created_at: i64,
@@ -526,6 +546,18 @@ impl ClientDb {
                 mime             TEXT NOT NULL DEFAULT ''
             );
 
+            CREATE TABLE IF NOT EXISTS media_previews (
+                message_id       TEXT PRIMARY KEY,
+                preview_media_id TEXT NOT NULL,
+                local_path       TEXT NOT NULL,
+                mime             TEXT NOT NULL,
+                size_bytes       INTEGER NOT NULL,
+                width            INTEGER,
+                height           INTEGER,
+                sha256           TEXT NOT NULL DEFAULT '',
+                created_at       INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS settings (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -755,6 +787,7 @@ impl ClientDb {
         // Must come after `CREATE TABLE pending_uploads`: on a fresh profile the
         // table does not exist yet, and `ALTER TABLE` on it would fail.
         ensure_column(&conn, "pending_uploads", "thread_root_id", "TEXT")?;
+        ensure_column(&conn, "pending_uploads", "preview_media_id", "TEXT")?;
         Ok(())
     }
 
@@ -2547,9 +2580,9 @@ impl ClientDb {
                  height, caption, forwarded_from, plaintext_sha256, ciphertext_sha256,
                  ciphertext_blake3, ciphertext_size, plaintext_size, local_media_id, chunk_count,
                  container_path, envelope_json, state, attempts, created_at, updated_at,
-                 thread_root_id)
+                 thread_root_id, preview_media_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
              ON CONFLICT(message_id) DO UPDATE SET
                 upload_id = excluded.upload_id,
                 ciphertext_sha256 = excluded.ciphertext_sha256,
@@ -2562,6 +2595,7 @@ impl ClientDb {
                 envelope_json = excluded.envelope_json,
                 state = excluded.state,
                 attempts = excluded.attempts,
+                preview_media_id = excluded.preview_media_id,
                 updated_at = excluded.updated_at",
             params![
                 row.message_id,
@@ -2589,6 +2623,7 @@ impl ClientDb {
                 row.created_at,
                 row.updated_at,
                 row.thread_root_id,
+                row.preview_media_id,
             ],
         )?;
         Ok(())
@@ -2602,7 +2637,7 @@ impl ClientDb {
                         width, height, caption, forwarded_from, plaintext_sha256,
                         ciphertext_sha256, ciphertext_blake3, ciphertext_size, plaintext_size,
                         local_media_id, chunk_count, container_path, envelope_json, state,
-                        attempts, created_at, updated_at, thread_root_id
+                        attempts, created_at, updated_at, thread_root_id, preview_media_id
                  FROM pending_uploads WHERE message_id = ?1",
                 params![message_id],
                 map_pending_upload,
@@ -2617,7 +2652,7 @@ impl ClientDb {
                     width, height, caption, forwarded_from, plaintext_sha256,
                     ciphertext_sha256, ciphertext_blake3, ciphertext_size, plaintext_size,
                     local_media_id, chunk_count, container_path, envelope_json, state,
-                    attempts, created_at, updated_at, thread_root_id
+                    attempts, created_at, updated_at, thread_root_id, preview_media_id
              FROM pending_uploads ORDER BY created_at ASC",
         )?;
         let rows = stmt
@@ -2813,6 +2848,81 @@ impl ClientDb {
             params![old_id, new_id],
         )?;
         Ok(())
+    }
+
+    // -- stage 2D: encrypted preview thumbnails ----------------------------
+
+    pub fn upsert_media_preview(&self, row: &MediaPreviewRow) -> ClientDbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO media_previews
+                (message_id, preview_media_id, local_path, mime, size_bytes, width, height,
+                 sha256, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(message_id) DO UPDATE SET
+                preview_media_id = excluded.preview_media_id,
+                local_path = excluded.local_path,
+                mime = excluded.mime,
+                size_bytes = excluded.size_bytes,
+                width = excluded.width,
+                height = excluded.height,
+                sha256 = excluded.sha256,
+                created_at = excluded.created_at",
+            params![
+                row.message_id,
+                row.preview_media_id,
+                row.local_path,
+                row.mime,
+                row.size_bytes,
+                row.width,
+                row.height,
+                row.sha256,
+                row.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn media_preview(&self, message_id: &str) -> ClientDbResult<Option<MediaPreviewRow>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT message_id, preview_media_id, local_path, mime, size_bytes, width,
+                        height, sha256, created_at
+                 FROM media_previews WHERE message_id = ?1",
+                params![message_id],
+                |r| {
+                    Ok(MediaPreviewRow {
+                        message_id: r.get(0)?,
+                        preview_media_id: r.get(1)?,
+                        local_path: r.get(2)?,
+                        mime: r.get(3)?,
+                        size_bytes: r.get(4)?,
+                        width: r.get(5)?,
+                        height: r.get(6)?,
+                        sha256: r.get(7)?,
+                        created_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Remove the preview row and return its path so the caller can unlink it.
+    pub fn take_media_preview_path(&self, message_id: &str) -> ClientDbResult<Option<String>> {
+        let conn = self.conn();
+        let path: Option<String> = conn
+            .query_row(
+                "SELECT local_path FROM media_previews WHERE message_id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        conn.execute(
+            "DELETE FROM media_previews WHERE message_id = ?1",
+            params![message_id],
+        )?;
+        Ok(path)
     }
 
     pub fn touch_media(&self, id: &str) -> ClientDbResult<()> {
@@ -3163,6 +3273,7 @@ const MESSAGE_COLUMNS: &str =
     "m.id, m.chat_id, m.sender_id, m.kind, m.body, m.media_id, m.created_at,
     m.seq, m.status, m.media_kind, m.media_mime, m.media_size, m.media_duration_ms,
     (SELECT CASE
+        WHEN m.media_state = 'expired' THEN 'expired'
         WHEN mc.id IS NOT NULL THEN 'local'
         WHEN mc2.id IS NOT NULL THEN 'evicted'
         ELSE 'pending' END
@@ -3272,6 +3383,7 @@ fn map_pending_upload(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingUploadRo
         created_at: r.get(22)?,
         updated_at: r.get(23)?,
         thread_root_id: r.get(24)?,
+        preview_media_id: r.get(25)?,
     })
 }
 

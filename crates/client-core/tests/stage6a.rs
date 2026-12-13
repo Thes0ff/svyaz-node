@@ -25,7 +25,7 @@ fn server_conn(dir: &Path) -> rusqlite::Connection {
 }
 
 fn relay_files(server_dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(server_dir.join("tmp_relay"))
+    std::fs::read_dir(server_dir.join("blobs"))
         .map(|entries| {
             entries
                 .filter_map(|entry| entry.ok())
@@ -367,9 +367,8 @@ async fn delete_for_me_and_for_everyone() {
         "used-bytes counter drops after the purge"
     );
 
-    // -- an undelivered relay blob is unlinked immediately -----------------
+    // -- an undelivered relay blob is unlinked on delete-for-everyone ----
     bob.stop_ws();
-    wait_relay(server_dir.path(), false, "previous blobs to drain").await;
 
     let pending = alice
         .send_media(
@@ -390,7 +389,18 @@ async fn delete_for_me_and_for_everyone() {
         .delete_message(&pending.id, true)
         .await
         .expect("delete pending media");
-    wait_relay(server_dir.path(), false, "the relay blob to vanish").await;
+    let pending_media_id = pending.media_id.clone().expect("media id");
+    wait_until("the pending blob to be marked deleted", || {
+        server_conn(server_dir.path())
+            .query_row(
+                "SELECT status FROM media_blobs WHERE media_id = ?1",
+                [&pending_media_id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|status| status == "deleted")
+    })
+    .await;
 
     let status: String = server_conn(server_dir.path())
         .query_row(
@@ -672,7 +682,6 @@ async fn arbitrary_files_stay_private_and_are_cache_managed() {
     let chat = alice.create_chat("bob").await.expect("create chat");
     bob.sync_all().await.expect("bob sync");
     bob.stop_ws();
-    wait_relay(server_dir.path(), false, "the relay to drain").await;
 
     let filename = "super-secret-plan.pdf";
     let marker = b"FILE-PLAINTEXT-MARKER-STAGE6A";
@@ -692,9 +701,18 @@ async fn arbitrary_files_stay_private_and_are_cache_managed() {
         .await
         .expect("send arbitrary file");
 
-    // The relay is holding only opaque ciphertext.
-    let blobs = wait_relay(server_dir.path(), true, "the file blob").await;
-    let stored = std::fs::read(&blobs[0]).expect("read relay blob");
+    // The permanent store is holding only opaque ciphertext for this message.
+    let media_id = file.media_id.clone().expect("server media id");
+    let blob_path = PathBuf::from(
+        server_conn(server_dir.path())
+            .query_row(
+                "SELECT tmp_path FROM media_blobs WHERE media_id = ?1",
+                [&media_id],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("blob path"),
+    );
+    let stored = std::fs::read(&blob_path).expect("read relay blob");
     assert!(
         !stored
             .windows(filename.len())
@@ -706,7 +724,6 @@ async fn arbitrary_files_stay_private_and_are_cache_managed() {
         "file content must be ciphertext in the relay"
     );
 
-    let media_id = file.media_id.clone().expect("server media id");
     {
         let conn = server_conn(server_dir.path());
         let (mime, rel_path): (String, String) = conn

@@ -20,12 +20,14 @@ pub use cache::{ext_for_mime, EvictionReport, MediaCache, StoreOutcome, SETTING_
 pub use chunk_cas::{CasReport, CasStats, ChunkCas, CAS_BUDGET_BYTES};
 #[cfg(not(target_os = "android"))]
 pub use compress::FfmpegTranscoder;
-pub use compress::{compress_photo, prepare_media, MediaTranscoder, PreparedMedia};
+pub use compress::{
+    compress_photo, prepare_media, prepare_preview, MediaTranscoder, PreparedMedia,
+};
 pub use crypto::{fingerprint, IdentityKeys, MessagePayload};
 pub use db::{
     media_category, ChatView, ClientDb, ClientDbError, DownloadedFile, KindUsage,
-    MediaCategoryCount, MediaRow, MessageLocation, MessageView, PendingUploadRow, SearchHit,
-    StorageStats, MEDIA_CATEGORIES,
+    MediaCategoryCount, MediaPreviewRow, MediaRow, MessageLocation, MessageView, PendingUploadRow,
+    SearchHit, StorageStats, MEDIA_CATEGORIES,
 };
 pub use engine::{
     default_server_url, fetch_server_info, resolve_profile, ChatE2eInfo, ConnectionState,

@@ -12,7 +12,8 @@
 //!   refused as a spoofed sender;
 //! * the outbox delivers a queued message after the peer node restarts;
 //! * media bytes are proxied over S2S, verified by BLAKE3, cached locally and
-//!   acknowledged so the sender's relay can release its copy.
+//!   acknowledged; the sender's permanent store keeps its copy under the node's
+//!   retention policy (stage 2D replaced the hard delete-on-ack).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -952,6 +953,7 @@ async fn federated_blob_is_proxied_verified_and_acknowledged() {
             e2e: Some(serde_json::to_string(&envelope).expect("envelope json")),
             reply_to_message_id: None,
             thread_root_id: None,
+            preview_media_id: None,
         })
         .send()
         .await
@@ -1053,18 +1055,36 @@ async fn federated_blob_is_proxied_verified_and_acknowledged() {
         payload.as_slice()
     );
 
-    // The peer's ack releases the sender's relay copy (Zero-Server Media).
-    let released = wait_until(15, || async {
-        a.state
-            .db
-            .media_location(&media_id_a)
+    // The peer's ack only updates delivery bookkeeping. Stage 2D retention keeps
+    // the sender's copy in the permanent store, so a re-download still works.
+    let a_address = a.dir.join("server.db");
+    let acked = wait_until(15, || {
+        let pending: i64 = rusqlite::Connection::open(&a_address)
             .ok()
-            .flatten()
-            .map(|(_, status, _)| status == "deleted")
-            .unwrap_or(false)
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM media_recipients\n                     WHERE media_id = ?1 AND state = 'pending'",
+                    [&media_id_a],
+                    |r| r.get(0),
+                )
+                .ok()
+            })
+            .unwrap_or(1);
+        async move { pending == 0 }
     })
     .await;
-    assert!(released, "the sender's blob must be deleted after the ack");
+    assert!(acked, "the peer node acknowledges the blob");
+    let (sender_blob, status, _) = a
+        .state
+        .db
+        .media_location(&media_id_a)
+        .expect("media row")
+        .expect("media row present");
+    assert_eq!(status, "relay", "delivery no longer retires the blob");
+    assert!(
+        Path::new(&sender_blob).exists(),
+        "retention keeps the ciphertext on disk"
+    );
 
     // A trusted node that is not a party of the chat cannot fetch the blob
     // over S2S: the blob is bound to the chat's federated peer.

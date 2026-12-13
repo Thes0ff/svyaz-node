@@ -33,7 +33,7 @@
 | --- | --- | --- |
 | **0** | Изоляция форка: свои идентификаторы, порты, каталоги, схема deep link; `BOOSTY_URL` одной константой; личные скрипты и домены убраны | **сделано** |
 | **1** | Установка узла одной командой: bootstrap-скрипт, TLS, systemd, первый админ, инвайты | **1A, 1B сделано**: узел, `install.sh`, Docker, QR-настройка; клиент — проверка подписи узла, TOFU, экран подключения и мастер первого админа; 1C — sidecar |
-| **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | **2A, 2B, 2C сделано**: S2S-транспорт, discovery, allowlist/open, админ-API и outbox; E2E-переписка `name@узел`, медиа через S2S-прокси и receipts; gossip-каталог никнеймов, папка «Запросы» и PoW против спама |
+| **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | **2A, 2B, 2C, 2D сделано**: S2S-транспорт, discovery, allowlist/open, админ-API и outbox; E2E-переписка `name@узел`, медиа через S2S-прокси и receipts; gossip-каталог никнеймов, папка «Запросы» и PoW против спама; постоянный BlobStore с политикой хранения и шифрованными превью |
 | **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | — |
 | **4** | Обновления: подписанные релизы, автообновление сервера и клиентов, `latest.json` на самом узле | — |
 | **5** | Мобильный паритет и звонки: настройка SFU/TURN, пуши iOS/Android, групповые звонки | — |
@@ -97,7 +97,8 @@ QUIC-транспорт», «устойчивое соединение на не
   WASAPI/cpal и AAudio; `native-call` — `session.rs` на `str0m`, `turn.rs`,
   `VideoSender`, jitter buffer и микшер.
 * `server` — axum + tokio + rusqlite: auth, чаты, relay, звонки, пуши,
-  статика PWA; бинарник `svyaz-server`.
+  статика PWA; бинарник `svyaz-server`. Медиа — `blob_store.rs`
+  (`BlobStore`/`LocalFsBlobStore`) + политика хранения в `relay.rs`.
 * `client-core` — `Engine`, SQLite, крипто, кэш, поиск, файлы, транспорт,
   аудио; единая точка для Tauri и web.
 * `apps/client` — Tauri v2 + React/TS; `src-tauri/src/lib.rs` — команды,
@@ -107,9 +108,12 @@ QUIC-транспорт», «устойчивое соединение на не
 
 ## 5. Жёсткие инварианты
 
-1. **Zero-Server Media.** Файл лежит в `<data_dir>/tmp_relay/` и удаляется
-   после `MEDIA_DELIVERED` от всех целевых устройств, иначе по TTL 24 ч
-   (GC 60 с, orphan `.part` тоже чистится).
+1. **Zero-Server Media.** Шифртекст живёт в `<data_dir>/blobs/`
+   (async `BlobStore`, `LocalFsBlobStore`), а `tmp_relay/` остаётся только
+   временной стоянкой чанков. Удаление решает политика узла
+   (`max_disk_gb` — по квоте с вытеснением старых тяжёлых оригиналов раньше
+   превью, `ttl_days`, `forever`); GC 60 с чистит только orphan `.part`.
+   Прерванная доставка больше не удаляет файл сразу после `MEDIA_DELIVERED`.
 2. **E2E-слепота сервера.** У E2E-сообщений `messages.body = NULL`; relay
    отдаёт `application/octet-stream`; на сервере нет текстов, имён файлов,
    MIME и метаданных пересылки/черновиков.
@@ -437,6 +441,52 @@ pnpm build:web      # dist-web/ для PWA
   nonce, один текст/медиа/звонки до accept, обмен после accept,
   `contacts_only` на обоих узлах, decline + block.
 
+### 7.5 Постоянное хранилище медиа (stage 2D)
+
+* `crates/server/src/blob_store.rs` — асинхронный trait `BlobStore` (`put`,
+  `get`, `head`, `delete`, `usage_stats`) и `LocalFsBlobStore` поверх
+  `<data_dir>/blobs`. Ключи безопасны, запись атомарна (`.part` → `.blob`),
+  чтение с `Range`. Блокирующие `*_blocking`-хелперы вызывает sync-relay
+  внутри `spawn_blocking`. Старые файлы из `tmp_relay/` переносятся в
+  `blobs/` при GC, `media_blobs.tmp_path` переуказывается.
+* Политика хранения в `node_settings` (и env
+  `SVYAZ_MEDIA_RETENTION_MODE`, `SVYAZ_MEDIA_MAX_DISK_GB`,
+  `SVYAZ_MEDIA_TTL_DAYS`): `max_disk_gb` (безопасный дефолт, 10 ГБ),
+  `ttl_days` (90 дней) или `forever`. Меняется без рестарта через
+  `PATCH /api/admin/node/settings` (`media_retention_mode`,
+  `media_max_disk_gb`, `media_ttl_days`) и в UI «Хранилище медиа».
+* Метаданные в `media_blobs`: `size_bytes`, `is_preview`, `created_at`,
+  `last_accessed_at`, `deleted_reason`. Ни имён файлов, ни MIME —
+  Zero-Knowledge. Прочитанность/TTL считаются по этим полям.
+* Вытеснение при переполнении квоты: сначала `is_preview = 0` и тяжёлые
+  оригиналы (≥ `HEAVY_ORIGINAL_BYTES` = 3 МиБ), затем мелкие оригиналы,
+  самыми последними — превью (`is_preview = 1`), внутри группы — старые по
+  `created_at`. Превью живут дольше оригиналов.
+* Админ-API (только `is_server_admin`): `GET /api/admin/storage/stats`
+  (байты/квота/счётчики), `POST /api/admin/storage/prune`
+  (`StoragePruneResult`: `removed_originals`, `removed_previews`,
+  `freed_bytes`). UI — блок «Хранилище медиа» в настройках.
+* Превью: клиент делает ≈320 px JPEG q70 (`media-sanitize::sanitize_preview` /
+  PWA `sanitizePreview`), шифрует тем же E2E-схемой и грузит отдельным blob
+  `POST /api/media/preview` (≤ 2 МиБ) → `PreviewUploadResponse`; оригинал
+  ссылается на `preview_media_id`. В `MessagePayload` — опциональные
+  `preview_media_id`, `preview_key_b64`, `preview_nonce_b64`, `preview_mime`,
+  `preview_plaintext_sha256`, `preview_width/height`; старые сообщения без
+  них читаются как раньше.
+* Клиент: превью в отдельном локальном хранилище (`media_previews` + каталог
+  `previews/`; PWA — IndexedDB-store `previews`, `DB_VERSION = 3`), очистка
+  кэша оригиналов их не трогает. Пропавший оригинал (LRU, `clear_cache`,
+  storage wipe iOS) → показываем превью; фото докачивается лениво по
+  видимости, видео/файлы — по клику. «Срок хранения истёк»/«удалён
+  политикой» — только при реальном `404`/`410` (`DbError::Gone` →
+  `media_expired`), не при локальном промахе.
+* Тесты: `crates/server/tests/media_blob_store.rs` (только шифртекст на
+  диске, `forever` > 24 ч, `ttl_days`, порядок вытеснения `max_disk_gb`,
+  защита превью, админ-статистика/очистка, отказ не-админу) и
+  `crates/client-core/tests/preview_recovery.rs` (отправка фото с превью →
+  очистка кэша → докачка превью и оригинала → удаление на сервере →
+  `expired`).
+
 ## 8. Подсистемы
 
 **Транспорт.** Пакеты `[salt][AEAD(pad_len‖payload‖padding)]` ≤1240 байт
@@ -466,8 +516,10 @@ DTLS раз в 15 дней. Грабли: без `Input::Timeout` от pump ка
 до `createAnswer()`, а `<RemoteAudio>` выше `if (minimized)`.
 
 **Медиа.** Фото чистятся от EXIF/GPS и сжимаются (`media-sanitize`, 2048 px,
-q82; аватар ≤512 px). Голос — MP4/AAC, иначе WAV 16 кГц; кружок — MP4 H.264,
-иначе WebM; MIME — по magic bytes, `<video>` — `playsInline`.
+q82; аватар ≤512 px); рядом генерируется ≈320 px превью (`sanitize_preview`).
+Голос — MP4/AAC, иначе WAV 16 кГц; кружок — MP4 H.264, иначе WebM; MIME — по
+magic bytes, `<video>` — `playsInline`. Сервер хранит шифртекст в BlobStore по
+политике хранения; превью — отдельный blob с `is_preview = 1`.
 
 **Аватары и хвост ленты.** `Avatar` сам рендерит круглый `.avatar` — внешнюю
 `.avatar`-обёртку не ставить. `feedTail.ts` (`feedDetached`) держит кнопку
@@ -566,8 +618,8 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
   `cargo zigbuild --release -p messeger-server --target x86_64-unknown-linux-musl`
   (бинарник `svyaz-server`).
 * Раскладка: `/opt/svyaz/svyaz-server`, `/opt/svyaz/web` (`pnpm build:web`),
-  `/etc/svyaz/server.env` (0640), `/var/lib/svyaz` (SQLite, `tmp_relay`,
-  `releases`).
+  `/etc/svyaz/server.env` (0640), `/var/lib/svyaz` (SQLite, `blobs`,
+  `tmp_relay`, `releases`).
 * Unit — `deploy/svyaz-server.service.example`: `SVYAZ_BIND=127.0.0.1`,
   `SVYAZ_PORT=8443`, `SVYAZ_DATA_DIR=/var/lib/svyaz`, `MemoryMax=256M`,
   `ProtectSystem=strict`.
@@ -584,7 +636,8 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
   `SVYAZ_DIRECTORY_PUBLIC` (дефолт `false`; дальше переключается в админке),
   `SVYAZ_DIRECTORY_SYNC_INTERVAL_SECS` (3600), `SVYAZ_DIRECTORY_TTL_SECS`
   (86400), `SVYAZ_DIRECTORY_CACHE_MAX` (50000), `SVYAZ_POW_DIFFICULTY_BITS`
-  (19);
+  (19), `SVYAZ_MEDIA_RETENTION_MODE` (`max_disk_gb`/`ttl_days`/`forever`),
+  `SVYAZ_MEDIA_MAX_DISK_GB` (10), `SVYAZ_MEDIA_TTL_DAYS` (90);
   алиасы `MESSEGER_*` (`PUBLIC_URL`, `WEB_DIR`, `REQUIRE_INVITE`, `TURN_*`,
   `APNS_*`, `VAPID_*`, `BOOTSTRAP_INVITE`, `SUPER_ADMIN_USERNAMES`). Секреты —
   только в `server.env` на узле. При старте сервер пишет `web UI : <path>`

@@ -37,6 +37,8 @@ import type {
   DirectorySearchResult,
   DownloadedFile,
   NodeSettings,
+  AdminStorageStats,
+  StoragePruneResult,
   PowParams,
   PowStamp,
   PresenceStatus,
@@ -111,6 +113,14 @@ interface MessagePayload {
   media_plaintext_sha256?: string;
   media_duration_ms?: number;
   media_file_name?: string;
+  /** Stage 2D: separate encrypted ≈320 px thumbnail beside the original. */
+  preview_media_id?: string;
+  preview_key_b64?: string;
+  preview_nonce_b64?: string;
+  preview_mime?: string;
+  preview_plaintext_sha256?: string;
+  preview_width?: number;
+  preview_height?: number;
   forwarded_from?: string;
   min_protocol_version?: number;
 }
@@ -118,6 +128,18 @@ interface MessagePayload {
 interface Identity {
   secret_b64: string;
   public_b64: string;
+}
+
+/** Stage 2D: encrypted thumbnail ready to attach to the outgoing payload. */
+interface PreparedPreview {
+  mediaId: string;
+  keyB64: string;
+  nonceB64: string;
+  mime: string;
+  sha256: string;
+  width: number | null;
+  height: number | null;
+  bytes: Uint8Array;
 }
 
 function nowMs(): number {
@@ -1108,6 +1130,12 @@ export class WebEngine {
     });
     await this.store.upsertMessage(view);
 
+    // Stage 2D: the tiny encrypted thumbnail is cheap enough to fetch eagerly,
+    // so the card can render before (or instead of) the original.
+    if (payload?.preview_media_id && !decryptError) {
+      await this.ensurePreviewCached(dto.id, payload).catch(() => undefined);
+    }
+
     if (dto.media && !decryptError) {
       if (isFile) {
         // Attachments are never fetched behind the user's back in a browser:
@@ -1344,7 +1372,7 @@ export class WebEngine {
         if (received > 0) continue;
         return { kind: "failed" };
       }
-      if (response.status === 404) return { kind: "expired" };
+      if (response.status === 404 || response.status === 410) return { kind: "expired" };
       if (response.status === 416) {
         parts = [];
         received = 0;
@@ -1640,6 +1668,40 @@ export class WebEngine {
     };
   }
 
+  /** Stage 2D: the decrypted thumbnail cached on this device, if any. */
+  async mediaPreviewPayload(messageId: string): Promise<MediaPayload> {
+    const record = await this.store.getPreview(messageId);
+    if (!record) {
+      return { status: "missing", mime: "", size_bytes: 0, data_b64: null };
+    }
+    const bytes = new Uint8Array(await record.blob.arrayBuffer());
+    return {
+      status: "local",
+      mime: record.mime,
+      size_bytes: record.size,
+      data_b64: crypto.bytesToB64(bytes),
+    };
+  }
+
+  /** Repair a preview lost with the browser storage (iOS PWA wipe). */
+  async downloadMediaPreview(messageId: string): Promise<MediaPayload> {
+    const local = await this.mediaPreviewPayload(messageId);
+    if (local.status === "local") return local;
+    const view = this.store.message(messageId);
+    if (!view?.e2e_json) return local;
+    try {
+      const envelope = JSON.parse(view.e2e_json) as E2eEnvelope;
+      const payload = await this.decryptPayload(view.chat_id, envelope);
+      await this.ensurePreviewCached(messageId, payload);
+    } catch (error) {
+      diag.warn("media", "preview repair failed", {
+        message_id: messageId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return this.mediaPreviewPayload(messageId);
+  }
+
   // -- members / recipients ------------------------------------------------
 
   async chatE2eInfo(chatId: string): Promise<ChatE2eInfo> {
@@ -1926,6 +1988,94 @@ export class WebEngine {
     return this.sendText(chatId, compactJson, null, "call", null, null, clientId);
   }
 
+  /** Stage 2D: build, encrypt and upload the ≈320 px preview of a photo. */
+  private async uploadPreview(
+    chatId: string,
+    bytes: Uint8Array,
+  ): Promise<PreparedPreview | null> {
+    const preview = await crypto.sanitizePreview(bytes);
+    if (!preview) return null;
+    const sha256 = await crypto.sha256(preview.bytes);
+    const encrypted = await crypto.encryptMedia(preview.bytes);
+    const form = new FormData();
+    form.set("chat_id", chatId);
+    form.set("kind", "photo");
+    form.set("sha256", sha256);
+    form.set(
+      "file",
+      new Blob([bytesPart(encrypted.ciphertext)], { type: "application/octet-stream" }),
+      "blob",
+    );
+    try {
+      const uploaded = await this.api.upload<{ media_id: string }>(
+        "/api/media/preview",
+        form,
+        () => undefined,
+      ).promise;
+      return {
+        mediaId: uploaded.media_id,
+        keyB64: encrypted.key_b64,
+        nonceB64: encrypted.nonce_b64,
+        mime: preview.mime,
+        sha256,
+        width: preview.width,
+        height: preview.height,
+        bytes: preview.bytes,
+      };
+    } catch (error) {
+      // A rejected thumbnail never blocks the message: the original still goes
+      // out, just without a preview reference.
+      diag.warn("media", "preview upload skipped", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  }
+
+  private async storePreviewBytes(
+    messageId: string,
+    previewId: string,
+    mime: string,
+    bytes: Uint8Array,
+  ): Promise<void> {
+    await this.store.putPreview({
+      message_id: messageId,
+      preview_media_id: previewId,
+      mime,
+      size: bytes.length,
+      blob: new Blob([bytesPart(bytes)], { type: mime }),
+    });
+  }
+
+  /** Fetch + decrypt one preview; missing or gone previews stay silent. */
+  private async ensurePreviewCached(messageId: string, payload: MessagePayload): Promise<void> {
+    const previewId = payload.preview_media_id;
+    const key = payload.preview_key_b64;
+    const nonce = payload.preview_nonce_b64;
+    if (!previewId || !key || !nonce) return;
+    if (await this.store.getPreview(messageId)) return;
+    try {
+      const fetched = await this.fetchMediaWithResume(previewId);
+      if (fetched.kind !== "ok") return;
+      const plaintext = await crypto.decryptMedia(fetched.bytes, key, nonce);
+      if (payload.preview_plaintext_sha256) {
+        const actual = await crypto.sha256(plaintext);
+        if (actual !== payload.preview_plaintext_sha256) return;
+      }
+      await this.storePreviewBytes(
+        messageId,
+        previewId,
+        payload.preview_mime ?? "image/jpeg",
+        plaintext,
+      );
+    } catch (error) {
+      diag.warn("media", "preview fetch skipped", {
+        message_id: messageId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   async sendMedia(
     chatId: string,
     kind: string,
@@ -1952,6 +2102,10 @@ export class WebEngine {
         mediaHeight = sanitized.height;
       }
     }
+    // Stage 2D: the thumbnail is uploaded first and referenced by the original
+    // envelope, so a recipient (and this device after a cache wipe) can show
+    // something before the file itself arrives.
+    const preview = kind === "photo" ? await this.uploadPreview(chatId, bytes) : null;
     if (bytes.length > CHUNKED_THRESHOLD) {
       return this.sendMediaChunked(
         chatId,
@@ -1964,6 +2118,7 @@ export class WebEngine {
         forwardedFrom,
         mediaWidth,
         mediaHeight,
+        preview,
         threadRootId,
       );
     }
@@ -1981,6 +2136,13 @@ export class WebEngine {
       media_plaintext_sha256: plaintextSha,
       media_duration_ms: durationMs ?? undefined,
       media_file_name: kind === "file" && filename ? filename : undefined,
+      preview_media_id: preview?.mediaId,
+      preview_key_b64: preview?.keyB64,
+      preview_nonce_b64: preview?.nonceB64,
+      preview_mime: preview?.mime,
+      preview_plaintext_sha256: preview?.sha256,
+      preview_width: preview?.width ?? undefined,
+      preview_height: preview?.height ?? undefined,
       forwarded_from: forwardedFrom ?? undefined,
     };
     const envelope = await crypto.encryptMessage(chatId, payload, recipients);
@@ -1991,6 +2153,9 @@ export class WebEngine {
       size: bytes.length,
       blob: new Blob([bytesPart(bytes)], { type: mime }),
     });
+    if (preview) {
+      await this.storePreviewBytes(messageId, preview.mediaId, preview.mime, preview.bytes);
+    }
     const local = this.makeView(
       {
         id: messageId,
@@ -2110,6 +2275,7 @@ export class WebEngine {
     forwardedFrom: string | null,
     mediaWidth: number | null,
     mediaHeight: number | null,
+    preview: PreparedPreview | null,
     threadRootId: string | null = null,
   ): Promise<MessageView> {
     const me = this.requireMe();
@@ -2131,6 +2297,13 @@ export class WebEngine {
       media_plaintext_sha256: plaintextSha,
       media_duration_ms: durationMs ?? undefined,
       media_file_name: kind === "file" && filename ? filename : undefined,
+      preview_media_id: preview?.mediaId,
+      preview_key_b64: preview?.keyB64,
+      preview_nonce_b64: preview?.nonceB64,
+      preview_mime: preview?.mime,
+      preview_plaintext_sha256: preview?.sha256,
+      preview_width: preview?.width ?? undefined,
+      preview_height: preview?.height ?? undefined,
       forwarded_from: forwardedFrom ?? undefined,
     };
     const envelope = await crypto.encryptMessage(chatId, payload, recipients);
@@ -2141,6 +2314,9 @@ export class WebEngine {
       size: bytes.length,
       blob: new Blob([bytesPart(bytes)], { type: mime }),
     });
+    if (preview) {
+      await this.storePreviewBytes(messageId, preview.mediaId, preview.mime, preview.bytes);
+    }
     const local = this.makeView(
       {
         id: messageId,
@@ -2193,6 +2369,7 @@ export class WebEngine {
       height: mediaHeight,
       caption,
       forwarded_from: forwardedFrom,
+      preview_media_id: preview?.mediaId ?? null,
       thread_root_id: threadRootId,
       plaintext_sha256: plaintextSha,
       container_sha256: containerSha,
@@ -2344,6 +2521,7 @@ export class WebEngine {
         e2e: JSON.stringify(record.envelope),
         reply_to_message_id: null,
         thread_root_id: record.thread_root_id ?? null,
+        preview_media_id: record.preview_media_id ?? undefined,
       });
       uploadId = init.upload_id;
       await this.store.putUpload({ ...record, upload_id: uploadId, state: "uploading" });
@@ -2914,6 +3092,27 @@ export class WebEngine {
     return this.api.patch<NodeSettings>("/api/admin/node/settings", {
       directory_public: directoryPublic,
     });
+  }
+
+  /** Stage 2D: media retention policy (takes effect without a restart). */
+  async adminSetMediaRetention(
+    mode: string,
+    maxDiskGb: number | null,
+    ttlDays: number | null,
+  ): Promise<NodeSettings> {
+    return this.api.patch<NodeSettings>("/api/admin/node/settings", {
+      media_retention_mode: mode,
+      media_max_disk_gb: maxDiskGb,
+      media_ttl_days: ttlDays,
+    });
+  }
+
+  async adminStorageStats(): Promise<AdminStorageStats> {
+    return this.api.get<AdminStorageStats>("/api/admin/storage/stats");
+  }
+
+  async adminStoragePrune(): Promise<StoragePruneResult> {
+    return this.api.post<StoragePruneResult>("/api/admin/storage/prune");
   }
 
   /** Accept an incoming federated message request. */

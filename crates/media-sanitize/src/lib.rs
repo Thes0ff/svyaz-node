@@ -45,6 +45,10 @@ pub const DEFAULT_JPEG_QUALITY: u8 = 82;
 pub const AVATAR_MAX_DIMENSION: u32 = 512;
 /// Server-side avatar limit is 128 KiB; keep a safety margin.
 pub const AVATAR_MAX_BYTES: usize = 120 * 1024;
+/// Stage 2D: longest edge of the encrypted preview thumbnail.
+pub const PREVIEW_MAX_DIMENSION: u32 = 320;
+/// JPEG quality for previews; a 320 px thumbnail lands at tens of kilobytes.
+pub const PREVIEW_JPEG_QUALITY: u8 = 70;
 
 /// Limits and encoding knobs for one sanitize run.
 #[derive(Debug, Clone, Copy)]
@@ -171,6 +175,26 @@ pub fn sanitize_avatar(bytes: &[u8]) -> Result<SanitizedImage, SanitizeError> {
         dimension = dimension * 3 / 4;
     }
     Err(SanitizeError::Failed)
+}
+
+/// Stage 2D: build a small encrypted-preview thumbnail (≈320 px JPEG).
+///
+/// Animated pictures are rejected: the preview is a single still, and the
+/// caller simply falls back to the original card when there is no preview.
+pub fn sanitize_preview(bytes: &[u8]) -> Result<SanitizedImage, SanitizeError> {
+    let out = sanitize_image(
+        bytes,
+        SanitizeOptions {
+            max_dimension: PREVIEW_MAX_DIMENSION,
+            jpeg_quality: PREVIEW_JPEG_QUALITY,
+            force_jpeg: true,
+            ..SanitizeOptions::default()
+        },
+    )?;
+    if out.animated {
+        return Err(SanitizeError::Unsupported);
+    }
+    Ok(out)
 }
 
 fn normalize(mut opts: SanitizeOptions) -> SanitizeOptions {

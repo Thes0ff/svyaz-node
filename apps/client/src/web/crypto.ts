@@ -279,6 +279,10 @@ export function bytesToDataUrl(bytes: Uint8Array, mime: string): string {
 export const PHOTO_MAX_DIMENSION = 2048;
 /** JPEG quality for opaque photos. */
 export const PHOTO_JPEG_QUALITY = 82;
+/** Stage 2D: longest edge of the encrypted preview thumbnail. */
+export const PREVIEW_MAX_DIMENSION = 320;
+/** Stage 2D: JPEG quality of the preview (tens of kilobytes). */
+export const PREVIEW_JPEG_QUALITY = 70;
 
 export interface SanitizedImageResult {
   bytes: Uint8Array;
@@ -332,6 +336,24 @@ export async function sanitizeAvatarPhoto(bytes: Uint8Array): Promise<SanitizedI
     return readSanitized(sanitize_avatar(bytes));
   } catch (error) {
     diag.warn("media", "avatar sanitize skipped", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+/** Stage 2D: a ≈320 px JPEG thumbnail for the encrypted preview blob. */
+export async function sanitizePreview(bytes: Uint8Array): Promise<SanitizedImageResult | null> {
+  await initCrypto();
+  try {
+    const result = readSanitized(
+      sanitize_image(bytes, PREVIEW_MAX_DIMENSION, PREVIEW_JPEG_QUALITY, true),
+    );
+    // A still preview cannot represent an animation; skip rather than show a
+    // misleading frame.
+    return result.animated ? null : result;
+  } catch (error) {
+    diag.warn("media", "preview sanitize skipped", {
       error: error instanceof Error ? error.message : String(error),
     });
     return null;

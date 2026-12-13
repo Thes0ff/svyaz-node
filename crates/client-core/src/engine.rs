@@ -10,8 +10,8 @@ use crate::crypto::{
     fingerprint, CryptoError, MessagePayload, RecipientKey,
 };
 use crate::db::{
-    ChatView, ClientDb, ClientDbError, DownloadedFile, MediaCategoryCount, MessageView,
-    PendingUploadRow, SearchHit, StorageStats,
+    ChatView, ClientDb, ClientDbError, DownloadedFile, MediaCategoryCount, MediaPreviewRow,
+    MessageView, PendingUploadRow, SearchHit, StorageStats,
 };
 use crate::http::Client as HttpClient;
 use crate::transport::{
@@ -39,16 +39,16 @@ use messeger_shared::{
     LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind, MediaUploadInitRequest,
     MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto, MessageDto, MessageKind,
     NodeSettings, PasswordConfirmRequest, PowParamsResponse, PowStamp, PresenceStatus,
-    PrivacySettings, PublishDeviceKeyRequest, PushTokenRequest, ReactionDto, RebindDeviceRequest,
-    RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode,
-    RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo, ResolveUserRequest,
-    SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent, ServerInfoResponse,
-    SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest, SyncBundleDto,
-    SyncBundleRequest, TotpEnableRequest, TotpEnableResponse, TotpSetupResponse,
-    UpdateChannelSettingsRequest, UpdateChatRequest, UpdateNodeSettingsRequest,
-    UpdatePrivacyRequest, UpdateProfileRequest, UserDto, UserSearchResult,
-    DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES, E2E_VERSION,
-    MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
+    PreviewUploadResponse, PrivacySettings, PublishDeviceKeyRequest, PushTokenRequest, ReactionDto,
+    RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo,
+    RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo,
+    ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
+    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
+    StoragePruneResult, StorageStats as ServerStorageStats, SyncBundleDto, SyncBundleRequest,
+    TotpEnableRequest, TotpEnableResponse, TotpSetupResponse, UpdateChannelSettingsRequest,
+    UpdateChatRequest, UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest,
+    UserDto, UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES,
+    E2E_VERSION, MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -2321,7 +2321,46 @@ impl Engine {
             .authed(self.http.patch(self.url("/api/admin/node/settings")))?
             .json(&UpdateNodeSettingsRequest {
                 directory_public: Some(directory_public),
+                ..Default::default()
             })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// `PATCH /api/admin/node/settings` — media retention policy (stage 2D).
+    pub async fn admin_set_media_retention(
+        &self,
+        mode: &str,
+        max_disk_gb: Option<u64>,
+        ttl_days: Option<i64>,
+    ) -> Result<NodeSettings, EngineError> {
+        let resp = self
+            .authed(self.http.patch(self.url("/api/admin/node/settings")))?
+            .json(&UpdateNodeSettingsRequest {
+                media_retention_mode: Some(mode.to_string()),
+                media_max_disk_gb: max_disk_gb,
+                media_ttl_days: ttl_days,
+                ..Default::default()
+            })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// `GET /api/admin/storage/stats` — bytes used, quota and blob counts.
+    pub async fn admin_storage_stats(&self) -> Result<ServerStorageStats, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/admin/storage/stats")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// `POST /api/admin/storage/prune` — run the retention sweep immediately.
+    pub async fn admin_storage_prune(&self) -> Result<StoragePruneResult, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/admin/storage/prune")))?
             .send()
             .await?;
         parse_json(resp).await
@@ -4336,6 +4375,28 @@ impl Engine {
         let sha256 = hex::encode(Sha256::digest(&prepared.bytes));
         let size_bytes = prepared.bytes.len() as i64;
 
+        // Stage 2D: a separate encrypted thumbnail survives eviction of the
+        // original (both on the node and in the local cache).
+        let preview_upload = if kind == MediaKind::Photo {
+            match generate_preview(&prepared.bytes).await {
+                Some(preview) => upload_encrypted_preview(
+                    &self.http,
+                    &self.server_url(),
+                    self.token().as_deref().unwrap_or_default(),
+                    chat_id,
+                    preview,
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("[client] preview upload skipped: {e}");
+                    None
+                }),
+                None => None,
+            }
+        } else {
+            None
+        };
+
         if prepared.bytes.len() as u64 > MEDIA_CHUNKED_THRESHOLD_BYTES {
             return self
                 .send_media_chunked(
@@ -4343,6 +4404,7 @@ impl Engine {
                     kind,
                     filename,
                     prepared,
+                    preview_upload,
                     duration_ms,
                     caption,
                     forwarded_from,
@@ -4365,6 +4427,13 @@ impl Engine {
             media_duration_ms: duration_ms,
             media_file_name: (kind == MediaKind::File && !filename.is_empty())
                 .then(|| filename.clone()),
+            preview_media_id: preview_upload.as_ref().map(|p| p.media_id.clone()),
+            preview_key_b64: preview_upload.as_ref().map(|p| p.key_b64.clone()),
+            preview_nonce_b64: preview_upload.as_ref().map(|p| p.nonce_b64.clone()),
+            preview_mime: preview_upload.as_ref().map(|p| p.mime.clone()),
+            preview_plaintext_sha256: preview_upload.as_ref().map(|p| p.sha256.clone()),
+            preview_width: preview_upload.as_ref().and_then(|p| p.width),
+            preview_height: preview_upload.as_ref().and_then(|p| p.height),
             forwarded_from: forwarded_from.map(|s| s.to_string()),
             min_protocol_version: None,
         };
@@ -4415,6 +4484,11 @@ impl Engine {
             self.db
                 .set_message_forwarded_from(&message_id, Some(author))?;
         }
+        if let Some(preview) = preview_upload.as_ref() {
+            if let Err(e) = cache_preview_locally(&self.cache, &self.db, &message_id, preview) {
+                warn!("[client] local preview cache: {e}");
+            }
+        }
         self.emit_message(&message_id);
         self.emit_chats();
         self.emit_storage();
@@ -4444,6 +4518,13 @@ impl Engine {
             .text("duration_ms", duration_ms.unwrap_or(0).to_string())
             .text("e2e", envelope_json)
             .text("thread_root_id", thread_root_id.unwrap_or("").to_string())
+            .text(
+                "preview_media_id",
+                preview_upload
+                    .as_ref()
+                    .map(|p| p.media_id.clone())
+                    .unwrap_or_default(),
+            )
             .part("file", file_part);
         self.emit_upload(&message_id, chat_id, "uploading", 0, total);
 
@@ -4519,6 +4600,7 @@ impl Engine {
         kind: MediaKind,
         filename: String,
         prepared: PreparedMedia,
+        preview_upload: Option<PreparedPreview>,
         duration_ms: Option<i64>,
         caption: Option<&str>,
         forwarded_from: Option<&str>,
@@ -4542,6 +4624,13 @@ impl Engine {
             media_duration_ms: duration_ms,
             media_file_name: (kind == MediaKind::File && !filename.is_empty())
                 .then(|| filename.clone()),
+            preview_media_id: preview_upload.as_ref().map(|p| p.media_id.clone()),
+            preview_key_b64: preview_upload.as_ref().map(|p| p.key_b64.clone()),
+            preview_nonce_b64: preview_upload.as_ref().map(|p| p.nonce_b64.clone()),
+            preview_mime: preview_upload.as_ref().map(|p| p.mime.clone()),
+            preview_plaintext_sha256: preview_upload.as_ref().map(|p| p.sha256.clone()),
+            preview_width: preview_upload.as_ref().and_then(|p| p.width),
+            preview_height: preview_upload.as_ref().and_then(|p| p.height),
             forwarded_from: forwarded_from.map(|s| s.to_string()),
             min_protocol_version: None,
         };
@@ -4590,6 +4679,11 @@ impl Engine {
             self.db
                 .set_message_forwarded_from(&message_id, Some(author))?;
         }
+        if let Some(preview) = preview_upload.as_ref() {
+            if let Err(e) = cache_preview_locally(&self.cache, &self.db, &message_id, preview) {
+                warn!("[client] local preview cache: {e}");
+            }
+        }
         self.emit_message(&message_id);
         self.emit_chats();
         self.emit_storage();
@@ -4634,6 +4728,7 @@ impl Engine {
             chunk_count,
             container_path: container_path.to_string_lossy().to_string(),
             envelope_json,
+            preview_media_id: preview_upload.as_ref().map(|p| p.media_id.clone()),
             state: "uploading".into(),
             attempts: 0,
             created_at: now,
@@ -4692,6 +4787,7 @@ impl Engine {
             e2e: Some(row.envelope_json.clone()),
             reply_to_message_id: None,
             thread_root_id: row.thread_root_id.clone(),
+            preview_media_id: row.preview_media_id.clone(),
         };
         let resp = self
             .authed(self.http.post(self.url("/api/media/uploads/init")))?
@@ -5699,6 +5795,83 @@ impl Engine {
         Ok(payload)
     }
 
+    /// Stage 2D: the decrypted thumbnail of a message, when it is on disk.
+    ///
+    /// Previews live outside the evictable media cache, so they remain readable
+    /// after the original was evicted or the cache was cleared.
+    pub fn preview_payload(&self, message_id: &str) -> Result<MediaPayload, EngineError> {
+        let Some(row) = self.db.media_preview(message_id)? else {
+            return Ok(MediaPayload {
+                status: "missing".into(),
+                mime: String::new(),
+                size_bytes: 0,
+                data_b64: None,
+            });
+        };
+        let Some(bytes) = self.cache.preview_bytes(&row.preview_media_id, &row.mime) else {
+            return Ok(MediaPayload {
+                status: "missing".into(),
+                mime: row.mime,
+                size_bytes: row.size_bytes,
+                data_b64: None,
+            });
+        };
+        use base64::Engine as _;
+        Ok(MediaPayload {
+            status: "local".into(),
+            mime: row.mime,
+            size_bytes: bytes.len() as i64,
+            data_b64: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+        })
+    }
+
+    /// Fetch an encrypted preview that is not on this device (lazy repair after
+    /// a storage wipe). Old messages without preview fields return `missing`.
+    pub async fn download_media_preview(
+        &self,
+        message_id: &str,
+    ) -> Result<MediaPayload, EngineError> {
+        if let Ok(local) = self.preview_payload(message_id) {
+            if local.status == "local" {
+                return Ok(local);
+            }
+        }
+        let Some(raw) = self.db.message_envelope(message_id)? else {
+            return self.preview_payload(message_id);
+        };
+        let view = self
+            .db
+            .message(message_id)?
+            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        let envelope: messeger_shared::E2eEnvelope = serde_json::from_str(&raw)
+            .map_err(|e| EngineError::Other(format!("E2E-конверт: {e}")))?;
+        let me = self.require_me()?;
+        let device_id = self.device_id();
+        let bytes = match self
+            .identity()
+            .decrypt(&envelope, &view.chat_id, &me.id, &device_id)
+        {
+            Err(CryptoError::NoWrappedKey) => {
+                decrypt_with_escrow(&self.db, &envelope, &view.chat_id, &me.id, &device_id)
+                    .unwrap_or(Err(CryptoError::NoWrappedKey))?
+            }
+            other => other?,
+        };
+        let payload: MessagePayload = serde_json::from_slice(&bytes)
+            .map_err(|e| EngineError::Other(format!("E2E payload: {e}")))?;
+        ensure_preview_cached(
+            &self.http,
+            &self.server_url(),
+            self.token().as_deref().unwrap_or_default(),
+            &self.db,
+            &self.cache,
+            message_id,
+            &payload,
+        )
+        .await?;
+        self.preview_payload(message_id)
+    }
+
     /// Fold the SQLite write-ahead log back into the database (tray/exit/idle).
     pub fn checkpoint_db(&self) {
         if let Err(error) = self.db.checkpoint_wal() {
@@ -6317,6 +6490,12 @@ async fn ingest_message(
     if let Some(name) = payload.as_ref().and_then(|p| p.forwarded_from.as_deref()) {
         let _ = db.set_message_forwarded_from(&msg.id, Some(name));
     }
+    if let Some(payload) = payload.as_ref() {
+        if let Err(e) = ensure_preview_cached(http, base, token, db, cache, &msg.id, payload).await
+        {
+            debug!("preview {} failed: {e}", msg.id);
+        }
+    }
 
     if let Some(media) = &msg.media {
         // Encrypted but undecryptable: never download, cache or ack the blob.
@@ -6379,6 +6558,167 @@ async fn ingest_message(
         .await?;
     }
     Ok(())
+}
+
+/// Stage 2D: encrypted thumbnail ready to attach to the outgoing payload.
+struct PreparedPreview {
+    media_id: String,
+    key_b64: String,
+    nonce_b64: String,
+    mime: String,
+    sha256: String,
+    width: Option<i64>,
+    height: Option<i64>,
+    bytes: Vec<u8>,
+}
+
+/// Generate the ≈320 px preview off the async runtime. `None` means the source
+/// is not a still decodable picture (video, animated GIF, …).
+async fn generate_preview(photo: &[u8]) -> Option<PreparedMedia> {
+    let source = photo.to_vec();
+    tokio::task::spawn_blocking(move || crate::compress::prepare_preview(&source))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Encrypt a preview and upload it as its own blob. A rejection never blocks the
+/// message: the original still goes out, just without a thumbnail reference.
+async fn upload_encrypted_preview(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    chat_id: &str,
+    preview: PreparedMedia,
+) -> Result<Option<PreparedPreview>, EngineError> {
+    let sha256 = hex::encode(Sha256::digest(&preview.bytes));
+    let (ciphertext, key, nonce) = encrypt_media(&preview.bytes);
+    let length = ciphertext.len() as u64;
+    let part = crate::http::Part::stream_with_length(ciphertext.into(), length)
+        .mime_str("application/octet-stream")
+        .map_err(|e| EngineError::Other(format!("multipart: {e}")))?;
+    let form = crate::http::Form::new()
+        .text("chat_id", chat_id.to_string())
+        .text("kind", MediaKind::Photo.as_str().to_string())
+        .text("sha256", sha256.clone())
+        .part("file", part);
+    let resp = http
+        .post(format!("{}/api/media/preview", base.trim_end_matches('/')))
+        .bearer_auth(token)
+        .multipart(form)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        warn!("preview upload rejected: {}", resp.status());
+        return Ok(None);
+    }
+    let uploaded: PreviewUploadResponse = parse_json(resp).await?;
+    Ok(Some(PreparedPreview {
+        media_id: uploaded.media_id,
+        key_b64: crate::crypto::b64_encode(key.as_bytes()),
+        nonce_b64: crate::crypto::b64_encode(&nonce),
+        mime: preview.mime,
+        sha256,
+        width: preview.width,
+        height: preview.height,
+        bytes: preview.bytes,
+    }))
+}
+
+/// Keep the decrypted thumbnail locally, outside the evictable media cache.
+fn cache_preview_locally(
+    cache: &MediaCache,
+    db: &ClientDb,
+    message_id: &str,
+    preview: &PreparedPreview,
+) -> Result<(), EngineError> {
+    let path = cache
+        .store_preview(&preview.media_id, &preview.mime, &preview.bytes)
+        .map_err(|e| EngineError::Other(format!("кэш превью: {e}")))?;
+    db.upsert_media_preview(&MediaPreviewRow {
+        message_id: message_id.to_string(),
+        preview_media_id: preview.media_id.clone(),
+        local_path: path.to_string_lossy().to_string(),
+        mime: preview.mime.clone(),
+        size_bytes: preview.bytes.len() as i64,
+        width: preview.width,
+        height: preview.height,
+        sha256: preview.sha256.clone(),
+        created_at: now_ms(),
+    })
+    .map_err(|e| EngineError::Other(format!("кэш превью: {e}")))
+}
+
+/// Fetch + decrypt an incoming preview once. Missing/gone previews are silent:
+/// an old message without a preview must keep working.
+#[allow(clippy::too_many_arguments)]
+async fn ensure_preview_cached(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    db: &ClientDb,
+    cache: &MediaCache,
+    message_id: &str,
+    payload: &MessagePayload,
+) -> Result<(), EngineError> {
+    let Some(preview_media_id) = payload.preview_media_id.as_deref() else {
+        return Ok(());
+    };
+    if let Some(row) = db.media_preview(message_id)? {
+        if std::path::Path::new(&row.local_path).is_file() {
+            return Ok(());
+        }
+    }
+    let (Some(key), Some(nonce)) = (
+        payload.preview_key_b64.as_deref(),
+        payload.preview_nonce_b64.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    let url = format!(
+        "{}/api/media/{preview_media_id}",
+        base.trim_end_matches('/')
+    );
+    let resp = http.get(url).bearer_auth(token).send().await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND || resp.status() == reqwest::StatusCode::GONE
+    {
+        return Ok(());
+    }
+    if !resp.status().is_success() {
+        return Ok(());
+    }
+    let raw = resp.bytes().await?.to_vec();
+    let plaintext = match decrypt_media(&raw, key, nonce) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            warn!("preview {preview_media_id} not decrypted: {e}");
+            return Ok(());
+        }
+    };
+    if let Some(expected) = payload.preview_plaintext_sha256.as_deref() {
+        if hex::encode(Sha256::digest(&plaintext)) != expected {
+            warn!("preview {preview_media_id} failed the hash check");
+            return Ok(());
+        }
+    }
+    let mime = payload
+        .preview_mime
+        .clone()
+        .unwrap_or_else(|| "image/jpeg".to_string());
+    let preview = PreparedPreview {
+        media_id: preview_media_id.to_string(),
+        key_b64: key.to_string(),
+        nonce_b64: nonce.to_string(),
+        mime,
+        sha256: payload
+            .preview_plaintext_sha256
+            .clone()
+            .unwrap_or_else(|| hex::encode(Sha256::digest(&plaintext))),
+        width: payload.preview_width,
+        height: payload.preview_height,
+        bytes: plaintext,
+    };
+    cache_preview_locally(cache, db, message_id, &preview)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6546,7 +6886,7 @@ async fn download_blob_resumable(
         }
         let resp = req.send().await?;
         let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
+        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
             let _ = std::fs::remove_file(&part);
             return Ok(None);
         }
@@ -6847,7 +7187,7 @@ async fn download_blob_to_part(
             .await
             .map_err(|e| BlobSaveError::Failed(format!("сеть: {e}")))?;
         let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
+        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
             let _ = std::fs::remove_file(part);
             return Err(BlobSaveError::Expired);
         }

@@ -824,6 +824,35 @@ input:focus {
   background: color-mix(in srgb, var(--text) 3%, transparent);
 }
 
+/* Stage 2D: the encrypted thumbnail with an honest status line underneath. */
+.media-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 320px;
+}
+
+.media-photo-preview {
+  width: 100%;
+  height: auto;
+  max-height: 320px;
+  object-fit: cover;
+  border-radius: 10px;
+}
+
+.media-preview-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.media-preview-note .small-btn {
+  margin-left: auto;
+}
+
 .evicted-icon {
   font-size: 18px;
 }

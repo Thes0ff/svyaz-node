@@ -19,18 +19,29 @@ import { sortChats } from "../chatSort";
 import { mergePeerPresenceState } from "../presence";
 
 const DB_NAME = "svyaz-node-web";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 const STORE_KV = "kv";
 const STORE_CHATS = "chats";
 const STORE_MESSAGES = "messages";
 const STORE_MEDIA = "media";
+const STORE_PREVIEWS = "previews";
 const STORE_BLOCKED = "blocked";
 const STORE_UPLOADS = "uploads";
 
 export interface StoredMedia {
   message_id: string;
   media_id: string;
+  mime: string;
+  size: number;
+  blob: Blob;
+}
+
+/** Stage 2D: decrypted ≈320 px thumbnail. Kept out of `media` on purpose —
+ * clearing the media cache must leave a lightweight placeholder behind. */
+export interface StoredPreview {
+  message_id: string;
+  preview_media_id: string;
   mime: string;
   size: number;
   blob: Blob;
@@ -54,6 +65,8 @@ export interface StoredUpload {
   height: number | null;
   caption: string | null;
   forwarded_from: string | null;
+  /** Stage 2D encrypted preview uploaded beside the original. */
+  preview_media_id: string | null;
   /** Channel post id when this upload is a comment attachment. */
   thread_root_id: string | null;
   plaintext_sha256: string;
@@ -97,6 +110,9 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_MEDIA)) {
         db.createObjectStore(STORE_MEDIA, { keyPath: "message_id" });
+      }
+      if (!db.objectStoreNames.contains(STORE_PREVIEWS)) {
+        db.createObjectStore(STORE_PREVIEWS, { keyPath: "message_id" });
       }
       if (!db.objectStoreNames.contains(STORE_BLOCKED)) {
         db.createObjectStore(STORE_BLOCKED, { keyPath: "user_id" });
@@ -250,11 +266,15 @@ export class WebStore {
       .filter((message) => message.chat_id === chatId)
       .map((message) => message.id);
     for (const id of ids) this.messages.delete(id);
-    const tx = this.db.transaction([STORE_CHATS, STORE_MESSAGES, STORE_MEDIA], "readwrite");
+    const tx = this.db.transaction(
+      [STORE_CHATS, STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS],
+      "readwrite",
+    );
     tx.objectStore(STORE_CHATS).delete(chatId);
     for (const id of ids) {
       tx.objectStore(STORE_MESSAGES).delete(id);
       tx.objectStore(STORE_MEDIA).delete(id);
+      tx.objectStore(STORE_PREVIEWS).delete(id);
     }
     await transaction(tx);
   }
@@ -426,12 +446,13 @@ export class WebStore {
     if (ids.length > 0) {
       for (const id of ids) this.messages.delete(id);
       const tx = this.db.transaction(
-        [STORE_MESSAGES, STORE_MEDIA, STORE_UPLOADS],
+        [STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS, STORE_UPLOADS],
         "readwrite",
       );
       for (const id of ids) {
         tx.objectStore(STORE_MESSAGES).delete(id);
         tx.objectStore(STORE_MEDIA).delete(id);
+        tx.objectStore(STORE_PREVIEWS).delete(id);
       }
       for (const upload of staleUploads) {
         tx.objectStore(STORE_UPLOADS).delete(upload.message_id);
@@ -443,9 +464,10 @@ export class WebStore {
 
   async deleteMessage(messageId: string): Promise<void> {
     this.messages.delete(messageId);
-    const tx = this.db.transaction([STORE_MESSAGES, STORE_MEDIA], "readwrite");
+    const tx = this.db.transaction([STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS], "readwrite");
     tx.objectStore(STORE_MESSAGES).delete(messageId);
     tx.objectStore(STORE_MEDIA).delete(messageId);
+    tx.objectStore(STORE_PREVIEWS).delete(messageId);
     await transaction(tx);
   }
 
@@ -454,10 +476,11 @@ export class WebStore {
       .filter((message) => message.chat_id === chatId)
       .map((message) => message.id);
     for (const id of ids) this.messages.delete(id);
-    const tx = this.db.transaction([STORE_MESSAGES, STORE_MEDIA], "readwrite");
+    const tx = this.db.transaction([STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS], "readwrite");
     for (const id of ids) {
       tx.objectStore(STORE_MESSAGES).delete(id);
       tx.objectStore(STORE_MEDIA).delete(id);
+      tx.objectStore(STORE_PREVIEWS).delete(id);
     }
     await transaction(tx);
   }
@@ -630,9 +653,10 @@ export class WebStore {
     );
     for (const message of expired) {
       this.messages.delete(message.id);
-      const tx = this.db.transaction([STORE_MESSAGES, STORE_MEDIA], "readwrite");
+      const tx = this.db.transaction([STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS], "readwrite");
       tx.objectStore(STORE_MESSAGES).delete(message.id);
       tx.objectStore(STORE_MEDIA).delete(message.id);
+      tx.objectStore(STORE_PREVIEWS).delete(message.id);
       await transaction(tx);
     }
   }
@@ -655,10 +679,26 @@ export class WebStore {
     return (await this.getMedia(messageId)) !== null;
   }
 
+  // Drop the cached original only. The encrypted thumbnail lives in
+  // `previews` on purpose: clearing the media cache must leave a placeholder.
   async deleteMedia(messageId: string): Promise<void> {
     const tx = this.db.transaction(STORE_MEDIA, "readwrite");
     tx.objectStore(STORE_MEDIA).delete(messageId);
     await transaction(tx);
+  }
+
+  // -- previews -----------------------------------------------------------
+
+  async putPreview(record: StoredPreview): Promise<void> {
+    const tx = this.db.transaction(STORE_PREVIEWS, "readwrite");
+    tx.objectStore(STORE_PREVIEWS).put(record);
+    await transaction(tx);
+  }
+
+  async getPreview(messageId: string): Promise<StoredPreview | null> {
+    const tx = this.db.transaction(STORE_PREVIEWS);
+    const value = await request(tx.objectStore(STORE_PREVIEWS).get(messageId));
+    return (value as StoredPreview | undefined) ?? null;
   }
 
   async clearMedia(includeProtected: boolean): Promise<void> {

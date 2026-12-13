@@ -995,12 +995,24 @@ pub struct MediaUploadInitRequest {
     /// Set when this upload is a comment of a channel feed post.
     #[serde(default)]
     pub thread_root_id: Option<String>,
+    /// Encrypted preview uploaded before the original (stage 2D).
+    #[serde(default)]
+    pub preview_media_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MediaUploadInitResponse {
     pub upload_id: String,
     pub chunk_count: u32,
+}
+
+/// Result of `POST /api/media/preview`: an encrypted thumbnail blob that the
+/// original upload then links to its message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviewUploadResponse {
+    pub media_id: String,
+    pub size_bytes: i64,
+    pub sha256: String,
 }
 
 /// Resumable-upload status: which chunk indices are already stored.
@@ -1795,12 +1807,60 @@ pub struct UpdatePrivacyRequest {
 pub struct NodeSettings {
     /// Publish `discoverable` accounts to the cross-node nickname directory.
     pub directory_public: bool,
+    /// Stage 2D media retention mode: `max_disk_gb`, `ttl_days` or `forever`.
+    #[serde(default = "default_media_retention_mode")]
+    pub media_retention_mode: String,
+    #[serde(default = "default_media_max_disk_gb")]
+    pub media_max_disk_gb: u64,
+    #[serde(default = "default_media_ttl_days")]
+    pub media_ttl_days: i64,
+}
+
+fn default_media_retention_mode() -> String {
+    "max_disk_gb".to_string()
+}
+
+fn default_media_max_disk_gb() -> u64 {
+    10
+}
+
+fn default_media_ttl_days() -> i64 {
+    90
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateNodeSettingsRequest {
     #[serde(default)]
     pub directory_public: Option<bool>,
+    #[serde(default)]
+    pub media_retention_mode: Option<String>,
+    #[serde(default)]
+    pub media_max_disk_gb: Option<u64>,
+    #[serde(default)]
+    pub media_ttl_days: Option<i64>,
+}
+
+/// `GET /api/admin/storage/stats` — how much of the disk the media store uses.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct StorageStats {
+    pub used_bytes: u64,
+    /// `0` means no quota (the `forever` mode).
+    pub limit_bytes: u64,
+    pub mode: String,
+    pub max_disk_gb: u64,
+    pub ttl_days: i64,
+    pub originals_bytes: u64,
+    pub previews_bytes: u64,
+    pub originals_count: u64,
+    pub previews_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct StoragePruneResult {
+    pub stats: StorageStats,
+    pub removed_originals: u64,
+    pub removed_previews: u64,
+    pub freed_bytes: u64,
 }
 
 /// `GET /api/federation/directory/status` — whether the directory is enabled

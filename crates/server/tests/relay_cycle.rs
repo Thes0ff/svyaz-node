@@ -1,6 +1,9 @@
 //! End-to-end relay cycle against a real axum server:
 //!
-//! `UPLOADED -> DELIVERED -> DELETED FROM SERVER`, empty `tmp_relay`, plus the
+//! Permanent media storage: `UPLOADED -> DELIVERED -> RETAINED`, a blob that
+//! survives acknowledgements, plus the delivery bookkeeping the clients rely on.
+//! Stage 2D replaced the “delete after the last ack” buffer with a store whose
+//! lifetime follows the node retention policy.
 //! offline path where media is only discovered when the recipient reconnects.
 
 use futures_util::StreamExt;
@@ -196,7 +199,7 @@ async fn upload_deliver_delete_full_cycle() {
         .await
         .expect("spawn test server");
     let base = format!("http://{addr}");
-    let relay_dir = dir.path().join("tmp_relay");
+    let relay_dir = dir.path().join("blobs");
     let client = reqwest::Client::new();
 
     let alice: LoginResponse = login(&client, &base, "alice").await;
@@ -219,7 +222,7 @@ async fn upload_deliver_delete_full_cycle() {
     assert_eq!(media.size_bytes, payload.len() as i64);
     assert_eq!(media.kind, messeger_shared::MediaKind::Photo);
 
-    // The relay physically holds the blob only until the ack arrives.
+    // The permanent store physically holds the blob.
     assert_eq!(count_relay_files(&relay_dir), 1);
 
     let announced = wait_media_available(&mut bob_ws).await;
@@ -232,15 +235,19 @@ async fn upload_deliver_delete_full_cycle() {
 
     let done = ack(&client, &base, &bob.token, &media.media_id).await;
     assert_eq!(done.remaining, 0);
-    assert!(done.deleted, "server must delete after the last ack");
+    assert!(
+        !done.deleted,
+        "delivery no longer deletes: retention policy owns the blob"
+    );
 
-    // Gone from the relay and from disk.
+    // Still downloadable, still on disk.
     let after = download(&client, &base, &bob.token, &media.media_id).await;
-    assert_eq!(after.status(), StatusCode::NOT_FOUND);
+    assert_eq!(after.status(), StatusCode::OK);
+    assert_eq!(after.bytes().await.unwrap().to_vec(), payload);
     assert_eq!(
         count_relay_files(&relay_dir),
-        0,
-        "tmp_relay must be empty after delivery"
+        1,
+        "blob stays until the retention policy removes it"
     );
 }
 
@@ -252,7 +259,7 @@ async fn offline_recipient_gets_pending_media_on_reconnect() {
     config.ttl_secs = RELAY_TTL_SECS;
     let (addr, _server) = spawn_test_server(config).await.expect("spawn");
     let base = format!("http://{addr}");
-    let relay_dir = dir.path().join("tmp_relay");
+    let relay_dir = dir.path().join("blobs");
     let client = reqwest::Client::new();
 
     let alice: LoginResponse = login(&client, &base, "alice").await;
@@ -290,8 +297,10 @@ async fn offline_recipient_gets_pending_media_on_reconnect() {
     assert_eq!(resp.bytes().await.unwrap().to_vec(), b"offline-payload");
 
     let done = ack(&client, &base, &bob.token, &media.media_id).await;
-    assert!(done.deleted);
-    assert_eq!(count_relay_files(&relay_dir), 0);
+    assert!(!done.deleted);
+    assert_eq!(count_relay_files(&relay_dir), 1);
+    let again = download(&client, &base, &bob.token, &media.media_id).await;
+    assert!(again.status().is_success(), "blob remains after the ack");
 
     let _: UserDto = alice.user; // token/user shape sanity check
 }

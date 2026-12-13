@@ -316,6 +316,7 @@ async fn set_directory_public(
         .bearer_auth(token)
         .json(&UpdateNodeSettingsRequest {
             directory_public: Some(directory_public),
+            ..Default::default()
         })
         .send()
         .await

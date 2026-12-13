@@ -495,6 +495,60 @@ function MediaContent({
       <FileCard m={m} view={fileTransfer} onAction={onFileAction} />
     );
   }
+  // Stage 2D: a thumbnail survives LRU eviction, a cleared cache and even the
+  // original's removal on the node, so the bubble shows the picture (with an
+  // honest status line) instead of a bare placeholder.
+  if (media?.preview && media.url) {
+    const note =
+      m.media_state === "expired"
+        ? "Срок хранения файла на сервере истёк"
+        : m.media_state === "evicted"
+          ? "Удалено из локального кэша"
+          : m.media_state === "deferred"
+            ? "Фото не загружено автоматически"
+            : "Фото не загружено";
+    const canFetch =
+      m.media_state !== "expired" && m.media_state !== "local";
+    return (
+      <div className="media-preview">
+        <button
+          type="button"
+          className="photo-button"
+          onClick={() => {
+            if (media.url) {
+              onOpenPhoto({
+                url: media.url,
+                mime: media.mime ?? "image/jpeg",
+                size: media.size ?? null,
+                message: m,
+              });
+            }
+          }}
+          title="Открыть превью"
+        >
+          <img
+            className="media-photo media-photo-preview"
+            src={media.url}
+            alt="превью фото"
+            loading="lazy"
+            decoding="async"
+          />
+        </button>
+        <div className="media-preview-note">
+          <span>{note}</span>
+          {canFetch && (
+            <button
+              type="button"
+              className="ghost small-btn"
+              onClick={() => onDownloadDeferred(m)}
+            >
+              <Icon name="download" size={14} /> Загрузить
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
   if (m.media_state === "deferred" || media?.status === "deferred") {
     return (
       <div className="media-deferred">

@@ -238,6 +238,19 @@ pub fn compress_photo(bytes: &[u8]) -> Result<PreparedMedia> {
     })
 }
 
+/// Stage 2D: build the encrypted-preview thumbnail from an already prepared
+/// photo. Returns `None` for anything the sanitizer cannot turn into a still
+/// (videos, animated pictures, undecodable files).
+pub fn prepare_preview(bytes: &[u8]) -> Option<PreparedMedia> {
+    let out = messeger_media_sanitize::sanitize_preview(bytes).ok()?;
+    Some(PreparedMedia {
+        bytes: out.bytes,
+        mime: out.mime,
+        width: Some(i64::from(out.width)),
+        height: Some(i64::from(out.height)),
+    })
+}
+
 /// Full preparation pipeline for one outgoing attachment.
 pub fn prepare_media(
     kind: MediaKind,

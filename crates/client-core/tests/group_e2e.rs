@@ -126,7 +126,7 @@ async fn group_message_and_media_are_readable_only_by_members() {
 
     // The relay blob is ciphertext, not the original bytes.
     {
-        let relay_dir = server_dir.path().join("tmp_relay");
+        let relay_dir = server_dir.path().join("blobs");
         let blob_path = std::fs::read_dir(&relay_dir)
             .expect("relay dir")
             .filter_map(|e| e.ok())

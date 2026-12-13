@@ -74,6 +74,22 @@ pub struct MessagePayload {
     /// relay never learns it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_file_name: Option<String>,
+    /// Stage 2D: encrypted thumbnail of a photo/video. It is a separate blob so
+    /// a client that lost the original can still render a lightweight preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_media_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_key_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_nonce_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_plaintext_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_width: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_height: Option<i64>,
     /// Display name of the original author when this message was forwarded.
     /// Kept only inside the ciphertext.
     #[serde(default, skip_serializing_if = "Option::is_none")]

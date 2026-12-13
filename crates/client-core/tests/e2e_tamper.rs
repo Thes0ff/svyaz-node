@@ -130,7 +130,7 @@ async fn tampered_relay_blob_is_rejected_and_not_acked() {
         .await
         .expect("send media");
 
-    let relay_dir = server_dir.path().join("tmp_relay");
+    let relay_dir = server_dir.path().join("blobs");
     let blob = first_blob(&relay_dir);
     let mut bytes = std::fs::read(&blob).expect("read blob");
     bytes[7] ^= 0x01; // 1-byte tamper

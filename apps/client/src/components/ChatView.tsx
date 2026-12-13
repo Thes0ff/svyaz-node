@@ -868,6 +868,44 @@ export default function ChatView({
     };
   }, [chat.id, chat.is_channel, visibleMessages.length, onMarkViews]);
 
+  // Stage 2D: a photo whose original was evicted from the local LRU is fetched
+  // back as soon as its bubble is actually in view. A cache miss alone must not
+  // look like “срок хранения истёк” — the node may still hold the file.
+  const autoRefetchRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined") return;
+    const list = listRef.current;
+    if (!list) return;
+    const byId = new Map(visibleMessages.map((message) => [message.id, message]));
+    let chain: Promise<void> = Promise.resolve();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const id = (entry.target as HTMLElement).dataset.messageId;
+          const message = id ? byId.get(id) : undefined;
+          if (!message || message.media_kind !== "photo") continue;
+          if (message.media_state !== "evicted") continue;
+          if (autoRefetchRef.current.has(message.id)) continue;
+          autoRefetchRef.current.add(message.id);
+          observer.unobserve(entry.target);
+          chain = chain
+            .then(() => Promise.resolve(onDownloadDeferred(message)))
+            .catch(() => undefined);
+        }
+      },
+      { root: list, threshold: 0.6 },
+    );
+    const nodes = contentRef.current?.querySelectorAll<HTMLElement>("[data-message-id]");
+    nodes?.forEach((node) => {
+      const message = byId.get(node.dataset.messageId ?? "");
+      if (message?.media_kind === "photo" && message.media_state === "evicted") {
+        observer.observe(node);
+      }
+    });
+    return () => observer.disconnect();
+  }, [chat.id, visibleMessages, media, onDownloadDeferred]);
+
   const memberCount = e2eInfo?.members.length ?? 0;
   const pinnedMessage = chat.pinned_message_id
     ? byId.get(chat.pinned_message_id) ?? null

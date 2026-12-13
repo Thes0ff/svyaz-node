@@ -7,7 +7,7 @@ use crate::federation::{
     self, DmMessagePayload, DmReceiptPayload, DmRequestDecisionPayload, FederatedMediaRef,
     FederationAddPeerRequest, FederationEventEnvelope, FederationMode,
 };
-use crate::relay::{AcceptMedia, ByteRange};
+use crate::relay::{AcceptMedia, AcceptPreview, ByteRange, RetentionMode};
 use crate::security;
 use crate::{AppState, ServerConfig};
 use axum::body::{Body, Bytes};
@@ -36,13 +36,14 @@ use messeger_shared::{
     MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto,
     MessageDto, MessageKind, NodeCapabilities, NodeInfoResponse, NodeSettings, OfficialNewsRequest,
     OfficialNewsResponse, PasswordConfirmRequest, PinMessageRequest, PowParamsResponse, PowStamp,
-    PresenceStatus, PrivacySettings, PublishDeviceKeyRequest, PushTokenRequest,
-    RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo,
-    RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo,
-    ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
-    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
-    SyncBundleDto, SyncBundleRequest, TotpEnableRequest, TotpEnableResponse, TotpSetupResponse,
-    TransportInfo, UpdateChannelSettingsRequest, UpdateChatRequest, UpdateNodeSettingsRequest,
+    PresenceStatus, PreviewUploadResponse, PrivacySettings, PublishDeviceKeyRequest,
+    PushTokenRequest, RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest,
+    RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest,
+    ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest,
+    ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest,
+    SetupClaimRequest, StoragePruneResult, StorageStats, SyncBundleDto, SyncBundleRequest,
+    TotpEnableRequest, TotpEnableResponse, TotpSetupResponse, TransportInfo,
+    UpdateChannelSettingsRequest, UpdateChatRequest, UpdateNodeSettingsRequest,
     UpdatePrivacyRequest, UpdateProfileRequest, UserDto, UserSearchResult, VapidPublicKeyResponse,
     WebPushSubscribeRequest, WebPushSubscribeResponse, DM_PRIVACY_CONTACTS_ONLY,
     DM_PRIVACY_TRUSTED_NODES, E2E_VERSION, FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS,
@@ -122,6 +123,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/admin/node/settings",
             get(admin_node_settings).patch(update_admin_node_settings),
         )
+        .route("/api/admin/storage/stats", get(admin_storage_stats))
+        .route("/api/admin/storage/prune", post(admin_storage_prune))
         .route("/api/setup/claim", post(setup_claim))
         .route("/api/transport", get(transport_info))
         .route("/api/auth/register", post(register))
@@ -280,6 +283,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/media/upload",
             post(upload_media).layer(DefaultBodyLimit::max(big_limit)),
+        )
+        .route(
+            "/api/media/preview",
+            post(upload_preview).layer(DefaultBodyLimit::max(big_limit)),
         )
         .route("/api/media/uploads/init", post(media_upload_init))
         .route("/api/media/uploads/{upload_id}", get(media_upload_status))
@@ -477,6 +484,9 @@ impl From<DbError> for ApiError {
     fn from(e: DbError) -> Self {
         match e {
             DbError::NotFound(m) => ApiError::not_found(m),
+            // A blob that retention policy or a delete-for-everyone removed is
+            // not “missing”: the client must tell the user it is really gone.
+            DbError::Gone(m) => ApiError::new(StatusCode::GONE, "media_expired", m),
             other => ApiError::internal(other.to_string()),
         }
     }
@@ -1919,6 +1929,11 @@ async fn update_privacy(
     }))
 }
 
+/// Stage 2D: effective media retention (env defaults + `node_settings`).
+fn media_retention(state: &AppState) -> Result<crate::relay::RetentionPolicy, ApiError> {
+    Ok(state.relay.retention()?)
+}
+
 /// `GET /api/admin/node/settings`.
 async fn admin_node_settings(
     State(state): State<Arc<AppState>>,
@@ -1926,8 +1941,12 @@ async fn admin_node_settings(
 ) -> Result<Json<NodeSettings>, ApiError> {
     let me = require_user(&state, &headers)?;
     require_server_admin(&me)?;
+    let retention = media_retention(&state)?;
     Ok(Json(NodeSettings {
         directory_public: directory_public(&state),
+        media_retention_mode: retention.mode.as_str().to_string(),
+        media_max_disk_gb: retention.max_disk_gb,
+        media_ttl_days: retention.ttl_days,
     }))
 }
 
@@ -1939,13 +1958,71 @@ async fn update_admin_node_settings(
 ) -> Result<Json<NodeSettings>, ApiError> {
     let me = require_user(&state, &headers)?;
     require_server_admin(&me)?;
+    let now = now_ms();
     if let Some(value) = req.directory_public {
         state
             .db
-            .set_node_setting("directory_public", if value { "1" } else { "0" }, now_ms())?;
+            .set_node_setting("directory_public", if value { "1" } else { "0" }, now)?;
     }
+    if let Some(raw) = req.media_retention_mode.as_deref() {
+        let mode = RetentionMode::parse(raw).ok_or_else(|| {
+            ApiError::bad_request(
+                "неизвестный режим хранения медиа: ожидается max_disk_gb, ttl_days или forever",
+            )
+        })?;
+        state
+            .db
+            .set_node_setting("media_retention_mode", mode.as_str(), now)?;
+    }
+    if let Some(value) = req.media_max_disk_gb {
+        let value = value.clamp(1, 1_000_000);
+        state
+            .db
+            .set_node_setting("media_max_disk_gb", &value.to_string(), now)?;
+    }
+    if let Some(value) = req.media_ttl_days {
+        let value = value.clamp(1, 3_650);
+        state
+            .db
+            .set_node_setting("media_ttl_days", &value.to_string(), now)?;
+    }
+    let retention = media_retention(&state)?;
     Ok(Json(NodeSettings {
         directory_public: directory_public(&state),
+        media_retention_mode: retention.mode.as_str().to_string(),
+        media_max_disk_gb: retention.max_disk_gb,
+        media_ttl_days: retention.ttl_days,
+    }))
+}
+
+/// `GET /api/admin/storage/stats` — how much of the disk the media store uses.
+async fn admin_storage_stats(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<StorageStats>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let relay = state.relay.clone();
+    Ok(Json(blocking(move || relay.storage_stats()).await?))
+}
+
+/// `POST /api/admin/storage/prune` — run one retention sweep right now and
+/// report what it removed. The same sweep runs on a timer in the background.
+async fn admin_storage_prune(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<StoragePruneResult>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let relay = state.relay.clone();
+    let report = blocking(move || relay.gc()).await?;
+    let relay = state.relay.clone();
+    let stats = blocking(move || relay.storage_stats()).await?;
+    Ok(Json(StoragePruneResult {
+        stats,
+        removed_originals: report.evicted_originals as u64,
+        removed_previews: report.evicted_previews as u64,
+        freed_bytes: report.freed_bytes,
     }))
 }
 
@@ -6979,6 +7056,7 @@ async fn upload_media(
     let mut e2e_raw: Option<String> = None;
     let mut reply_to_message_id: Option<String> = None;
     let mut thread_root_id: Option<String> = None;
+    let mut preview_media_id: Option<String> = None;
     let mut file: Option<Vec<u8>> = None;
 
     while let Some(field) = multipart
@@ -7040,6 +7118,12 @@ async fn upload_media(
                     thread_root_id = Some(v.to_string());
                 }
             }
+            "preview_media_id" => {
+                let v = value.trim();
+                if !v.is_empty() {
+                    preview_media_id = Some(v.to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -7099,12 +7183,104 @@ async fn upload_media(
             e2e_envelope,
             reply_to_message_id,
             thread_root_id,
+            preview_media_id,
         })
     })
     .await?;
 
     let message = publish_accepted_media(&state, &me, &session_id, &chat_id, accepted).await?;
     Ok(Json(message))
+}
+
+/// Largest encrypted preview the node will accept. A thumbnail is expected to be
+/// tens of kilobytes; the ceiling only stops abuse.
+const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+
+/// `POST /api/media/preview` — store an encrypted thumbnail as a standalone
+/// blob. The original upload then sends its id as `preview_media_id`, so the
+/// preview can be fetched even when the full original was evicted.
+async fn upload_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<PreviewUploadResponse>, ApiError> {
+    let (me, _session_id) = require_auth(&state, &headers)?;
+    let mut chat_id: Option<String> = None;
+    let mut kind: Option<MediaKind> = None;
+    let mut sha256: Option<String> = None;
+    let mut file: Option<Vec<u8>> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("multipart: {e}")))?
+    {
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "file" {
+            let data = field
+                .bytes()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("file read: {e}")))?;
+            if data.len() as u64 > MAX_PREVIEW_BYTES {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too_large",
+                    format!(
+                        "превью больше {}",
+                        messeger_shared::format_bytes(MAX_PREVIEW_BYTES)
+                    ),
+                ));
+            }
+            file = Some(data.to_vec());
+            continue;
+        }
+        let value = field
+            .text()
+            .await
+            .map_err(|e| ApiError::bad_request(format!("field {name}: {e}")))?;
+        match name.as_str() {
+            "chat_id" => chat_id = Some(value),
+            "kind" => {
+                kind = Some(
+                    value
+                        .parse::<MediaKind>()
+                        .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                )
+            }
+            "sha256" => sha256 = Some(value.trim().to_ascii_lowercase()),
+            _ => {}
+        }
+    }
+
+    let chat_id = chat_id.ok_or_else(|| ApiError::bad_request("missing chat_id"))?;
+    let bytes = file.ok_or_else(|| ApiError::bad_request("missing file"))?;
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request("пустой файл"));
+    }
+    if !state.db.is_member(&chat_id, &me.id)? {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    if chat_request_pending(&state, &chat_id, &me.id) {
+        return Err(request_pending_error());
+    }
+    let sha256 = match sha256.filter(|value| is_hex64(value)) {
+        Some(value) => value,
+        None => hex::encode(sha2::Sha256::digest(&bytes)),
+    };
+    let preview = AcceptPreview {
+        chat_id: chat_id.clone(),
+        sender_id: me.id.clone(),
+        kind: kind.unwrap_or(MediaKind::Photo),
+        bytes,
+        sha256: sha256.clone(),
+    };
+    let relay = state.relay.clone();
+    let media = blocking(move || relay.accept_preview(preview)).await?;
+    Ok(Json(PreviewUploadResponse {
+        media_id: media.media_id,
+        size_bytes: media.size_bytes,
+        sha256,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -7223,6 +7399,9 @@ async fn media_upload_init(
             .reply_to_message_id
             .filter(|value| !value.trim().is_empty()),
         thread_root_id,
+        preview_media_id: req
+            .preview_media_id
+            .filter(|value| !value.trim().is_empty()),
         created_at: now,
         expires_at: now + MEDIA_UPLOAD_TTL_MS,
         completed_media_id: None,
@@ -7403,6 +7582,7 @@ async fn media_upload_complete(
         e2e_envelope: row.e2e_envelope.clone(),
         reply_to_message_id: row.reply_to_message_id.clone(),
         thread_root_id: row.thread_root_id.clone(),
+        preview_media_id: row.preview_media_id.clone(),
     };
     let relay = state.relay.clone();
     let source = assembled.clone();
@@ -8337,6 +8517,13 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
         federation_allow_private_net: false,
         federation_outbox_retry_base_ms: 100,
         federation_outbox_max_attempts: 5,
+        // Media persistence is on in tests; suites that exercise eviction
+        // override the mode through `node_settings`.
+        media_retention: crate::relay::RetentionPolicy {
+            mode: crate::relay::RetentionMode::MaxDiskGb,
+            max_disk_gb: 10,
+            ttl_days: 90,
+        },
     }
 }
 

@@ -97,6 +97,7 @@ async fn init_upload(
             e2e: None,
             reply_to_message_id: None,
             thread_root_id: None,
+            preview_media_id: None,
         })
         .send()
         .await
@@ -352,6 +353,7 @@ async fn expired_upload_sessions_are_collected() {
         e2e_envelope: None,
         reply_to_message_id: None,
         thread_root_id: None,
+        preview_media_id: None,
         created_at: now - MEDIA_UPLOAD_TTL_MS - 1000,
         expires_at: now - 1000,
         completed_media_id: None,

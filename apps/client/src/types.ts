@@ -167,6 +167,30 @@ export interface PrivacySettings {
 /** Runtime operator-level switches. */
 export interface NodeSettings {
   directory_public: boolean;
+  media_retention_mode: "max_disk_gb" | "ttl_days" | "forever" | string;
+  media_max_disk_gb: number;
+  media_ttl_days: number;
+}
+
+/** `GET /api/admin/storage/stats` — node-side blob store usage. */
+export interface AdminStorageStats {
+  used_bytes: number;
+  /** `0` means no quota (`forever` mode). */
+  limit_bytes: number;
+  mode: string;
+  max_disk_gb: number;
+  ttl_days: number;
+  originals_bytes: number;
+  previews_bytes: number;
+  originals_count: number;
+  previews_count: number;
+}
+
+export interface StoragePruneResult {
+  stats: AdminStorageStats;
+  removed_originals: number;
+  removed_previews: number;
+  freed_bytes: number;
 }
 
 export type MediaState =
@@ -673,6 +697,8 @@ export interface LoadedMedia {
   url?: string;
   mime?: string;
   size?: number;
+  /** Stage 2D: `url` points at the encrypted-preview thumbnail, not the file. */
+  preview?: boolean;
 }
 
 export type Theme = "dark" | "light";

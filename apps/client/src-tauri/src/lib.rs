@@ -17,8 +17,9 @@ use messeger_shared::{
     DirectorySearchResult, FederatedUserInfo, FeedbackCreated, FeedbackReportDto, FeedbackRequest,
     GroupCallInfo, GroupInviteDto, GroupInviteInfo, IceConfigResponse, InviteCodeInfo,
     InviteValidation, MediaKind, NodeSettings, PresenceStatus, PrivacySettings, ReactionDto,
-    ReleaseInfo, SecurityStatus, ServerInfoResponse, SessionInfo, TotpEnableResponse,
-    TotpSetupResponse, UserDto, UserSearchResult, AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
+    ReleaseInfo, SecurityStatus, ServerInfoResponse, SessionInfo, StoragePruneResult,
+    StorageStats as AdminStorageStats, TotpEnableResponse, TotpSetupResponse, UserDto,
+    UserSearchResult, AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -667,6 +668,29 @@ async fn media_bytes(
     Ok(tauri::ipc::Response::new(bytes.unwrap_or_default()))
 }
 
+/// Stage 2D: the locally cached encrypted-preview thumbnail (base64, ≤ 50 KiB).
+#[tauri::command]
+async fn media_preview_payload(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<MediaPayload, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.preview_payload(&message_id).map_err(err)).await
+}
+
+/// Stage 2D: repair a preview that is not on this device (storage wipe).
+#[tauri::command]
+async fn download_media_preview(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<MediaPayload, String> {
+    let engine = state.engine.clone();
+    engine
+        .download_media_preview(&message_id)
+        .await
+        .map_err(err)
+}
+
 // -- mutations --------------------------------------------------------------
 
 #[tauri::command]
@@ -1195,6 +1219,37 @@ async fn admin_set_node_settings(
         .admin_set_node_settings(directory_public)
         .await
         .map_err(err)
+}
+
+/// Stage 2D: change the media retention mode without touching the directory.
+#[tauri::command]
+async fn admin_set_media_retention(
+    state: tauri::State<'_, AppState>,
+    mode: String,
+    max_disk_gb: Option<u64>,
+    ttl_days: Option<i64>,
+) -> Result<NodeSettings, String> {
+    let engine = state.engine.clone();
+    engine
+        .admin_set_media_retention(&mode, max_disk_gb, ttl_days)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn admin_storage_stats(
+    state: tauri::State<'_, AppState>,
+) -> Result<AdminStorageStats, String> {
+    let engine = state.engine.clone();
+    engine.admin_storage_stats().await.map_err(err)
+}
+
+#[tauri::command]
+async fn admin_storage_prune(
+    state: tauri::State<'_, AppState>,
+) -> Result<StoragePruneResult, String> {
+    let engine = state.engine.clone();
+    engine.admin_storage_prune().await.map_err(err)
 }
 
 #[tauri::command]
@@ -4175,6 +4230,8 @@ pub fn run() {
             media_payload,
             media_payload_meta,
             media_bytes,
+            media_preview_payload,
+            download_media_preview,
             login,
             login_two_factor,
             recover_with_admin_code,
@@ -4220,6 +4277,9 @@ pub fn run() {
             decline_chat_request,
             admin_node_settings,
             admin_set_node_settings,
+            admin_set_media_retention,
+            admin_storage_stats,
+            admin_storage_prune,
             create_saved_chat,
             create_group_chat,
             search_users,

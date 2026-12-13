@@ -287,6 +287,16 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return engine.adminNodeSettings();
     case "admin_set_node_settings":
       return engine.adminSetNodeSettings(bool(args, "directoryPublic"));
+    case "admin_set_media_retention":
+      return engine.adminSetMediaRetention(
+        str(args, "mode"),
+        optNum(args, "maxDiskGb") ?? null,
+        optNum(args, "ttlDays") ?? null,
+      );
+    case "admin_storage_stats":
+      return engine.adminStorageStats();
+    case "admin_storage_prune":
+      return engine.adminStoragePrune();
     case "create_group_chat":
       return engine.createGroupChat(
         str(args, "title"),
@@ -449,6 +459,10 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return engine.chatMediaCounts(str(args, "chatId"));
     case "media_payload":
       return engine.mediaPayload(str(args, "messageId")) satisfies Promise<MediaPayload>;
+    case "media_preview_payload":
+      return engine.mediaPreviewPayload(str(args, "messageId")) satisfies Promise<MediaPayload>;
+    case "download_media_preview":
+      return engine.downloadMediaPreview(str(args, "messageId")) satisfies Promise<MediaPayload>;
     case "download_deferred_media":
       return engine.downloadDeferredMedia(str(args, "messageId"));
     case "export_cached_media":

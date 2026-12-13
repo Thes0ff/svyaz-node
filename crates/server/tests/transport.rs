@@ -177,6 +177,7 @@ async fn health_transport_media_and_ws_all_work_over_obfuscated_quic() {
         e2e: None,
         reply_to_message_id: None,
         thread_root_id: None,
+        preview_media_id: None,
     };
     let (status, _headers, body) = send(
         &quic,

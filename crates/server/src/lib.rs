@@ -7,6 +7,7 @@
 pub mod api;
 pub mod apns;
 pub mod auth;
+pub mod blob_store;
 pub mod call;
 pub mod callpush;
 pub mod db;
@@ -158,6 +159,10 @@ pub struct ServerConfig {
     pub directory_cache_max: i64,
     /// Leading zero bits a first-contact proof of work must have.
     pub pow_difficulty_bits: u32,
+    /// Stage 2D: how long encrypted media stays on this node
+    /// (`SVYAZ_MEDIA_RETENTION_MODE`): `max_disk_gb` (default), `ttl_days` or
+    /// `forever`. Runtime overrides live in `node_settings`.
+    pub media_retention: relay::RetentionPolicy,
 }
 
 impl Default for ServerConfig {
@@ -216,6 +221,7 @@ impl Default for ServerConfig {
             directory_ttl_secs: 24 * 60 * 60,
             directory_cache_max: 50_000,
             pow_difficulty_bits: 19,
+            media_retention: relay::RetentionPolicy::default(),
         }
     }
 }
@@ -504,6 +510,32 @@ impl ServerConfig {
                 cfg.pow_difficulty_bits = value.clamp(1, 32);
             }
         }
+        // Stage 2D: media retention. An unknown mode is a start-up error, not a
+        // silent fallback: an operator must not think media is kept forever when
+        // a typo disabled the sweep.
+        if let Ok(raw) = env_any(&[
+            "SVYAZ_MEDIA_RETENTION_MODE",
+            "MESSEGER_MEDIA_RETENTION_MODE",
+        ]) {
+            let raw = raw.trim();
+            if !raw.is_empty() {
+                cfg.media_retention.mode = relay::RetentionMode::parse(raw).ok_or_else(|| {
+                    format!(
+                        "неизвестный режим хранения медиа '{raw}': ожидается max_disk_gb, ttl_days или forever"
+                    )
+                })?;
+            }
+        }
+        if let Ok(raw) = env_any(&["SVYAZ_MEDIA_MAX_DISK_GB", "MESSEGER_MEDIA_MAX_DISK_GB"]) {
+            if let Ok(value) = raw.trim().parse::<u64>() {
+                cfg.media_retention.max_disk_gb = value.clamp(1, 1_000_000);
+            }
+        }
+        if let Ok(raw) = env_any(&["SVYAZ_MEDIA_TTL_DAYS", "MESSEGER_MEDIA_TTL_DAYS"]) {
+            if let Ok(value) = raw.trim().parse::<i64>() {
+                cfg.media_retention.ttl_days = value.clamp(1, 3_650);
+            }
+        }
         Ok(cfg)
     }
 
@@ -636,12 +668,8 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
                 .with_context(|| "grant official channel admins")?;
         }
     }
-    let relay = RelayStore::new(
-        db.clone(),
-        config.data_dir.join("tmp_relay"),
-        config.ttl_secs,
-    )
-    .context("init relay store")?;
+    let relay = RelayStore::new(db.clone(), &config.data_dir, config.media_retention)
+        .context("init blob store")?;
     let secrets = Arc::new(
         security::SecretsKey::load_or_create(&config.data_dir)
             .with_context(|| "load server secrets key")?,

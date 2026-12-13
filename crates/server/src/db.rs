@@ -20,6 +20,8 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("gone: {0}")]
+    Gone(String),
     #[error("invalid data: {0}")]
     Invalid(String),
 }
@@ -156,9 +158,35 @@ pub struct MediaUploadRow {
     pub reply_to_message_id: Option<String>,
     /// Set when the upload is a comment of a channel feed post.
     pub thread_root_id: Option<String>,
+    /// Encrypted preview uploaded before the original (stage 2D).
+    pub preview_media_id: Option<String>,
     pub created_at: i64,
     pub expires_at: i64,
     pub completed_media_id: Option<String>,
+}
+
+/// Aggregate disk usage of locally stored blobs (stage 2D).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaStorageUsage {
+    pub originals_bytes: u64,
+    pub previews_bytes: u64,
+    pub originals_count: u64,
+    pub previews_count: u64,
+}
+
+impl MediaStorageUsage {
+    pub fn used_bytes(&self) -> u64 {
+        self.originals_bytes.saturating_add(self.previews_bytes)
+    }
+}
+
+/// One blob the quota sweep may delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictionCandidate {
+    pub media_id: String,
+    pub path: String,
+    pub size_bytes: i64,
+    pub is_preview: bool,
 }
 
 /// Account security state (2FA + recovery).
@@ -646,6 +674,7 @@ impl Db {
             [],
         )?;
         ensure_column(&conn, "media_upload_sessions", "thread_root_id", "TEXT")?;
+        ensure_column(&conn, "media_upload_sessions", "preview_media_id", "TEXT")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS message_views (
                  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -707,6 +736,24 @@ impl Db {
             "TEXT NOT NULL DEFAULT 'none'",
         )?;
         ensure_column(&conn, "chats", "request_pow", "TEXT")?;
+        // Stage 2D: persistent zero-knowledge media store. `is_preview` marks
+        // the encrypted thumbnail, `last_accessed_at` feeds future policies and
+        // `deleted_reason` records why a blob was evicted (`quota`, `expired`,
+        // `message_deleted`). Indexes on migrated columns follow the migration.
+        ensure_column(
+            &conn,
+            "media_blobs",
+            "is_preview",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&conn, "media_blobs", "last_accessed_at", "INTEGER")?;
+        ensure_column(&conn, "media_blobs", "deleted_reason", "TEXT")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_media_blobs_created
+                 ON media_blobs(created_at);
+             CREATE INDEX IF NOT EXISTS idx_media_blobs_storage
+                 ON media_blobs(status, is_preview);",
+        )?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS node_settings (\n                 key        TEXT PRIMARY KEY,\n                 value      TEXT NOT NULL,\n                 updated_at INTEGER NOT NULL\n             );\n             CREATE TABLE IF NOT EXISTS federation_directory_cache (\n                 node_id           TEXT NOT NULL,\n                 username          TEXT NOT NULL,\n                 display_name      TEXT NOT NULL DEFAULT '',\n                 avatar_hash       TEXT,\n                 node_name         TEXT NOT NULL DEFAULT '',\n                 node_public_key   TEXT NOT NULL,\n                 node_fingerprint  TEXT NOT NULL DEFAULT '',\n                 endpoints         TEXT NOT NULL DEFAULT '',\n                 canonical_address TEXT NOT NULL DEFAULT '',\n                 updated_at        INTEGER NOT NULL,\n                 expires_at        INTEGER NOT NULL,\n                 signature         TEXT NOT NULL,\n                 PRIMARY KEY (node_id, username)\n             );\n             CREATE INDEX IF NOT EXISTS idx_directory_expires\n                 ON federation_directory_cache(expires_at);\n             CREATE INDEX IF NOT EXISTS idx_directory_username\n                 ON federation_directory_cache(username);\n             -- One first-contact proof of work is accepted exactly once.\n             CREATE TABLE IF NOT EXISTS federation_pow_used (\n                 sender    TEXT NOT NULL,\n                 recipient TEXT NOT NULL,\n                 nonce     TEXT NOT NULL,\n                 used_at   INTEGER NOT NULL,\n                 PRIMARY KEY (sender, recipient, nonce)\n             );",
         )?;
@@ -4384,13 +4431,14 @@ impl Db {
         tmp_path: &str,
         created_at: i64,
         expires_at: i64,
+        is_preview: bool,
     ) -> DbResult<()> {
         let conn = self.conn();
         conn.execute(
             "INSERT INTO media_blobs
                 (media_id, message_id, chat_id, sender_id, type, mime, size_bytes, tmp_path,
-                 sha256, status, created_at, expires_at, width, height, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'relay', ?10, ?11, ?12, ?13, ?14)",
+                 sha256, status, created_at, expires_at, width, height, duration_ms, is_preview)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'relay', ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 media.media_id,
                 message_id,
@@ -4405,7 +4453,8 @@ impl Db {
                 expires_at,
                 media.width,
                 media.height,
-                media.duration_ms
+                media.duration_ms,
+                i64::from(is_preview)
             ],
         )?;
         Ok(())
@@ -4648,6 +4697,165 @@ impl Db {
         Ok((count("relay")?, count("delivered")?, count("deleted")?))
     }
 
+    /// Remember the last download so a future policy can favour hot blobs.
+    pub fn touch_media_access(&self, media_id: &str, now: i64) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE media_blobs SET last_accessed_at = ?2 WHERE media_id = ?1",
+            params![media_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// Mark a blob gone and record why (`quota`, `expired`, `message_deleted`).
+    pub fn mark_media_deleted_reason(&self, media_id: &str, reason: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE media_blobs SET status = 'deleted', deleted_reason = ?2, tmp_path = ''
+              WHERE media_id = ?1",
+            params![media_id, reason],
+        )?;
+        Ok(())
+    }
+
+    /// Size declared for one blob (used by the retention sweep to report the
+    /// number of bytes it just freed).
+    pub fn media_size(&self, media_id: &str) -> DbResult<Option<i64>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT size_bytes FROM media_blobs WHERE media_id = ?1",
+                params![media_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Repoint a blob after it was migrated from `tmp_relay/` into `blobs/`.
+    pub fn set_media_path(&self, media_id: &str, path: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE media_blobs SET tmp_path = ?2 WHERE media_id = ?1",
+            params![media_id, path],
+        )?;
+        Ok(())
+    }
+
+    /// Attach an encrypted preview to the message it belongs to. Only the
+    /// uploader may link it, and only inside the chat it was uploaded for.
+    pub fn link_preview_blob(
+        &self,
+        preview_media_id: &str,
+        message_id: &str,
+        chat_id: &str,
+        sender_id: &str,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE media_blobs
+                SET message_id = ?2
+              WHERE media_id = ?1 AND is_preview = 1 AND sender_id = ?4 AND chat_id = ?3
+                AND (message_id = '' OR message_id = ?2)",
+            params![preview_media_id, message_id, chat_id, sender_id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!(
+                "preview {preview_media_id} is not linkable"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Live blobs older than `cutoff` (TTL retention mode).
+    pub fn expired_media_before(&self, cutoff: i64) -> DbResult<Vec<(String, String, bool)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT media_id, tmp_path, is_preview FROM media_blobs
+              WHERE status IN ('relay', 'delivered') AND tmp_path <> '' AND created_at <= ?1
+              ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![cutoff], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Total bytes and counts of blobs that actually occupy local disk.
+    pub fn media_storage_usage(&self) -> DbResult<MediaStorageUsage> {
+        let conn = self.conn();
+        let row = conn.query_row(
+            "SELECT
+                 COALESCE(SUM(size_bytes), 0),
+                 COALESCE(SUM(CASE WHEN is_preview = 0 THEN size_bytes ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN is_preview = 1 THEN size_bytes ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN is_preview = 0 THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN is_preview = 1 THEN 1 ELSE 0 END), 0)
+               FROM media_blobs
+              WHERE status IN ('relay', 'delivered') AND tmp_path <> ''",
+            [],
+            |r| {
+                Ok(MediaStorageUsage {
+                    originals_bytes: r.get::<_, i64>(1)?.max(0) as u64,
+                    previews_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                    originals_count: r.get::<_, i64>(3)?.max(0) as u64,
+                    previews_count: r.get::<_, i64>(4)?.max(0) as u64,
+                })
+            },
+        )?;
+        Ok(row)
+    }
+
+    /// Eviction order under `max_disk_gb`: oldest heavy originals, then smaller
+    /// originals, then encrypted previews last.
+    pub fn eviction_candidates(&self) -> DbResult<Vec<EvictionCandidate>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT media_id, tmp_path, size_bytes, is_preview FROM media_blobs
+              WHERE status IN ('relay', 'delivered') AND tmp_path <> ''
+              ORDER BY is_preview ASC,
+                       CASE
+                         WHEN is_preview = 1 THEN 2
+                         WHEN size_bytes >= ?1 THEN 0
+                         ELSE 1
+                       END ASC,
+                       created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![crate::relay::HEAVY_ORIGINAL_BYTES], |r| {
+                Ok(EvictionCandidate {
+                    media_id: r.get(0)?,
+                    path: r.get(1)?,
+                    size_bytes: r.get(2)?,
+                    is_preview: r.get::<_, i64>(3)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// `(media_id, path)` of every blob that still has a file.
+    pub fn all_live_media_paths_with_id(&self) -> DbResult<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT media_id, tmp_path FROM media_blobs
+              WHERE status <> 'deleted' AND tmp_path <> ''",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn all_live_media_paths(&self) -> DbResult<Vec<String>> {
+        Ok(self
+            .all_live_media_paths_with_id()?
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect())
+    }
+
     // -- resumable chunked uploads ---------------------------------------
 
     pub fn create_media_upload(&self, row: &MediaUploadRow) -> DbResult<()> {
@@ -4656,10 +4864,10 @@ impl Db {
             "INSERT INTO media_upload_sessions
                 (upload_id, user_id, session_id, device_id, message_id, chat_id, kind, mime,
                  width, height, duration_ms, size_bytes, chunk_count, sha256, blake3,
-                 e2e_envelope, reply_to_message_id, thread_root_id, created_at, expires_at,
-                 completed_media_id)
+                 e2e_envelope, reply_to_message_id, thread_root_id, preview_media_id, created_at,
+                 expires_at, completed_media_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                     ?16, ?17, ?18, ?19, ?20, NULL)",
+                     ?16, ?17, ?18, ?19, ?20, ?21, NULL)",
             params![
                 row.upload_id,
                 row.user_id,
@@ -4679,6 +4887,7 @@ impl Db {
                 row.e2e_envelope,
                 row.reply_to_message_id,
                 row.thread_root_id,
+                row.preview_media_id,
                 row.created_at,
                 row.expires_at
             ],
@@ -4693,7 +4902,7 @@ impl Db {
                 "SELECT upload_id, user_id, session_id, device_id, message_id, chat_id, kind,
                         mime, width, height, duration_ms, size_bytes, chunk_count, sha256,
                         blake3, e2e_envelope, reply_to_message_id, thread_root_id, created_at,
-                        expires_at, completed_media_id
+                        expires_at, completed_media_id, preview_media_id
                  FROM media_upload_sessions WHERE upload_id = ?1",
                 params![upload_id],
                 |r| {
@@ -4720,6 +4929,7 @@ impl Db {
                         created_at: r.get(18)?,
                         expires_at: r.get(19)?,
                         completed_media_id: r.get(20)?,
+                        preview_media_id: r.get(21)?,
                     })
                 },
             )
@@ -5723,8 +5933,17 @@ mod tests {
             height: Some(64),
             duration_ms: None,
         };
-        db.insert_media_blob(&info, "m-media", &chat_id, &alice.id, "x", 1, i64::MAX)
-            .unwrap();
+        db.insert_media_blob(
+            &info,
+            "m-media",
+            &chat_id,
+            &alice.id,
+            "x",
+            1,
+            i64::MAX,
+            false,
+        )
+        .unwrap();
 
         let msgs = db.messages_after(&chat_id, 0, 50).unwrap();
         assert_eq!(msgs.len(), 1);
@@ -5820,7 +6039,7 @@ mod tests {
             height: None,
             duration_ms: None,
         };
-        db.insert_media_blob(&info, "msg", "chat", "sender", "x", 1, i64::MAX)
+        db.insert_media_blob(&info, "msg", "chat", "sender", "x", 1, i64::MAX, false)
             .unwrap();
         db.add_media_recipient("m1", "device-a", "u1").unwrap();
         assert_eq!(db.acknowledge_delivery("m1", "device-a").unwrap(), 0);

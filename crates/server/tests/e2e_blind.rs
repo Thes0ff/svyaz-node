@@ -1,6 +1,6 @@
 //! Server-side "blind relay" guarantees:
 //! * `messages.body` never contains plaintext for an E2E message;
-//! * `tmp_relay` only ever holds opaque ciphertext (no JPEG/WebM signatures);
+//! * `blobs` only ever holds opaque ciphertext (no JPEG/WebM signatures);
 //! * the relay cannot learn the real MIME type.
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -191,7 +191,7 @@ async fn server_stores_no_plaintext_and_only_ciphertext_blobs() {
     assert_eq!(media.mime, "application/octet-stream");
     assert_eq!(media.size_bytes, ciphertext.len() as i64);
 
-    let relay_dir = server_dir.path().join("tmp_relay");
+    let relay_dir = server_dir.path().join("blobs");
     let files = std::fs::read_dir(&relay_dir)
         .expect("relay dir")
         .filter_map(|e| e.ok())

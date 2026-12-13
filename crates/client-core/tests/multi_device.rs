@@ -25,7 +25,7 @@ fn find(list: Vec<MessageView>, id: &str) -> Option<MessageView> {
 }
 
 fn relay_files(server_dir: &Path) -> usize {
-    std::fs::read_dir(server_dir.join("tmp_relay"))
+    std::fs::read_dir(server_dir.join("blobs"))
         .map(|it| it.flatten().filter(|e| e.path().is_file()).count())
         .unwrap_or(0)
 }
@@ -160,7 +160,11 @@ async fn alice_pc_and_phone_both_read_messages_and_media() {
         )
         .await
         .expect("bob sends media");
-    assert_eq!(relay_files(server_dir.path()), 1, "blob waits in tmp_relay");
+    assert_eq!(
+        relay_files(server_dir.path()),
+        1,
+        "blob waits in the permanent store"
+    );
 
     pc.sync_all().await.expect("pc sync media");
     assert_eq!(
@@ -172,8 +176,8 @@ async fn alice_pc_and_phone_both_read_messages_and_media() {
     phone.sync_all().await.expect("phone sync media");
     assert_eq!(
         relay_files(server_dir.path()),
-        0,
-        "blob is deleted only after both devices acknowledge"
+        1,
+        "blob stays in the permanent store after every ack"
     );
 
     for (who, eng) in [("pc", &pc), ("phone", &phone)] {
@@ -195,7 +199,7 @@ async fn alice_pc_and_phone_both_read_messages_and_media() {
         .await
         .expect("bob sends another media");
     pc.sync_all().await.expect("pc acks");
-    assert_eq!(relay_files(server_dir.path()), 1);
+    assert_eq!(relay_files(server_dir.path()), 2);
 
     // Session labels are human device names now (e.g. “Windows ПК”), never the
     // technical profile name; the phone is simply the non-current session.
@@ -217,9 +221,9 @@ async fn alice_pc_and_phone_both_read_messages_and_media() {
 
     assert_eq!(
         relay_files(server_dir.path()),
-        0,
-        "the revoked device was the last pending recipient"
+        2,
+        "revoking a device drops its ack, retention keeps the blob"
     );
-    // The message row survives even though its blob is gone.
+    // The message row survives even though the device that owed an ack is gone.
     assert!(pc.message(&pending_media.id).unwrap().is_some());
 }
