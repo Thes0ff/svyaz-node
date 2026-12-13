@@ -37,15 +37,19 @@ tauri-plugin-dialog = "2"
 reqwest = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# A second `svyaz-node://` launch forwards its argv to the running app instead
-# of opening another engine on the same profile.
-tauri-plugin-single-instance = "2"
+# Per-profile single-instance: the shell owns a named mutex keyed by the
+# profile directory (`src/instance.rs`), so `--profile a` and `--profile b`
+# run side by side while one profile stays exclusive.
 # Windows autostart is a single HKCU Run value; winreg keeps quoting sane.
 winreg = "0.56"
-# Non-activating ShowWindow/SetWindowPos for the desktop toast overlay.
+# Non-activating ShowWindow/SetWindowPos for the desktop toast overlay, plus
+# the named mutex + hidden message window of the single-instance guard.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

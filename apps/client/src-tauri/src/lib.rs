@@ -28,10 +28,16 @@ use tauri::{Emitter, Manager};
 #[cfg(target_os = "android")]
 mod android_files;
 pub mod autostart;
+#[cfg(windows)]
+mod instance;
+#[cfg(desktop)]
+mod shell_log;
 mod window_state;
 use window_state::PendingWakeup;
 #[cfg(desktop)]
-use window_state::{close_action, exit_action, CloseAction, ExitAction};
+use window_state::{
+    close_action, close_decision, exit_action, CloseAction, CloseDecision, ExitAction,
+};
 
 #[cfg(desktop)]
 mod afk;
@@ -321,10 +327,17 @@ fn set_desktop_unread(app: &tauri::AppHandle, unread: i64) {
 }
 
 /// Recompute the badge from the local database (startup, login, window wake).
+/// The SQLite read runs on a worker thread: this function is called from tray
+/// clicks and window events, where one slow `list_chats` would freeze input.
 #[cfg(desktop)]
 fn refresh_desktop_unread(app: &tauri::AppHandle) {
-    let unread = app.state::<AppState>().engine.unread_total();
-    set_desktop_unread(app, unread);
+    let engine = app.state::<AppState>().engine.clone();
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let unread = engine.unread_total();
+        let dispatch = handle.clone();
+        let _ = handle.run_on_main_thread(move || set_desktop_unread(&dispatch, unread));
+    });
 }
 
 #[cfg(desktop)]
@@ -629,17 +642,35 @@ async fn older_messages(
 }
 
 #[tauri::command]
-fn get_setting(state: tauri::State<'_, AppState>, key: String) -> Result<Option<String>, String> {
-    state.engine.db().get_setting(&key).map_err(err)
+async fn get_setting(
+    state: tauri::State<'_, AppState>,
+    key: String,
+) -> Result<Option<String>, String> {
+    // SQLite lives behind one mutex shared with catch-up and the search writer;
+    // a synchronous read here would stall the window event loop behind them.
+    let engine = state.engine.clone();
+    blocking(move || engine.db().get_setting(&key).map_err(err)).await
 }
 
 #[tauri::command]
-fn set_setting(
+async fn set_setting(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     key: String,
     value: String,
 ) -> Result<(), String> {
-    state.engine.db().set_setting(&key, &value).map_err(err)
+    let engine = state.engine.clone();
+    let db_key = key.clone();
+    let db_value = value.clone();
+    blocking(move || engine.db().set_setting(&db_key, &db_value).map_err(err)).await?;
+    // Window/tray handlers read these two flags from atomics on the main thread.
+    #[cfg(desktop)]
+    if let Some(settings) = app.try_state::<ShellSettings>() {
+        settings.apply(&key, &value);
+    }
+    #[cfg(not(desktop))]
+    let _ = (&app, &key, &value);
+    Ok(())
 }
 
 /// Desktop window title shows the total unread counter: `(2) Связь — профиль alice`.
@@ -1180,9 +1211,16 @@ async fn ice_config(state: tauri::State<'_, AppState>) -> Result<IceConfigRespon
 
 /// Persist the relay address (kept for tooling; the consumer UI never shows it).
 #[tauri::command]
-fn set_server_url(state: tauri::State<'_, AppState>, url: String) -> Result<ProfileInfo, String> {
-    state.engine.set_server_url(&url).map_err(err)?;
-    Ok(state.engine.profile_info())
+async fn set_server_url(
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<ProfileInfo, String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine.set_server_url(&url).map_err(err)?;
+        Ok(engine.profile_info())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1621,10 +1659,11 @@ async fn resume_upload(
 }
 
 #[tauri::command]
-fn pending_uploads(
+async fn pending_uploads(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<messeger_client_core::PendingUploadRow>, String> {
-    state.engine.pending_uploads().map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || engine.pending_uploads().map_err(err)).await
 }
 
 #[tauri::command]
@@ -1671,41 +1710,43 @@ async fn unpin_message(state: tauri::State<'_, AppState>, chat_id: String) -> Re
 }
 
 #[tauri::command]
-fn set_chat_muted(
+async fn set_chat_muted(
     state: tauri::State<'_, AppState>,
     chat_id: String,
     muted: bool,
 ) -> Result<ChatView, String> {
-    state.engine.set_chat_muted(&chat_id, muted).map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || engine.set_chat_muted(&chat_id, muted).map_err(err)).await
 }
 
 #[tauri::command]
-fn set_chat_pinned(
+async fn set_chat_pinned(
     state: tauri::State<'_, AppState>,
     chat_id: String,
     pinned: bool,
 ) -> Result<ChatView, String> {
-    state
-        .engine
-        .set_chat_pinned_chat(&chat_id, pinned)
-        .map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || engine.set_chat_pinned_chat(&chat_id, pinned).map_err(err)).await
 }
 
 #[tauri::command]
-fn set_chat_archived(
+async fn set_chat_archived(
     state: tauri::State<'_, AppState>,
     chat_id: String,
     archived: bool,
 ) -> Result<ChatView, String> {
-    state
-        .engine
-        .set_chat_archived(&chat_id, archived)
-        .map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || engine.set_chat_archived(&chat_id, archived).map_err(err)).await
 }
 
 #[tauri::command]
-fn mark_chat_read(state: tauri::State<'_, AppState>, chat_id: String) {
-    state.engine.mark_chat_read(&chat_id);
+async fn mark_chat_read(state: tauri::State<'_, AppState>, chat_id: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine.mark_chat_read(&chat_id);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1737,35 +1778,38 @@ async fn delete_chat(state: tauri::State<'_, AppState>, chat_id: String) -> Resu
 }
 
 #[tauri::command]
-fn set_disappear_ttl(
+async fn set_disappear_ttl(
     state: tauri::State<'_, AppState>,
     chat_id: String,
     ttl_secs: i64,
 ) -> Result<ChatView, String> {
-    state
-        .engine
-        .set_disappear_ttl(&chat_id, ttl_secs)
-        .map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || engine.set_disappear_ttl(&chat_id, ttl_secs).map_err(err)).await
 }
 
 #[tauri::command]
-fn pin_status(state: tauri::State<'_, AppState>) -> Result<bool, String> {
-    state.engine.pin_enabled().map_err(err)
+async fn pin_status(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.pin_enabled().map_err(err)).await
 }
 
 #[tauri::command]
-fn set_pin(state: tauri::State<'_, AppState>, pin: String) -> Result<(), String> {
-    state.engine.set_pin(&pin).map_err(err)
+async fn set_pin(state: tauri::State<'_, AppState>, pin: String) -> Result<(), String> {
+    // Argon2 hashing is deliberately slow; never on the window event loop.
+    let engine = state.engine.clone();
+    blocking(move || engine.set_pin(&pin).map_err(err)).await
 }
 
 #[tauri::command]
-fn verify_pin(state: tauri::State<'_, AppState>, pin: String) -> Result<bool, String> {
-    state.engine.verify_pin(&pin).map_err(err)
+async fn verify_pin(state: tauri::State<'_, AppState>, pin: String) -> Result<bool, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.verify_pin(&pin).map_err(err)).await
 }
 
 #[tauri::command]
-fn clear_pin(state: tauri::State<'_, AppState>, pin: String) -> Result<bool, String> {
-    state.engine.clear_pin(&pin).map_err(err)
+async fn clear_pin(state: tauri::State<'_, AppState>, pin: String) -> Result<bool, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.clear_pin(&pin).map_err(err)).await
 }
 
 #[tauri::command]
@@ -1974,7 +2018,7 @@ async fn install_desktop_update_inner(
     if let Some(toast) = app.get_webview_window("toast") {
         let _ = toast.destroy();
     }
-    EXPLICIT_QUIT.store(true, std::sync::atomic::Ordering::SeqCst);
+    IS_QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = app.emit(
         "desktop-update-progress",
         serde_json::json!({ "phase": "installing", "version": version }),
@@ -2018,15 +2062,18 @@ async fn import_sync_bundle(
 }
 
 #[tauri::command]
-fn save_chat_draft(
+async fn save_chat_draft(
     state: tauri::State<'_, AppState>,
     chat_id: String,
     draft: Option<String>,
 ) -> Result<(), String> {
-    state
-        .engine
-        .set_chat_draft(&chat_id, draft.as_deref())
-        .map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine
+            .set_chat_draft(&chat_id, draft.as_deref())
+            .map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2158,28 +2205,33 @@ async fn clear_cache_filtered(
 }
 
 #[tauri::command]
-fn set_media_protected(
+async fn set_media_protected(
     state: tauri::State<'_, AppState>,
     message_id: String,
     protected: bool,
 ) -> Result<StorageStats, String> {
-    state
-        .engine
-        .set_media_protected(&message_id, protected)
-        .map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine
+            .set_media_protected(&message_id, protected)
+            .map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-fn auto_download_max_bytes(state: tauri::State<'_, AppState>) -> u64 {
-    state.engine.auto_download_max_bytes()
+async fn auto_download_max_bytes(state: tauri::State<'_, AppState>) -> Result<u64, String> {
+    let engine = state.engine.clone();
+    blocking(move || Ok(engine.auto_download_max_bytes())).await
 }
 
 #[tauri::command]
-fn set_auto_download_max_bytes(
+async fn set_auto_download_max_bytes(
     state: tauri::State<'_, AppState>,
     bytes: u64,
 ) -> Result<u64, String> {
-    state.engine.set_auto_download_max_bytes(bytes).map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || engine.set_auto_download_max_bytes(bytes).map_err(err)).await
 }
 
 #[tauri::command]
@@ -2588,70 +2640,82 @@ fn export_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 // -- calls ------------------------------------------------------------------
 
+// Call commands write the call row and open audio devices: both can wait on
+// SQLite or WASAPI, so they never run on the window event loop.
+
 #[tauri::command]
-fn start_call(
+async fn start_call(
     state: tauri::State<'_, AppState>,
     chat_id: String,
     kind: String,
     invitee_ids: Vec<String>,
 ) -> Result<(), String> {
+    let engine = state.engine.clone();
     let kind: CallKind = kind.parse().map_err(err)?;
-    state
-        .engine
-        .start_call(&chat_id, kind, &invitee_ids)
-        .map_err(err)
+    blocking(move || engine.start_call(&chat_id, kind, &invitee_ids).map_err(err)).await
 }
 
 #[tauri::command]
-fn accept_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
-    state.engine.accept_call(&call_id).map_err(err)
+async fn accept_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.accept_call(&call_id).map_err(err)).await
 }
 
 #[tauri::command]
-fn decline_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
-    state.engine.decline_call(&call_id).map_err(err)
+async fn decline_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.decline_call(&call_id).map_err(err)).await
 }
 
 #[tauri::command]
-fn leave_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
-    state.engine.leave_call(&call_id).map_err(err)
+async fn leave_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.leave_call(&call_id).map_err(err)).await
 }
 
 #[tauri::command]
-fn end_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
-    state.engine.end_call(&call_id).map_err(err)
+async fn end_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.end_call(&call_id).map_err(err)).await
 }
 
 #[tauri::command]
-fn set_call_media_state(
+async fn set_call_media_state(
     state: tauri::State<'_, AppState>,
     call_id: String,
     muted: bool,
     camera_on: bool,
     screen_sharing: bool,
 ) -> Result<(), String> {
-    state
-        .engine
-        .set_call_media_state(&call_id, muted, camera_on, screen_sharing)
-        .map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine
+            .set_call_media_state(&call_id, muted, camera_on, screen_sharing)
+            .map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-fn send_call_signal(
+async fn send_call_signal(
     state: tauri::State<'_, AppState>,
     call_id: String,
     to_user_id: String,
     signal: CallSignal,
 ) -> Result<(), String> {
-    state
-        .engine
-        .send_call_signal(&call_id, &to_user_id, signal)
-        .map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine
+            .send_call_signal(&call_id, &to_user_id, signal)
+            .map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_active_call(state: tauri::State<'_, AppState>) -> Option<CallDto> {
-    state.engine.active_call()
+async fn get_active_call(state: tauri::State<'_, AppState>) -> Result<Option<CallDto>, String> {
+    let engine = state.engine.clone();
+    blocking(move || Ok(engine.active_call())).await
 }
 
 // -- group calls (SFU) --------------------------------------------------------
@@ -2666,37 +2730,34 @@ async fn get_group_call(
 }
 
 #[tauri::command]
-fn group_call_join(state: tauri::State<'_, AppState>, chat_id: String) -> Result<(), String> {
-    state.engine.group_call_join(&chat_id).map_err(err)
+async fn group_call_join(state: tauri::State<'_, AppState>, chat_id: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.group_call_join(&chat_id).map_err(err)).await
 }
 
 #[tauri::command]
-fn group_call_sdp(
+async fn group_call_sdp(
     state: tauri::State<'_, AppState>,
     chat_id: String,
     sdp: String,
     kind: String,
 ) -> Result<(), String> {
-    state
-        .engine
-        .group_call_sdp(&chat_id, &sdp, &kind)
-        .map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || engine.group_call_sdp(&chat_id, &sdp, &kind).map_err(err)).await
 }
 
 #[tauri::command]
-fn group_call_ice(
+async fn group_call_ice(
     state: tauri::State<'_, AppState>,
     chat_id: String,
     candidate: String,
 ) -> Result<(), String> {
-    state
-        .engine
-        .group_call_ice(&chat_id, &candidate)
-        .map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || engine.group_call_ice(&chat_id, &candidate).map_err(err)).await
 }
 
 #[tauri::command]
-fn group_call_state(
+async fn group_call_state(
     state: tauri::State<'_, AppState>,
     chat_id: String,
     muted: Option<bool>,
@@ -2704,15 +2765,22 @@ fn group_call_state(
     screen: Option<bool>,
     audio_level: Option<f32>,
 ) -> Result<(), String> {
-    state
-        .engine
-        .group_call_state(&chat_id, muted, video, screen, audio_level)
-        .map_err(err)
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine
+            .group_call_state(&chat_id, muted, video, screen, audio_level)
+            .map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-fn group_call_leave(state: tauri::State<'_, AppState>, chat_id: String) -> Result<(), String> {
-    state.engine.group_call_leave(&chat_id).map_err(err)
+async fn group_call_leave(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.group_call_leave(&chat_id).map_err(err)).await
 }
 
 // -- native voice engine (stage 3A) -----------------------------------------
@@ -3060,15 +3128,83 @@ fn profile_location(app: &tauri::App) -> Result<(String, PathBuf), String> {
 /// its call has been stopped.
 static NATIVE_CALL_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Set by the tray “quit” item so the `ExitRequested` handler lets the process
-/// finish and the close handler stops swallowing window closes.
+/// Set once a real quit starts (tray “Выйти”, a close with “close to tray”
+/// off, or the updater). While it is set the window event handler must never
+/// call `prevent_close`, or `app.exit(0)` is cancelled and the process keeps
+/// running as an invisible zombie with a dead tray icon.
 #[cfg(desktop)]
-static EXPLICIT_QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IS_QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set once the tao event loop has started handling events. The single-instance
+/// guard only demands a main-thread acknowledgement after this point: during
+/// engine startup the loop is not running yet, and a timeout there would be a
+/// false “not responding” report.
+#[cfg(desktop)]
+static UI_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Hard ceiling for the whole shutdown. Best-effort work (WAL checkpoint, the
+/// embedded node) may finish earlier; a wedged step must not hang «Выйти».
+#[cfg(desktop)]
+const QUIT_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(5);
+/// How much of the watchdog budget the graceful steps may use before the exit
+/// request is sent anyway.
+#[cfg(desktop)]
+const QUIT_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_millis(3_500);
+/// Grace for the embedded node during quit (shorter than the Unix default so
+/// the watchdog still fires with the child already gone).
+#[cfg(desktop)]
+const QUIT_NODE_GRACE: std::time::Duration = std::time::Duration::from_millis(1_500);
 
 /// Mirrors the UI: true from the moment a call room appears (ringing or joined)
 /// until it ends. Cold-tray destruction is disabled while this is set.
 #[cfg(desktop)]
 static CALL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Shell flags that window/tray event handlers need on the **main thread**.
+/// Reading them from SQLite inside `CloseRequested` could block the event loop
+/// behind a catch-up transaction, freezing input until the DB mutex is free.
+/// They are loaded once at startup and kept current by the `set_setting`
+/// command.
+#[cfg(desktop)]
+struct ShellSettings {
+    cold_tray: std::sync::atomic::AtomicBool,
+    close_to_tray: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(desktop)]
+impl ShellSettings {
+    fn load(engine: &Engine) -> Self {
+        Self {
+            cold_tray: std::sync::atomic::AtomicBool::new(setting_flag(engine, "cold_tray", true)),
+            close_to_tray: std::sync::atomic::AtomicBool::new(setting_flag(
+                engine,
+                "close_to_tray",
+                true,
+            )),
+        }
+    }
+
+    fn apply(&self, key: &str, value: &str) {
+        let on = value != "0";
+        match key {
+            "cold_tray" => self
+                .cold_tray
+                .store(on, std::sync::atomic::Ordering::SeqCst),
+            "close_to_tray" => self
+                .close_to_tray
+                .store(on, std::sync::atomic::Ordering::SeqCst),
+            _ => {}
+        }
+    }
+
+    fn cold_tray(&self) -> bool {
+        self.cold_tray.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn close_to_tray(&self) -> bool {
+        self.close_to_tray.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
 
 /// `true` unless the setting is explicitly `"0"` (all shell flags default on).
 #[cfg(desktop)]
@@ -3306,7 +3442,10 @@ fn collapse_main_window(app: &tauri::AppHandle) {
         return;
     };
     let engine = app.state::<AppState>().engine.clone();
-    let cold_tray = setting_flag(&engine, "cold_tray", true);
+    let cold_tray = app
+        .try_state::<ShellSettings>()
+        .map(|settings| settings.cold_tray())
+        .unwrap_or(true);
     // The WebRTC flag can be reset by a late event while the Rust media plane
     // still owns the microphone; the session itself is the stronger signal.
     let call_active =
@@ -3330,6 +3469,10 @@ fn collapse_main_window(app: &tauri::AppHandle) {
             let _ = window.hide();
         }
     }
+    shell_log::event(
+        "hide_to_tray",
+        &format!("action={action:?} cold_tray={cold_tray} call_active={call_active}"),
+    );
     if action.unloads_overlay() {
         unload_toast_window(app);
     }
@@ -3363,14 +3506,55 @@ fn unload_toast_window(app: &tauri::AppHandle) {
     }
 }
 
+/// Clear the corner-card queue and hide its overlay without destroying it.
+///
+/// Called when the main window gains focus: the user is already looking at the
+/// app, and an always-on-top transparent WebView left over the window would
+/// silently swallow clicks (the classic “the UI stopped responding” report).
+#[cfg(desktop)]
+fn dismiss_toast_cards(app: &tauri::AppHandle) {
+    if let Some(queue) = app.try_state::<ToastQueue>() {
+        queue
+            .items
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+    if let Some(toast) = app.get_webview_window("toast") {
+        // Drop the cards in the WebView too: hiding the window does not unmount
+        // them, and a stale card would flash on top of the next notification.
+        let _ = app.emit_to("toast", "desktop-toast-clear", ());
+        hide_toast(&toast);
+    }
+}
+
 /// Bring the main window back from the tray / taskbar, recreating the WebView
 /// when cold-tray mode destroyed it. Must run on the main thread.
 #[cfg(desktop)]
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
+        let visible = window.is_visible().unwrap_or(false);
+        let minimized = window.is_minimized().unwrap_or(false);
+        // A tray left-click on an already visible window used to run the whole
+        // show→unminimize→set_focus chain again. On Windows that produced an
+        // extra Focused(false)/Focused(true) pair (badge churn, and WebView2 can
+        // drop the first click after a synthetic focus change). Only touch the
+        // window when its state actually needs it.
+        if visible && !minimized {
+            if !main_window_state(app.clone()).focused {
+                let _ = window.set_focus();
+            }
+            refresh_desktop_unread(app);
+            return;
+        }
+        if minimized {
+            let _ = window.unminimize();
+        }
+        if !visible {
+            let _ = window.show();
+        }
         let _ = window.set_focus();
+        shell_log::event("restore_from_tray", "window=existing");
         // The overlay icon does not survive a hidden window on every shell
         // build; re-apply the current badge while the window is back.
         refresh_desktop_unread(app);
@@ -3381,6 +3565,7 @@ fn show_main_window(app: &tauri::AppHandle) {
             let _ = window.show();
             let _ = window.unminimize();
             let _ = window.set_focus();
+            shell_log::event("restore_from_tray", "window=recreated");
             // A recreated taskbar button starts without the overlay badge.
             refresh_desktop_unread(app);
             tracing::info!("main WebView recreated from the cold tray");
@@ -3879,15 +4064,9 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             "tray_open" => show_main_window(app),
             "tray_collapse" => collapse_main_window(app),
             "tray_quit" => {
-                EXPLICIT_QUIT.store(true, std::sync::atomic::Ordering::SeqCst);
-                app.state::<AppState>().engine.stop_native_call();
-                // A node started by this client must not survive it: leaving an
-                // orphaned `svyaz-server` would hold port 8088 for the next run.
-                local_server::stop_on_exit(app);
-                if let Some(toast) = app.get_webview_window("toast") {
-                    let _ = toast.close();
-                }
-                app.exit(0);
+                // `begin_quit` removes the tray icon and guarantees the exit
+                // with a watchdog; the menu handler stays non-blocking.
+                begin_quit(app, true);
             }
             _ => {}
         })
@@ -3910,6 +4089,95 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     }
     builder.build(app)?;
     Ok(())
+}
+
+/// Start a real quit. Returns immediately so the tray/menu/window handler never
+/// blocks, then guarantees the process ends:
+///
+/// 1. the tray icon is removed first, so it disappears instantly instead of
+///    lingering as a ghost until Explorer notices the dead process;
+/// 2. the overlay is unloaded and the main window hidden;
+/// 3. a worker stops audio, the socket and the embedded node, checkpoints the
+///    WAL and asks Tauri to exit;
+/// 4. a watchdog calls `std::process::exit(0)` after [`QUIT_WATCHDOG`] in case
+///    any of the steps above hangs in a driver or a wedged child process.
+#[cfg(desktop)]
+fn begin_quit(app: &tauri::AppHandle, hide_main: bool) {
+    use std::sync::atomic::Ordering;
+
+    // The second call (a repeated click, or a close request racing the menu)
+    // must not spawn a second watchdog/shutdown pair.
+    if IS_QUITTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    shell_log::event(
+        "tray_quit_start",
+        if hide_main {
+            "from=tray"
+        } else {
+            "from=window_close"
+        },
+    );
+
+    // The shell caches tray icons; only an explicit remove + drop sends
+    // NIM_DELETE. `app.exit()` alone would leave the icon in the notification
+    // area until the user hovers over it.
+    if let Some(tray) = app.remove_tray_by_id("messeger-tray") {
+        drop(tray);
+    }
+    unload_toast_window(app);
+    if hide_main {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.hide();
+        }
+    }
+
+    let watchdog = std::thread::Builder::new()
+        .name("quit-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(QUIT_WATCHDOG);
+            shell_log::event("tray_quit_watchdog", "forcing process exit");
+            tracing::warn!("quit watchdog: forcing process exit");
+            std::process::exit(0);
+        });
+    if watchdog.is_err() {
+        // Without a watchdog the only safe guarantee is the exit itself.
+        tracing::error!("quit watchdog thread could not start");
+        std::process::exit(0);
+    }
+
+    let shutdown = {
+        let handle = app.clone();
+        std::thread::Builder::new()
+            .name("quit-shutdown".into())
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                let Some(state) = handle.try_state::<AppState>() else {
+                    handle.exit(0);
+                    return;
+                };
+                let engine = state.engine.clone();
+                // Release the microphone/speakers, then the socket, then fold
+                // the WAL back. Each step is idempotent and already off the UI
+                // thread here; the watchdog bounds the whole sequence.
+                engine.stop_audio_mic_test();
+                engine.stop_native_call();
+                engine.stop_ws();
+                if started.elapsed() < QUIT_SHUTDOWN_BUDGET {
+                    engine.checkpoint_db();
+                }
+                local_server::stop_on_exit_bounded(&handle, QUIT_NODE_GRACE);
+                shell_log::event(
+                    "tray_quit_done",
+                    &format!("elapsed_ms={}", started.elapsed().as_millis()),
+                );
+                handle.exit(0);
+            })
+    };
+    if shutdown.is_err() {
+        tracing::error!("quit shutdown thread could not start; exiting now");
+        app.exit(0);
+    }
 }
 
 /// Real registry state of the per-user autostart entry. Off Windows the shell
@@ -3997,16 +4265,11 @@ pub fn run() {
         .init();
 
     let builder = tauri::Builder::default();
-    // Must be the first plugin: a `svyaz-node://` link clicked in a browser
-    // starts a second process, which forwards its argv to the running app
-    // instead of opening a second engine on the same SQLite database.
-    #[cfg(windows)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(
-        |app, argv, _cwd| match argv.iter().find(|arg| is_deep_link(arg)) {
-            Some(link) => remember_deep_link(app, link),
-            None => wake_main_window(app),
-        },
-    ));
+    // Per-profile single-instance guard (see `instance.rs`). It runs inside
+    // `setup`, before the engine opens SQLite and before any WebView2 window is
+    // created, so a duplicate launch can never touch the profile on disk.
+    // A `svyaz-node://` link clicked in a browser starts a second process that
+    // forwards its argv to the running app instead of opening a second engine.
     let builder = builder.plugin(tauri_plugin_notification::init());
     // Updater/process are desktop-only dependencies: Android updates through the
     // APK bridge and iOS through TestFlight, so mobile never compiles them.
@@ -4023,8 +4286,13 @@ pub fn run() {
             #[cfg(desktop)]
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
-                    if window.label() != "main"
-                        || EXPLICIT_QUIT.load(std::sync::atomic::Ordering::SeqCst)
+                    let quitting = IS_QUITTING.load(std::sync::atomic::Ordering::SeqCst);
+                    // Only the main window of a *running* app may be given to
+                    // the tray. During a quit every close must pass through,
+                    // otherwise `prevent_close()` cancels `app.exit(0)` and the
+                    // process survives as a zombie with a dead tray icon.
+                    if close_decision(window.label() == "main", quitting)
+                        == CloseDecision::PassThrough
                     {
                         return;
                     }
@@ -4033,19 +4301,20 @@ pub fn run() {
                     // A microphone test must never outlive the window: the
                     // cold tray unloads the WebView but keeps the engine, so a
                     // forgotten level meter would hold the device forever.
-                    engine.stop_audio_mic_test();
+                    let mic_engine = engine.clone();
+                    std::thread::spawn(move || mic_engine.stop_audio_mic_test());
                     // Closing the window with “close to tray” off is a real quit:
                     // let the process finish instead of leaving it invisible in
                     // the tray. The toast WebView must go too or it keeps the
                     // event loop alive.
-                    if !setting_flag(&engine, "close_to_tray", true) {
-                        EXPLICIT_QUIT.store(true, std::sync::atomic::Ordering::SeqCst);
-                        // A native call must not keep the microphone alive into
-                        // an exiting process, even if the UI never called stop.
-                        engine.stop_native_call();
-                        if let Some(toast) = app.get_webview_window("toast") {
-                            let _ = toast.destroy();
-                        }
+                    let close_to_tray = app
+                        .try_state::<ShellSettings>()
+                        .map(|settings| settings.close_to_tray())
+                        .unwrap_or(true);
+                    if !close_to_tray {
+                        // The close request itself is the quit: hide nothing,
+                        // but remove the tray icon and checkpoint off-thread.
+                        begin_quit(app, false);
                         return;
                     }
                     api.prevent_close();
@@ -4066,9 +4335,14 @@ pub fn run() {
                         if let Some(state) = app.try_state::<DesktopUnread>() {
                             state.afk_reset();
                         }
+                        // Corner cards are obsolete and an always-on-top
+                        // overlay left over the window would eat clicks.
+                        dismiss_toast_cards(app);
                         // The open chat was counted unread while it could not be
-                        // shown; now it is on screen.
-                        engine.mark_active_chat_read();
+                        // shown; now it is on screen. SQLite work stays off the
+                        // window event loop.
+                        let read_engine = engine.clone();
+                        std::thread::spawn(move || read_engine.mark_active_chat_read());
                     }
                 }
                 _ => {}
@@ -4077,6 +4351,58 @@ pub fn run() {
         .setup(move |app| {
             let (profile, profile_dir) =
                 profile_location(app).map_err(|e| format!("profile: {e}"))?;
+
+            #[cfg(desktop)]
+            shell_log::init(&profile_dir);
+
+            // One process per profile, and this must be decided before the
+            // engine opens SQLite or a WebView2 folder: a duplicate that started
+            // would corrupt the WAL / WebView2 cache of the running client.
+            #[cfg(windows)]
+            {
+                let key = instance::profile_key(&profile_dir);
+                let forward_handle = app.handle().clone();
+                let outcome = instance::acquire(&key, move |argv| {
+                    // The receiver thread answers cheaply, so the second process
+                    // would leave silently even when the running UI is frozen.
+                    // Hand the work to the main thread and wait for it: a wedged
+                    // window then produces a clear error instead of a no-op.
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    let main_handle = forward_handle.clone();
+                    let queued = forward_handle.run_on_main_thread(move || {
+                        match argv.iter().find(|arg| is_deep_link(arg)) {
+                            Some(link) => remember_deep_link(&main_handle, link),
+                            None => wake_main_window(&main_handle),
+                        }
+                        let _ = done_tx.send(());
+                    });
+                    if queued.is_err() {
+                        return false;
+                    }
+                    if !UI_READY.load(std::sync::atomic::Ordering::SeqCst) {
+                        // Still starting up: the window appears on its own.
+                        return true;
+                    }
+                    done_rx
+                        .recv_timeout(std::time::Duration::from_millis(2_000))
+                        .is_ok()
+                });
+                match outcome {
+                    instance::Acquire::Owner(guard) => {
+                        app.manage(guard);
+                    }
+                    instance::Acquire::Forwarded => {
+                        tracing::info!("second launch: forwarded to the running client");
+                        std::process::exit(0);
+                    }
+                    instance::Acquire::Unresponsive => {
+                        tracing::warn!("second launch: owner does not answer; refusing to start");
+                        instance::report_unresponsive(&profile);
+                        std::process::exit(1);
+                    }
+                }
+            }
+
             let config = EngineConfig {
                 profile: profile.clone(),
                 profile_dir: profile_dir.clone(),
@@ -4095,6 +4421,8 @@ pub fn run() {
             app.manage(AppState {
                 engine: engine.clone(),
             });
+            #[cfg(desktop)]
+            app.manage(ShellSettings::load(&engine));
             app.manage(ToastQueue::default());
             app.manage(PendingWakeup::default());
             app.manage(DeepLinkState::default());
@@ -4490,8 +4818,11 @@ pub fn run() {
             .build(tauri::tauri_build_context!())
             .expect("error while building Svyaz");
         app.run(|app_handle, event| match event {
+            tauri::RunEvent::Ready => {
+                UI_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             tauri::RunEvent::ExitRequested { api, .. } => {
-                if exit_action(EXPLICIT_QUIT.load(std::sync::atomic::Ordering::SeqCst))
+                if exit_action(IS_QUITTING.load(std::sync::atomic::Ordering::SeqCst))
                     == ExitAction::PreventExit
                 {
                     api.prevent_exit();
@@ -4500,10 +4831,16 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     state.engine.stop_native_call();
-                    state.engine.checkpoint_db();
+                    // The quit path already checkpointed off-thread. This event
+                    // then only fires for an OS log-off/forced exit, where the
+                    // process is about to die anyway: checkpoint synchronously so
+                    // the write-ahead log is not left behind.
+                    if !IS_QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+                        state.engine.checkpoint_db();
+                    }
                 }
                 // Also covers a crash/OS log-off path that skips «Выйти».
-                local_server::stop_on_exit(app_handle);
+                local_server::stop_on_exit_bounded(app_handle, std::time::Duration::from_secs(2));
             }
             _ => {}
         });

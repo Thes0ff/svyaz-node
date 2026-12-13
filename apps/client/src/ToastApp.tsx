@@ -188,6 +188,10 @@ export default function ToastApp() {
       listen<{ callId: string }>("desktop-toast-dismiss-call", (event) =>
         setToasts((current) => current.filter((item) => item.callId !== event.payload.callId)),
       ),
+      // The shell clears the queue when the main window takes focus; without
+      // this the stale cards would stay rendered (and briefly flash) the next
+      // time the overlay is shown for a fresh message.
+      listen("desktop-toast-clear", () => setToasts([])),
     ]);
     return () => {
       void unlisten.then((fns) => fns.forEach((fn) => fn()));

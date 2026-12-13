@@ -50,6 +50,27 @@ pub fn close_action(cold_tray: bool, call_active: bool) -> CloseAction {
     }
 }
 
+/// Whether the window event handler may swallow a `CloseRequested`.
+///
+/// Swallowing a close while `app.exit()` is running leaves the hidden window
+/// alive, the event loop unfinished and the tray icon on screen — the “Выйти”
+/// zombie. Only the main window of a *running* app may be intercepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDecision {
+    /// Hide/destroy the main window instead of closing it (tray mode).
+    Intercept,
+    /// Let the close through: a quit is in progress or this is a helper window.
+    PassThrough,
+}
+
+pub fn close_decision(window_is_main: bool, quitting: bool) -> CloseDecision {
+    if window_is_main && !quitting {
+        CloseDecision::Intercept
+    } else {
+        CloseDecision::PassThrough
+    }
+}
+
 /// What an `ExitRequested` run event should do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitAction {
@@ -151,6 +172,24 @@ mod tests {
     fn exit_is_prevented_until_the_tray_quit_item_is_used() {
         assert_eq!(exit_action(false), ExitAction::PreventExit);
         assert_eq!(exit_action(true), ExitAction::AllowExit);
+    }
+
+    #[test]
+    fn a_running_main_window_intercepts_its_close() {
+        assert_eq!(close_decision(true, false), CloseDecision::Intercept);
+    }
+
+    #[test]
+    fn a_quit_in_progress_never_intercepts_a_close() {
+        // `IS_QUITTING` is set before `app.exit(0)`: a second prevent_close()
+        // here would cancel the exit and leave the zombie process + tray icon.
+        assert_eq!(close_decision(true, true), CloseDecision::PassThrough);
+    }
+
+    #[test]
+    fn helper_windows_always_close() {
+        assert_eq!(close_decision(false, false), CloseDecision::PassThrough);
+        assert_eq!(close_decision(false, true), CloseDecision::PassThrough);
     }
 
     #[test]

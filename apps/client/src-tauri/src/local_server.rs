@@ -812,8 +812,11 @@ pub async fn stop(state: &LocalServerState) -> Result<(), String> {
     Ok(())
 }
 
-/// Synchronous stop for `RunEvent::Exit`, where no async runtime is guaranteed.
-pub fn stop_on_exit(app: &tauri::AppHandle) {
+/// Synchronous stop for `RunEvent::Exit` / the tray quit path, where no async
+/// runtime is guaranteed. The caller passes its own grace period: a node that
+/// ignores `SIGTERM` must not outlive the client's shutdown deadline.
+pub fn stop_on_exit_bounded(app: &tauri::AppHandle, grace: Duration) {
+    let _ = grace;
     let Some(state) = app.try_state::<LocalServerState>() else {
         return;
     };
@@ -831,7 +834,7 @@ pub fn stop_on_exit(app: &tauri::AppHandle) {
             .arg("-TERM")
             .arg(child.id().to_string())
             .status();
-        let deadline = Instant::now() + STOP_TIMEOUT;
+        let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             match child.try_wait() {
                 Ok(Some(_)) => return,
