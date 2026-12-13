@@ -321,6 +321,14 @@ pub enum EngineEvent {
         chat_id: String,
         reason: String,
     },
+    /// A federated peer refused the call or its node could not be reached
+    /// (`remote_node_unreachable`, `request_pending`, ...). The UI resets the
+    /// ringing/connecting state and shows `message` instead of waiting out the
+    /// local ring timeout.
+    CallError {
+        code: String,
+        message: String,
+    },
     CallSignal {
         call_id: String,
         from_user_id: String,
@@ -428,6 +436,15 @@ pub enum EngineEvent {
     GroupCallParticipants {
         chat_id: String,
         participants: Vec<GroupCallParticipant>,
+    },
+    /// Ephemeral TURN entries and owner identity of a federated group call
+    /// (stage 3B). Pushed before the first SDP so the member device can build
+    /// its peer connection against the owner node's relay.
+    GroupCallConfig {
+        chat_id: String,
+        ice_servers: Vec<IceServerConfig>,
+        owner_node_id: Option<String>,
+        owner_node_name: Option<String>,
     },
     /// SFU offer/answer for this device (`kind` = `offer`/`answer`).
     GroupCallSdp {
@@ -7902,6 +7919,14 @@ impl WsWorker {
                             code: code.clone(),
                             message: message.clone(),
                         });
+                    } else if is_call_error_code(&code) {
+                        // Stage 3B: the peer's node was unreachable, had already
+                        // gone, or the DM is still a pending request. Without
+                        // this the caller would ring for the full timeout.
+                        let _ = self.events.send(EngineEvent::CallError {
+                            code: code.clone(),
+                            message: message.clone(),
+                        });
                     }
                     let _ = self.events.send(EngineEvent::Log {
                         message: format!("{code}: {message}"),
@@ -8409,6 +8434,19 @@ impl WsWorker {
                         participants,
                     });
                 }
+                ServerEvent::GroupCallConfig {
+                    chat_id,
+                    ice_servers,
+                    owner_node_id,
+                    owner_node_name,
+                } => {
+                    let _ = self.events.send(EngineEvent::GroupCallConfig {
+                        chat_id,
+                        ice_servers,
+                        owner_node_id,
+                        owner_node_name,
+                    });
+                }
                 ServerEvent::GroupCallSdp { chat_id, sdp, kind } => {
                     let _ = self
                         .events
@@ -8429,6 +8467,20 @@ impl WsWorker {
         }
         Ok(())
     }
+}
+
+/// Call-related `ServerEvent::Error` codes (stage 3B): these mean no media will
+/// ever flow, so the call UI must reset instead of waiting for its own timeout.
+fn is_call_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "remote_node_unreachable"
+            | "remote_node_rejected"
+            | "request_pending"
+            | "recipient_private"
+            | "federation_peer_blocked"
+            | "federation_error"
+    )
 }
 
 /// Resolve `--profile <name>` / `MESSENGER_PROFILE` and the profiles root dir.

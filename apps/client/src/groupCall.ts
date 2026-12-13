@@ -199,6 +199,33 @@ export function resolveIceServers(
 }
 
 /**
+ * Stage 3B: a federated call is relayed by the peer's node (1-on-1) or by the
+ * group's owner node (SFU), which mints short-lived TURN credentials per call.
+ * Those entries arrive in the call DTO instead of `ice_config`, so they are
+ * merged into the local list; the URL + username pair is the identity, because
+ * the same relay may be listed with a different per-call credential.
+ */
+export function mergeIceServers(
+  base: RTCIceServer[],
+  extra: RTCIceServer[],
+): RTCIceServer[] {
+  if (extra.length === 0) return base;
+  const key = (server: RTCIceServer): string => {
+    const urls = Array.isArray(server.urls) ? server.urls.join(",") : server.urls;
+    return `${urls ?? ""}|${server.username ?? ""}`;
+  };
+  const seen = new Set(base.map(key));
+  const out = [...base];
+  for (const server of extra) {
+    const id = key(server);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(server);
+  }
+  return out;
+}
+
+/**
  * Serialises SDP handling. The SFU always offers first, but a reconnect can
  * deliver a fresh offer while the previous answer is still being applied;
  * running both through one promise chain keeps `setRemoteDescription` /

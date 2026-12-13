@@ -29,6 +29,7 @@ import type {
   GroupInviteInfo,
   GroupInviteStatus,
   IceConfigResponse,
+  IceServerConfig,
   InviteCodeInfo,
   MediaCategoryCount,
   MediaPayload,
@@ -80,6 +81,16 @@ import { sliceAround } from "../messageJump";
 
 const PROTOCOL_VERSION = 2;
 const APP_VERSION = "0.6.2";
+
+/** Call-related error codes (stage 3B); the PWA resets its call UI on them. */
+const CALL_ERROR_CODES = new Set([
+  "remote_node_unreachable",
+  "remote_node_rejected",
+  "request_pending",
+  "recipient_private",
+  "federation_peer_blocked",
+  "federation_error",
+]);
 /** Catch-up page size for `GET /api/messages` (the relay caps at 1000). */
 const SYNC_PAGE = 500;
 const SYNC_MAX_PAGES = 100;
@@ -565,6 +576,8 @@ export class WebEngine {
           // leave it on «Подключение…» until the 15 s join timeout.
           if (code.startsWith("group_call")) {
             this.emit({ type: "group_call_error", data: { code, message } });
+          } else if (CALL_ERROR_CODES.has(code)) {
+            this.emit({ type: "call_error", data: { code, message } });
           }
           break;
         }
@@ -809,6 +822,17 @@ export class WebEngine {
             data: {
               chat_id: String(data.chat_id ?? ""),
               participants: (data.participants as GroupCallParticipant[]) ?? [],
+            },
+          });
+          break;
+        case "group_call_config":
+          this.emit({
+            type: "group_call_config",
+            data: {
+              chat_id: String(data.chat_id ?? ""),
+              ice_servers: (data.ice_servers as IceServerConfig[]) ?? [],
+              owner_node_id: (data.owner_node_id as string | null) ?? null,
+              owner_node_name: (data.owner_node_name as string | null) ?? null,
             },
           });
           break;

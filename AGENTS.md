@@ -34,7 +34,7 @@
 | **0** | Изоляция форка: свои идентификаторы, порты, каталоги, схема deep link; `BOOSTY_URL` одной константой; личные скрипты и домены убраны | **сделано** |
 | **1** | Установка узла одной командой: bootstrap-скрипт, TLS, systemd, первый админ, инвайты | **1A, 1B, 1C сделано**: узел, `install.sh`, Docker, QR-настройка; клиент — проверка подписи узла, TOFU, экран подключения и мастер первого админа; 1C — встроенный узел на ПК (sidecar), 3 карточки первого запуска, UPnP/LAN-статус и точки Boosty |
 | **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | **2A, 2B, 2C, 2D сделано**: S2S-транспорт, discovery, allowlist/open, админ-API и outbox; E2E-переписка `name@узел`, медиа через S2S-прокси и receipts; gossip-каталог никнеймов, папка «Запросы» и PoW против спама; постоянный BlobStore с политикой хранения и шифрованными превью |
-| **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | **3A сделано**: федеративные E2EE-группы по модели Owner-Node (владелец-узел, `group.*`, ротация ключей, медиа между узлами); админ-панель — далее |
+| **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | **3A, 3B сделано**: федеративные E2EE-группы по модели Owner-Node (`group.*`, ротация ключей, медиа между узлами); федеративные звонки 1-на-1 через быстрый S2S-канал и групповые звонки на SFU узла-владельца; админ-панель — далее |
 | **4** | Обновления: подписанные релизы, автообновление сервера и клиентов, `latest.json` на самом узле | — |
 | **5** | Мобильный паритет и звонки: настройка SFU/TURN, пуши iOS/Android, групповые звонки | — |
 | **6** | Публичный релиз: сайт и документация, миграция с чужих серверов, аудит безопасности | — |
@@ -637,6 +637,88 @@ pnpm build:web      # dist-web/ для PWA
   медиа B → A/C с проверкой BLAKE3 и `BlobStore`, недоступный C → outbox →
   рестарт → доставка; плюс существующие `group_e2e.rs`, `group_avatar.rs`,
   `delete_for_everyone.rs`.
+
+### 7.8 Федеративные звонки (stage 3B)
+
+* Сигналинг звонков — отдельная **быстрая полоса**: `POST
+  /api/federation/v1/calls` (`federation::CALLS_PATH`). Подпись та же, что у
+  S2S-транспорта (`X-Svyaz-Node-Id/Timestamp/Nonce/Signature/Sender-Url`,
+  канонический payload `svyaz-s2s-v1`), но `federation_inbox/outbox` не
+  используются: один запрос с таймаутом 4 с (`post_call_event`). Недоступный
+  пир → `FederationError::RemoteUnreachable` → клиент сразу получает
+  `remote_node_unreachable`, локальная комната гасится (`calls.abort`), в
+  очередь ничего не попадает. Повторные сбои mid-call — только WS-ошибка.
+* 1-на-1 (`call.*`): `call.offer` (`call_id`, `chat_id`, `caller/callee`,
+  `kind`, `ice_servers`), `call.ringing`, `call.answer` (SDP + **свои**
+  `ice_servers`), `call.ice`, `call.media_state`, `call.reject`, `call.busy`,
+  `call.hangup`. Модель зеркальная: у каждого узла своя `CallManager`-комната с
+  тем же `call_id`; на узле звонящего локальный пользователь `Joined`, теневой
+  собеседник `Ringing`; на узле вызываемого — наоборот. `callpush::run` на
+  `CallNote::Ended` досылает `call.hangup` пиру (`CallDto.peer_node_id`).
+* Эфемерные TURN/ICE: `MediaState::call_turn_entries(call_id)` =
+  `rest_credentials(secret, "call:<call_id>", CALL_TURN_TTL_SECS = 720)` +
+  один открытый `stun:` на тот же UDP-порт. Креденшелы привязаны к звонку, а
+  не к пользователю (не открытый прокси) и живут 12 минут. `CallDto.ice_servers`
+  объединяются: свои в `call.offer`, креденшелы вызываемого — в `call.answer`,
+  так что обе стороны могут релеить через любой из двух узлов при CGNAT.
+  `CallDto.peer_node_id/peer_node_name` — для бейджа чужого узла в оверлее.
+* Приём `call.offer`: `payload.sender_node_id` обязан совпасть с проверенным
+  `X-Svyaz-Node-Id` (иначе `403 federation_spoofed_sender`); переписка обязана
+  быть федеративным DM, отправитель не заблокирован, `request_state ==
+  "none"` (иначе `403 request_pending`, комната не создаётся). Валидный
+  offer поднимает устройства через WS `CallIncoming` + существующий
+  `callpush` (FCM/APNs/WebPush). `hangup`/`reject`/`busy`/таймаут чистят
+  комнаты на обоих узлах, история пропущенных/завершённых звонков не меняется.
+* Групповые звонки в федеративных группах: **SFU и TURN живут только на
+  `chats.owner_node_id`**. Member-узел свой SFU не поднимает, а форвардит
+  сигналинг владельцу и зеркалит снимок участников. `group_call.*`
+  (быстрая полоса, кроме `config` — он тоже быстрый): member → owner
+  `join` (`chat_id`, `username`, `device_id`, SDP), `ice`,
+  `renegotiate`/`media_state`, `leave`, `config`; owner → member `joined`
+  (SDP answer, список участников, короткоживущие `ice_servers`), `state`,
+  `sdp`, `evict`.
+* Удалённые устройства в SFU владельца — синтетические сессии
+  `fed:<node_id>:<device_id>` (`federation::fed_session_id`). `media::spawn_events`
+  маршрутизирует `SfuEvent`/`SfuCommand`: локальные `session_id` → hub,
+  `fed:` → S2S. Владелец фан-аутит `group_call.state` на **все** узлы с
+  участниками чата (`remote_member_nodes`), поэтому баннер активного звонка
+  виден и тому, кто ещё не подключился. Псевдо-`call_id` группового звонка —
+  `group-<chat_id>` (общий TURN-креденшел на комнату).
+* `GroupCallInfo` расширен `ice_servers`, `owner_node_id`, `owner_node_name`;
+  `GET /api/chats/:id/call` на member-узле сначала забирает креденшелы
+  владельца по `group_call.config`, чтобы клиент собрал peer connection с
+  готовым TURN. `group_call.sdp`/`ice` двунаправленные: диспетчер сравнивает
+  `payload.owner_node_id` с собственным `node_id` и вызывает либо owner-,
+  либо member-обработчик.
+* Анти-спуфинг групп: `group_call.join` принимается только от активного
+  участника с доказуемым по подписи узлом (иначе `403 group_member_required`);
+  `group_call.state`/`sdp`/`evict` — только с узла `chat.owner_node_id` (иначе
+  `403 federation_spoofed_owner`). Кик участника во время звонка сразу убирает
+  его устройства из SFU, закрывает медиа и шлёт `group_call.evict` на его узел
+  (`Error{code:"group_call_evicted"}` + `GroupCallEnded`); выход последнего
+  закрывает комнату и рассылает `state` с `reason: "ended"`.
+* Клиент никогда не ходит HTTP/WS на чужой узел — только медиа-пакеты
+  (DTLS-SRTP/WebRTC, TURN UDP) с короткоживущими креденшелами. `useCall.ts`,
+  `useGroupCall.ts`, `groupCall.ts` (`mergeIceServers`) добавляют динамические
+  `ice_servers` к локальным настройкам; `EngineEvent::CallError { code, message }`
+  (коды `CALL_ERROR_CODES`, `is_call_error_code`) сбрасывает состояние звонка
+  без залипшего оверлея, `EngineEvent::GroupCallConfig` доносит креденшелы
+  владельца. UI: `IncomingCallModal`/`CallOverlay` показывают компактный бейдж
+  `peer_node_name`, `GroupCallOverlay` — `SFU: <owner_node_name>`.
+* Серверное состояние — `crates/server/src/fed_calls.rs`
+  (`FederatedCallState`): `(chat, device) → session`, зеркало участников,
+  владелец группы и на узле владельца `(chat, user) → RemoteDevice` для
+  эвикта. Всё в памяти: рестарт узла завершает звонок на этом узле.
+* Тесты: `crates/server/tests/federation_calls.rs` — (1) A↔B:
+  offer → WS + эфемерные ICE/TURN → ringing → answer → ICE в обе стороны →
+  hangup с очисткой комнат на обоих узлах; (2) `request_pending` на
+  непринятом запросе и `federation_spoofed_sender` для чужой подписи;
+  (3) 3 узла (A владелец, B/C участники): B join → SFU-комната и SDP answer с
+  TURN владельца, `state` на A/B/C, C join → `ice`/`media_state`, кик C →
+  эвикт из SFU и `group_call_evicted`, последний leave закрывает комнату;
+  (4) C не может прислать `group_call.state` как владелец A, исключённый не
+  входит в SFU; (5) выключенный узел → быстрый `remote_node_unreachable` и
+  ни одной записи `call.*`/`group_call.*` в `federation_outbox`.
 
 ## 8. Подсистемы
 

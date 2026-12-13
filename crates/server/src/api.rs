@@ -2,12 +2,17 @@
 
 use crate::apns::PushKind;
 use crate::auth::{client_ip, human_retry, valid_account_username, validate_password, AttemptKind};
+use crate::call::CallError;
 use crate::db::{DbError, DbResult, FederationPeer, MediaUploadRow};
+use crate::fed_calls::RemoteDevice;
 use crate::federation::{
-    self, DmMessagePayload, DmReceiptPayload, DmRequestDecisionPayload, FederatedMediaRef,
-    FederationAddPeerRequest, FederationEventEnvelope, FederationMode, GroupActionPayload,
-    GroupFanoutPayload, GroupLeavePayload, GroupMemberUpdatedPayload, GroupStatePayload,
-    GroupSubmitPayload,
+    self, CallAnswerPayload, CallEndPayload, CallMediaStatePayload, CallOfferPayload,
+    CallRingingPayload, CallSignalPayload, DmMessagePayload, DmReceiptPayload,
+    DmRequestDecisionPayload, FederatedMediaRef, FederationAddPeerRequest, FederationEventEnvelope,
+    FederationMode, GroupActionPayload, GroupCallConfigPayload, GroupCallEvictPayload,
+    GroupCallIcePayload, GroupCallJoinPayload, GroupCallLeavePayload, GroupCallSdpPayload,
+    GroupCallSnapshotPayload, GroupCallStatePayload, GroupFanoutPayload, GroupLeavePayload,
+    GroupMemberUpdatedPayload, GroupStatePayload, GroupSubmitPayload,
 };
 use crate::relay::{AcceptMedia, AcceptPreview, ByteRange, RetentionMode};
 use crate::security;
@@ -25,13 +30,14 @@ use hmac::{Hmac, Mac};
 use messeger_media_sfu::sfu::{SdpKind, SfuCommand, SfuHandle};
 use messeger_shared::{
     now_ms, AddMemberRequest, AdminRecoveryCodeResponse, AdminUserDto, ApiErrorBody,
-    AvatarUploadResponse, BackupCodesResponse, BlockedUserDto, ChangePasswordRequest,
-    ChannelViewCount, ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatKind, ChatMemberKey,
-    ChatMemberRole, ClearChatHistoryRequest, ClientEvent, CreateChatRequest,
-    CreateGroupChatRequest, CreateInviteRequest, CreateInvitesRequest, DeclineRequest,
-    DeliveredResponse, DirectoryEntry, DirectorySearchResult, DirectoryStatus, E2eEnvelope,
-    EditMessageRequest, EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys,
-    FeedbackCreated, FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
+    AvatarUploadResponse, BackupCodesResponse, BlockedUserDto, CallKind, CallParticipantDto,
+    CallParticipantState, CallSignal, ChangePasswordRequest, ChannelViewCount, ChannelViewsRequest,
+    ChannelViewsResponse, ChatDto, ChatKind, ChatMemberKey, ChatMemberRole,
+    ClearChatHistoryRequest, ClientEvent, CreateChatRequest, CreateGroupChatRequest,
+    CreateInviteRequest, CreateInvitesRequest, DeclineRequest, DeliveredResponse, DirectoryEntry,
+    DirectorySearchResult, DirectoryStatus, E2eEnvelope, EditMessageRequest,
+    EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys, FeedbackCreated,
+    FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
     GroupFederationStatus, GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse,
     IceServerConfig, IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation,
     LoginChallenge, LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
@@ -76,6 +82,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/node/local-network", get(node_local_network))
         .route("/api/federation/v1/ping", post(federation_ping))
         .route("/api/federation/v1/events", post(federation_events))
+        .route("/api/federation/v1/calls", post(federation_calls))
         .route(
             "/api/federation/v1/users/{username}/keys",
             get(federation_user_keys),
@@ -1065,6 +1072,8 @@ fn federation_api_error(error: federation::FederationError) -> ApiError {
         F::InvalidUrl(_) => (StatusCode::BAD_REQUEST, "federation_invalid_url"),
         F::PrivateAddress(_) => (StatusCode::BAD_REQUEST, "federation_private_address"),
         F::Network(_) | F::BadStatus { .. } => (StatusCode::BAD_GATEWAY, "federation_unreachable"),
+        F::RemoteUnreachable(_) => (StatusCode::BAD_GATEWAY, "remote_node_unreachable"),
+        F::RemoteRejected { .. } => (StatusCode::BAD_GATEWAY, "remote_node_rejected"),
         F::InvalidNodeInfo(_)
         | F::ClockSkew
         | F::FederationOff(_)
@@ -1462,6 +1471,1019 @@ async fn federation_events(
             federation::FederationError::UnsupportedEvent(other.to_string()),
         )),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3B — federated calls (fast lane, no outbox)
+// ---------------------------------------------------------------------------
+
+/// A real account on this node. A shadow `name@node` row is never a local user,
+/// even though it sits in the same `users` table.
+fn local_user_by_username(state: &AppState, username: &str) -> Result<UserDto, ApiError> {
+    let user = state.db.find_user_by_username(username)?.ok_or_else(|| {
+        federation_api_error(federation::FederationError::UserNotFound(
+            username.to_string(),
+        ))
+    })?;
+    if state.db.remote_node_id_for_user(&user.id)?.is_some() {
+        return Err(federation_api_error(
+            federation::FederationError::UserNotFound(username.to_string()),
+        ));
+    }
+    Ok(user)
+}
+
+fn federated_shadow(state: &AppState, node_id: &str, username: &str) -> Result<UserDto, ApiError> {
+    let row = state
+        .db
+        .remote_user_by_handle(node_id, username)?
+        .ok_or_else(|| {
+            federation_api_error(federation::FederationError::UserNotFound(format!(
+                "{username}@{node_id}"
+            )))
+        })?;
+    state.db.user_by_id(&row.user_id)?.ok_or_else(|| {
+        federation_api_error(federation::FederationError::UserNotFound(row.username))
+    })
+}
+
+/// Create/refresh the shadow identity of a signature-proven remote caller.
+fn ensure_remote_caller(
+    state: &AppState,
+    sender: &federation::VerifiedSender,
+    username: &str,
+    display_name: &str,
+) -> Result<UserDto, ApiError> {
+    let peer = state.db.federation_peer_by_node_id(&sender.node_id)?;
+    let node_name = peer
+        .as_ref()
+        .map(|p| p.node_name.clone())
+        .unwrap_or_default();
+    let base_url = peer
+        .as_ref()
+        .map(|p| p.base_url.clone())
+        .unwrap_or_default();
+    Ok(state.db.ensure_remote_user(
+        &sender.node_id,
+        username,
+        display_name,
+        None,
+        &node_name,
+        &base_url,
+        now_ms(),
+    )?)
+}
+
+/// The chat must be the canonical federated DM between these two identities.
+fn check_federated_dm_chat(
+    state: &AppState,
+    chat_id: &str,
+    remote_node: &str,
+    remote_username: &str,
+    local_username: &str,
+) -> Result<(), ApiError> {
+    let expected = federation::federated_chat_id(
+        &format!("{remote_username}@{remote_node}"),
+        &format!("{local_username}@{}", state.node.node_id()),
+    );
+    if expected != chat_id {
+        return Err(ApiError::bad_request(
+            "chat_id не совпадает с каноническим id переписки".to_string(),
+        ));
+    }
+    if state.db.chat_kind(chat_id)?.is_none() {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    if state.db.chat_remote_node(chat_id)?.as_deref() != Some(remote_node) {
+        return Err(ApiError::forbidden("переписка принадлежит другому узлу"));
+    }
+    Ok(())
+}
+
+/// Shadow peer of a direct federated chat: `(shadow, node_id, plain remote
+/// username, node name)`. `None` for a local direct chat or a group.
+fn federated_dm_peer(state: &AppState, chat_id: &str) -> Option<(UserDto, String, String, String)> {
+    let (shadow_id, node_id) = state.db.chat_remote_member(chat_id).ok().flatten()?;
+    let shadow = state.db.user_by_id(&shadow_id).ok().flatten()?;
+    let row = state.db.remote_user_row(&shadow_id).ok().flatten()?;
+    Some((shadow, node_id, row.username, row.node_name))
+}
+
+/// Owner node of a group owned elsewhere; `None` for local groups and for the
+/// node that owns the group.
+fn foreign_group_owner(state: &AppState, chat_id: &str) -> Option<String> {
+    let own = state.node.node_id();
+    state
+        .db
+        .chat_owner_node(chat_id)
+        .ok()
+        .flatten()
+        .filter(|owner| owner != &own)
+}
+
+fn call_ice_entries(state: &AppState, call_id: &str) -> Vec<IceServerConfig> {
+    state
+        .media
+        .as_ref()
+        .map(|media| media.call_turn_entries(call_id))
+        .unwrap_or_default()
+}
+
+/// `true` when `chat_id` belongs to a direct chat with a shadow peer, so any
+/// Forward a `group_call.*` request of a member device to the owner node.
+async fn forward_group_call<T: serde::Serialize>(
+    state: &Arc<AppState>,
+    owner: &str,
+    event_type: &str,
+    payload: &T,
+) -> Result<serde_json::Value, (String, String)> {
+    federation::post_call_event(state, owner, event_type, payload)
+        .await
+        .map_err(|error| {
+            use federation::FederationError as F;
+            let code = match &error {
+                F::RemoteUnreachable(_) | F::Network(_) | F::BadStatus { .. } => {
+                    "remote_node_unreachable"
+                }
+                F::RemoteRejected { code, .. } => code.as_str(),
+                _ => "federation_error",
+            };
+            (code.to_string(), error.to_string())
+        })
+}
+
+/// `POST /api/federation/v1/calls` — the low-latency call lane. Unlike
+/// `/events` it is not stored in `federation_inbox`: a call signal is worthless
+/// after a few seconds, and `group_call.state`/`call.answer` bodies carry
+/// credentials straight back to the caller.
+async fn federation_calls(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.config.federation_mode.enabled() {
+        return Err(federation_api_error(federation::FederationError::Disabled));
+    }
+    let path_and_query = signed_path_and_query(&uri);
+    let sender = federation::verify_s2s_request(&state, &headers, "POST", &path_and_query, &body)
+        .await
+        .map_err(federation_api_error)?;
+    let envelope: FederationEventEnvelope = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::bad_request(format!("некорректный конверт: {e}")))?;
+    match envelope.event_type.as_str() {
+        federation::EVENT_CALL_OFFER => {
+            let payload: CallOfferPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("call.offer: {e}")))?;
+            calls_handle_offer(&state, &sender, &payload).await?;
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        federation::EVENT_CALL_RINGING => {
+            let payload: CallRingingPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("call.ringing: {e}")))?;
+            if payload.sender_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedSender(payload.sender_node_id),
+                ));
+            }
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        federation::EVENT_CALL_ANSWER => {
+            let payload: CallAnswerPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("call.answer: {e}")))?;
+            calls_handle_answer(&state, &sender, &payload)?;
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        federation::EVENT_CALL_SIGNAL => {
+            let payload: CallSignalPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("call.ice: {e}")))?;
+            calls_handle_signal(&state, &sender, &payload)?;
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        federation::EVENT_CALL_MEDIA_STATE => {
+            let payload: CallMediaStatePayload =
+                serde_json::from_value(envelope.payload.clone())
+                    .map_err(|e| ApiError::bad_request(format!("call.media_state: {e}")))?;
+            calls_handle_media_state(&state, &sender, &payload)?;
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        federation::EVENT_CALL_REJECT
+        | federation::EVENT_CALL_BUSY
+        | federation::EVENT_CALL_HANGUP => {
+            let payload: CallEndPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("call end: {e}")))?;
+            calls_handle_end(&state, &sender, &envelope.event_type, &payload)?;
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        federation::EVENT_GROUP_CALL_CONFIG => {
+            let payload: GroupCallConfigPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("group_call.config: {e}")))?;
+            let body = group_call_handle_config(&state, &sender, &payload)?;
+            Ok(Json(body))
+        }
+        federation::EVENT_GROUP_CALL_JOIN => {
+            let payload: GroupCallJoinPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("group_call.join: {e}")))?;
+            let body = group_call_handle_join(&state, &sender, &payload)?;
+            Ok(Json(body))
+        }
+        federation::EVENT_GROUP_CALL_SDP | federation::EVENT_GROUP_CALL_RENEGOTIATE => {
+            let payload: GroupCallSdpPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("group_call.sdp: {e}")))?;
+            // SDP is bidirectional: a member sends its answer to the owner, the
+            // owner sends the SFU offer to a member. Route by who hosts the SFU.
+            if payload.owner_node_id == state.node.node_id() {
+                group_call_handle_sdp(&state, &sender, &payload)?;
+            } else {
+                group_call_handle_remote_sdp(&state, &sender, &payload)?;
+            }
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        federation::EVENT_GROUP_CALL_ICE => {
+            let payload: GroupCallIcePayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("group_call.ice: {e}")))?;
+            if payload.owner_node_id == state.node.node_id() {
+                group_call_handle_ice(&state, &sender, &payload)?;
+            } else {
+                group_call_handle_remote_ice(&state, &sender, &payload)?;
+            }
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        federation::EVENT_GROUP_CALL_MEDIA_STATE => {
+            let payload: GroupCallStatePayload =
+                serde_json::from_value(envelope.payload.clone())
+                    .map_err(|e| ApiError::bad_request(format!("group_call.media_state: {e}")))?;
+            group_call_handle_media_state(&state, &sender, &payload)?;
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        federation::EVENT_GROUP_CALL_LEAVE => {
+            let payload: GroupCallLeavePayload =
+                serde_json::from_value(envelope.payload.clone())
+                    .map_err(|e| ApiError::bad_request(format!("group_call.leave: {e}")))?;
+            group_call_handle_leave(&state, &sender, &payload)?;
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        federation::EVENT_GROUP_CALL_STATE => {
+            let payload: GroupCallSnapshotPayload =
+                serde_json::from_value(envelope.payload.clone())
+                    .map_err(|e| ApiError::bad_request(format!("group_call.state: {e}")))?;
+            group_call_handle_snapshot(&state, &sender, &payload)?;
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        federation::EVENT_GROUP_CALL_EVICT => {
+            let payload: GroupCallEvictPayload =
+                serde_json::from_value(envelope.payload.clone())
+                    .map_err(|e| ApiError::bad_request(format!("group_call.evict: {e}")))?;
+            group_call_handle_evict(&state, &sender, &payload)?;
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        other => Err(federation_api_error(
+            federation::FederationError::UnsupportedEvent(other.to_string()),
+        )),
+    }
+}
+
+async fn calls_handle_offer(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &CallOfferPayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id || payload.caller_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.caller_node_id.clone()),
+        ));
+    }
+    let callee = local_user_by_username(state, &payload.callee_username)?;
+    let caller = ensure_remote_caller(
+        state,
+        sender,
+        &payload.caller_username,
+        &payload.caller_display_name,
+    )?;
+    check_federated_dm_chat(
+        state,
+        &payload.chat_id,
+        &sender.node_id,
+        &payload.caller_username,
+        &callee.username,
+    )?;
+    if state.db.is_blocked(&callee.id, &caller.id)? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "recipient_blocked",
+            "получатель заблокировал звонящего".to_string(),
+        ));
+    }
+    if chat_request_pending(state, &payload.chat_id, &callee.id) {
+        return Err(request_pending_error());
+    }
+    let role = state
+        .db
+        .chat_member_role(&payload.chat_id, &callee.id)?
+        .unwrap_or(ChatMemberRole::Member);
+    let node_name = state
+        .db
+        .federation_peer_by_node_id(&sender.node_id)?
+        .map(|peer| peer.node_name)
+        .unwrap_or_default();
+    let participants = vec![
+        CallParticipantDto {
+            user_id: caller.id.clone(),
+            username: caller.username.clone(),
+            state: CallParticipantState::Joined,
+            role: ChatMemberRole::Member,
+            muted: false,
+            camera_on: payload.kind == CallKind::Video,
+            screen_sharing: false,
+        },
+        CallParticipantDto {
+            user_id: callee.id.clone(),
+            username: callee.username.clone(),
+            state: CallParticipantState::Ringing,
+            role,
+            muted: false,
+            camera_on: false,
+            screen_sharing: false,
+        },
+    ];
+    match state.calls.start_prepared(
+        &state.hub,
+        &payload.call_id,
+        &payload.chat_id,
+        payload.kind,
+        participants,
+        false,
+        payload.ice_servers.clone(),
+        Some(sender.node_id.clone()),
+        Some(node_name),
+    ) {
+        Ok(_) => {}
+        Err(CallError::Busy | CallError::ChatBusy) => {
+            // The callee already sits in another call: close the offer politely
+            // instead of leaving the caller ringing until the timeout.
+            let end = CallEndPayload {
+                sender_node_id: state.node.node_id(),
+                call_id: payload.call_id.clone(),
+                chat_id: payload.chat_id.clone(),
+                username: callee.username.clone(),
+                node_id: state.node.node_id(),
+                reason: "busy".to_string(),
+            };
+            let _ = federation::post_call_event(
+                state,
+                &sender.node_id,
+                federation::EVENT_CALL_BUSY,
+                &end,
+            )
+            .await;
+            return Ok(());
+        }
+        Err(error) => return Err(ApiError::bad_request(error.to_string())),
+    }
+    // Tell the caller's node that the offer was delivered and devices are
+    // ringing. A failure here is harmless: the caller still rings locally.
+    let ringing = CallRingingPayload {
+        sender_node_id: state.node.node_id(),
+        call_id: payload.call_id.clone(),
+        chat_id: payload.chat_id.clone(),
+        callee_username: callee.username.clone(),
+        callee_node_id: state.node.node_id(),
+    };
+    if let Err(error) = federation::post_call_event(
+        state,
+        &sender.node_id,
+        federation::EVENT_CALL_RINGING,
+        &ringing,
+    )
+    .await
+    {
+        tracing::warn!("[federation] call.ringing {}: {error}", payload.call_id);
+    }
+    Ok(())
+}
+
+fn calls_handle_answer(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &CallAnswerPayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id || payload.callee_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.callee_node_id.clone()),
+        ));
+    }
+    let caller = local_user_by_username(state, &payload.caller_username)?;
+    check_federated_dm_chat(
+        state,
+        &payload.chat_id,
+        &sender.node_id,
+        &payload.callee_username,
+        &caller.username,
+    )?;
+    let callee = federated_shadow(state, &sender.node_id, &payload.callee_username)?;
+    match state.calls.remote_transition(
+        &state.hub,
+        &payload.call_id,
+        &callee.id,
+        CallParticipantState::Joined,
+    ) {
+        Ok(_) => {}
+        Err(CallError::NotFound | CallError::NotInvited) => return Ok(()),
+        Err(error) => return Err(ApiError::bad_request(error.to_string())),
+    }
+    let node_name = state
+        .db
+        .federation_peer_by_node_id(&sender.node_id)?
+        .map(|peer| peer.node_name)
+        .unwrap_or_default();
+    state.calls.enrich(
+        &state.hub,
+        &payload.call_id,
+        payload.ice_servers.clone(),
+        Some((sender.node_id.clone(), node_name)),
+    );
+    Ok(())
+}
+
+fn calls_handle_signal(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &CallSignalPayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id || payload.from_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.from_node_id.clone()),
+        ));
+    }
+    if payload.to_node_id != state.node.node_id() {
+        return Err(ApiError::bad_request("сигнал адресован другому узлу"));
+    }
+    let to = local_user_by_username(state, &payload.to_username)?;
+    let from = federated_shadow(state, &sender.node_id, &payload.from_username)?;
+    match state
+        .calls
+        .signal(&payload.call_id, &from.id, &to.id, &payload.signal)
+    {
+        Ok(signal) => {
+            if let CallSignal::MediaState {
+                audio_enabled,
+                video_enabled,
+            } = signal
+            {
+                let _ = state.calls.set_media(
+                    &state.hub,
+                    &payload.call_id,
+                    &from.id,
+                    !audio_enabled,
+                    video_enabled,
+                    false,
+                );
+            } else {
+                state.hub.send(
+                    &to.id,
+                    &ServerEvent::CallSignal {
+                        call_id: payload.call_id.clone(),
+                        from_user_id: from.id.clone(),
+                        signal,
+                    },
+                );
+            }
+            Ok(())
+        }
+        Err(CallError::NotFound | CallError::NotInCall | CallError::NotInvited) => Ok(()),
+        Err(error) => Err(ApiError::bad_request(error.to_string())),
+    }
+}
+
+fn calls_handle_media_state(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &CallMediaStatePayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id || payload.from_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.from_node_id.clone()),
+        ));
+    }
+    if payload.to_node_id != state.node.node_id() {
+        return Ok(());
+    }
+    let from = federated_shadow(state, &sender.node_id, &payload.from_username)?;
+    let _ = state.calls.set_media(
+        &state.hub,
+        &payload.call_id,
+        &from.id,
+        payload.muted,
+        payload.camera_on,
+        payload.screen_sharing,
+    );
+    Ok(())
+}
+
+fn calls_handle_end(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    event_type: &str,
+    payload: &CallEndPayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id || payload.node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.node_id.clone()),
+        ));
+    }
+    let Ok(from) = federated_shadow(state, &sender.node_id, &payload.username) else {
+        return Ok(());
+    };
+    let result = match event_type {
+        federation::EVENT_CALL_REJECT | federation::EVENT_CALL_BUSY => {
+            state.calls.decline(&state.hub, &payload.call_id, &from.id)
+        }
+        _ => state.calls.leave(&state.hub, &payload.call_id, &from.id),
+    };
+    match result {
+        Ok(_) | Err(CallError::NotFound | CallError::NotInvited) => Ok(()),
+        Err(error) => Err(ApiError::bad_request(error.to_string())),
+    }
+}
+
+/// Owner-node guard for a `group_call.*` request from a member node.
+fn group_call_owner_member(
+    state: &AppState,
+    sender_node: &str,
+    chat_id: &str,
+    owner_node_id: &str,
+    username: &str,
+) -> Result<UserDto, ApiError> {
+    let owner = state
+        .db
+        .chat_owner_node(chat_id)?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if owner != state.node.node_id() || owner_node_id != state.node.node_id() {
+        return Err(federation_api_error(
+            federation::FederationError::GroupOwnerRequired,
+        ));
+    }
+    if state.db.chat_kind(chat_id)? != Some(ChatKind::Group) {
+        return Err(ApiError::bad_request("групповые звонки только в группе"));
+    }
+    let shadow = federated_shadow(state, sender_node, username)?;
+    if !state.db.is_member(chat_id, &shadow.id)? {
+        return Err(federation_api_error(
+            federation::FederationError::NotGroupMember(username.to_string()),
+        ));
+    }
+    if state.media.as_ref().and_then(|media| media.sfu()).is_none() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "group_calls_disabled",
+            "групповые звонки отключены на сервере".to_string(),
+        ));
+    }
+    Ok(shadow)
+}
+
+fn group_call_handle_config(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupCallConfigPayload,
+) -> Result<serde_json::Value, ApiError> {
+    if payload.sender_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    // Config only needs membership; the SFU handle is not required (the owner
+    // may still be starting it, and TURN creds are independent of the SFU).
+    let owner = state
+        .db
+        .chat_owner_node(&payload.chat_id)?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if owner != state.node.node_id() || payload.owner_node_id != state.node.node_id() {
+        return Err(federation_api_error(
+            federation::FederationError::GroupOwnerRequired,
+        ));
+    }
+    let shadow = federated_shadow(state, &sender.node_id, &payload.username)?;
+    if !state.db.is_member(&payload.chat_id, &shadow.id)? {
+        return Err(federation_api_error(
+            federation::FederationError::NotGroupMember(payload.username.clone()),
+        ));
+    }
+    let ice_servers = state
+        .media
+        .as_ref()
+        .map(|media| media.call_turn_entries(&format!("group-{}", payload.chat_id)))
+        .unwrap_or_default();
+    let participants = state
+        .media
+        .as_ref()
+        .and_then(|media| media.sfu())
+        .map(|sfu| sfu.participants(&payload.chat_id))
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "ok": true,
+        "ice_servers": ice_servers,
+        "owner_node_id": state.node.node_id(),
+        "owner_node_name": state.config.node_name,
+        "participants": participants,
+    }))
+}
+
+fn group_call_handle_join(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupCallJoinPayload,
+) -> Result<serde_json::Value, ApiError> {
+    if payload.sender_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    let shadow = group_call_owner_member(
+        state,
+        &sender.node_id,
+        &payload.chat_id,
+        &payload.owner_node_id,
+        &payload.username,
+    )?;
+    let sfu = state
+        .media
+        .as_ref()
+        .and_then(|media| media.sfu())
+        .expect("checked");
+    let session = federation::fed_session_id(&sender.node_id, &payload.device_id);
+    state.federated_calls.register_remote(
+        &payload.chat_id,
+        &shadow.id,
+        RemoteDevice {
+            node_id: sender.node_id.clone(),
+            username: shadow.username.clone(),
+            device_id: payload.device_id.clone(),
+        },
+    );
+    let display_name = if payload.display_name.trim().is_empty() {
+        shadow.display_name.clone()
+    } else {
+        payload.display_name.clone()
+    };
+    sfu.send(SfuCommand::Join {
+        chat_id: payload.chat_id.clone(),
+        session_id: session,
+        user_id: shadow.id.clone(),
+        device_id: payload.device_id.clone(),
+        display_name,
+    });
+    let participants = sfu.participants(&payload.chat_id);
+    let ice_servers = state
+        .media
+        .as_ref()
+        .map(|media| media.call_turn_entries(&format!("group-{}", payload.chat_id)))
+        .unwrap_or_default();
+    // The room exists as soon as the Join command is queued.
+    Ok(serde_json::json!({
+        "ok": true,
+        "chat_id": payload.chat_id,
+        "owner_node_id": state.node.node_id(),
+        "owner_node_name": state.config.node_name,
+        "device_id": payload.device_id,
+        "ice_servers": ice_servers,
+        "participants": participants,
+    }))
+}
+
+fn group_call_handle_sdp(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupCallSdpPayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    let Some(kind) = SdpKind::parse(&payload.kind) else {
+        return Err(ApiError::bad_request("ожидался kind = offer|answer"));
+    };
+    let _shadow = group_call_owner_member(
+        state,
+        &sender.node_id,
+        &payload.chat_id,
+        &payload.owner_node_id,
+        &payload.username,
+    )?;
+    let sfu = state
+        .media
+        .as_ref()
+        .and_then(|media| media.sfu())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "group_calls_disabled",
+                "групповые звонки отключены".to_string(),
+            )
+        })?;
+    sfu.send(SfuCommand::Sdp {
+        chat_id: payload.chat_id.clone(),
+        session_id: federation::fed_session_id(&sender.node_id, &payload.device_id),
+        kind,
+        sdp: payload.sdp.clone(),
+    });
+    Ok(())
+}
+
+/// A member node receiving an SFU offer/answer from the group's owner node.
+fn group_call_handle_remote_sdp(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupCallSdpPayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    group_call_member_owner(
+        state,
+        sender,
+        &payload.chat_id,
+        &payload.owner_node_id,
+        &payload.sender_node_id,
+    )?;
+    let Some(session) = state
+        .federated_calls
+        .session_for(&payload.chat_id, &payload.device_id)
+    else {
+        // The device left between the owner's send and this delivery.
+        return Ok(());
+    };
+    state.hub.send_to_session(
+        &session,
+        &ServerEvent::GroupCallSdp {
+            chat_id: payload.chat_id.clone(),
+            sdp: payload.sdp.clone(),
+            kind: payload.kind.clone(),
+        },
+    );
+    Ok(())
+}
+
+/// A member node receiving an SFU ICE candidate from the group's owner node.
+fn group_call_handle_remote_ice(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupCallIcePayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    group_call_member_owner(
+        state,
+        sender,
+        &payload.chat_id,
+        &payload.owner_node_id,
+        &payload.sender_node_id,
+    )?;
+    let Some(session) = state
+        .federated_calls
+        .session_for(&payload.chat_id, &payload.device_id)
+    else {
+        return Ok(());
+    };
+    state.hub.send_to_session(
+        &session,
+        &ServerEvent::GroupCallIce {
+            chat_id: payload.chat_id.clone(),
+            candidate: payload.candidate.clone(),
+        },
+    );
+    Ok(())
+}
+
+fn group_call_handle_ice(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupCallIcePayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    let _shadow = group_call_owner_member(
+        state,
+        &sender.node_id,
+        &payload.chat_id,
+        &payload.owner_node_id,
+        &payload.username,
+    )?;
+    let sfu = state
+        .media
+        .as_ref()
+        .and_then(|media| media.sfu())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "group_calls_disabled",
+                "групповые звонки отключены".to_string(),
+            )
+        })?;
+    sfu.send(SfuCommand::Ice {
+        chat_id: payload.chat_id.clone(),
+        session_id: federation::fed_session_id(&sender.node_id, &payload.device_id),
+        candidate: payload.candidate.clone(),
+    });
+    Ok(())
+}
+
+fn group_call_handle_media_state(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupCallStatePayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    let _shadow = group_call_owner_member(
+        state,
+        &sender.node_id,
+        &payload.chat_id,
+        &payload.owner_node_id,
+        &payload.username,
+    )?;
+    let sfu = state
+        .media
+        .as_ref()
+        .and_then(|media| media.sfu())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "group_calls_disabled",
+                "групповые звонки отключены".to_string(),
+            )
+        })?;
+    sfu.send(SfuCommand::State {
+        chat_id: payload.chat_id.clone(),
+        session_id: federation::fed_session_id(&sender.node_id, &payload.device_id),
+        muted: payload.muted,
+        camera_on: payload.camera_on,
+        screen_sharing: payload.screen_sharing,
+        audio_level: payload.audio_level,
+    });
+    Ok(())
+}
+
+fn group_call_handle_leave(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupCallLeavePayload,
+) -> Result<(), ApiError> {
+    if payload.sender_node_id != sender.node_id {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedSender(payload.sender_node_id.clone()),
+        ));
+    }
+    let _shadow = group_call_owner_member(
+        state,
+        &sender.node_id,
+        &payload.chat_id,
+        &payload.owner_node_id,
+        &payload.username,
+    )?;
+    let sfu = state
+        .media
+        .as_ref()
+        .and_then(|media| media.sfu())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "group_calls_disabled",
+                "групповые звонки отключены".to_string(),
+            )
+        })?;
+    sfu.send(SfuCommand::Leave {
+        chat_id: payload.chat_id.clone(),
+        session_id: federation::fed_session_id(&sender.node_id, &payload.device_id),
+    });
+    state
+        .federated_calls
+        .remove_remote(&payload.chat_id, &payload.device_id);
+    Ok(())
+}
+
+/// Verify an owner→member event: the sender must be the group's owner node.
+fn group_call_member_owner(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    chat_id: &str,
+    owner_node_id: &str,
+    sender_node_id: &str,
+) -> Result<(String, String), ApiError> {
+    let owner = state
+        .db
+        .chat_owner_node(chat_id)?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if sender_node_id != sender.node_id || owner_node_id != owner || sender.node_id != owner {
+        return Err(federation_api_error(
+            federation::FederationError::SpoofedOwner(owner_node_id.to_string()),
+        ));
+    }
+    if owner == state.node.node_id() {
+        return Err(ApiError::bad_request("событие владельца на узле-владельце"));
+    }
+    let owner_name = state
+        .db
+        .federation_peer_by_node_id(&owner)?
+        .map(|peer| peer.node_name)
+        .unwrap_or_default();
+    Ok((owner, owner_name))
+}
+
+fn group_call_handle_snapshot(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupCallSnapshotPayload,
+) -> Result<(), ApiError> {
+    let (owner, owner_name) = group_call_member_owner(
+        state,
+        sender,
+        &payload.chat_id,
+        &payload.owner_node_id,
+        &payload.sender_node_id,
+    )?;
+    state
+        .federated_calls
+        .set_owner(&payload.chat_id, &owner, &owner_name);
+    state
+        .federated_calls
+        .set_participants(&payload.chat_id, payload.participants.clone());
+    if payload.participants.is_empty() {
+        for session in state.federated_calls.sessions_for_chat(&payload.chat_id) {
+            state.hub.send_to_session(
+                &session,
+                &ServerEvent::GroupCallEnded {
+                    chat_id: payload.chat_id.clone(),
+                },
+            );
+        }
+        state.federated_calls.clear(&payload.chat_id);
+        return Ok(());
+    }
+    // Banner for every local member, plus the live snapshot for joined devices.
+    let local_members: Vec<String> = state
+        .db
+        .chat_member_ids(&payload.chat_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| !matches!(state.db.remote_node_id_for_user(id), Ok(Some(_))))
+        .collect();
+    let event = ServerEvent::GroupCallParticipants {
+        chat_id: payload.chat_id.clone(),
+        participants: payload.participants.clone(),
+    };
+    for member in local_members {
+        state.hub.send(&member, &event);
+    }
+    Ok(())
+}
+
+fn group_call_handle_evict(
+    state: &Arc<AppState>,
+    sender: &federation::VerifiedSender,
+    payload: &GroupCallEvictPayload,
+) -> Result<(), ApiError> {
+    group_call_member_owner(
+        state,
+        sender,
+        &payload.chat_id,
+        &payload.owner_node_id,
+        &payload.sender_node_id,
+    )?;
+    let Some(session) = state
+        .federated_calls
+        .remove(&payload.chat_id, &payload.device_id)
+    else {
+        return Ok(());
+    };
+    state.hub.send_to_session(
+        &session,
+        &ServerEvent::GroupCallEnded {
+            chat_id: payload.chat_id.clone(),
+        },
+    );
+    if !payload.reason.trim().is_empty() {
+        state.hub.send_to_session(
+            &session,
+            &ServerEvent::Error {
+                code: "group_call_evicted".to_string(),
+                message: payload.reason.clone(),
+            },
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -6456,15 +7478,106 @@ async fn group_call_info(
             "групповые звонки недоступны в каналах",
         ));
     }
-    let (participants, max_participants) = match state.media.as_ref().and_then(|m| m.sfu()) {
-        Some(sfu) => (sfu.participants(&chat_id), sfu.max_participants()),
-        None => (Vec::new(), state.config.sfu_max_participants.max(2)),
+    let owner = state.db.chat_owner_node(&chat_id)?;
+    let max_participants = state
+        .media
+        .as_ref()
+        .and_then(|media| media.sfu())
+        .map(|sfu| sfu.max_participants())
+        .unwrap_or_else(|| state.config.sfu_max_participants.max(2));
+    if let Some(owner) = owner
+        .as_ref()
+        .filter(|owner| **owner != state.node.node_id())
+    {
+        // The SFU lives on the owner node: ask it for ephemeral TURN creds and
+        // the room snapshot. When it is unreachable the mirrored banner is
+        // still returned, so the UI can explain that the call is waiting.
+        let payload = GroupCallConfigPayload {
+            chat_id: chat_id.clone(),
+            owner_node_id: owner.clone(),
+            sender_node_id: state.node.node_id().to_string(),
+            username: me.username.clone(),
+        };
+        let owner_name = state
+            .db
+            .federation_peer_by_node_id(owner)?
+            .map(|peer| peer.node_name)
+            .unwrap_or_default();
+        state
+            .federated_calls
+            .set_owner(&chat_id, owner, &owner_name);
+        let (participants, ice_servers, owner_name) = match federation::post_call_event(
+            &state,
+            owner,
+            federation::EVENT_GROUP_CALL_CONFIG,
+            &payload,
+        )
+        .await
+        {
+            Ok(body) => {
+                let participants = body
+                    .get("participants")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .unwrap_or_else(|| state.federated_calls.participants(&chat_id));
+                let ice_servers = body
+                    .get("ice_servers")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .unwrap_or_default();
+                let name = body
+                    .get("owner_node_name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(&owner_name)
+                    .to_string();
+                state
+                    .federated_calls
+                    .set_participants(&chat_id, participants.clone());
+                state.federated_calls.set_owner(&chat_id, owner, &name);
+                (participants, ice_servers, name)
+            }
+            Err(error) => {
+                tracing::warn!("[group_call] config {chat_id} -> {owner}: {error}");
+                (
+                    state.federated_calls.participants(&chat_id),
+                    Vec::new(),
+                    owner_name,
+                )
+            }
+        };
+        return Ok(Json(GroupCallInfo {
+            chat_id,
+            active: !participants.is_empty(),
+            max_participants,
+            participants,
+            ice_servers,
+            owner_node_id: Some(owner.clone()),
+            owner_node_name: Some(owner_name),
+        }));
+    }
+    let (participants, ice_servers) = match state.media.as_ref().and_then(|m| m.sfu()) {
+        Some(sfu) => (
+            sfu.participants(&chat_id),
+            state
+                .media
+                .as_ref()
+                .map(|media| media.call_turn_entries(&format!("group-{chat_id}")))
+                .unwrap_or_default(),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    let (owner_node_id, owner_node_name) = match owner {
+        Some(owner) => (Some(owner), Some(state.config.node_name.clone())),
+        None => (None, None),
     };
     Ok(Json(GroupCallInfo {
         chat_id,
         active: !participants.is_empty(),
         max_participants,
         participants,
+        ice_servers,
+        owner_node_id,
+        owner_node_name,
     }))
 }
 
@@ -8229,6 +9342,32 @@ async fn kick_member(
     state.db.remove_chat_member(&chat_id, &user_id)?;
     if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
         sfu.kick_user(&chat_id, &user_id);
+    }
+    // Stage 3B: an active federated call must drop the kicked device too. The
+    // owner node holds its SFU room, so each home node gets `group_call.evict`
+    // and closes the overlay instead of leaving a dead media session on screen.
+    for device in state.federated_calls.remotes_for_user(&chat_id, &user_id) {
+        let payload = GroupCallEvictPayload {
+            chat_id: chat_id.clone(),
+            owner_node_id: state.node.node_id().to_string(),
+            sender_node_id: state.node.node_id().to_string(),
+            username: target.username.clone(),
+            device_id: device.device_id.clone(),
+            reason: "участник исключён из группы".to_string(),
+        };
+        if let Err(error) = federation::post_call_event(
+            &state,
+            &device.node_id,
+            federation::EVENT_GROUP_CALL_EVICT,
+            &payload,
+        )
+        .await
+        {
+            tracing::warn!("[group_call] evict {}: {error}", device.node_id);
+        }
+        state
+            .federated_calls
+            .remove_remote(&chat_id, &device.device_id);
     }
     send_chat_removed(&state, &chat_id, &user_id);
     let member = member_payload_for_user(&state, &chat_id, &target)?;
@@ -10097,6 +11236,54 @@ async fn ws_session(
                                     &invitee_ids,
                                 ) {
                                     Ok(call) => {
+                                        // A direct chat with a shadow peer must
+                                        // ring the peer's node too: the fake
+                                        // local participant has no devices.
+                                        if let Some((_shadow, node_id, remote_username, node_name)) =
+                                            federated_dm_peer(&state, &chat_id)
+                                        {
+                                            let ice = call_ice_entries(&state, &call.call_id);
+                                            state.calls.enrich(
+                                                &state.hub,
+                                                &call.call_id,
+                                                ice.clone(),
+                                                Some((node_id.clone(), node_name)),
+                                            );
+                                            let offer = CallOfferPayload {
+                                                sender_node_id: state.node.node_id().to_string(),
+                                                call_id: call.call_id.clone(),
+                                                chat_id: chat_id.clone(),
+                                                caller_username: user.username.clone(),
+                                                caller_node_id: state.node.node_id().to_string(),
+                                                caller_display_name: user.display_name.clone(),
+                                                callee_username: remote_username,
+                                                kind,
+                                                ice_servers: ice,
+                                            };
+                                            if let Err((code, message)) = forward_group_call(
+                                                &state,
+                                                &node_id,
+                                                federation::EVENT_CALL_OFFER,
+                                                &offer,
+                                            )
+                                            .await
+                                            {
+                                                // Nothing was queued: nobody can
+                                                // answer, so stop the local ring
+                                                // immediately instead of waiting
+                                                // out the timeout.
+                                                state.calls.abort(
+                                                    &state.hub,
+                                                    &call.call_id,
+                                                    "remote_unreachable",
+                                                );
+                                                let _ = send_event(
+                                                    &mut socket,
+                                                    &ServerEvent::Error { code, message },
+                                                )
+                                                .await;
+                                            }
+                                        }
                                         // Blind push for invitees whose iOS device is
                                         // offline; online ones are already ringing.
                                         for participant in &call.participants {
@@ -10136,34 +11323,121 @@ async fn ws_session(
                                             by_user_id: user.id.clone(),
                                         },
                                     );
+                                    if let Some(call) = state.calls.snapshot(&call_id) {
+                                        if let Some((
+                                            _shadow,
+                                            node_id,
+                                            remote_username,
+                                            node_name,
+                                        )) = federated_dm_peer(&state, &call.chat_id)
+                                        {
+                                            let ice = call_ice_entries(&state, &call_id);
+                                            state.calls.enrich(
+                                                &state.hub,
+                                                &call_id,
+                                                ice.clone(),
+                                                Some((node_id.clone(), node_name)),
+                                            );
+                                            let answer = CallAnswerPayload {
+                                                sender_node_id: state.node.node_id().to_string(),
+                                                call_id: call_id.clone(),
+                                                chat_id: call.chat_id.clone(),
+                                                callee_username: user.username.clone(),
+                                                callee_node_id: state.node.node_id().to_string(),
+                                                caller_username: remote_username,
+                                                caller_node_id: node_id.clone(),
+                                                ice_servers: ice,
+                                            };
+                                            if let Err((code, message)) = forward_group_call(
+                                                &state,
+                                                &node_id,
+                                                federation::EVENT_CALL_ANSWER,
+                                                &answer,
+                                            )
+                                            .await
+                                            {
+                                                let _ = send_event(
+                                                    &mut socket,
+                                                    &ServerEvent::Error { code, message },
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Ok(ClientEvent::DeclineCall { call_id }) => {
-                                if let Err(e) = state.calls.decline(&state.hub, &call_id, &user.id) {
-                                    let _ = send_event(&mut socket, &ServerEvent::Error {
-                                        code: e.code().into(),
-                                        message: e.to_string(),
-                                    }).await;
-                                } else {
-                                    state.hub.send_user_except_session(
-                                        &user.id,
-                                        &session_id,
-                                        &ServerEvent::CallHandledElsewhere {
-                                            call_id: call_id.clone(),
-                                            by_user_id: user.id.clone(),
-                                        },
-                                    );
+                                match state.calls.decline(&state.hub, &call_id, &user.id) {
+                                    Ok(call) => {
+                                        state.hub.send_user_except_session(
+                                            &user.id,
+                                            &session_id,
+                                            &ServerEvent::CallHandledElsewhere {
+                                                call_id: call_id.clone(),
+                                                by_user_id: user.id.clone(),
+                                            },
+                                        );
+                                        if let Some((_shadow, node_id, _, _)) =
+                                            federated_dm_peer(&state, &call.chat_id)
+                                        {
+                                            let payload = CallEndPayload {
+                                                sender_node_id: state.node.node_id().to_string(),
+                                                call_id: call_id.clone(),
+                                                chat_id: call.chat_id.clone(),
+                                                username: user.username.clone(),
+                                                node_id: state.node.node_id().to_string(),
+                                                reason: "declined".to_string(),
+                                            };
+                                            let _ = forward_group_call(
+                                                &state,
+                                                &node_id,
+                                                federation::EVENT_CALL_REJECT,
+                                                &payload,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error {
+                                            code: e.code().into(),
+                                            message: e.to_string(),
+                                        }).await;
+                                    }
                                 }
                             }
                             Ok(ClientEvent::LeaveCall { call_id }) => {
-                                if let Err(e) = state.calls.leave(&state.hub, &call_id, &user.id) {
-                                    let _ = send_event(&mut socket, &ServerEvent::Error {
-                                        code: e.code().into(),
-                                        message: e.to_string(),
-                                    }).await;
+                                match state.calls.leave(&state.hub, &call_id, &user.id) {
+                                    Ok(call) => {
+                                        if let Some((_shadow, node_id, _, _)) =
+                                            federated_dm_peer(&state, &call.chat_id)
+                                        {
+                                            let payload = CallEndPayload {
+                                                sender_node_id: state.node.node_id().to_string(),
+                                                call_id: call_id.clone(),
+                                                chat_id: call.chat_id.clone(),
+                                                username: user.username.clone(),
+                                                node_id: state.node.node_id().to_string(),
+                                                reason: "hangup".to_string(),
+                                            };
+                                            let _ = forward_group_call(
+                                                &state,
+                                                &node_id,
+                                                federation::EVENT_CALL_HANGUP,
+                                                &payload,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error {
+                                            code: e.code().into(),
+                                            message: e.to_string(),
+                                        }).await;
+                                    }
                                 }
                             }
                             Ok(ClientEvent::EndCall { call_id }) => {
+                                let chat_of_call = state.calls.snapshot(&call_id).map(|c| c.chat_id);
                                 if let Err(e) = state
                                     .calls
                                     .end(&state.hub, &state.db, &call_id, &user.id)
@@ -10172,6 +11446,26 @@ async fn ws_session(
                                         code: e.code().into(),
                                         message: e.to_string(),
                                     }).await;
+                                } else if let Some(chat_id) = chat_of_call {
+                                    if let Some((_shadow, node_id, _, _)) =
+                                        federated_dm_peer(&state, &chat_id)
+                                    {
+                                        let payload = CallEndPayload {
+                                            sender_node_id: state.node.node_id().to_string(),
+                                            call_id: call_id.clone(),
+                                            chat_id,
+                                            username: user.username.clone(),
+                                            node_id: state.node.node_id().to_string(),
+                                            reason: "ended".to_string(),
+                                        };
+                                        let _ = forward_group_call(
+                                            &state,
+                                            &node_id,
+                                            federation::EVENT_CALL_HANGUP,
+                                            &payload,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
                             Ok(ClientEvent::SetCallMediaState {
@@ -10192,15 +11486,109 @@ async fn ws_session(
                                         code: e.code().into(),
                                         message: e.to_string(),
                                     }).await;
+                                } else if let Some(call) = state.calls.snapshot(&call_id) {
+                                    if let Some((_shadow, node_id, remote_username, _)) =
+                                        federated_dm_peer(&state, &call.chat_id)
+                                    {
+                                        let payload = CallMediaStatePayload {
+                                            sender_node_id: state.node.node_id().to_string(),
+                                            call_id: call_id.clone(),
+                                            chat_id: call.chat_id.clone(),
+                                            from_username: user.username.clone(),
+                                            from_node_id: state.node.node_id().to_string(),
+                                            to_username: remote_username,
+                                            to_node_id: node_id.clone(),
+                                            muted,
+                                            camera_on,
+                                            screen_sharing,
+                                        };
+                                        let _ = forward_group_call(
+                                            &state,
+                                            &node_id,
+                                            federation::EVENT_CALL_MEDIA_STATE,
+                                            &payload,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
                             Ok(ClientEvent::CallSignal { call_id, to_user_id, signal }) => {
                                 match state.calls.signal(&call_id, &user.id, &to_user_id, &signal) {
-                                    Ok(signal) => state.hub.send(&to_user_id, &ServerEvent::CallSignal {
-                                        call_id,
-                                        from_user_id: user.id.clone(),
-                                        signal,
-                                    }),
+                                    Ok(signal) => {
+                                        let remote = state
+                                            .db
+                                            .remote_node_id_for_user(&to_user_id)
+                                            .ok()
+                                            .flatten();
+                                        match remote {
+                                            Some(node_id) => {
+                                                let to = state
+                                                    .db
+                                                    .remote_user_row(&to_user_id)
+                                                    .ok()
+                                                    .flatten();
+                                                let chat_id = state
+                                                    .calls
+                                                    .snapshot(&call_id)
+                                                    .map(|call| call.chat_id);
+                                                if let (Some(to), Some(chat_id)) = (to, chat_id) {
+                                                    if let CallSignal::MediaState {
+                                                        audio_enabled,
+                                                        video_enabled,
+                                                    } = &signal
+                                                    {
+                                                        let _ = state.calls.set_media(
+                                                            &state.hub,
+                                                            &call_id,
+                                                            &user.id,
+                                                            !*audio_enabled,
+                                                            *video_enabled,
+                                                            false,
+                                                        );
+                                                    }
+                                                    let payload = CallSignalPayload {
+                                                        sender_node_id: state
+                                                            .node
+                                                            .node_id()
+                                                            .to_string(),
+                                                        call_id: call_id.clone(),
+                                                        chat_id,
+                                                        from_username: user.username.clone(),
+                                                        from_node_id: state
+                                                            .node
+                                                            .node_id()
+                                                            .to_string(),
+                                                        to_username: to.username,
+                                                        to_node_id: node_id.clone(),
+                                                        signal: signal.clone(),
+                                                    };
+                                                    if let Err((code, message)) =
+                                                        forward_group_call(
+                                                            &state,
+                                                            &node_id,
+                                                            federation::EVENT_CALL_SIGNAL,
+                                                            &payload,
+                                                        )
+                                                        .await
+                                                    {
+                                                        let _ = send_event(
+                                                            &mut socket,
+                                                            &ServerEvent::Error { code, message },
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
+                                            }
+                                            None => state.hub.send(
+                                                &to_user_id,
+                                                &ServerEvent::CallSignal {
+                                                    call_id,
+                                                    from_user_id: user.id.clone(),
+                                                    signal,
+                                                },
+                                            ),
+                                        }
+                                    }
                                     Err(e) => {
                                         let _ = send_event(&mut socket, &ServerEvent::Error {
                                             code: e.code().into(),
@@ -10334,25 +11722,130 @@ async fn ws_session(
                                 }
                             }
                             Ok(ClientEvent::GroupCallJoin { chat_id }) => {
-                                match group_call_handle(&state, &chat_id, &user.id) {
-                                    Ok(sfu) => {
-                                        sfu.send(SfuCommand::Join {
-                                            chat_id,
-                                            session_id: session_id.clone(),
-                                            user_id: user.id.clone(),
-                                            device_id: device_id.clone(),
-                                            display_name: user.display_name.clone(),
-                                        });
+                                if let Some(owner) = foreign_group_owner(&state, &chat_id) {
+                                    state.federated_calls.register(
+                                        &chat_id,
+                                        &device_id,
+                                        &session_id,
+                                    );
+                                    let payload = GroupCallJoinPayload {
+                                        chat_id: chat_id.clone(),
+                                        owner_node_id: owner.clone(),
+                                        sender_node_id: state.node.node_id().to_string(),
+                                        username: user.username.clone(),
+                                        device_id: device_id.clone(),
+                                        display_name: user.display_name.clone(),
+                                        sdp: None,
+                                    };
+                                    match forward_group_call(
+                                        &state,
+                                        &owner,
+                                        federation::EVENT_GROUP_CALL_JOIN,
+                                        &payload,
+                                    )
+                                    .await
+                                    {
+                                        Ok(body) => {
+                                            let participants: Vec<
+                                                messeger_shared::GroupCallParticipant,
+                                            > = body
+                                                .get("participants")
+                                                .cloned()
+                                                .and_then(|value| serde_json::from_value(value).ok())
+                                                .unwrap_or_default();
+                                            let ice_servers: Vec<IceServerConfig> = body
+                                                .get("ice_servers")
+                                                .cloned()
+                                                .and_then(|value| serde_json::from_value(value).ok())
+                                                .unwrap_or_default();
+                                            let owner_name = body
+                                                .get("owner_node_name")
+                                                .and_then(|value| value.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            state.federated_calls.set_owner(
+                                                &chat_id,
+                                                &owner,
+                                                &owner_name,
+                                            );
+                                            state
+                                                .federated_calls
+                                                .set_participants(&chat_id, participants.clone());
+                                            let _ = send_event(
+                                                &mut socket,
+                                                &ServerEvent::GroupCallConfig {
+                                                    chat_id: chat_id.clone(),
+                                                    ice_servers,
+                                                    owner_node_id: Some(owner),
+                                                    owner_node_name: Some(owner_name),
+                                                },
+                                            )
+                                            .await;
+                                            let _ = send_event(
+                                                &mut socket,
+                                                &ServerEvent::GroupCallParticipants {
+                                                    chat_id,
+                                                    participants,
+                                                },
+                                            )
+                                            .await;
+                                        }
+                                        Err((code, message)) => {
+                                            state.federated_calls.remove(&chat_id, &device_id);
+                                            let _ = send_event(
+                                                &mut socket,
+                                                &ServerEvent::Error { code, message },
+                                            )
+                                            .await;
+                                        }
                                     }
-                                    Err((code, message)) => {
-                                        let _ = send_event(&mut socket, &ServerEvent::Error {
-                                            code,
-                                            message,
-                                        }).await;
+                                } else {
+                                    match group_call_handle(&state, &chat_id, &user.id) {
+                                        Ok(sfu) => {
+                                            sfu.send(SfuCommand::Join {
+                                                chat_id,
+                                                session_id: session_id.clone(),
+                                                user_id: user.id.clone(),
+                                                device_id: device_id.clone(),
+                                                display_name: user.display_name.clone(),
+                                            });
+                                        }
+                                        Err((code, message)) => {
+                                            let _ = send_event(&mut socket, &ServerEvent::Error {
+                                                code,
+                                                message,
+                                            }).await;
+                                        }
                                     }
                                 }
                             }
                             Ok(ClientEvent::GroupCallSdp { chat_id, sdp, kind }) => {
+                                if let Some(owner) = foreign_group_owner(&state, &chat_id) {
+                                    let payload = GroupCallSdpPayload {
+                                        chat_id: chat_id.clone(),
+                                        owner_node_id: owner.clone(),
+                                        sender_node_id: state.node.node_id().to_string(),
+                                        username: user.username.clone(),
+                                        device_id: device_id.clone(),
+                                        sdp,
+                                        kind,
+                                    };
+                                    if let Err((code, message)) = forward_group_call(
+                                        &state,
+                                        &owner,
+                                        federation::EVENT_GROUP_CALL_SDP,
+                                        &payload,
+                                    )
+                                    .await
+                                    {
+                                        let _ = send_event(
+                                            &mut socket,
+                                            &ServerEvent::Error { code, message },
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
                                 let Some(kind) = SdpKind::parse(&kind) else {
                                     let _ = send_event(&mut socket, &ServerEvent::Error {
                                         code: "bad_event".into(),
@@ -10378,6 +11871,31 @@ async fn ws_session(
                                 }
                             }
                             Ok(ClientEvent::GroupCallIce { chat_id, candidate }) => {
+                                if let Some(owner) = foreign_group_owner(&state, &chat_id) {
+                                    let payload = GroupCallIcePayload {
+                                        chat_id: chat_id.clone(),
+                                        owner_node_id: owner.clone(),
+                                        sender_node_id: state.node.node_id().to_string(),
+                                        username: user.username.clone(),
+                                        device_id: device_id.clone(),
+                                        candidate,
+                                    };
+                                    if let Err((code, message)) = forward_group_call(
+                                        &state,
+                                        &owner,
+                                        federation::EVENT_GROUP_CALL_ICE,
+                                        &payload,
+                                    )
+                                    .await
+                                    {
+                                        let _ = send_event(
+                                            &mut socket,
+                                            &ServerEvent::Error { code, message },
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
                                 match group_call_handle(&state, &chat_id, &user.id) {
                                     Ok(sfu) => {
                                         sfu.send(SfuCommand::Ice {
@@ -10401,6 +11919,34 @@ async fn ws_session(
                                 screen_sharing,
                                 audio_level,
                             }) => {
+                                if let Some(owner) = foreign_group_owner(&state, &chat_id) {
+                                    let payload = GroupCallStatePayload {
+                                        chat_id: chat_id.clone(),
+                                        owner_node_id: owner.clone(),
+                                        sender_node_id: state.node.node_id().to_string(),
+                                        username: user.username.clone(),
+                                        device_id: device_id.clone(),
+                                        muted,
+                                        camera_on,
+                                        screen_sharing,
+                                        audio_level,
+                                    };
+                                    if let Err((code, message)) = forward_group_call(
+                                        &state,
+                                        &owner,
+                                        federation::EVENT_GROUP_CALL_MEDIA_STATE,
+                                        &payload,
+                                    )
+                                    .await
+                                    {
+                                        let _ = send_event(
+                                            &mut socket,
+                                            &ServerEvent::Error { code, message },
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
                                 match group_call_handle(&state, &chat_id, &user.id) {
                                     Ok(sfu) => {
                                         sfu.send(SfuCommand::State {
@@ -10421,7 +11967,23 @@ async fn ws_session(
                                 }
                             }
                             Ok(ClientEvent::GroupCallLeave { chat_id }) => {
-                                if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
+                                if let Some(owner) = foreign_group_owner(&state, &chat_id) {
+                                    state.federated_calls.remove(&chat_id, &device_id);
+                                    let payload = GroupCallLeavePayload {
+                                        chat_id: chat_id.clone(),
+                                        owner_node_id: owner.clone(),
+                                        sender_node_id: state.node.node_id().to_string(),
+                                        username: user.username.clone(),
+                                        device_id: device_id.clone(),
+                                    };
+                                    let _ = forward_group_call(
+                                        &state,
+                                        &owner,
+                                        federation::EVENT_GROUP_CALL_LEAVE,
+                                        &payload,
+                                    )
+                                    .await;
+                                } else if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
                                     sfu.send(SfuCommand::Leave {
                                         chat_id,
                                         session_id: session_id.clone(),
@@ -10467,6 +12029,26 @@ async fn ws_session(
     if !state.hub.is_session_online(&session_id) {
         if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
             sfu.disconnect_session(&session_id);
+        }
+        // A federated group keeps its SFU on the owner node, so its room has to
+        // be told explicitly that this device is gone.
+        for (chat_id, device_id) in state.federated_calls.take_session(&session_id) {
+            if let Some(owner) = foreign_group_owner(&state, &chat_id) {
+                let payload = GroupCallLeavePayload {
+                    chat_id,
+                    owner_node_id: owner.clone(),
+                    sender_node_id: state.node.node_id().to_string(),
+                    username: user.username.clone(),
+                    device_id,
+                };
+                let _ = forward_group_call(
+                    &state,
+                    &owner,
+                    federation::EVENT_GROUP_CALL_LEAVE,
+                    &payload,
+                )
+                .await;
+            }
         }
     }
     // This socket may have been one of several (phone + PC): only a change of

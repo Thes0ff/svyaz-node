@@ -35,6 +35,7 @@ import {
   type RtcSnapshot,
 } from "../services/webrtcCall";
 import type { CallDto, CallKind, CallSignal, EngineEvent, IceConfigResponse, UserDto } from "../types";
+import { mergeIceServers, normalizeIceServers } from "../groupCall";
 
 export type CallRole = "none" | "incoming" | "active";
 
@@ -271,6 +272,16 @@ export function useCall(
     setIceEpoch((value) => value + 1);
   }, []);
 
+  // Stage 3B: ephemeral TURN/STUN entries minted for *this* call by the peer's
+  // node (1-on-1) or the group owner node travel inside the call DTO. Merging
+  // them here means both sides can relay through strict NAT/CGNAT without the
+  // client knowing which node issued the credential.
+  const effectiveIceServers = useCallback((): RTCIceServer[] => {
+    const extra = normalizeIceServers(callRef.current?.ice_servers ?? []);
+    if (extra.length === 0) return iceServersRef.current;
+    return mergeIceServers(iceServersRef.current, extra);
+  }, []);
+
   // Prefetch once per account so the first call never waits on the network.
   useEffect(() => {
     if (!me) {
@@ -405,7 +416,7 @@ export function useCall(
       try {
         const handle = await startNativeCall({
           mode: myId < peerId ? "peer_offerer" : "peer_answerer",
-          iceServers: toNativeIceServers(iceServersRef.current),
+          iceServers: toNativeIceServers(effectiveIceServers()),
           onEvent: (event) => nativeEventRef.current(callId, peerId, event),
         });
         // The call ended (or moved to another peer) while Rust was starting.
@@ -436,7 +447,7 @@ export function useCall(
         );
       }
     },
-    [],
+    [effectiveIceServers],
   );
 
   // Engine events.
@@ -506,6 +517,18 @@ export function useCall(
         case "call_ended":
           handleEnded(e.data.call_id, e.data.reason);
           break;
+        case "call_error": {
+          // A federated peer node could not be reached or refused the call
+          // (`remote_node_unreachable`, `request_pending`, ...). Drop whatever
+          // local room was ringing and tell the user instead of leaving a stuck
+          // overlay until the ring timeout.
+          const message = e.data.message || "Не удалось дозвониться до собеседника";
+          noticeRef.current?.(message);
+          setError(message);
+          const current = callRef.current;
+          if (current) handleEnded(current.call_id, "remote_error");
+          break;
+        }
         case "call_media_state": {
           const media = e.data;
           setCall((current) => {
@@ -646,7 +669,7 @@ export function useCall(
         callId: c.call_id,
         myId,
         kind: c.kind,
-        iceServers: iceServersRef.current,
+        iceServers: effectiveIceServers(),
         audioDeviceId: audioDeviceRef.current ?? undefined,
         videoDeviceId: videoDeviceRef.current ?? undefined,
         handlers: {

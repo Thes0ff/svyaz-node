@@ -308,6 +308,18 @@ pub struct CallDto {
     pub initiator_id: String,
     pub participants: Vec<CallParticipantDto>,
     pub started_at: i64,
+    /// Ephemeral ICE/TURN entries minted for this call (stage 3B). For a
+    /// federated call both nodes append their own short-lived credentials, so
+    /// the client can relay through either peer's strict-NAT relay. Old relays
+    /// omit the field and clients keep using their local `ice_config`.
+    #[serde(default)]
+    pub ice_servers: Vec<IceServerConfig>,
+    /// Home node of the remote participant in a federated direct call. Used by
+    /// the overlay to draw a compact node badge; `None` for local calls.
+    #[serde(default)]
+    pub peer_node_id: Option<String>,
+    #[serde(default)]
+    pub peer_node_name: Option<String>,
 }
 
 impl CallDto {
@@ -2262,6 +2274,17 @@ pub struct GroupCallInfo {
     pub max_participants: usize,
     #[serde(default)]
     pub participants: Vec<GroupCallParticipant>,
+    /// Ephemeral TURN entries of the node hosting the SFU (stage 3B). A member
+    /// node returns the owner's credentials so its client can relay through
+    /// the owner even behind strict NAT.
+    #[serde(default)]
+    pub ice_servers: Vec<IceServerConfig>,
+    /// Node that hosts the SFU room. `None` for a local group call; set for a
+    /// federated group so the UI can show `SFU: <owner node>`.
+    #[serde(default)]
+    pub owner_node_id: Option<String>,
+    #[serde(default)]
+    pub owner_node_name: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2561,6 +2584,18 @@ pub enum ServerEvent {
         chat_id: String,
         candidate: String,
     },
+    /// Short-lived TURN/SFU configuration for a federated group call. The owner
+    /// node is the only SFU host and TURN relay, so its ephemeral credentials
+    /// are pushed to every member device before the peer connection is built.
+    GroupCallConfig {
+        chat_id: String,
+        #[serde(default)]
+        ice_servers: Vec<IceServerConfig>,
+        #[serde(default)]
+        owner_node_id: Option<String>,
+        #[serde(default)]
+        owner_node_name: Option<String>,
+    },
     /// The group-call room is gone (everyone left or the SFU restarted).
     GroupCallEnded {
         chat_id: String,
@@ -2733,6 +2768,9 @@ mod tests {
                 screen_sharing: false,
             }],
             started_at: 1,
+            ice_servers: Vec::new(),
+            peer_node_id: None,
+            peer_node_name: None,
         };
         let json = serde_json::to_string(&ServerEvent::CallIncoming { call }).unwrap();
         assert!(json.contains("\"type\":\"call_incoming\""));

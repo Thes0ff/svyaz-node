@@ -13,7 +13,7 @@ use crate::db::{Db, DbError};
 use crate::ws::Hub;
 use messeger_shared::{
     now_ms, CallDto, CallKind, CallParticipantDto, CallParticipantState, CallSignal,
-    ChatMemberRole, ServerEvent,
+    ChatMemberRole, IceServerConfig, ServerEvent,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -218,6 +218,9 @@ impl CallManager {
             initiator_id: initiator_id.to_string(),
             participants,
             started_at: now_ms(),
+            ice_servers: Vec::new(),
+            peer_node_id: None,
+            peer_node_name: None,
         };
 
         let invited = invitees
@@ -246,6 +249,206 @@ impl CallManager {
         );
         self.notes.emit(CallNote::Started { call: call.clone() });
         Ok(call)
+    }
+
+    /// Create a room with an explicit id and participant list. Used by the
+    /// receiving node of a federated call: the remote caller is already
+    /// `Joined`, the local callee starts `Ringing`, and the push worker gets the
+    /// usual `Started` note. A second delivery of the same `call.offer` is
+    /// idempotent and returns the existing room instead of duplicating it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_prepared(
+        &self,
+        hub: &Hub,
+        call_id: &str,
+        chat_id: &str,
+        kind: CallKind,
+        participants: Vec<CallParticipantDto>,
+        is_group: bool,
+        ice_servers: Vec<IceServerConfig>,
+        peer_node_id: Option<String>,
+        peer_node_name: Option<String>,
+    ) -> Result<CallDto, CallError> {
+        let mut calls = self.lock();
+        if let Some(state) = calls.get(call_id) {
+            return Ok(state.call.clone());
+        }
+        prune_finished(&mut calls);
+        for state in calls.values() {
+            if state.call.chat_id == chat_id {
+                return Err(CallError::ChatBusy);
+            }
+            if state.call.participants.iter().any(|p| {
+                participants.iter().any(|q| {
+                    q.user_id == p.user_id
+                        && matches!(
+                            p.state,
+                            CallParticipantState::Ringing | CallParticipantState::Joined
+                        )
+                        && matches!(
+                            q.state,
+                            CallParticipantState::Ringing | CallParticipantState::Joined
+                        )
+                })
+            }) {
+                return Err(CallError::Busy);
+            }
+        }
+
+        let call = CallDto {
+            call_id: call_id.to_string(),
+            chat_id: chat_id.to_string(),
+            kind,
+            initiator_id: participants
+                .iter()
+                .find(|p| p.state == CallParticipantState::Joined)
+                .map(|p| p.user_id.clone())
+                .unwrap_or_default(),
+            participants,
+            started_at: now_ms(),
+            ice_servers,
+            peer_node_id,
+            peer_node_name,
+        };
+        info!(
+            "[call] INCOMING id={} chat={} kind={}",
+            call.call_id, call.chat_id, call.kind
+        );
+        for participant in &call.participants {
+            match participant.state {
+                CallParticipantState::Joined => {
+                    hub.send(
+                        &participant.user_id,
+                        &ServerEvent::CallUpdated { call: call.clone() },
+                    );
+                }
+                CallParticipantState::Ringing => {
+                    hub.send(
+                        &participant.user_id,
+                        &ServerEvent::CallIncoming { call: call.clone() },
+                    );
+                }
+                _ => {}
+            }
+        }
+        calls.insert(
+            call_id.to_string(),
+            CallState {
+                call: call.clone(),
+                created: Instant::now(),
+                is_group,
+            },
+        );
+        self.notes.emit(CallNote::Started { call: call.clone() });
+        Ok(call)
+    }
+
+    /// Add ephemeral ICE/TURN entries (and the peer node badge) to a live room
+    /// and re-broadcast it. Both nodes append their own relay credentials, so
+    /// the client can fall back to either peer through strict NAT/CGNAT.
+    pub fn enrich(
+        &self,
+        hub: &Hub,
+        call_id: &str,
+        ice_servers: Vec<IceServerConfig>,
+        peer: Option<(String, String)>,
+    ) -> Option<CallDto> {
+        let mut calls = self.lock();
+        let state = calls.get_mut(call_id)?;
+        for entry in ice_servers {
+            if !state
+                .call
+                .ice_servers
+                .iter()
+                .any(|existing| existing == &entry)
+            {
+                state.call.ice_servers.push(entry);
+            }
+        }
+        if let Some((node_id, node_name)) = peer {
+            state.call.peer_node_id = Some(node_id);
+            state.call.peer_node_name = Some(node_name);
+        }
+        let call = state.call.clone();
+        drop(calls);
+        broadcast_update(hub, &call);
+        Some(call)
+    }
+
+    /// Apply a state transition reported by the peer's node. Unlike [`accept`]
+    /// it never runs the local busy check: the other node already decided.
+    pub fn remote_transition(
+        &self,
+        hub: &Hub,
+        call_id: &str,
+        user_id: &str,
+        target: CallParticipantState,
+    ) -> Result<CallDto, CallError> {
+        let mut calls = self.lock();
+        let was_ringing;
+        let call = {
+            let state = calls.get_mut(call_id).ok_or(CallError::NotFound)?;
+            let participant = state
+                .call
+                .participants
+                .iter_mut()
+                .find(|p| p.user_id == user_id)
+                .ok_or(CallError::NotInvited)?;
+            match participant.state {
+                CallParticipantState::Declined | CallParticipantState::Left => {
+                    return Ok(state.call.clone())
+                }
+                previous => {
+                    was_ringing = previous == CallParticipantState::Ringing;
+                    participant.state = target;
+                }
+            }
+            state.call.clone()
+        };
+        info!(
+            "[call] REMOTE {:?} id={} user={}",
+            target,
+            call_id,
+            username_of(&call, user_id)
+        );
+        broadcast_update(hub, &call);
+        if was_ringing {
+            self.notes.emit(CallNote::Handled {
+                call_id: call_id.to_string(),
+                user_id: user_id.to_string(),
+            });
+        }
+        finish_if_done(&mut calls, hub, &self.notes, call_id);
+        Ok(call)
+    }
+
+    /// Drop a room that never reached the peer (unreachable node). Nothing was
+    /// queued, so the caller just stops ringing and sees the error.
+    pub fn abort(&self, hub: &Hub, call_id: &str, reason: &str) -> Option<CallDto> {
+        let mut calls = self.lock();
+        end_call(&mut calls, hub, &self.notes, call_id, reason, None)
+    }
+
+    /// Copy of a live room, if it still exists.
+    pub fn snapshot(&self, call_id: &str) -> Option<CallDto> {
+        self.lock().get(call_id).map(|state| state.call.clone())
+    }
+
+    /// Live rooms this user currently participates in (ringing or joined).
+    pub fn rooms_for_user(&self, user_id: &str) -> Vec<CallDto> {
+        self.lock()
+            .values()
+            .filter(|state| {
+                state.call.participants.iter().any(|p| {
+                    p.user_id == user_id
+                        && matches!(
+                            p.state,
+                            CallParticipantState::Ringing | CallParticipantState::Joined
+                        )
+                })
+            })
+            .map(|state| state.call.clone())
+            .collect()
     }
 
     /// Accept an invite. Rejects anyone who is not a ringing participant and
@@ -710,6 +913,9 @@ mod tests {
                 },
             ],
             started_at: 0,
+            ice_servers: Vec::new(),
+            peer_node_id: None,
+            peer_node_name: None,
         };
         assert_eq!(call.count(CallParticipantState::Joined), 1);
         assert_eq!(call.count(CallParticipantState::Ringing), 1);

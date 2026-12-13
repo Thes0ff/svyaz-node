@@ -550,6 +550,7 @@ export type EngineEvent =
       type: "call_ended";
       data: { call_id: string; chat_id: string; reason: string };
     }
+  | { type: "call_error"; data: { code: string; message: string } }
   | {
       type: "call_signal";
       data: { call_id: string; from_user_id: string; signal: CallSignal };
@@ -567,6 +568,15 @@ export type EngineEvent =
   | {
       type: "group_call_participants";
       data: { chat_id: string; participants: GroupCallParticipant[] };
+    }
+  | {
+      type: "group_call_config";
+      data: {
+        chat_id: string;
+        ice_servers: IceServerConfig[];
+        owner_node_id: string | null;
+        owner_node_name: string | null;
+      };
     }
   | { type: "group_call_sdp"; data: { chat_id: string; sdp: string; kind: string } }
   | { type: "group_call_ice"; data: { chat_id: string; candidate: string } }
@@ -753,6 +763,11 @@ export interface CallDto {
   initiator_id: string;
   participants: CallParticipant[];
   started_at: number;
+  /** Ephemeral ICE/TURN entries minted for this call (stage 3B). */
+  ice_servers?: IceServerConfig[];
+  /** Home node of the remote participant in a federated direct call. */
+  peer_node_id?: string | null;
+  peer_node_name?: string | null;
 }
 
 /** Opaque WebRTC signalling, routed only inside one call room. */
@@ -805,4 +820,9 @@ export interface GroupCallInfo {
   active: boolean;
   max_participants: number;
   participants: GroupCallParticipant[];
+  /** Ephemeral TURN entries of the SFU-owning node (stage 3B). */
+  ice_servers?: IceServerConfig[];
+  /** Node hosting the SFU room for a federated group call. */
+  owner_node_id?: string | null;
+  owner_node_name?: string | null;
 }

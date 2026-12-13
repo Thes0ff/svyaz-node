@@ -32,6 +32,8 @@ export interface GroupCallOverlayProps {
   transport: CallTransport;
   /** This device's id, used to find our own SFU peer row. */
   ownDeviceId: string | null;
+  /** Owner node of a federated group call: the SFU/TURN host (stage 3B). */
+  ownerNodeName?: string | null;
   onToggleMic: () => void;
   onToggleCamera: () => void;
   onToggleMinimize: () => void;
@@ -97,6 +99,7 @@ export default function GroupCallOverlay({
   joining,
   transport,
   ownDeviceId,
+  ownerNodeName,
   onToggleMic,
   onToggleCamera,
   onToggleMinimize,
@@ -176,6 +179,11 @@ export default function GroupCallOverlay({
                 ? "Подключение…"
                 : `${remote.length + 1} ${participantsWord(remote.length + 1)}`}
             </span>
+            {ownerNodeName ? (
+              <span className="group-call-state" title="Узел, который ведёт медиасервер звонка">
+                SFU: {ownerNodeName}
+              </span>
+            ) : null}
           </div>
           <span
             className={`group-call-engine${transport === "native" ? " native" : ""}`}

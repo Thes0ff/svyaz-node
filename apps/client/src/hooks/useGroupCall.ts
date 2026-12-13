@@ -20,7 +20,9 @@ import {
   createGroupCallRegistry,
   createSdpQueue,
   isGroupCallEligible,
+  mergeIceServers,
   mergeParticipants,
+  normalizeIceServers,
   parseOfferSlots,
   peerIdFromStreamId,
   resolveIceServers,
@@ -60,6 +62,8 @@ export interface GroupCallController {
   error: string | null;
   /** Which media plane carries this call (stage 3Б-2б). */
   transport: CallTransport;
+  /** Owner node hosting the SFU of a federated group call (stage 3B). */
+  ownerNodeName: string | null;
   /** Device id of this client, used to find our own SFU peer row. */
   ownDeviceId: string | null;
   /** Participant lists of rooms we are *not* in (banner state). */
@@ -142,6 +146,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
   const [error, setError] = useState<string | null>(null);
   const [transport, setTransport] = useState<CallTransport>("webrtc");
   const [ownDeviceId, setOwnDeviceId] = useState<string | null>(null);
+  const [ownerNodeName, setOwnerNodeName] = useState<string | null>(null);
   const [activeCalls, setActiveCalls] = useState<Record<string, GroupCallParticipant[]>>({});
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -231,6 +236,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
     setTransport("webrtc");
     ownDeviceIdRef.current = null;
     setOwnDeviceId(null);
+    setOwnerNodeName(null);
     if (pcRef.current) {
       pcRef.current.onicecandidate = null;
       pcRef.current.ontrack = null;
@@ -563,6 +569,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       setTransport("webrtc");
       ownDeviceIdRef.current = null;
       setOwnDeviceId(null);
+      setOwnerNodeName(null);
       try {
         let fromServer = [] as IceConfigResponse["ice_servers"];
         try {
@@ -574,7 +581,22 @@ export function useGroupCall(meId: string | null): GroupCallController {
         const manual = parseManualIce(
           await invoke<string | null>("get_setting", { key: "ice_servers" }).catch(() => null),
         );
-        const iceServers = resolveIceServers(fromServer, manual);
+        // Stage 3B: a federated group call is relayed by the owner node, whose
+        // ephemeral TURN credentials are not in `ice_config` of this node. Fetch
+        // the room from this node (which proxies an S2S `group_call.config`) so
+        // the peer connection is built with the right relay the first time.
+        let ownerIce: IceConfigResponse["ice_servers"] = [];
+        try {
+          const info = await invoke<GroupCallInfo>("get_group_call", { chatId: target });
+          ownerIce = info.ice_servers ?? [];
+          setOwnerNodeName(info.owner_node_name ?? null);
+        } catch {
+          /* offline or a direct chat: local config still works */
+        }
+        const iceServers = mergeIceServers(
+          resolveIceServers(fromServer, manual),
+          normalizeIceServers(ownerIce),
+        );
         groupIceRef.current = iceServers;
 
         chatRef.current = target;
@@ -783,6 +805,17 @@ export function useGroupCall(meId: string | null): GroupCallController {
           publishActiveCalls();
           break;
         }
+        case "group_call_config": {
+          // The owner node of a federated group call mints per-call TURN
+          // credentials; a rejoin (`handleOffer`) reuses `groupIceRef`, so keep
+          // it in sync and surface the owner badge.
+          setOwnerNodeName(e.data.owner_node_name ?? null);
+          const extra = normalizeIceServers(e.data.ice_servers ?? []);
+          if (extra.length > 0) {
+            groupIceRef.current = mergeIceServers(groupIceRef.current, extra);
+          }
+          break;
+        }
         case "group_call_sdp": {
           if (e.data.chat_id !== chatRef.current) return;
           if (e.data.kind !== "offer") return;
@@ -868,6 +901,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
     error,
     transport,
     ownDeviceId,
+    ownerNodeName,
     activeCalls,
     join,
     leave,

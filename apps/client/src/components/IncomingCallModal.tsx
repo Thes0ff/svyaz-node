@@ -30,6 +30,14 @@ export default function IncomingCallModal({
         <div className="call-incoming-kind">{kindLabel}</div>
         <h2 className="call-incoming-name">{initiator?.username ?? "Звонок"}</h2>
         {groupTitle && <div className="muted small">Группа «{groupTitle}»</div>}
+        {call.peer_node_name ? (
+          <div
+            className="muted small federation-mark"
+            title="Узел собеседника в федерации"
+          >
+            Узел: {call.peer_node_name}
+          </div>
+        ) : null}
         {others.length > 0 && (
           <div className="muted small">
             Также приглашены: {others.map((p) => p.username).join(", ")}

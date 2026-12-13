@@ -25,11 +25,17 @@ use messeger_shared::{IceServerConfig, ServerEvent};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tracing::{info, warn};
 
+use crate::federation::{self, GroupCallIcePayload, GroupCallSdpPayload, GroupCallSnapshotPayload};
 use crate::{AppState, ServerConfig};
 
 /// Embedded TURN credentials live for 12 hours. The external coturn contract
 /// (`TURN_TTL_SECS`, 1 h) is unchanged.
 pub const EMBEDDED_TURN_TTL_SECS: u64 = 43_200;
+
+/// Stage 3B: a federated call gets its own short-lived relay credentials, bound
+/// to the call id. They are useless after the call and can never be reused as
+/// an open proxy.
+pub const CALL_TURN_TTL_SECS: u64 = 12 * 60;
 
 /// Persisted auto-generated TURN shared secret.
 const TURN_SECRET_FILE: &str = "turn_secret";
@@ -65,6 +71,17 @@ impl MediaState {
     /// one plain `stun:` entry plus the authenticated `turn:` entry. Browsers
     /// apply the username/credential only to the `turn:` URL.
     pub fn turn_entries(&self, user_id: &str) -> Vec<IceServerConfig> {
+        self.entries_for(user_id, self.turn_ttl_secs)
+    }
+
+    /// Ephemeral entries minted for exactly one call. `subject` is
+    /// `call:<call_id>`, so two calls never share a relay credential and the
+    /// value expires after [`CALL_TURN_TTL_SECS`].
+    pub fn call_turn_entries(&self, call_id: &str) -> Vec<IceServerConfig> {
+        self.entries_for(&format!("call:{call_id}"), CALL_TURN_TTL_SECS)
+    }
+
+    fn entries_for(&self, subject: &str, ttl_secs: u64) -> Vec<IceServerConfig> {
         let Some(secret) = self.turn_secret.as_deref() else {
             return Vec::new();
         };
@@ -72,7 +89,7 @@ impl MediaState {
         if urls.is_empty() {
             return Vec::new();
         }
-        let (username, credential) = rest_credentials(secret, user_id, self.turn_ttl_secs);
+        let (username, credential) = rest_credentials(secret, subject, ttl_secs);
         let mut entries = Vec::new();
         // `turn:<host>:<port>?transport=udp` → `stun:<host>:<port>`.
         if let Some(host_port) = urls
@@ -136,6 +153,11 @@ pub fn spawn(state: &Arc<AppState>) {
 }
 
 /// Forward SFU events to the WebSocket hub. No-op without an SFU.
+///
+/// Stage 3B: a room may contain participants whose device lives on another
+/// node. They occupy the SFU under a synthetic `fed:<node>:<device>` session id,
+/// so SDP/ICE addressed to such a session is posted back over S2S instead of
+/// the hub, and the owner fans its participant snapshot to every member node.
 pub fn spawn_events(state: Arc<AppState>) {
     let Some(media) = state.media.as_ref() else {
         return;
@@ -156,45 +178,198 @@ pub fn spawn_events(state: Arc<AppState>) {
                     session_id,
                     kind,
                     sdp,
-                } => state.hub.send_to_session(
-                    &session_id,
-                    &ServerEvent::GroupCallSdp {
-                        chat_id,
-                        sdp,
-                        kind: kind.as_str().to_string(),
-                    },
-                ),
+                } => {
+                    if let Some((node_id, device_id)) =
+                        federation::parse_fed_session_id(&session_id)
+                    {
+                        let node_id = node_id.to_string();
+                        let payload = GroupCallSdpPayload {
+                            chat_id: chat_id.clone(),
+                            owner_node_id: state.node.node_id().to_string(),
+                            sender_node_id: state.node.node_id().to_string(),
+                            username: username_for_device(&state, &chat_id, device_id),
+                            device_id: device_id.to_string(),
+                            sdp,
+                            kind: kind.as_str().to_string(),
+                        };
+                        post_to_member(
+                            &state,
+                            &node_id,
+                            federation::EVENT_GROUP_CALL_SDP,
+                            &payload,
+                        )
+                        .await;
+                    } else {
+                        state.hub.send_to_session(
+                            &session_id,
+                            &ServerEvent::GroupCallSdp {
+                                chat_id,
+                                sdp,
+                                kind: kind.as_str().to_string(),
+                            },
+                        );
+                    }
+                }
                 SfuEvent::Ice {
                     chat_id,
                     session_id,
                     candidate,
-                } => state.hub.send_to_session(
-                    &session_id,
-                    &ServerEvent::GroupCallIce { chat_id, candidate },
-                ),
+                } => {
+                    if let Some((node_id, device_id)) =
+                        federation::parse_fed_session_id(&session_id)
+                    {
+                        let node_id = node_id.to_string();
+                        let payload = GroupCallIcePayload {
+                            chat_id: chat_id.clone(),
+                            owner_node_id: state.node.node_id().to_string(),
+                            sender_node_id: state.node.node_id().to_string(),
+                            username: username_for_device(&state, &chat_id, device_id),
+                            device_id: device_id.to_string(),
+                            candidate,
+                        };
+                        post_to_member(
+                            &state,
+                            &node_id,
+                            federation::EVENT_GROUP_CALL_ICE,
+                            &payload,
+                        )
+                        .await;
+                    } else {
+                        state.hub.send_to_session(
+                            &session_id,
+                            &ServerEvent::GroupCallIce { chat_id, candidate },
+                        );
+                    }
+                }
                 SfuEvent::Participants {
                     chat_id,
                     sessions,
                     participants,
                 } => {
                     let event = ServerEvent::GroupCallParticipants {
-                        chat_id,
-                        participants,
+                        chat_id: chat_id.clone(),
+                        participants: participants.clone(),
                     };
-                    for session in sessions {
-                        state.hub.send_to_session(&session, &event);
+                    let mut nodes: Vec<String> = Vec::new();
+                    for session in &sessions {
+                        if let Some((node_id, _)) = federation::parse_fed_session_id(session) {
+                            if !nodes.iter().any(|known| known == node_id) {
+                                nodes.push(node_id.to_string());
+                            }
+                        } else {
+                            state.hub.send_to_session(session, &event);
+                        }
+                    }
+                    for node_id in remote_member_nodes(&state, &chat_id) {
+                        if !nodes.contains(&node_id) {
+                            nodes.push(node_id);
+                        }
+                    }
+                    for node_id in nodes {
+                        let payload = GroupCallSnapshotPayload {
+                            chat_id: chat_id.clone(),
+                            owner_node_id: state.node.node_id().to_string(),
+                            sender_node_id: state.node.node_id().to_string(),
+                            participants: participants.clone(),
+                            reason: String::new(),
+                        };
+                        post_to_member(
+                            &state,
+                            &node_id,
+                            federation::EVENT_GROUP_CALL_STATE,
+                            &payload,
+                        )
+                        .await;
                     }
                 }
                 SfuEvent::Ended { chat_id, sessions } => {
-                    let event = ServerEvent::GroupCallEnded { chat_id };
-                    for session in sessions {
-                        state.hub.send_to_session(&session, &event);
+                    let event = ServerEvent::GroupCallEnded {
+                        chat_id: chat_id.clone(),
+                    };
+                    let mut nodes: Vec<String> = Vec::new();
+                    for session in &sessions {
+                        if let Some((node_id, _)) = federation::parse_fed_session_id(session) {
+                            if !nodes.iter().any(|known| known == node_id) {
+                                nodes.push(node_id.to_string());
+                            }
+                        } else {
+                            state.hub.send_to_session(session, &event);
+                        }
+                    }
+                    for node_id in remote_member_nodes(&state, &chat_id) {
+                        if !nodes.contains(&node_id) {
+                            nodes.push(node_id);
+                        }
+                    }
+                    for node_id in nodes {
+                        let payload = GroupCallSnapshotPayload {
+                            chat_id: chat_id.clone(),
+                            owner_node_id: state.node.node_id().to_string(),
+                            sender_node_id: state.node.node_id().to_string(),
+                            participants: Vec::new(),
+                            reason: "ended".to_string(),
+                        };
+                        post_to_member(
+                            &state,
+                            &node_id,
+                            federation::EVENT_GROUP_CALL_STATE,
+                            &payload,
+                        )
+                        .await;
                     }
                 }
             }
         }
         info!("[sfu] event pump stopped");
     });
+}
+
+/// Every node that currently has an active member in this chat. The owner
+/// fans `group_call.state` to all of them, not only to the nodes that already
+/// joined, so a member who has not opened the call still sees the banner.
+fn remote_member_nodes(state: &AppState, chat_id: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for member in state.db.chat_member_ids(chat_id).unwrap_or_default() {
+        if let Ok(Some(node_id)) = state.db.remote_node_id_for_user(&member) {
+            if !out.contains(&node_id) {
+                out.push(node_id);
+            }
+        }
+    }
+    out
+}
+
+/// Username of the participant that owns `device_id` in a room, resolved from
+/// the SFU snapshot (the owner node only knows shadow user ids).
+fn username_for_device(state: &AppState, chat_id: &str, device_id: &str) -> String {
+    let Some(sfu) = state.media.as_ref().and_then(|media| media.sfu()) else {
+        return String::new();
+    };
+    let Some(participant) = sfu
+        .participants(chat_id)
+        .into_iter()
+        .find(|p| p.device_id == device_id)
+    else {
+        return String::new();
+    };
+    state
+        .db
+        .user_by_id(&participant.user_id)
+        .ok()
+        .flatten()
+        .map(|user| user.username)
+        .unwrap_or_default()
+}
+
+async fn post_to_member<T: serde::Serialize>(
+    state: &Arc<AppState>,
+    node_id: &str,
+    event_type: &str,
+    payload: &T,
+) {
+    if let Err(error) = federation::post_call_event(state, node_id, event_type, payload).await {
+        warn!("[sfu] {event_type} -> {node_id}: {error}");
+    }
 }
 
 fn turn_config(config: &ServerConfig) -> Option<TurnConfig> {

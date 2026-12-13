@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 use axum::http::HeaderMap;
 use base64::Engine as _;
 use messeger_shared::{
-    now_ms, ChatMemberDevice, DirectoryEntry, DirectoryResponse, E2eEnvelope, FederatedUserKeys,
-    MediaKind, NodeInfoResponse, PowStamp, UserDto, FEDERATION_MODE_ALLOWLIST, FEDERATION_MODE_OFF,
-    FEDERATION_MODE_OPEN,
+    now_ms, CallKind, CallSignal, ChatMemberDevice, DirectoryEntry, DirectoryResponse, E2eEnvelope,
+    FederatedUserKeys, GroupCallParticipant, IceServerConfig, MediaKind, NodeInfoResponse,
+    PowStamp, UserDto, FEDERATION_MODE_ALLOWLIST, FEDERATION_MODE_OFF, FEDERATION_MODE_OPEN,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -377,6 +377,260 @@ pub struct GroupLeavePayload {
 }
 
 // ---------------------------------------------------------------------------
+// Stage 3B — fast call signalling and Owner-Node SFU rooms
+// ---------------------------------------------------------------------------
+//
+// Call signalling is latency-sensitive and therefore never goes through
+// `federation_outbox`: a node posts one signed request straight to the peer and
+// fails fast when the peer is down. Nothing is retried behind the user's back.
+// Only *media* stays peer-to-peer (1-on-1 WebRTC) or goes to the owner node's
+// SFU (federated group calls); a node never proxies media.
+
+/// Dedicated fast lane for [call.*] and `group_call.*` events. It shares the
+/// Ed25519 request signature but skips `federation_inbox/outbox`.
+pub const CALLS_PATH: &str = "/api/federation/v1/calls";
+
+pub const EVENT_CALL_OFFER: &str = "call.offer";
+pub const EVENT_CALL_RINGING: &str = "call.ringing";
+pub const EVENT_CALL_ANSWER: &str = "call.answer";
+pub const EVENT_CALL_SIGNAL: &str = "call.ice";
+pub const EVENT_CALL_MEDIA_STATE: &str = "call.media_state";
+pub const EVENT_CALL_REJECT: &str = "call.reject";
+pub const EVENT_CALL_BUSY: &str = "call.busy";
+pub const EVENT_CALL_HANGUP: &str = "call.hangup";
+
+pub const EVENT_GROUP_CALL_CONFIG: &str = "group_call.config";
+pub const EVENT_GROUP_CALL_JOIN: &str = "group_call.join";
+pub const EVENT_GROUP_CALL_JOINED: &str = "group_call.joined";
+pub const EVENT_GROUP_CALL_SDP: &str = "group_call.sdp";
+pub const EVENT_GROUP_CALL_ICE: &str = "group_call.ice";
+pub const EVENT_GROUP_CALL_RENEGOTIATE: &str = "group_call.renegotiate";
+pub const EVENT_GROUP_CALL_MEDIA_STATE: &str = "group_call.media_state";
+pub const EVENT_GROUP_CALL_STATE: &str = "group_call.state";
+pub const EVENT_GROUP_CALL_LEAVE: &str = "group_call.leave";
+pub const EVENT_GROUP_CALL_EVICT: &str = "group_call.evict";
+
+/// Prefix of the synthetic SFU session id used for a participant whose device
+/// lives on another node: `fed:<node_id>:<device_id>`. The owner node fills its
+/// SFU with those ids and routes each outgoing SDP/ICE event back over S2S.
+pub const FED_SESSION_PREFIX: &str = "fed:";
+
+pub fn fed_session_id(node_id: &str, device_id: &str) -> String {
+    format!("{FED_SESSION_PREFIX}{node_id}:{device_id}")
+}
+
+/// Split a synthetic session id back into `(node_id, device_id)`.
+pub fn parse_fed_session_id(session_id: &str) -> Option<(&str, &str)> {
+    session_id.strip_prefix(FED_SESSION_PREFIX)?.split_once(':')
+}
+
+/// `call.offer`: the caller node asks the callee node to start ringing. The
+/// caller's ephemeral TURN entries ride along so the callee can relay through
+/// the caller's node when a direct path is impossible.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallOfferPayload {
+    pub sender_node_id: String,
+    pub call_id: String,
+    pub chat_id: String,
+    pub caller_username: String,
+    pub caller_node_id: String,
+    #[serde(default)]
+    pub caller_display_name: String,
+    pub callee_username: String,
+    pub kind: CallKind,
+    #[serde(default)]
+    pub ice_servers: Vec<IceServerConfig>,
+}
+
+/// `call.ringing`: the callee node accepted the offer and is waking its devices.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallRingingPayload {
+    pub sender_node_id: String,
+    pub call_id: String,
+    pub chat_id: String,
+    pub callee_username: String,
+    pub callee_node_id: String,
+}
+
+/// `call.answer`: the callee picked up. Carries the callee's ephemeral TURN
+/// entries so the caller can append them to its own ICE configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallAnswerPayload {
+    pub sender_node_id: String,
+    pub call_id: String,
+    pub chat_id: String,
+    pub callee_username: String,
+    pub callee_node_id: String,
+    pub caller_username: String,
+    pub caller_node_id: String,
+    #[serde(default)]
+    pub ice_servers: Vec<IceServerConfig>,
+}
+
+/// `call.ice`: one opaque WebRTC signal (SDP offer/answer or a candidate)
+/// relayed between the two nodes of a federated direct call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallSignalPayload {
+    pub sender_node_id: String,
+    pub call_id: String,
+    pub chat_id: String,
+    pub from_username: String,
+    pub from_node_id: String,
+    pub to_username: String,
+    pub to_node_id: String,
+    pub signal: CallSignal,
+}
+
+/// `call.media_state`: mic/camera/screen flags reported by the peer's device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallMediaStatePayload {
+    pub sender_node_id: String,
+    pub call_id: String,
+    pub chat_id: String,
+    pub from_username: String,
+    pub from_node_id: String,
+    pub to_username: String,
+    pub to_node_id: String,
+    pub muted: bool,
+    pub camera_on: bool,
+    pub screen_sharing: bool,
+}
+
+/// `call.reject` / `call.busy` / `call.hangup`: one side stopped participating.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallEndPayload {
+    pub sender_node_id: String,
+    pub call_id: String,
+    pub chat_id: String,
+    pub username: String,
+    pub node_id: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// `group_call.config`: a member node asks the owner for ephemeral TURN/SFU
+/// credentials before its client builds the peer connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupCallConfigPayload {
+    pub chat_id: String,
+    pub owner_node_id: String,
+    pub sender_node_id: String,
+    pub username: String,
+}
+
+/// `group_call.join`: a member's device wants into the owner's SFU room.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupCallJoinPayload {
+    pub chat_id: String,
+    pub owner_node_id: String,
+    pub sender_node_id: String,
+    pub username: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    /// Optional SDP offer from a client that offered first; the SFU normally
+    /// offers itself (ICE-Lite), so this is usually absent.
+    #[serde(default)]
+    pub sdp: Option<String>,
+}
+
+/// `group_call.joined`: the owner's answer to `group_call.join`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupCallJoinedPayload {
+    pub chat_id: String,
+    pub owner_node_id: String,
+    #[serde(default)]
+    pub owner_node_name: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub ice_servers: Vec<IceServerConfig>,
+    #[serde(default)]
+    pub participants: Vec<GroupCallParticipant>,
+}
+
+/// `group_call.sdp` / `group_call.renegotiate`: SFU SDP offer/answer for one
+/// device, relayed between the owner node and the member's home node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupCallSdpPayload {
+    pub chat_id: String,
+    pub owner_node_id: String,
+    pub sender_node_id: String,
+    #[serde(default)]
+    pub username: String,
+    pub device_id: String,
+    pub sdp: String,
+    /// `offer` | `answer`.
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupCallIcePayload {
+    pub chat_id: String,
+    pub owner_node_id: String,
+    pub sender_node_id: String,
+    #[serde(default)]
+    pub username: String,
+    pub device_id: String,
+    pub candidate: String,
+}
+
+/// `group_call.media_state`: a member's mic/camera/screen flags. The owner
+/// applies them to the SFU and re-fans the participant snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupCallStatePayload {
+    pub chat_id: String,
+    pub owner_node_id: String,
+    pub sender_node_id: String,
+    pub username: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub camera_on: Option<bool>,
+    #[serde(default)]
+    pub screen_sharing: Option<bool>,
+    #[serde(default)]
+    pub audio_level: Option<f32>,
+}
+
+/// Owner → every member node: the full SFU participant snapshot. Carries no
+/// media, only routing/call state, so the whole federation shows the banner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupCallSnapshotPayload {
+    pub chat_id: String,
+    pub owner_node_id: String,
+    pub sender_node_id: String,
+    #[serde(default)]
+    pub participants: Vec<GroupCallParticipant>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupCallLeavePayload {
+    pub chat_id: String,
+    pub owner_node_id: String,
+    pub sender_node_id: String,
+    #[serde(default)]
+    pub username: String,
+    pub device_id: String,
+}
+
+/// Owner → member node: this device was removed from the SFU room (kick, last
+/// participant left, or an administrator ended the call).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupCallEvictPayload {
+    pub chat_id: String,
+    pub owner_node_id: String,
+    pub sender_node_id: String,
+    #[serde(default)]
+    pub username: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+// ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
 
@@ -449,6 +703,10 @@ pub enum FederationError {
     RecipientPrivate,
     #[error("в ожидании решения по запросу можно отправить только одно сообщение")]
     RequestPending,
+    #[error("удалённый узел {0} недоступен")]
+    RemoteUnreachable(String),
+    #[error("удалённый узел отклонил запрос: HTTP {status} {code}")]
+    RemoteRejected { status: u16, code: String },
     #[error("внутренняя ошибка федерации: {0}")]
     Internal(String),
     #[error(transparent)]
@@ -1129,6 +1387,81 @@ pub async fn deliver_outbox_event(
         });
     }
     Ok(())
+}
+
+/// Deliver one **call** event directly, bypassing `federation_outbox`.
+///
+/// Signalling is only useful for a few seconds: if the peer does not answer
+/// within the short deadline the call is already over in the user's eyes. A
+/// failure therefore returns [`FederationError::RemoteUnreachable`] and leaves
+/// nothing queued. The success body is returned because
+/// `group_call.config`/`joined` answer with credentials and a participant list.
+pub async fn post_call_event<T: serde::Serialize>(
+    state: &AppState,
+    target_node_id: &str,
+    event_type: &str,
+    payload: &T,
+) -> Result<Value, FederationError> {
+    if !state.config.federation_mode.enabled() {
+        return Err(FederationError::Disabled);
+    }
+    let peer = state
+        .db
+        .federation_peer_by_node_id(target_node_id)?
+        .ok_or_else(|| FederationError::PeerNotFound(target_node_id.to_string()))?;
+    if peer.trust_state == TRUST_BLOCKED {
+        return Err(FederationError::Blocked(peer.node_id));
+    }
+    if state.config.federation_mode == FederationMode::Allowlist
+        && peer.trust_state != TRUST_ALLOWED
+    {
+        return Err(FederationError::NotAllowed(peer.node_id));
+    }
+    let envelope = FederationEventEnvelope {
+        event_id: uuid::Uuid::new_v4().to_string(),
+        event_type: event_type.to_string(),
+        created_at: now_ms(),
+        payload: serde_json::to_value(payload)
+            .map_err(|e| FederationError::Internal(format!("{event_type}: {e}")))?,
+    };
+    let body = serde_json::to_vec(&envelope)
+        .map_err(|e| FederationError::Internal(format!("{event_type}: {e}")))?;
+    let headers = sign_s2s_request(
+        &state.node,
+        "POST",
+        CALLS_PATH,
+        &body,
+        &state.config.public_url,
+    );
+    let url = format!("{}{CALLS_PATH}", peer.base_url.trim_end_matches('/'));
+    let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
+    ensure_public_address(&parsed, state.config.federation_allow_private_net).await?;
+    let response = headers
+        .apply(state.federation.http.post(url))
+        .timeout(Duration::from_secs(4))
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| FederationError::RemoteUnreachable(peer.base_url.clone()))?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        let code = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("http_{status}"));
+        return Err(FederationError::RemoteRejected { status, code });
+    }
+    let body = response.bytes().await.unwrap_or_default();
+    if body.is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
 /// Deterministic id of a direct chat between two canonical cross-node

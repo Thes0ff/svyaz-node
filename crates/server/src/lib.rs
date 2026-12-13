@@ -14,6 +14,7 @@ pub mod db;
 pub mod download_page;
 pub mod dpi;
 pub mod fcm;
+pub mod fed_calls;
 pub mod federation;
 pub mod media;
 pub mod network;
@@ -629,6 +630,9 @@ pub struct AppState {
     pub media: Option<Arc<media::MediaState>>,
     /// S2S HTTP client and the replay-nonce memory.
     pub federation: federation::FederationState,
+    /// Stage 3B: sessions and participant mirrors of federated group calls
+    /// whose SFU lives on another (owner) node.
+    pub federated_calls: fed_calls::FederatedCallState,
     /// Stage 1C: last known LAN/UPnP reachability, refreshed in the background.
     pub network: network::NetworkState,
 }
@@ -731,6 +735,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
         dpi,
         media,
         federation,
+        federated_calls: fed_calls::FederatedCallState::default(),
         network: network::NetworkState::initial(&config),
         config: config.clone(),
     }))

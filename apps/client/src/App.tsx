@@ -3827,6 +3827,7 @@ export default function App() {
           joining={groupCallCtl.state === "joining"}
           transport={groupCallCtl.transport}
           ownDeviceId={groupCallCtl.ownDeviceId}
+          ownerNodeName={groupCallCtl.ownerNodeName}
           onToggleMic={groupCallCtl.toggleMic}
           onToggleCamera={() => void groupCallCtl.toggleCamera()}
           onToggleMinimize={groupCallCtl.toggleMinimize}

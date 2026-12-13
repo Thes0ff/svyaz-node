@@ -13,6 +13,7 @@
 
 use crate::call::CallNote;
 use crate::fcm;
+use crate::federation::{self, CallEndPayload};
 use crate::webpush::{BlindPushPayload, PushOutcome, SendOptions, WebPushSubscription};
 use crate::AppState;
 use messeger_shared::{now_ms, CallDto, CallKind, CallParticipantState};
@@ -65,6 +66,49 @@ pub async fn run(state: Arc<AppState>, mut rx: UnboundedReceiver<CallNote>) {
                 }
             }
             CallNote::Ended { call, reason } => {
+                // Stage 3B: a direct call with a shadow peer has no devices on
+                // this node, so the peer's node has to be told explicitly that
+                // the room is over (timeout, hangup, decline or disconnect).
+                if let Some(peer_node) = call.peer_node_id.clone() {
+                    let local_username = call
+                        .participants
+                        .iter()
+                        .find(|participant| {
+                            state
+                                .db
+                                .remote_node_id_for_user(&participant.user_id)
+                                .ok()
+                                .flatten()
+                                .is_none()
+                        })
+                        .map(|participant| participant.username.clone());
+                    if let Some(username) = local_username {
+                        let payload = CallEndPayload {
+                            sender_node_id: state.node.node_id().to_string(),
+                            call_id: call.call_id.clone(),
+                            chat_id: call.chat_id.clone(),
+                            username,
+                            node_id: state.node.node_id().to_string(),
+                            reason: reason.clone(),
+                        };
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = federation::post_call_event(
+                                &state,
+                                &peer_node,
+                                federation::EVENT_CALL_HANGUP,
+                                &payload,
+                            )
+                            .await
+                            {
+                                info!(
+                                    "[callpush] hangup {} -> {peer_node}: {error}",
+                                    payload.call_id
+                                );
+                            }
+                        });
+                    }
+                }
                 let pending: Vec<(String, String)> = ringing
                     .keys()
                     .filter(|(id, _)| id == &call.call_id)

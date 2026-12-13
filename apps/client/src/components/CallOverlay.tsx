@@ -406,6 +406,14 @@ export default function CallOverlay({
             {isGroup && (
               <span className="muted small">{call.participants.length} участников</span>
             )}
+            {call.peer_node_name ? (
+              <span
+                className="muted small federation-mark"
+                title="Узел собеседника в федерации"
+              >
+                {call.peer_node_name}
+              </span>
+            ) : null}
           </div>
         </div>
         <button
