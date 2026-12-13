@@ -1,0 +1,18 @@
+# Keep the Docker build context to sources only: caches, build output and local
+# profiles live outside the repository or would be rebuilt inside the image.
+.cache
+.cargo
+.git
+.github
+.local-profiles
+.secrets
+svyaz-data
+target
+**/target
+node_modules
+**/node_modules
+apps/client/dist
+apps/client/dist-web
+apps/client/src-tauri/gen
+assets
+*.log

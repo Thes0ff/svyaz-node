@@ -14,8 +14,10 @@ pub mod download_page;
 pub mod dpi;
 pub mod fcm;
 pub mod media;
+pub mod node;
 pub mod relay;
 pub mod security;
+pub mod setup;
 pub mod webpush;
 pub mod ws;
 
@@ -29,6 +31,9 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use ws::Hub;
 
+/// Default public name of a fresh node (`SVYAZ_NODE_NAME` overrides it).
+pub const DEFAULT_NODE_NAME: &str = "Узел Связь";
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub data_dir: PathBuf,
@@ -41,8 +46,12 @@ pub struct ServerConfig {
     pub call_ring_timeout_secs: u64,
     /// Whether registration requires an invite code. On by default: a
     /// consumer deployment is invite-only, while the very first account of an
-    /// empty database still bootstraps without a link.
+    /// empty database still bootstraps without a link. `SVYAZ_REGISTRATION_MODE=open`
+    /// reopens registration.
     pub require_invite: bool,
+    /// Public name of this node (`SVYAZ_NODE_NAME`), shown in the first-run
+    /// banner and published at `GET /api/node/info`.
+    pub node_name: String,
     /// Public base URL printed in invite links, e.g. `https://chat.example`.
     pub public_url: String,
     /// Dev escape hatch: allow registration without an invite even when the
@@ -92,10 +101,11 @@ pub struct ServerConfig {
     pub dpi_public_port: Option<u16>,
     /// Host advertised in `/api/transport` (defaults to the `public_url` host).
     pub dpi_public_host: Option<String>,
-    /// Create/keep the official «Новости Связи» channel and enroll every
-    /// account automatically. On by default; tests that count chats turn it off.
+    /// Create/keep the built-in «Объявления узла» channel and enroll every
+    /// account automatically (`SVYAZ_ANNOUNCEMENTS_ENABLED`, default on). Tests
+    /// that count chats turn it off.
     pub official_channel: bool,
-    /// Usernames granted `admin` in the official channel (`OFFICIAL_CHANNEL_ADMINS`).
+    /// Usernames granted `admin` in the built-in channel (`OFFICIAL_CHANNEL_ADMINS`).
     pub official_channel_admins: Vec<String>,
     /// Super-admins (`SUPER_ADMIN_USERNAMES`): accounts that automatically get
     /// `admin` in the official channel and are treated as administrators by
@@ -140,6 +150,7 @@ impl Default for ServerConfig {
             gc_interval_secs: messeger_shared::RELAY_GC_INTERVAL_SECS,
             call_ring_timeout_secs: messeger_shared::CALL_RING_TIMEOUT_SECS,
             require_invite: true,
+            node_name: DEFAULT_NODE_NAME.to_string(),
             bootstrap_invite: false,
             public_url: format!("http://127.0.0.1:{}", messeger_shared::DEFAULT_PORT),
             auth_rate_limit_max: 10,
@@ -181,13 +192,13 @@ impl ServerConfig {
     /// Read overrides from the environment (used by `scripts/dev-server.ps1`).
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
-        if let Ok(dir) = std::env::var("MESSENGER_DATA_DIR") {
+        if let Ok(dir) = env_any(&["SVYAZ_DATA_DIR", "MESSENGER_DATA_DIR", "MESSEGER_DATA_DIR"]) {
             cfg.data_dir = PathBuf::from(dir);
         }
-        if let Ok(bind) = std::env::var("MESSENGER_BIND") {
+        if let Ok(bind) = env_any(&["SVYAZ_BIND", "MESSENGER_BIND", "MESSEGER_BIND"]) {
             cfg.bind = bind;
         }
-        if let Ok(port) = std::env::var("MESSENGER_PORT") {
+        if let Ok(port) = env_any(&["SVYAZ_PORT", "MESSENGER_PORT", "MESSEGER_PORT"]) {
             if let Ok(port) = port.parse() {
                 cfg.port = port;
             }
@@ -207,13 +218,37 @@ impl ServerConfig {
                 cfg.call_ring_timeout_secs = timeout;
             }
         }
-        // Invite-only is the default; an explicit `false` re-opens registration
-        // for tests and local development.
-        if let Ok(raw) = env_any(&["MESSEGER_REQUIRE_INVITE", "MESSENGER_REQUIRE_INVITE"]) {
-            cfg.require_invite = matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            );
+        // Invite-only is the default; an explicit `open` (or
+        // `MESSEGER_REQUIRE_INVITE=false`) re-opens registration for local
+        // development and for community nodes that want an open signup.
+        match env_any(&[
+            "SVYAZ_REGISTRATION_MODE",
+            "MESSEGER_REGISTRATION_MODE",
+            "MESSENGER_REGISTRATION_MODE",
+        ]) {
+            Ok(raw) => {
+                cfg.require_invite = !matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "open" | "public" | "0" | "false" | "no" | "off"
+                );
+            }
+            Err(_) => {
+                if let Ok(raw) = env_any(&["MESSEGER_REQUIRE_INVITE", "MESSENGER_REQUIRE_INVITE"]) {
+                    cfg.require_invite = matches!(
+                        raw.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    );
+                }
+            }
+        }
+        if let Ok(raw) = env_any(&[
+            "SVYAZ_NODE_NAME",
+            "MESSEGER_NODE_NAME",
+            "MESSENGER_NODE_NAME",
+        ]) {
+            if let Some(name) = sanitize_node_name(&raw) {
+                cfg.node_name = name;
+            }
         }
         cfg.bootstrap_invite = env_flag("MESSEGER_BOOTSTRAP_INVITE")
             || env_flag("MESSENGER_BOOTSTRAP_INVITE")
@@ -264,7 +299,11 @@ impl ServerConfig {
             Ok(raw) if !raw.trim().is_empty() => PathBuf::from(raw.trim()),
             _ => cfg.data_dir.join("releases"),
         };
-        cfg.public_url = match env_any(&["MESSEGER_PUBLIC_URL", "MESSENGER_PUBLIC_URL"]) {
+        cfg.public_url = match env_any(&[
+            "SVYAZ_PUBLIC_URL",
+            "MESSEGER_PUBLIC_URL",
+            "MESSENGER_PUBLIC_URL",
+        ]) {
             Ok(raw) if !raw.trim().is_empty() => raw.trim().trim_end_matches('/').to_string(),
             _ => format!("http://127.0.0.1:{}", cfg.port),
         };
@@ -290,7 +329,11 @@ impl ServerConfig {
             .ok()
             .map(|raw| raw.trim().to_string())
             .filter(|raw| !raw.is_empty());
-        if let Ok(raw) = env_any(&["MESSEGER_OFFICIAL_CHANNEL", "MESSENGER_OFFICIAL_CHANNEL"]) {
+        if let Ok(raw) = env_any(&[
+            "SVYAZ_ANNOUNCEMENTS_ENABLED",
+            "MESSEGER_OFFICIAL_CHANNEL",
+            "MESSENGER_OFFICIAL_CHANNEL",
+        ]) {
             cfg.official_channel = matches!(
                 raw.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
@@ -376,6 +419,15 @@ impl ServerConfig {
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(needle))
     }
+
+    /// Registration policy published at `GET /api/node/info`.
+    pub fn registration_mode(&self) -> &'static str {
+        if self.require_invite {
+            messeger_shared::REGISTRATION_MODE_INVITE_ONLY
+        } else {
+            messeger_shared::REGISTRATION_MODE_OPEN
+        }
+    }
 }
 
 /// Feedback reports allowed per IP (and per signed-in user) per window.
@@ -384,6 +436,12 @@ pub const FEEDBACK_RATE_WINDOW_SECS: u64 = 600;
 
 pub struct AppState {
     pub db: Arc<Db>,
+    /// Permanent `Ed25519` identity of this node; signs `/api/node/info`.
+    pub node: Arc<node::NodeIdentity>,
+    /// Plaintext of the first-run bootstrap token, only when this process
+    /// printed it (never serialized, never logged). `None` once the node has an
+    /// administrator.
+    pub setup_token: Option<String>,
     pub relay: RelayStore,
     pub hub: Hub,
     pub calls: CallManager,
@@ -452,7 +510,17 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
         Db::open(config.data_dir.join("server.db"))
             .with_context(|| "open server sqlite database")?,
     );
-    // The official «Новости Связи» channel exists on every healthy start and
+    // Permanent node identity (Ed25519). Created once, then reused on every
+    // start; it is what makes federation and signed node info possible.
+    let node = Arc::new(
+        node::NodeIdentity::load_or_create(&config.data_dir)
+            .with_context(|| "load node identity")?,
+    );
+    // First-run bootstrap token. The plaintext stays in this process (it is
+    // printed to the console only); SQLite keeps the SHA-256.
+    let setup_token = setup::issue_token(&db, messeger_shared::now_ms())
+        .context("issue first-run setup token")?;
+    // The built-in «Объявления узла» channel exists on every healthy start and
     // enrolls every account, including accounts created before this release.
     if config.official_channel {
         db.ensure_official_channel()
@@ -487,6 +555,8 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
 
     Ok(Arc::new(AppState {
         db,
+        node,
+        setup_token,
         relay,
         hub: Hub::new(),
         calls,
@@ -560,12 +630,28 @@ pub async fn run(config: ServerConfig) -> Result<()> {
         );
     }
     info!("  data dir : {}", config.data_dir.display());
+    info!(
+        "  node     : {} ({})",
+        state.node.node_id(),
+        state.node.fingerprint()
+    );
     info!("  relay dir: {}", state.relay.tmp_dir().display());
     info!(
         "  relay TTL: {} h, GC every {} s",
         config.ttl_secs / 3600,
         config.gc_interval_secs
     );
+
+    // Zero-config first start: print the setup link and its QR code. The node
+    // is unusable until an administrator claims the token, so this block is the
+    // only way in.
+    if let Some(token) = state.setup_token.as_deref() {
+        let base_url = setup::resolve_base_url(&config);
+        let link = setup::setup_link(&base_url, &state.node.node_id(), token);
+        setup::print_banner(&config.node_name, &state.node, &base_url, &link);
+    } else {
+        info!("  setup    : node is configured (administrator exists)");
+    }
 
     spawn_gc(state.clone());
     callpush::spawn(state.clone());
@@ -583,6 +669,20 @@ pub async fn run(config: ServerConfig) -> Result<()> {
 
 fn is_wildcard_bind(bind: &str) -> bool {
     matches!(bind, "0.0.0.0" | "::" | "[::]")
+}
+
+/// Normalise an operator-supplied node name: single line, trimmed, at most 64
+/// characters. `None` when nothing printable is left.
+fn sanitize_node_name(raw: &str) -> Option<String> {
+    let name: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.chars().take(64).collect())
 }
 
 fn env_any(keys: &[&str]) -> Result<String, std::env::VarError> {
@@ -623,7 +723,7 @@ fn split_urls(raw: &str) -> Vec<String> {
 /// A UDP socket "connect" does not send packets, it only asks the OS which local
 /// address would be used for that route. Several destinations are probed so that
 /// multi-homed machines (Wi-Fi + Ethernet) yield more than one address.
-fn lan_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
+pub(crate) fn lan_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
     use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
     let mut out: Vec<Ipv4Addr> = Vec::new();
@@ -663,6 +763,15 @@ pub fn spawn_call_sweeper(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
 pub async fn spawn_test_server(
     config: ServerConfig,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let (addr, handle, _state) = spawn_test_server_with_state(config).await?;
+    Ok((addr, handle))
+}
+
+/// Same as [`spawn_test_server`], but also hands back the shared state so a suite
+/// can read the in-memory first-run token (the database keeps only its hash).
+pub async fn spawn_test_server_with_state(
+    config: ServerConfig,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>, Arc<AppState>)> {
     let state = build_state(&config)?;
     let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind((config.bind.as_str(), config.port)).await?;
@@ -680,5 +789,5 @@ pub async fn spawn_test_server(
         )
         .await;
     });
-    Ok((addr, handle))
+    Ok((addr, handle, state))
 }

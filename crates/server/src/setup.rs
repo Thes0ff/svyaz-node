@@ -1,0 +1,242 @@
+//! Zero-config first start: the bootstrap token, the `svyaz-node://setup` link
+//! and the terminal banner with a QR code.
+//!
+//! Flow:
+//!
+//! 1. On a node without an administrator [`issue_token`] creates one random
+//!    token (32 bytes, base64url) and stores only its SHA-256 in
+//!    `setup_tokens`, valid for [`SETUP_TOKEN_TTL_MS`].
+//! 2. The server prints the link and the QR code to the console; the operator
+//!    scans it (or pastes it) in the client.
+//! 3. `POST /api/setup/claim` redeems it exactly once and creates the node
+//!    administrator; from then on no new token can be issued.
+//!
+//! The plaintext token never touches the disk or a log line: it exists in the
+//! memory of the process that printed it, and in the QR code on screen.
+
+use std::io::IsTerminal;
+
+use messeger_shared::SETUP_DEEP_LINK_PREFIX;
+
+use crate::db::{Db, DbResult};
+use crate::node::{render_qr_terminal, NodeIdentity};
+use crate::{security, ServerConfig};
+
+/// Lifetime of the bootstrap link.
+pub const SETUP_TOKEN_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Entropy of the bootstrap token (32 random bytes → 43 base64url chars).
+pub const SETUP_TOKEN_BYTES: usize = 32;
+
+/// Issue a fresh bootstrap token, or `None` when the node is already set up.
+///
+/// Every call invalidates the previous unused token: only the link printed last
+/// is valid. The plaintext is returned; the database keeps just the hash.
+pub fn issue_token(db: &Db, now: i64) -> DbResult<Option<String>> {
+    if db.has_server_admin()? {
+        return Ok(None);
+    }
+    let token = security::random_token(SETUP_TOKEN_BYTES);
+    let hash = security::sha256_hex(&token);
+    db.replace_setup_token(&hash, now, now + SETUP_TOKEN_TTL_MS)?;
+    Ok(Some(token))
+}
+
+/// `svyaz-node://setup?url=<base_url>&node_id=<node_id>&token=<token>`.
+pub fn setup_link(base_url: &str, node_id: &str, token: &str) -> String {
+    format!(
+        "{SETUP_DEEP_LINK_PREFIX}?url={}&node_id={}&token={}",
+        encode_component(base_url),
+        encode_component(node_id),
+        encode_component(token),
+    )
+}
+
+/// Base URL advertised in the setup link and in the console banner.
+///
+/// An explicit public URL (`SVYAZ_PUBLIC_URL`, `MESSEGER_PUBLIC_URL`) wins: the
+/// operator already knows the domain and the TLS front. Otherwise the URL is
+/// derived from the real listening socket — a wildcard bind advertises the
+/// first LAN IPv4 so a phone on the same Wi-Fi can reach the node by IP.
+pub fn resolve_base_url(config: &ServerConfig) -> String {
+    if let Some(url) = usable_public_url(&config.public_url) {
+        return url;
+    }
+    let port = config.port;
+    if !crate::is_wildcard_bind(&config.bind) {
+        if let Ok(ip) = config.bind.parse::<std::net::IpAddr>() {
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                return format!("http://{ip}:{port}");
+            }
+        }
+    } else if let Some(ip) = crate::lan_ipv4_addresses().into_iter().next() {
+        return format!("http://{ip}:{port}");
+    }
+    format!("http://127.0.0.1:{port}")
+}
+
+/// The configured public URL when it is usable from another device.
+fn usable_public_url(raw: &str) -> Option<String> {
+    let raw = raw.trim().trim_end_matches('/');
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host = match authority.strip_prefix('[') {
+        // `[fe80::1]:8443`
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => authority.split(':').next().unwrap_or(authority),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return None;
+        }
+    }
+    Some(raw.to_string())
+}
+
+/// Print the first-run banner: node identity, setup link and the QR code.
+///
+/// Uses `println!` on purpose — the QR must reach the console even when the
+/// operator runs with `RUST_LOG=error`, and it must not be wrapped by the
+/// tracing formatter.
+pub fn print_banner(node_name: &str, node: &NodeIdentity, base_url: &str, link: &str) {
+    let rule = "─".repeat(58);
+    println!();
+    println!("{rule}");
+    println!(" Узел «{node_name}» ещё не настроен");
+    println!(" Node ID  : {}", node.node_id());
+    println!(" Отпечаток: {}", node.fingerprint());
+    println!(" Адрес    : {base_url}");
+    println!(" Ссылка   : {link}");
+    println!();
+    print_qr(link);
+    println!(" Откройте приложение «Связь», отсканируйте код");
+    println!(" или вставьте ссылку целиком.");
+    println!(" Ссылка действует 24 ч и закрывается сразу после");
+    println!(" создания администратора.");
+    println!("{rule}");
+    println!();
+}
+
+/// Print the QR with an explicit black-on-white palette when stdout is a real
+/// terminal (a dark theme would otherwise invert the symbol), and as plain
+/// blocks when the output is redirected to a log.
+fn print_qr(link: &str) {
+    let Some(art) = render_qr_terminal(link) else {
+        println!(" (QR-код не сформирован — воспользуйтесь ссылкой выше)");
+        return;
+    };
+    let color = std::io::stdout().is_terminal();
+    for line in art.lines() {
+        if color {
+            println!("\x1b[30;107m{line}\x1b[0m");
+        } else {
+            println!("{line}");
+        }
+    }
+}
+
+/// Percent-encode everything outside the unreserved set so the link survives a
+/// copy-paste and a QR scan unchanged.
+fn encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Console text of the `--print-setup` subcommand when the node is already set
+/// up: no token is issued for a node that has an administrator.
+pub fn already_setup_message() -> &'static str {
+    "Узел уже настроен: администратор создан, ссылка настройки больше не нужна."
+}
+
+/// Terminal block for a node that needs setup but whose token could not be
+/// persisted (e.g. a read-only data dir).
+pub fn token_error_message(error: &dyn std::fmt::Display) -> String {
+    format!("Не удалось подготовить ссылку настройки: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_round_trips_through_percent_encoding() {
+        let link = setup_link(
+            "http://192.0.2.10:8443",
+            "svyaz1abcdefghijklmnopqrstuvwxyz",
+            "abc-DEF_123",
+        );
+        assert_eq!(
+            link,
+            "svyaz-node://setup?url=http%3A%2F%2F192.0.2.10%3A8443\
+             &node_id=svyaz1abcdefghijklmnopqrstuvwxyz&token=abc-DEF_123"
+        );
+        assert!(link.starts_with(messeger_shared::SETUP_DEEP_LINK_PREFIX));
+    }
+
+    #[test]
+    fn public_url_is_used_only_when_reachable() {
+        let loopback = ServerConfig {
+            public_url: "http://127.0.0.1:8088".to_string(),
+            bind: "127.0.0.1".to_string(),
+            port: 8088,
+            ..ServerConfig::default()
+        };
+        let public = ServerConfig {
+            public_url: "https://chat.example.org".to_string(),
+            ..loopback.clone()
+        };
+        assert_eq!(resolve_base_url(&public), "https://chat.example.org");
+        assert_eq!(resolve_base_url(&loopback), "http://127.0.0.1:8088");
+        // An explicit bind address is advertised as is.
+        let bound = ServerConfig {
+            bind: "192.0.2.5".to_string(),
+            ..loopback
+        };
+        assert_eq!(resolve_base_url(&bound), "http://192.0.2.5:8088");
+    }
+
+    #[test]
+    fn token_is_issued_once_and_stored_hashed() {
+        let db = Db::open_in_memory().unwrap();
+        let now = 1_700_000_000_000;
+        let token = issue_token(&db, now).unwrap().expect("fresh node");
+        assert_eq!(token.len(), 43, "32 bytes base64url");
+        let hash = security::sha256_hex(&token);
+        assert!(db.setup_token_problem(&hash, now).unwrap().is_none());
+        // A second call rotates the token: the old link stops working.
+        let rotated = issue_token(&db, now).unwrap().expect("still no admin");
+        assert_ne!(rotated, token);
+        assert_eq!(
+            db.setup_token_problem(&hash, now).unwrap(),
+            Some("setup_token_invalid")
+        );
+    }
+
+    #[test]
+    fn expired_token_is_rejected() {
+        let db = Db::open_in_memory().unwrap();
+        let now = 1_700_000_000_000;
+        let token = issue_token(&db, now).unwrap().unwrap();
+        let hash = security::sha256_hex(&token);
+        let later = now + SETUP_TOKEN_TTL_MS + 1;
+        assert_eq!(
+            db.setup_token_problem(&hash, later).unwrap(),
+            Some("setup_token_expired")
+        );
+    }
+}

@@ -1,6 +1,6 @@
 // Ordering and protection rules for the sidebar chat list.
 //
-// The official “Новости Связи” channel is fixed above “Избранное” and cannot be
+// The built-in “Объявления узла” channel is fixed above “Избранное” and cannot be
 // archived or unpinned; the rest of the list stays chronological with user pins
 // floating up. The rules live in src/chatSort.ts so they can be tested here
 // without a DOM or a Tauri runtime.
@@ -35,7 +35,7 @@ function chat(overrides) {
 
 const official = chat({
   id: "news",
-  title: "Новости Связи",
+  title: "Объявления узла",
   is_official: true,
   // Deliberately the oldest row: the rank must win over recency.
   last_message_at: 1,
@@ -91,11 +91,11 @@ test("the official channel is hidden in «Личные» but lives in «Все»
 });
 
 test("a search filters the official channel by title like any other chat", () => {
-  assert.equal(chatPassesFilter(official, "all", "новости"), true);
-  assert.equal(chatPassesFilter(official, "groups", "СВЯЗИ"), true);
+  assert.equal(chatPassesFilter(official, "all", "объявления"), true);
+  assert.equal(chatPassesFilter(official, "groups", "УЗЛА"), true);
   assert.equal(chatPassesFilter(official, "all", "бригада"), false);
   // Архивный фильтр не воскрешает официальный канал через поиск.
-  assert.equal(chatPassesFilter(official, "archive", "новости"), false);
+  assert.equal(chatPassesFilter(official, "archive", "объявления"), false);
 });
 
 test("the official channel can be neither pinned nor archived", () => {

@@ -29,17 +29,17 @@ use messeger_shared::{
     IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge, LoginRequest,
     LoginResponse, LoginTwoFactorRequest, MediaKind, MediaUploadInitRequest,
     MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto, MessageDto, MessageKind,
-    OfficialNewsRequest, OfficialNewsResponse, PasswordConfirmRequest, PinMessageRequest,
-    PresenceStatus, PublishDeviceKeyRequest, PushTokenRequest, RebindDeviceRequest,
-    RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode,
-    RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo, SecurityStatus,
-    SendReactionRequest, SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo,
-    SetRecoveryKeyRequest, SetRoleRequest, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
-    TotpEnableResponse, TotpSetupResponse, TransportInfo, UpdateChannelSettingsRequest,
-    UpdateChatRequest, UpdateProfileRequest, UserDto, UserSearchResult, VapidPublicKeyResponse,
-    WebPushSubscribeRequest, WebPushSubscribeResponse, E2E_VERSION, FEEDBACK_MAX_CONTACT,
-    FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS,
-    QUICK_REACTIONS, SERVER_VERSION, TURN_TTL_SECS,
+    NodeCapabilities, NodeInfoResponse, OfficialNewsRequest, OfficialNewsResponse,
+    PasswordConfirmRequest, PinMessageRequest, PresenceStatus, PublishDeviceKeyRequest,
+    PushTokenRequest, RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest,
+    RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest,
+    ReleaseInfo, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
+    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
+    SyncBundleDto, SyncBundleRequest, TotpEnableRequest, TotpEnableResponse, TotpSetupResponse,
+    TransportInfo, UpdateChannelSettingsRequest, UpdateChatRequest, UpdateProfileRequest, UserDto,
+    UserSearchResult, VapidPublicKeyResponse, WebPushSubscribeRequest, WebPushSubscribeResponse,
+    E2E_VERSION, FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT,
+    MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS, SERVER_VERSION, TURN_TTL_SECS,
 };
 use serde::Deserialize;
 use sha1::Sha1;
@@ -60,6 +60,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/server-info", get(server_info))
+        .route("/api/node/info", get(node_info))
+        .route("/api/setup/claim", post(setup_claim))
         .route("/api/transport", get(transport_info))
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
@@ -373,6 +375,9 @@ impl ApiError {
     }
     fn not_found(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", msg)
+    }
+    fn gone(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::GONE, "gone", msg)
     }
     fn internal(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", msg)
@@ -879,6 +884,126 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoRespo
     })
 }
 
+/// Build the signed node identity answer (also used by the tests).
+fn build_node_info(state: &AppState) -> Result<NodeInfoResponse, ApiError> {
+    let mut info = NodeInfoResponse {
+        node_id: state.node.node_id(),
+        public_key: state.node.public_key_b64(),
+        fingerprint: state.node.fingerprint(),
+        node_name: state.config.node_name.clone(),
+        version: SERVER_VERSION.to_string(),
+        registration_mode: state.config.registration_mode().to_string(),
+        federation_mode: messeger_shared::FEDERATION_MODE_OFF.to_string(),
+        capabilities: NodeCapabilities {
+            sfu: state.media.as_ref().and_then(|media| media.sfu()).is_some(),
+            turn: turn_is_configured(state),
+            quic: state.dpi.is_some(),
+            announcements: state.config.official_channel,
+        },
+        setup_required: !state.db.has_server_admin()?,
+        timestamp: now_ms(),
+        signature: String::new(),
+    };
+    // The signature covers every field above, including the public key and the
+    // timestamp, so a client can pin the node on first contact and detect a
+    // spoofed answer later.
+    state.node.sign_info(&mut info);
+    Ok(info)
+}
+
+/// `GET /api/node/info` — public node identity, capabilities and setup state.
+async fn node_info(State(state): State<Arc<AppState>>) -> Result<Json<NodeInfoResponse>, ApiError> {
+    Ok(Json(build_node_info(&state)?))
+}
+
+/// `POST /api/setup/claim` — redeem the first-run bootstrap token and create the
+/// node administrator.
+///
+/// Closed as soon as an administrator exists: the token is burned atomically
+/// together with the account, so a leaked link cannot create a second
+/// administrator. Errors are stable: 403 for an unknown/expired token, 410 for
+/// an already used one, 409 once the node has an administrator.
+async fn setup_claim(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(req): Json<SetupClaimRequest>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    let username = valid_account_username(&req.username)
+        .ok_or_else(|| ApiError::bad_request("никнейм: 3–32 символа, латиница/цифры/_-."))?;
+    validate_password(&req.password)
+        .ok_or_else(|| ApiError::bad_request("пароль должен содержать минимум 8 символов"))?;
+    let now = now_ms();
+    for key in [format!("setup:ip:{ip}"), "setup:global".to_string()] {
+        if let Some(retry) = state.rate.hit(&key, now) {
+            return Err(ApiError::rate_limited(retry));
+        }
+    }
+    let token = req.setup_token.trim();
+    if token.is_empty() {
+        return Err(ApiError::bad_request("нужен токен настройки"));
+    }
+    // Check the token before spending an Argon2 hash on garbage. The order
+    // matters: a reused link answers 410 even after the node is set up, while a
+    // fresh token on a configured node answers 409.
+    let token_hash = security::sha256_hex(token);
+    match state.db.setup_token_problem(&token_hash, now)? {
+        Some("setup_token_used") => {
+            return Err(ApiError::gone("ссылка настройки уже использована"))
+        }
+        Some("setup_token_expired") => {
+            return Err(ApiError::forbidden("срок действия ссылки настройки истёк"))
+        }
+        Some(_) => return Err(ApiError::forbidden("ссылка настройки недействительна")),
+        None if state.db.has_server_admin()? => {
+            return Err(ApiError::conflict("узел уже настроен"))
+        }
+        None => {}
+    }
+    let password_hash = state
+        .argon
+        .hash(req.password)
+        .await
+        .map_err(ApiError::internal)?;
+    let user = state
+        .db
+        .claim_setup(
+            &token_hash,
+            &username,
+            req.display_name.as_deref(),
+            &password_hash,
+            req.public_key.as_deref(),
+            now_ms(),
+        )
+        .map_err(|e| match e {
+            DbError::Invalid(ref code) => match code.as_str() {
+                "already_setup" => ApiError::conflict("узел уже настроен"),
+                "username_taken" => ApiError::conflict("этот никнейм уже занят"),
+                "setup_token_used" => ApiError::gone("ссылка настройки уже использована"),
+                "setup_token_expired" => {
+                    ApiError::forbidden("срок действия ссылки настройки истёк")
+                }
+                _ => ApiError::forbidden("ссылка настройки недействительна"),
+            },
+            other => ApiError::internal(other.to_string()),
+        })?;
+    let device_name = req.device_name.as_deref().unwrap_or_default();
+    let login = start_session(
+        &state,
+        user,
+        req.public_key.as_deref(),
+        device_name,
+        req.device_id.as_deref().unwrap_or_default(),
+        false,
+    )?;
+    info!(
+        "[setup] node claimed by user={} device={} token={}…",
+        login.user.username,
+        login.device_id,
+        &token[..token.len().min(4)]
+    );
+    Ok(Json(login))
+}
+
 /// Notify every shared chat that a device was added or revoked. The payload is
 /// the fresh member/device snapshot so peers can wrap the next message without
 /// an extra request.
@@ -975,10 +1100,13 @@ async fn register(
         req.device_id.as_deref().unwrap_or_default(),
         false,
     )?;
-    // Every fresh account joins the official «Новости Связи» feed immediately.
+    // Every fresh account joins the built-in «Объявления узла» feed immediately.
     if state.config.official_channel {
         if let Err(e) = state.db.enroll_in_official_channel(&login.user.id) {
-            tracing::warn!("[news] enroll failed user={}: {e}", login.user.username);
+            tracing::warn!(
+                "[announcements] enroll failed user={}: {e}",
+                login.user.username
+            );
         }
         // `OFFICIAL_CHANNEL_ADMINS` is usually configured before the named
         // account exists, so honour it on registration too.
@@ -993,7 +1121,7 @@ async fn register(
                 .grant_official_channel_admins(std::slice::from_ref(&login.user.username))
             {
                 tracing::warn!(
-                    "[news] admin grant failed user={}: {e}",
+                    "[announcements] admin grant failed user={}: {e}",
                     login.user.username
                 );
             }
@@ -1042,12 +1170,15 @@ fn start_session(
             broadcast_device_keys(state, &user.id);
         }
     }
-    // A super-admin gets `admin` in the official channel on every entry point
-    // (password login, 2FA, recovery), not only on registration or restart.
-    if state.config.official_channel && state.config.is_super_admin_username(&user.username) {
+    // The node administrator owns the built-in «Объявления узла» channel: it is
+    // enrolled and promoted on every entry point (claim, registration, password
+    // login, 2FA, recovery), not only on server start.
+    let channel_admin = state.config.official_channel
+        && (user.is_server_admin || state.config.is_super_admin_username(&user.username));
+    if channel_admin {
         if let Err(e) = state.db.enroll_in_official_channel(&user.id) {
             tracing::warn!(
-                "[news] super-admin enroll failed user={}: {e}",
+                "[announcements] admin enroll failed user={}: {e}",
                 user.username
             );
         }
@@ -1056,7 +1187,7 @@ fn start_session(
             .grant_official_channel_admins(std::slice::from_ref(&user.username))
         {
             tracing::warn!(
-                "[news] super-admin grant failed user={}: {e}",
+                "[announcements] admin grant failed user={}: {e}",
                 user.username
             );
         }
@@ -3969,8 +4100,9 @@ fn official_post_body(text: &str, title: Option<&str>) -> String {
     }
 }
 
-/// `POST /api/admin/official-news` — server admin publishes a plaintext post to
-/// the official «Новости Связи» channel for every current and future account.
+/// `POST /api/admin/official-news` — node administrator publishes a plaintext
+/// post to the built-in «Объявления узла» channel for every current and future
+/// account.
 async fn publish_official_news(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3981,13 +4113,13 @@ async fn publish_official_news(
     let chat_id = state
         .db
         .official_channel_id()?
-        .ok_or_else(|| ApiError::not_found("официальный канал не настроен"))?;
+        .ok_or_else(|| ApiError::not_found("канал объявлений не настроен"))?;
     let text = req.text.trim();
     if text.is_empty() {
-        return Err(ApiError::bad_request("пустой текст новости"));
+        return Err(ApiError::bad_request("пустой текст объявления"));
     }
     if text.chars().count() > 4000 {
-        return Err(ApiError::bad_request("новость длиннее 4000 символов"));
+        return Err(ApiError::bad_request("объявление длиннее 4000 символов"));
     }
     let body = official_post_body(text, req.title.as_deref());
     let message_id = uuid::Uuid::new_v4().to_string();
@@ -4032,7 +4164,7 @@ async fn publish_official_news(
         broadcast_pin(&state, &chat_id, Some(&message_id));
     }
     info!(
-        "[news] published id={} chat={} by={}",
+        "[announcements] published id={} chat={} by={}",
         message_id, chat_id, me.username
     );
     Ok(Json(OfficialNewsResponse {
@@ -4043,7 +4175,7 @@ async fn publish_official_news(
 }
 
 /// `PATCH /api/admin/official-news/:message_id` — edit an already published
-/// official post in place.
+/// announcement in place.
 async fn edit_official_news(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -4055,19 +4187,19 @@ async fn edit_official_news(
     let chat_id = state
         .db
         .official_channel_id()?
-        .ok_or_else(|| ApiError::not_found("официальный канал не настроен"))?;
+        .ok_or_else(|| ApiError::not_found("канал объявлений не настроен"))?;
     let existing = state
         .db
         .message_by_id(&message_id)?
         .filter(|message| message.chat_id == chat_id && message.thread_root_id.is_none())
         .filter(|message| !message.deleted && message.kind == MessageKind::Text)
-        .ok_or_else(|| ApiError::not_found("новость не найдена"))?;
+        .ok_or_else(|| ApiError::not_found("объявление не найдено"))?;
     let text = req.text.trim();
     if text.is_empty() {
-        return Err(ApiError::bad_request("пустой текст новости"));
+        return Err(ApiError::bad_request("пустой текст объявления"));
     }
     if text.chars().count() > 4000 {
-        return Err(ApiError::bad_request("новость длиннее 4000 символов"));
+        return Err(ApiError::bad_request("объявление длиннее 4000 символов"));
     }
     let body = official_post_body(text, req.title.as_deref());
     state
@@ -6211,6 +6343,7 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
         // Tests are not rate-limit targets by default; the security suite lowers
         // this per config to assert 429 without disturbing anyone else.
         require_invite: false,
+        node_name: crate::DEFAULT_NODE_NAME.to_string(),
         bootstrap_invite: false,
         public_url: "http://127.0.0.1:8088".to_string(),
         auth_rate_limit_max: 10_000,
@@ -6231,8 +6364,8 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
         dpi_transport_key: None,
         dpi_public_port: None,
         dpi_public_host: None,
-        // Most suites assert exact chat counts; the official channel is opt-in
-        // for tests that exercise it.
+        // Most suites assert exact chat counts; the built-in announcements
+        // channel is opt-in for tests that exercise it.
         official_channel: false,
         official_channel_admins: Vec::new(),
         // The production default, so the super-admin suite can register `3Pex`.

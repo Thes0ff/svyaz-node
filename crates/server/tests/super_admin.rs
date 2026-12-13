@@ -1,6 +1,6 @@
 //! Super-admins (`SUPER_ADMIN_USERNAMES`, default `3pex`).
 //!
-//! A super-admin is a channel administrator of the official «Новости Связи»
+//! A super-admin is a channel administrator of the built-in «Объявления узла»
 //! feed even when `OFFICIAL_CHANNEL_ADMINS` does not list the account. The role
 //! is granted at registration, on every login and on server start, so a restart
 //! does not silently demote the account. With the role in hand the server-side

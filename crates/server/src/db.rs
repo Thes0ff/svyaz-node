@@ -527,7 +527,7 @@ impl Db {
              CREATE INDEX IF NOT EXISTS idx_feedback_reports_created
                  ON feedback_reports(status, created_at);",
         )?;
-        // Stage 12: news channels, post comments and the official «Новости
+        // Stage 12: channels, post comments and the built-in «Объявления узла»
         // Связи» feed. All columns are additive so an old database keeps
         // working; indexes on the new column follow the migrations.
         ensure_column(&conn, "chats", "is_channel", "INTEGER NOT NULL DEFAULT 0")?;
@@ -581,6 +581,12 @@ impl Db {
         backfill_session_ids(&conn)?;
         conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_id ON sessions(id);\n             CREATE INDEX IF NOT EXISTS idx_invites_created ON invite_codes(created_at);\n             -- Must run *after* the device_id migration above: on an old DB the\n             -- column only appears while rebuilding the table.\n             CREATE INDEX IF NOT EXISTS idx_media_recipients_device\n                 ON media_recipients(device_id, state);",
+        )?;
+        // Stage 1A: the first-run bootstrap token. Only the SHA-256 of the token
+        // is stored; a redeemed row stays as an audit trail and cannot be used
+        // again because `used_at` is no longer NULL.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS setup_tokens (\n                 token_hash TEXT PRIMARY KEY,\n                 created_at INTEGER NOT NULL,\n                 expires_at INTEGER NOT NULL,\n                 used_at    INTEGER\n             );",
         )?;
         Ok(())
     }
@@ -734,6 +740,156 @@ impl Db {
     pub fn count_users(&self) -> DbResult<i64> {
         let conn = self.conn();
         Ok(conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?)
+    }
+
+    /// `true` once the node has an administrator, i.e. first-run setup is done.
+    /// An old database whose first account predates the flag counts as set up
+    /// only when that account actually holds the role.
+    pub fn has_server_admin(&self) -> DbResult<bool> {
+        let conn = self.conn();
+        let admins: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE is_server_admin = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(admins > 0)
+    }
+
+    // -- first-run bootstrap token ----------------------------------------
+
+    /// Store a freshly issued bootstrap token, invalidating every previous
+    /// unused one so exactly one setup link is live at a time.
+    pub fn replace_setup_token(
+        &self,
+        token_hash: &str,
+        created_at: i64,
+        expires_at: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM setup_tokens WHERE used_at IS NULL", [])?;
+        tx.execute(
+            "INSERT INTO setup_tokens (token_hash, created_at, expires_at)
+             VALUES (?1, ?2, ?3)",
+            params![token_hash, created_at, expires_at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Why a bootstrap token cannot be redeemed (`None` = usable). The returned
+    /// codes are stable: `setup_token_invalid`, `setup_token_expired`,
+    /// `setup_token_used`.
+    pub fn setup_token_problem(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> DbResult<Option<&'static str>> {
+        let conn = self.conn();
+        let row: Option<(i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT expires_at, used_at FROM setup_tokens WHERE token_hash = ?1",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            None => Some("setup_token_invalid"),
+            Some((_, Some(_))) => Some("setup_token_used"),
+            Some((expires_at, None)) if expires_at <= now => Some("setup_token_expired"),
+            Some(_) => None,
+        })
+    }
+
+    /// Atomically redeem a bootstrap token and create the node administrator.
+    ///
+    /// Everything happens in one transaction: either the administrator exists
+    /// and the token is burnt, or nothing changes. A node that already has an
+    /// administrator can never be claimed again, even with a leaked token.
+    pub fn claim_setup(
+        &self,
+        token_hash: &str,
+        username: &str,
+        display_name: Option<&str>,
+        password_hash: &str,
+        public_key: Option<&str>,
+        now: i64,
+    ) -> DbResult<UserDto> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let admins: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM users WHERE is_server_admin = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        if admins > 0 {
+            return Err(DbError::Invalid("already_setup".into()));
+        }
+        let token: Option<(i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT expires_at, used_at FROM setup_tokens WHERE token_hash = ?1",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match token {
+            None => return Err(DbError::Invalid("setup_token_invalid".into())),
+            Some((_, Some(_))) => return Err(DbError::Invalid("setup_token_used".into())),
+            Some((expires_at, None)) if expires_at <= now => {
+                return Err(DbError::Invalid("setup_token_expired".into()))
+            }
+            Some(_) => {}
+        }
+        let taken: Option<String> = tx
+            .query_row(
+                "SELECT id FROM users WHERE username = ?1",
+                params![username],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if taken.is_some() {
+            return Err(DbError::Invalid("username_taken".into()));
+        }
+        let user = UserDto {
+            id: uuid::Uuid::new_v4().to_string(),
+            username: username.to_string(),
+            display_name: display_name
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(username)
+                .to_string(),
+            created_at: now,
+            public_key: public_key.map(|value| value.to_string()),
+            is_server_admin: true,
+            avatar_id: None,
+            avatar_hash: None,
+            bio: None,
+            read_receipts_enabled: true,
+        };
+        tx.execute(
+            "INSERT INTO users
+                (id, username, display_name, created_at, last_seen_at, public_key,
+                 password_hash, is_server_admin)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, 1)",
+            params![
+                user.id,
+                user.username,
+                user.display_name,
+                user.created_at,
+                user.public_key,
+                password_hash,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE setup_tokens SET used_at = ?2 WHERE token_hash = ?1",
+            params![token_hash, now],
+        )?;
+        tx.execute(
+            "DELETE FROM setup_tokens WHERE used_at IS NULL AND token_hash <> ?1",
+            params![token_hash],
+        )?;
+        tx.commit()?;
+        Ok(user)
     }
 
     pub fn get_or_create_user(&self, username: &str) -> DbResult<UserDto> {
@@ -3633,12 +3789,13 @@ impl Db {
         Ok(())
     }
 
-    /// The single official «Новости Связи» channel. Idempotent: creates it on
-    /// first start, heals its title/description/flags afterwards and enrolls
-    /// every existing account. Returns the chat id.
+    /// The single built-in «Объявления узла» channel. Idempotent: creates it on
+    /// first start, heals its title/description/flags afterwards (an older
+    /// database carries the previous title) and enrolls every existing account.
+    /// Returns the chat id.
     pub fn ensure_official_channel(&self) -> DbResult<String> {
-        const TITLE: &str = "Новости Связи";
-        const DESCRIPTION: &str = "Официальные обновления и новости мессенджера «Связь»";
+        const TITLE: &str = "Объявления узла";
+        const DESCRIPTION: &str = "Объявления администратора этого узла";
         let conn = self.conn();
         let existing: Option<String> = conn
             .query_row(

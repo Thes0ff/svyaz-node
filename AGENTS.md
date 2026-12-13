@@ -32,7 +32,7 @@
 | Этап | Цель | Состояние |
 | --- | --- | --- |
 | **0** | Изоляция форка: свои идентификаторы, порты, каталоги, схема deep link; `BOOSTY_URL` одной константой; личные скрипты и домены убраны | **сделано** |
-| **1** | Установка узла одной командой: bootstrap-скрипт, TLS, systemd, первый админ, инвайты | следующее |
+| **1** | Установка узла одной командой: bootstrap-скрипт, TLS, systemd, первый админ, инвайты | **1A сделано**: узел, `install.sh`, Docker, QR-настройка; 1B — экран настройки в клиенте, 1C — sidecar |
 | **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | проектирование |
 | **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | — |
 | **4** | Обновления: подписанные релизы, автообновление сервера и клиентов, `latest.json` на самом узле | — |
@@ -50,8 +50,10 @@
 | Tauri / Android identifier | `app.svyaz.node` |
 | productName (каталог установки, Start menu) | `Svyaz` |
 | exe клиента | `svyaz-node.exe` (`mainBinaryName`) |
-| Deep link | `svyaz-node://invite/<CODE>`; `svyaz://` и `messeger://` принимаются на вход |
+| Deep link | `svyaz-node://invite/<CODE>`, `svyaz-node://setup?url=<base>&node_id=<id>&token=<token>`; `svyaz://` и `messeger://` принимаются на вход |
 | Каталог профиля ПК | `%LOCALAPPDATA%\svyaz-node` (`~/.local/share/svyaz-node`, `~/Library/Application Support/svyaz-node`) |
+| Ключ узла | `<data_dir>/node_identity.key` — Ed25519 seed (hex, 0600), создаётся один раз |
+| Имя узла по умолчанию | `Узел Связь` (`SVYAZ_NODE_NAME`) |
 | IndexedDB PWA / кэш SW | `svyaz-node-web` / `svyaz-node-<версия>-*` |
 | localStorage / события | префикс `svyaz-node-` (`svyaz-node-dev-server`, `svyaz-node-android-resume`, …) |
 | Бинарник сервера | `svyaz-server` (crate остаётся `messeger-server`) |
@@ -190,6 +192,22 @@ pnpm build:web      # dist-web/ для PWA
 * Адрес сервера: `default_server_url()` берёт `MESSEGER_DEV_SERVER_URL`
   (только dev) → `MESSEGER_SERVER_URL` (вшит при сборке) →
   `http://127.0.0.1:8088`. Релиз с dev-адресом не собирать.
+* Первый запуск (stage 1A): `<data_dir>/node_identity.key` — постоянный
+  Ed25519-ключ узла (создаётся один раз, 0600); `node_id` = `svyaz1` +
+  base32(blake3(домен‖pubkey)[..16]), отпечаток `XXXX-XXXX`.
+  `GET /api/node/info` отдаёт `node_id`, `public_key`, `node_name`,
+  `version`, `registration_mode`, `federation_mode: off`, `capabilities`
+  (`sfu/turn/quic/announcements`), `setup_required`, `timestamp` и
+  Ed25519-подпись; канонический payload —
+  `NodeInfoResponse::signing_payload()` (`svyaz-node-info-v1`).
+* Настройка: без админа сервер печатает
+  `svyaz-node://setup?url=…&node_id=…&token=…` и QR в терминал;
+  `POST /api/setup/claim` атомарно гасит одноразовый токен (SHA-256 в
+  `setup_tokens`, TTL 24 ч) и создаёт админа. `setup_required` гаснет,
+  повторный claim → 409/410. `svyaz-server --print-setup` перегенерирует
+  ссылку, `--data-dir <PATH>` выбирает каталог (_для sidecar 1C_).
+* Регистрация: `SVYAZ_REGISTRATION_MODE=invite_only` по умолчанию (`open`
+  открывает); первый аккаунт пустого узла создаётся без инвайта.
 
 ## 8. Подсистемы
 
@@ -246,9 +264,11 @@ fixed` оверлеи сдвигают верх на `var(--titlebar-height)`.
 `100dvh`; запись без timeslice, `play()` в жесте; `videoNoteProgress.ts`
 берёт `duration_ms`, когда `video.duration` — `NaN`/`0`.
 
-**Каналы и админы.** Посты только у admin, комментарии у всех (если
-включены) и не попадают в ленту/unread. `SUPER_ADMIN_USERNAMES` пуст по
-умолчанию — узел не должен приезжать с чужим аккаунтом в админах.
+* Каналы и админы. Посты только у admin, комментарии у всех (если
+  включены) и не попадают в ленту/unread. `SUPER_ADMIN_USERNAMES` пуст по
+  умолчанию — узел не должен приезжать с чужим аккаунтом в админах.
+  Встроенный канал — «Объявления узла» (владелец — местный админ,
+  `SVYAZ_ANNOUNCEMENTS_ENABLED`, по умолчанию вкл.).
 
 ## 9. Точки размещения `BOOSTY_URL`
 
@@ -279,6 +299,15 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
 
 ## 10. Развёртывание узла (шаблон)
 
+* Одна команда на Ubuntu/Debian: `curl -fsSL https://<узел>/install.sh | sudo bash`
+  (или `deploy/install.sh`): определяет `x86_64`/`aarch64`, скачивает
+  `svyaz-server-linux-<arch>` из `SVYAZ_RELEASE_URL`, создаёт
+  `svyaz`/`/var/lib/svyaz`/`/etc/svyaz/server.env`, ставит unit и печатает QR
+  первой настройки.
+* Docker: `Dockerfile` (multi-stage, `debian:bookworm-slim`, non-root
+  `svyaz`, том `/var/lib/svyaz`, порты 8443/tcp, 3578/udp, 3579/udp);
+  `.dockerignore` убирает `.cargo`/`target`/`node_modules`/`gen` — `.cargo`
+  содержит Windows-путь `target-dir` и ломает сборку в образе.
 * Сборка сервера — локально, на узле Rust не ставить:
   `cargo zigbuild --release -p messeger-server --target x86_64-unknown-linux-musl`
   (бинарник `svyaz-server`).
@@ -291,8 +320,10 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
 * TLS терминирует nginx (или другой прокси) на 443 и проксирует `/` и `/ws`
   на `127.0.0.1:8443`; UDP-порты `3578/3579` и relay-диапазон открываются
   в фаерволе.
-* Env: `MESSENGER_BIND`/`_PORT`/`_DATA_DIR` — основные, `MESSEGER_*` —
-  алиасы (`PUBLIC_URL`, `WEB_DIR`, `REQUIRE_INVITE`, `TURN_*`, `APNS_*`,
+* Env: `MESSENGER_BIND`/`_PORT`/`_DATA_DIR` — основные, `SVYAZ_*` — имена
+  для оператора (`SVYAZ_NODE_NAME`, `SVYAZ_REGISTRATION_MODE`,
+  `SVYAZ_ANNOUNCEMENTS_ENABLED`, `SVYAZ_PUBLIC_URL`), `MESSEGER_*` — алиасы
+  (`PUBLIC_URL`, `WEB_DIR`, `REQUIRE_INVITE`, `TURN_*`, `APNS_*`,
   `VAPID_*`, `BOOTSTRAP_INVITE`, `SUPER_ADMIN_USERNAMES`). Секреты — только
   в `server.env` на узле.
 * Пустая БД: первый пользователь без инвайта становится админом.

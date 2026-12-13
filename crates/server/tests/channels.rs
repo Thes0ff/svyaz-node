@@ -1,4 +1,4 @@
-//! News channels, post comments and the official «Новости Связи» feed.
+//! Channels, post comments and the built-in «Объявления узла» feed.
 //!
 //! Stage 1 is server-side only: the chat UI and the comments screen arrive
 //! later, but the relay has to be correct now — otherwise the clients cannot
@@ -299,10 +299,10 @@ async fn official_channel_is_created_once_and_every_account_joins() {
         .expect("official channel exists");
     assert!(channel.is_channel);
     assert!(channel.comments_enabled);
-    assert_eq!(channel.title, "Новости Связи");
+    assert_eq!(channel.title, "Объявления узла");
     assert_eq!(
         channel.description.as_deref(),
-        Some("Официальные обновления и новости мессенджера «Связь»")
+        Some("Объявления администратора этого узла")
     );
     // alice is one of the configured channel admins.
     assert_eq!(channel.role, messeger_shared::ChatMemberRole::Admin);

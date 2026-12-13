@@ -3955,7 +3955,7 @@ impl Engine {
         if body.is_empty() {
             return Err(EngineError::Other("пустое сообщение".into()));
         }
-        // The official «Новости Связи» channel is public by design: posts and
+        // The built-in «Объявления узла» channel is public by design: posts and
         // comments travel as plaintext, every other chat stays E2EE.
         let is_official = self
             .db

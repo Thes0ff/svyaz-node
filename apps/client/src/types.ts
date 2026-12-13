@@ -102,7 +102,7 @@ export interface ChatView {
   is_channel: boolean;
   /** Whether members may comment under feed posts. */
   comments_enabled: boolean;
-  /** Server-managed «Новости Связи» channel: public plaintext posts. */
+  /** Built-in «Объявления узла» channel: public plaintext posts. */
   is_official: boolean;
   /** Local boundary: messages with `seq <= cleared_before_seq` were cleared. */
   cleared_before_seq: number;

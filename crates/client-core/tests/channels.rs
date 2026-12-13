@@ -78,7 +78,7 @@ async fn official_news_is_plaintext_and_enrolled_automatically() {
         .expect("official channel is enrolled at registration");
     assert!(channel.is_channel);
     assert!(channel.comments_enabled);
-    assert_eq!(channel.title, "Новости Связи");
+    assert_eq!(channel.title, "Объявления узла");
 
     // The second account joins too.
     let bob_dir = tempfile::tempdir().expect("bob dir");

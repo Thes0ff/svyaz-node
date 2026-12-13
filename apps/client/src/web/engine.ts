@@ -1706,7 +1706,7 @@ export class WebEngine {
     const me = this.requireMe();
     const text = body.trim();
     if (!text) throw new Error("пустое сообщение");
-    // The official «Новости Связи» channel is public: posts and comments travel
+    // The built-in «Объявления узла» channel is public: posts and comments travel
     // as plaintext, every other chat stays E2EE.
     const isOfficial = this.store.chat(chatId)?.is_official ?? false;
     let envelope: E2eEnvelope | null = null;

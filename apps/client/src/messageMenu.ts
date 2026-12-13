@@ -56,7 +56,7 @@ export interface MenuContext {
   isChannelPost: boolean;
   /** A comment under a channel post. */
   isComment: boolean;
-  /** Server-managed «Новости Связи» channel. */
+  /** Built-in «Объявления узла» channel. */
   isOfficial: boolean;
   canPin: boolean;
   pinned: boolean;

@@ -14,6 +14,15 @@
 #   /var/lib/svyaz/              SQLite, tmp_relay/, releases/, search data
 #   /opt/svyaz/web/              `pnpm build:web` output served as the PWA
 #
+# The first start creates `<data_dir>/node_identity.key`, issues a one-time
+# administrator token and prints the `svyaz-node://setup?…` link with a QR code
+# to the journal:
+#
+#   journalctl -u svyaz-server -f
+#
+# `svyaz-server --data-dir /var/lib/svyaz --print-setup` reprints (and rotates)
+# the link while the node has no administrator.
+#
 # The HTTP port is 8443 by default. Terminate TLS in nginx (or another reverse
 # proxy) on 443 and proxy to 127.0.0.1:8443, with the same proxy handling
 # `/ws`; the embedded UDP transports listen on their own ports (TURN 3578,
@@ -35,6 +44,10 @@ EnvironmentFile=-/etc/svyaz/server.env
 Environment=MESSENGER_BIND=127.0.0.1
 Environment=MESSENGER_PORT=8443
 Environment=MESSENGER_DATA_DIR=/var/lib/svyaz
+# Invite-only signup (the production default); `open` reopens registration.
+Environment=SVYAZ_REGISTRATION_MODE=invite_only
+# Built-in «Объявления узла» channel for every account of this node.
+Environment=SVYAZ_ANNOUNCEMENTS_ENABLED=1
 Restart=on-failure
 RestartSec=2
 # Keep the relay cheap on a small VPS and harden it a little.

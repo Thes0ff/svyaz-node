@@ -1,14 +1,124 @@
-use anyhow::Result;
-use messeger_server::ServerConfig;
+//! `svyaz-server` — the Svyaz node binary.
+//!
+//! Zero-config start: on an empty node the server creates its permanent
+//! `Ed25519` identity, issues a one-time administrator token and prints the
+//! `svyaz-node://setup?...` link with a QR code straight into the terminal.
+//!
+//! ```text
+//! svyaz-server                       start the node (default)
+//! svyaz-server --print-setup         reprint / rotate the setup link
+//! svyaz-server --data-dir <PATH>     use another data directory
+//! ```
 
-#[tokio::main]
-async fn main() -> Result<()> {
+use anyhow::{bail, Context, Result};
+use messeger_server::db::Db;
+use messeger_server::node::NodeIdentity;
+use messeger_server::{setup, ServerConfig};
+use messeger_shared::{now_ms, SERVER_VERSION};
+use std::path::PathBuf;
+
+/// Parsed command line.
+#[derive(Debug, Default)]
+struct Cli {
+    data_dir: Option<PathBuf>,
+    print_setup: bool,
+}
+
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_target(false)
         .with_level(true)
         .with_ansi(true)
         .init();
 
-    let config = ServerConfig::from_env();
-    messeger_server::run(config).await
+    let Some(cli) = parse_args()? else {
+        return Ok(());
+    };
+    let mut config = ServerConfig::from_env();
+    if let Some(dir) = cli.data_dir {
+        config.data_dir = dir;
+    }
+    if cli.print_setup {
+        // Reprint (and rotate) the first-run link, then exit: a running service
+        // already owns the ports, and the rotated token in SQLite is the one the
+        // client must use.
+        return print_setup(&config);
+    }
+    let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
+    runtime.block_on(messeger_server::run(config))
+}
+
+/// `None` when `--help`/`--version` already answered and the process is done.
+fn parse_args() -> Result<Option<Cli>> {
+    let mut cli = Cli::default();
+    let mut args = std::env::args().skip(1).collect::<Vec<_>>().into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--data-dir" => {
+                let value = args
+                    .next()
+                    .context("--data-dir requires a path: --data-dir <PATH>")?;
+                cli.data_dir = Some(PathBuf::from(value));
+            }
+            "--print-setup" => cli.print_setup = true,
+            "--help" | "-h" => {
+                print_help();
+                return Ok(None);
+            }
+            "--version" | "-V" => {
+                println!("svyaz-server {SERVER_VERSION}");
+                return Ok(None);
+            }
+            other => match other.strip_prefix("--data-dir=") {
+                Some(value) if !value.is_empty() => cli.data_dir = Some(PathBuf::from(value)),
+                _ => bail!("неизвестный аргумент `{other}` — см. `svyaz-server --help`"),
+            },
+        }
+    }
+    Ok(Some(cli))
+}
+
+fn print_help() {
+    println!(
+        "svyaz-server {SERVER_VERSION} — узел «Связь»\n\
+         \n\
+         Использование:\n\
+         \x20 svyaz-server                     запустить узел\n\
+         \x20 svyaz-server --print-setup       вывести (или перегенерировать) ссылку\n\
+         \x20                               настройки и QR-код\n\
+         \x20 svyaz-server --data-dir <PATH>   каталог данных (по умолчанию ./svyaz-data)\n\
+         \x20 svyaz-server --version           версия сервера\n\
+         \x20 svyaz-server --help              эта справка\n\
+         \n\
+         Переменные окружения (основные):\n\
+         \x20 SVYAZ_DATA_DIR, SVYAZ_BIND, SVYAZ_PORT, SVYAZ_PUBLIC_URL,\n\
+         \x20 SVYAZ_NODE_NAME, SVYAZ_REGISTRATION_MODE=invite_only|open,\n\
+         \x20 SVYAZ_ANNOUNCEMENTS_ENABLED=0|1\n\
+         \n\
+         Первый запуск создаёт ключ узла, печатает ссылку настройки\n\
+         svyaz-node://setup?… и QR-код для приложения «Связь»."
+    );
+}
+
+/// `--print-setup`: open the data directory directly (no listeners, no
+/// background tasks) and print a fresh setup link.
+fn print_setup(config: &ServerConfig) -> Result<()> {
+    std::fs::create_dir_all(&config.data_dir)
+        .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
+    let db = Db::open(config.data_dir.join("server.db")).context("open server sqlite database")?;
+    let node = NodeIdentity::load_or_create(&config.data_dir).context("load node identity")?;
+    println!("Сервер «Связь» {SERVER_VERSION}");
+    println!("  каталог данных: {}", config.data_dir.display());
+    println!("  Node ID       : {}", node.node_id());
+    println!("  Отпечаток     : {}", node.fingerprint());
+    match setup::issue_token(&db, now_ms()) {
+        Ok(Some(token)) => {
+            let base_url = setup::resolve_base_url(config);
+            let link = setup::setup_link(&base_url, &node.node_id(), &token);
+            setup::print_banner(&config.node_name, &node, &base_url, &link);
+        }
+        Ok(None) => println!("{}", setup::already_setup_message()),
+        Err(error) => println!("{}", setup::token_error_message(&error)),
+    }
+    Ok(())
 }

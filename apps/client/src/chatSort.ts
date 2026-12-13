@@ -1,7 +1,7 @@
 /**
  * Chat-list ordering and the per-chat “pin / archive” permissions.
  *
- * The official “Новости Связи” channel is not a normal chat: it is always the
+ * The built-in “Объявления узла” channel is not a normal chat: it is always the
  * very first row of the sidebar, above “Избранное”, and it can neither be
  * archived nor unpinned. These rules are pure so the Node tests (which run in
  * strip-only mode) can cover them without a DOM or a Tauri runtime.

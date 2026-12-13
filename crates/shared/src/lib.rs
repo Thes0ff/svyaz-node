@@ -701,8 +701,8 @@ pub struct ChatDto {
     /// News channel: comments under feed posts are allowed.
     #[serde(default)]
     pub comments_enabled: bool,
-    /// The single official «Новости Связи» channel. Every account is enrolled
-    /// automatically and it accepts server-admin publications.
+    /// The node's own «Объявления узла» channel. Every account on this node is
+    /// enrolled automatically and it accepts node-administrator publications.
     #[serde(default)]
     pub is_official: bool,
 }
@@ -1349,6 +1349,140 @@ impl ServerInfoResponse {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Zero-config node identity (`GET /api/node/info`)
+// ---------------------------------------------------------------------------
+
+/// Registration policy of the node.
+pub const REGISTRATION_MODE_INVITE_ONLY: &str = "invite_only";
+pub const REGISTRATION_MODE_OPEN: &str = "open";
+
+/// Federation is a stage-3 feature; every node answers `off` for now.
+pub const FEDERATION_MODE_OFF: &str = "off";
+
+/// Deep-link prefix of the first-run setup link (`svyaz-node://setup?...`).
+pub const SETUP_DEEP_LINK_PREFIX: &str = "svyaz-node://setup";
+
+/// Which optional subsystems this node actually runs. A client can hide the
+/// “group call” button on a node without an SFU instead of failing on join.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct NodeCapabilities {
+    /// Embedded WebRTC SFU (group calls).
+    pub sfu: bool,
+    /// STUN/TURN relay (one-to-one and group calls behind NAT).
+    pub turn: bool,
+    /// Adaptive QUIC/UDP transport (`GET /api/transport` is enabled).
+    pub quic: bool,
+    /// Built-in «Объявления узла» channel.
+    pub announcements: bool,
+}
+
+impl NodeCapabilities {
+    /// Stable, alphabetically sorted list of the enabled capabilities. This is
+    /// part of the signed payload, so the order must never change.
+    pub fn names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.announcements {
+            out.push("announcements");
+        }
+        if self.quic {
+            out.push("quic");
+        }
+        if self.sfu {
+            out.push("sfu");
+        }
+        if self.turn {
+            out.push("turn");
+        }
+        out
+    }
+}
+
+/// Public node identity, signed with the node's long-lived Ed25519 key.
+///
+/// A client that reaches the node directly by IP (no domain, no CA) verifies
+/// [`NodeInfoResponse::signature`] over [`NodeInfoResponse::signing_payload`] and
+/// can then pin `node_id`/`public_key` on every later connection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeInfoResponse {
+    /// Deterministic id derived from the public key (`svyaz1…`, base32).
+    pub node_id: String,
+    /// `Ed25519` public key, standard base64 (32 bytes).
+    pub public_key: String,
+    /// Short human-readable fingerprint, e.g. `A1B2-C3D4`.
+    pub fingerprint: String,
+    /// Operator-visible node name (`SVYAZ_NODE_NAME`), default «Узел Связь».
+    pub node_name: String,
+    /// Server build version (`SERVER_VERSION`).
+    pub version: String,
+    /// [`REGISTRATION_MODE_INVITE_ONLY`] or [`REGISTRATION_MODE_OPEN`].
+    pub registration_mode: String,
+    /// [`FEDERATION_MODE_OFF`] until stage 3.
+    pub federation_mode: String,
+    pub capabilities: NodeCapabilities,
+    /// `true` while the node has no administrator yet (first-run setup).
+    pub setup_required: bool,
+    /// Unix time in milliseconds of this answer.
+    pub timestamp: i64,
+    /// Base64 Ed25519 signature over [`Self::signing_payload`].
+    pub signature: String,
+}
+
+impl NodeInfoResponse {
+    /// Canonical bytes the node signs. Newline separated, fixed field order, so
+    /// a client in any language can reproduce it byte for byte:
+    ///
+    /// ```text
+    /// svyaz-node-info-v1
+    /// <node_id>
+    /// <public_key>
+    /// <node_name>
+    /// <version>
+    /// <registration_mode>
+    /// <federation_mode>
+    /// <announcements,quic,sfu,turn>   (enabled, sorted, comma separated)
+    /// <0|1>                            (setup_required)
+    /// <timestamp>
+    /// ```
+    pub fn signing_payload(&self) -> String {
+        format!(
+            "svyaz-node-info-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            self.node_id,
+            self.public_key,
+            self.node_name,
+            self.version,
+            self.registration_mode,
+            self.federation_mode,
+            self.capabilities.names().join(","),
+            u8::from(self.setup_required),
+            self.timestamp,
+        )
+    }
+
+    pub fn is_invite_only(&self) -> bool {
+        self.registration_mode == REGISTRATION_MODE_INVITE_ONLY
+    }
+}
+
+/// `POST /api/setup/claim` — redeem the one-time bootstrap token printed at the
+/// first start and create the node administrator. The request mirrors the
+/// ordinary registration payload plus the token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupClaimRequest {
+    /// One-time token from `svyaz-node://setup?...` (never stored in clear).
+    pub setup_token: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
 /// Result of `GET /api/transport`.
 ///
 /// When the relay has an obfuscated UDP listener it publishes everything the
@@ -1613,7 +1747,8 @@ pub struct ChannelViewCount {
 }
 
 /// `POST /api/admin/official-news` — server admin publishes into the official
-/// «Новости Связи» channel as a plaintext post visible to every account.
+/// built-in «Объявления узла» channel as a plaintext post visible to every
+/// account of this node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OfficialNewsRequest {
     pub text: String,

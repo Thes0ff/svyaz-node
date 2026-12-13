@@ -75,7 +75,7 @@ pub struct ChatView {
     pub is_channel: bool,
     /// Channel: members may comment under feed posts.
     pub comments_enabled: bool,
-    /// The single server-run «Новости Связи» channel (plaintext posts).
+    /// The single built-in «Объявления узла» channel (plaintext posts).
     pub is_official: bool,
 }
 
