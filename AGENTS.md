@@ -71,6 +71,11 @@
 | Диапазон relay TURN | `49352–49452` |
 | Vite dev (Tauri) / PWA | `5179` / `5180` |
 
+Шаблоны развёртывания (`Dockerfile`, `deploy/install.sh`,
+`deploy/svyaz-server.service.example`) задают порт явно через `SVYAZ_PORT=8443`,
+и он совпадает с `EXPOSE` и healthcheck контейнера; `8088` — только дефолт
+голого бинарника для разработки.
+
 Внутренние имена `messeger-*` (crates, env `MESSENGER_*` и алиасы
 `MESSEGER_*`, `dpi.rs`, `DPI_*`, режим `dpi_quic`) не переименовываются:
 это протокол и совместимость. Пользователю показываем «адаптивный
@@ -206,6 +211,11 @@ pnpm build:web      # dist-web/ для PWA
   `setup_tokens`, TTL 24 ч) и создаёт админа. `setup_required` гаснет,
   повторный claim → 409/410. `svyaz-server --print-setup` перегенерирует
   ссылку, `--data-dir <PATH>` выбирает каталог (_для sidecar 1C_).
+  Под QR печатается подсказка, если `SVYAZ_PUBLIC_URL` не задан или адрес
+  в ссылке локальный/приватный (`127/8`, `10/8`, `172.16/12`, `192.168/16`,
+  `localhost`, `.local`, контейнерный `172.17.x`): для внешнего клиента или
+  Docker ссылка бесполезна, нужно задать `SVYAZ_PUBLIC_URL` и повторить
+  `--print-setup`.
 * Регистрация: `SVYAZ_REGISTRATION_MODE=invite_only` по умолчанию (`open`
   открывает); первый аккаунт пустого узла создаётся без инвайта.
 
@@ -303,26 +313,43 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
   (или `deploy/install.sh`): определяет `x86_64`/`aarch64`, скачивает
   `svyaz-server-linux-<arch>` из `SVYAZ_RELEASE_URL`, создаёт
   `svyaz`/`/var/lib/svyaz`/`/etc/svyaz/server.env`, ставит unit и печатает QR
-  первой настройки.
+  первой настройки. Адрес спрашивается только на TTY (с подсказкой внешнего
+  IP); `SVYAZ_PUBLIC_URL=…` делает установку неинтерактивной и попадает в
+  env-файл до старта. `--print-setup` вызывается с теми же `SVYAZ_*`
+  переменными, что и сервис, поэтому QR всегда на нужном порту/адресе.
+* Обновление/повторный запуск идемпотентны: env-файл не перезаписывается,
+  порт и `SVYAZ_PUBLIC_URL` из него переиспользуются.
+* Формат серверных релизов (контракт `install.sh`): голые бинарники
+  `svyaz-server-linux-x86_64` и `svyaz-server-linux-aarch64` (musl). CI
+  серверные релизы пока не собирает — они делаются локально, имя фиксировано
+  в комментарии `deploy/install.sh` и здесь.
+* CI: `.github/workflows/docker.yml` собирает `Dockerfile` на Linux-раннере
+  (`docker/build-push-action`, `push: false`, кэш `type=gha`) на `push`/`pr`
+  при изменениях `Dockerfile`, `.dockerignore`, `Cargo.*`, `crates/**` и по
+  `workflow_dispatch`.
 * Docker: `Dockerfile` (multi-stage, `debian:bookworm-slim`, non-root
   `svyaz`, том `/var/lib/svyaz`, порты 8443/tcp, 3578/udp, 3579/udp);
-  `.dockerignore` убирает `.cargo`/`target`/`node_modules`/`gen` — `.cargo`
-  содержит Windows-путь `target-dir` и ломает сборку в образе.
+  `ENV SVYAZ_BIND=0.0.0.0`, `SVYAZ_PORT=8443` (строго равен `EXPOSE`),
+  `SVYAZ_DATA_DIR=/var/lib/svyaz`; публичный домен передаётся как
+  `-e SVYAZ_PUBLIC_URL=https://…`. `.dockerignore` убирает
+  `.cargo`/`target`/`node_modules`/`gen` — `.cargo` содержит Windows-путь
+  `target-dir` и ломает сборку в образе.
 * Сборка сервера — локально, на узле Rust не ставить:
   `cargo zigbuild --release -p messeger-server --target x86_64-unknown-linux-musl`
   (бинарник `svyaz-server`).
 * Раскладка: `/opt/svyaz/svyaz-server`, `/opt/svyaz/web` (`pnpm build:web`),
   `/etc/svyaz/server.env` (0640), `/var/lib/svyaz` (SQLite, `tmp_relay`,
   `releases`).
-* Unit — `deploy/svyaz-server.service.example`: `MESSENGER_BIND=127.0.0.1`,
-  `MESSENGER_PORT=8443`, `MESSENGER_DATA_DIR=/var/lib/svyaz`,
-  `MemoryMax=256M`, `ProtectSystem=strict`.
+* Unit — `deploy/svyaz-server.service.example`: `SVYAZ_BIND=127.0.0.1`,
+  `SVYAZ_PORT=8443`, `SVYAZ_DATA_DIR=/var/lib/svyaz`, `MemoryMax=256M`,
+  `ProtectSystem=strict`.
 * TLS терминирует nginx (или другой прокси) на 443 и проксирует `/` и `/ws`
   на `127.0.0.1:8443`; UDP-порты `3578/3579` и relay-диапазон открываются
   в фаерволе.
-* Env: `MESSENGER_BIND`/`_PORT`/`_DATA_DIR` — основные, `SVYAZ_*` — имена
-  для оператора (`SVYAZ_NODE_NAME`, `SVYAZ_REGISTRATION_MODE`,
-  `SVYAZ_ANNOUNCEMENTS_ENABLED`, `SVYAZ_PUBLIC_URL`), `MESSEGER_*` — алиасы
+* Env: `SVYAZ_BIND`/`_PORT`/`_DATA_DIR` — основные (они же в шаблонах),
+  `MESSENGER_*` и `MESSEGER_*` — алиасы для совместимости. Операторские
+  имена: `SVYAZ_NODE_NAME`, `SVYAZ_REGISTRATION_MODE`,
+  `SVYAZ_ANNOUNCEMENTS_ENABLED`, `SVYAZ_PUBLIC_URL`; алиасы `MESSEGER_*`
   (`PUBLIC_URL`, `WEB_DIR`, `REQUIRE_INVITE`, `TURN_*`, `APNS_*`,
   `VAPID_*`, `BOOTSTRAP_INVITE`, `SUPER_ADMIN_USERNAMES`). Секреты — только
   в `server.env` на узле.

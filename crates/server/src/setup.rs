@@ -78,18 +78,7 @@ pub fn resolve_base_url(config: &ServerConfig) -> String {
 /// The configured public URL when it is usable from another device.
 fn usable_public_url(raw: &str) -> Option<String> {
     let raw = raw.trim().trim_end_matches('/');
-    let rest = raw
-        .strip_prefix("https://")
-        .or_else(|| raw.strip_prefix("http://"))?;
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let host = match authority.strip_prefix('[') {
-        // `[fe80::1]:8443`
-        Some(rest) => rest.split(']').next().unwrap_or(rest),
-        None => authority.split(':').next().unwrap_or(authority),
-    };
-    if host.is_empty() {
-        return None;
-    }
+    let host = url_host(raw)?;
     if host.eq_ignore_ascii_case("localhost") {
         return None;
     }
@@ -101,12 +90,97 @@ fn usable_public_url(raw: &str) -> Option<String> {
     Some(raw.to_string())
 }
 
+/// Hint printed under the QR when the advertised address is only reachable on
+/// the local network (or inside the Docker network). A phone on mobile data and
+/// a client in another container cannot open such a link, so the operator needs
+/// to pin the public address explicitly.
+pub const AUTO_ADDRESS_HINT: &str = concat!(
+    " Внимание: адрес определён автоматически и доступен только\n",
+    " в этой сети. Для подключения из интернета или из Docker задайте\n",
+    " SVYAZ_PUBLIC_URL=https://ваш-домен и выполните\n",
+    " svyaz-server --print-setup.",
+);
+
+/// `Some(hint)` whenever the setup link could be useless for a remote client:
+/// `SVYAZ_PUBLIC_URL` was not set explicitly, or the resolved URL still points at
+/// a loopback/private/container address.
+pub fn banner_hint(config: &ServerConfig, base_url: &str) -> Option<&'static str> {
+    let explicit = usable_public_url(&config.public_url).is_some();
+    if explicit && host_is_public(base_url) {
+        None
+    } else {
+        Some(AUTO_ADDRESS_HINT)
+    }
+}
+
+fn host_is_public(base_url: &str) -> bool {
+    match url_host(base_url) {
+        Some(host) => !is_private_host(host),
+        None => false,
+    }
+}
+
+/// Loopback, RFC 1918, link-local, container and `.local` addresses. A real DNS
+/// name is assumed to resolve from the internet.
+fn is_private_host(host: &str) -> bool {
+    let host = host.trim().trim_matches(|c| c == '[' || c == ']');
+    let host = host.to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ip.is_loopback() || ip.is_private() || ip.is_unspecified() || ip.is_link_local()
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            let first = ip.segments()[0];
+            ip.is_loopback()
+                || ip.is_unspecified()
+                // fe80::/10 link-local
+                || (first & 0xffc0) == 0xfe80
+                // fc00::/7 unique local (including Docker's fd00::/8)
+                || (first & 0xfe00) == 0xfc00
+        }
+        Err(_) => false,
+    }
+}
+
+/// Host part of `http(s)://host[:port][/path]`, IPv6 brackets stripped.
+fn url_host(raw: &str) -> Option<&str> {
+    let rest = raw
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw.trim().strip_prefix("http://"))?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host = match authority.strip_prefix('[') {
+        // `[fe80::1]:8443`
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => authority.split(':').next().unwrap_or(authority),
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
 /// Print the first-run banner: node identity, setup link and the QR code.
 ///
 /// Uses `println!` on purpose — the QR must reach the console even when the
 /// operator runs with `RUST_LOG=error`, and it must not be wrapped by the
-/// tracing formatter.
-pub fn print_banner(node_name: &str, node: &NodeIdentity, base_url: &str, link: &str) {
+/// tracing formatter. `hint` ([`banner_hint`]) is printed right under the code.
+pub fn print_banner(
+    node_name: &str,
+    node: &NodeIdentity,
+    base_url: &str,
+    link: &str,
+    hint: Option<&str>,
+) {
     let rule = "─".repeat(58);
     println!();
     println!("{rule}");
@@ -117,6 +191,10 @@ pub fn print_banner(node_name: &str, node: &NodeIdentity, base_url: &str, link: 
     println!(" Ссылка   : {link}");
     println!();
     print_qr(link);
+    if let Some(hint) = hint {
+        println!("{hint}");
+        println!();
+    }
     println!(" Откройте приложение «Связь», отсканируйте код");
     println!(" или вставьте ссылку целиком.");
     println!(" Ссылка действует 24 ч и закрывается сразу после");
@@ -208,6 +286,66 @@ mod tests {
             ..loopback
         };
         assert_eq!(resolve_base_url(&bound), "http://192.0.2.5:8088");
+    }
+
+    #[test]
+    fn banner_hints_when_the_address_is_only_local() {
+        let local = ServerConfig {
+            public_url: "http://127.0.0.1:8443".to_string(),
+            bind: "127.0.0.1".to_string(),
+            port: 8443,
+            ..ServerConfig::default()
+        };
+        let base = resolve_base_url(&local);
+        assert_eq!(base, "http://127.0.0.1:8443");
+        assert_eq!(banner_hint(&local, &base), Some(AUTO_ADDRESS_HINT));
+
+        // A Docker bridge address is private as well: the published port alone
+        // does not make the container-side IP reachable from outside.
+        let container = ServerConfig {
+            bind: "172.17.0.2".to_string(),
+            ..local.clone()
+        };
+        let base = resolve_base_url(&container);
+        assert_eq!(base, "http://172.17.0.2:8443");
+        assert_eq!(banner_hint(&container, &base), Some(AUTO_ADDRESS_HINT));
+
+        // An explicit public URL (`SVYAZ_PUBLIC_URL`) is trusted and removes the
+        // hint; the link is built from it.
+        let public = ServerConfig {
+            public_url: "https://chat.example.com".to_string(),
+            ..local
+        };
+        let base = resolve_base_url(&public);
+        assert_eq!(base, "https://chat.example.com");
+        assert_eq!(banner_hint(&public, &base), None);
+        assert_eq!(
+            setup_link(&base, "svyaz1abcdefghijklmnopqrstuvwxyz", "tok"),
+            "svyaz-node://setup?url=https%3A%2F%2Fchat.example.com\
+             &node_id=svyaz1abcdefghijklmnopqrstuvwxyz&token=tok"
+        );
+
+        // Host classification: loopback, RFC 1918, link-local, container and
+        // zero-config names are private; a real IP/domain is not.
+        for host in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "localhost",
+            "node.local",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(is_private_host(host), "{host} must be private");
+        }
+        for host in ["203.0.113.10", "chat.example.com", "svyaz.example"] {
+            assert!(!is_private_host(host), "{host} must be public");
+        }
     }
 
     #[test]

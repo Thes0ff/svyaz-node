@@ -41,13 +41,16 @@ Group=svyaz
 WorkingDirectory=/opt/svyaz
 ExecStart=/opt/svyaz/svyaz-server
 EnvironmentFile=-/etc/svyaz/server.env
-Environment=MESSENGER_BIND=127.0.0.1
-Environment=MESSENGER_PORT=8443
-Environment=MESSENGER_DATA_DIR=/var/lib/svyaz
+Environment=SVYAZ_BIND=127.0.0.1
+Environment=SVYAZ_PORT=8443
+Environment=SVYAZ_DATA_DIR=/var/lib/svyaz
 # Invite-only signup (the production default); `open` reopens registration.
 Environment=SVYAZ_REGISTRATION_MODE=invite_only
 # Built-in «Объявления узла» channel for every account of this node.
 Environment=SVYAZ_ANNOUNCEMENTS_ENABLED=1
+# Public origin of this node. Without it the first-run QR advertises the local
+# address and the banner asks the operator to pin it:
+# Environment=SVYAZ_PUBLIC_URL=https://chat.example.com
 Restart=on-failure
 RestartSec=2
 # Keep the relay cheap on a small VPS and harden it a little.

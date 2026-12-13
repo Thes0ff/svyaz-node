@@ -648,7 +648,8 @@ pub async fn run(config: ServerConfig) -> Result<()> {
     if let Some(token) = state.setup_token.as_deref() {
         let base_url = setup::resolve_base_url(&config);
         let link = setup::setup_link(&base_url, &state.node.node_id(), token);
-        setup::print_banner(&config.node_name, &state.node, &base_url, &link);
+        let hint = setup::banner_hint(&config, &base_url);
+        setup::print_banner(&config.node_name, &state.node, &base_url, &link, hint);
     } else {
         info!("  setup    : node is configured (administrator exists)");
     }

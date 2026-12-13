@@ -364,6 +364,43 @@ fn setup_link_renders_as_terminal_qr() {
     assert_eq!(widths.len(), 1, "uniform row width");
 }
 
+/// The QR banner must not silently advertise a Docker/private address: without
+/// `SVYAZ_PUBLIC_URL` the link is only reachable inside the local network, so a
+/// hint is printed; an explicit public URL removes it and drives the link.
+#[test]
+fn setup_banner_warns_about_a_private_address() {
+    // The field is exactly what `SVYAZ_PUBLIC_URL` fills in `from_env`; the
+    // default is loopback, i.e. "not set" for our purposes.
+    let private = ServerConfig {
+        public_url: "http://127.0.0.1:8443".to_string(),
+        bind: "10.0.0.5".to_string(),
+        port: 8443,
+        ..ServerConfig::default()
+    };
+    let base = setup::resolve_base_url(&private);
+    assert_eq!(base, "http://10.0.0.5:8443");
+    assert!(
+        setup::banner_hint(&private, &base).is_some(),
+        "a private address must produce the setup hint"
+    );
+
+    let public = ServerConfig {
+        public_url: "https://chat.example.com".to_string(),
+        ..private
+    };
+    let base = setup::resolve_base_url(&public);
+    assert_eq!(base, "https://chat.example.com");
+    assert!(
+        setup::banner_hint(&public, &base).is_none(),
+        "an explicit public URL removes the hint"
+    );
+    let link = setup::setup_link(&base, "svyaz1abcdefghijklmnopqrstuvwxyz", "token");
+    assert!(
+        link.contains("url=https%3A%2F%2Fchat.example.com"),
+        "the setup link is built from SVYAZ_PUBLIC_URL: {link}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------

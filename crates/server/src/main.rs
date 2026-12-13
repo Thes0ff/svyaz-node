@@ -115,7 +115,8 @@ fn print_setup(config: &ServerConfig) -> Result<()> {
         Ok(Some(token)) => {
             let base_url = setup::resolve_base_url(config);
             let link = setup::setup_link(&base_url, &node.node_id(), &token);
-            setup::print_banner(&config.node_name, &node, &base_url, &link);
+            let hint = setup::banner_hint(config, &base_url);
+            setup::print_banner(&config.node_name, &node, &base_url, &link, hint);
         }
         Ok(None) => println!("{}", setup::already_setup_message()),
         Err(error) => println!("{}", setup::token_error_message(&error)),

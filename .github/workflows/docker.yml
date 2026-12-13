@@ -1,0 +1,59 @@
+name: Docker image
+
+# Builds the node image on a Linux runner so the Dockerfile cannot rot: the
+# repository is developed on Windows, where Docker is not available.
+#
+# Only validation — nothing is pushed. The buildx cache (GHA) keeps rebuilds of
+# the whole workspace fast; the first run compiles every Rust dependency.
+#
+# The `paths` filters cover what can change the image: the Dockerfile itself,
+# the dependency graph (Cargo.toml/Cargo.lock) and the crates it builds.
+# `workflow_dispatch` allows a manual run before changing anything else.
+#
+# The image is built for the runner's own architecture (linux/amd64). The
+# aarch64 installation path is covered by `deploy/install.sh` and the release
+# binary naming contract (`svyaz-server-linux-aarch64`), not by emulated builds.
+
+on:
+  push:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - "crates/**"
+      - ".github/workflows/docker.yml"
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - "crates/**"
+      - ".github/workflows/docker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build svyaz-server image
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          load: false
+          tags: svyaz-server:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
