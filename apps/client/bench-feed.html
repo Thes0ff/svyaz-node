@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <title>feed bench</title>
+    <!-- Dev-only harness for scripts/bench-desktop-frames.mjs; not built into the app. -->
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      #root {
+        height: 100%;
+      }
+    </style>
+    <script type="module" src="/src/benchFeed.ts"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

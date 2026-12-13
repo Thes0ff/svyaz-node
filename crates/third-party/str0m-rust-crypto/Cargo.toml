@@ -1,0 +1,41 @@
+# Vendored copy of `str0m-rust-crypto` 0.7.0 (MIT OR Apache-2.0), one patch:
+#
+#   * Upstream forces `dimpl` features `["rust-crypto", "rcgen"]`. The `rcgen`
+#     feature of `dimpl` 0.9 pulls `aws-lc-rs`, whose `aws-lc-sys` requires
+#     CMake and a C toolchain — that breaks our Windows, Android NDK and
+#     `x86_64-unknown-linux-musl` builds.
+#   * Here `dimpl` uses only `rust-crypto` (AES-GCM/ChaCha20-Poly1305 in pure
+#     RustCrypto), and DTLS self-signed certificates are generated with
+#     `rcgen` backed by `ring` (the same provider the anti-DPI transport uses).
+#
+# Everything else is byte-for-byte the published crate. The patch is wired in
+# through `[patch.crates-io]` in the repository root `Cargo.toml`.
+[package]
+name = "str0m-rust-crypto"
+version = "0.7.0"
+authors = ["Martin Algesten <martin@algesten.se>"]
+description = "Pure Rust crypto backend for str0m WebRTC (vendored: ring-based DTLS certificates)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/algesten/str0m"
+readme = "README.md"
+edition = "2024"
+
+# MSRV
+rust-version = "1.89.0"
+
+# Standalone package: it is patched in by path and is not a workspace member.
+[workspace]
+
+[dependencies]
+str0m-proto = { version = "0.8.0", default-features = false, features = ["dtls"] }
+dimpl = { version = "0.9.0", default-features = false, features = ["rust-crypto"] }
+# Certificate generation only (no PEM, no aws-lc-rs).
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+time = "0.3.47"
+hmac = "0.13"
+aes-gcm = "0.11"
+aes = "0.9"
+ctr = "0.10"
+p256 = { version = "0.14", features = ["ecdh"] }
+sha1 = "0.11"
+sha2 = "0.11"

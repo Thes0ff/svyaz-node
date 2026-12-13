@@ -1,0 +1,166 @@
+name: iOS TestFlight
+
+# Builds the iOS app on a Mac runner and uploads it to TestFlight.
+# The Windows machine that develops this repo cannot build iOS locally, so this
+# workflow is the only place the Apple toolchain runs.
+#
+# Required repository secrets:
+#   APPLE_CERTIFICATE              base64 of the distribution .p12
+#   APPLE_CERTIFICATE_PASSWORD     .p12 password
+#   APPLE_SIGNING_IDENTITY         e.g. "Apple Distribution: Company (TEAMID)"
+#   APPLE_PROVISIONING_PROFILE     base64 of the App Store .mobileprovision
+#   APPLE_TEAM_ID                  10-character team id
+#   APP_STORE_CONNECT_API_KEY      base64 of the AuthKey_XXX.p8
+#   APP_STORE_CONNECT_KEY_ID       key id of the .p8
+#   APP_STORE_CONNECT_ISSUER_ID    issuer id from App Store Connect
+#
+# The node address is not a secret, but it is deployment-specific: pass it as
+# the `server_url` input and it is baked into the binary by the client build.
+# Do not set `MESSEGER_DEV_SERVER_URL` here — that override is only for local
+# development.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Marketing version (empty = from tauri.conf.json)"
+        required: false
+        default: ""
+      server_url:
+        description: "Public origin of this node, e.g. https://svyaz.example"
+        required: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      MESSEGER_SERVER_URL: ${{ github.event.inputs.server_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install frontend dependencies
+        working-directory: apps/client
+        run: pnpm install --frozen-lockfile
+
+      - name: Initialize the iOS project
+        working-directory: apps/client
+        run: |
+          if [ ! -d src-tauri/gen/apple ]; then
+            pnpm exec tauri ios init --ci
+          fi
+
+      - name: Verify build configuration
+        working-directory: apps/client
+        run: |
+          set -euo pipefail
+          node -e 'const c=require("./src-tauri/tauri.conf.json"); if (c.identifier !== "app.svyaz.node") { console.error("unexpected identifier: "+c.identifier); process.exit(1); } if (c.productName !== "Svyaz") { console.error("unexpected productName: "+c.productName); process.exit(1); }'
+          test -n "$MESSEGER_SERVER_URL"
+          echo "server url baked into the build: $MESSEGER_SERVER_URL"
+
+      - name: Brand the iOS bundle
+        working-directory: apps/client
+        run: |
+          set -euo pipefail
+          PLIST=$(find src-tauri/gen/apple -name Info.plist -path "*app*" | head -n 1)
+          echo "Patching $PLIST"
+          set_str() {
+            /usr/libexec/PlistBuddy -c "Set :$1 $2" "$PLIST" 2>/dev/null \
+              || /usr/libexec/PlistBuddy -c "Add :$1 string $2" "$PLIST"
+          }
+          set_str CFBundleDisplayName "Связь"
+          set_str CFBundleIdentifier "app.svyaz.node"
+          # TestFlight rejects duplicate build numbers, so every run gets its own.
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$PLIST" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${{ github.run_number }}" "$PLIST"
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            set_str CFBundleShortVersionString "${{ github.event.inputs.version }}"
+          fi
+          # Russian permission prompts (iOS shows them verbatim).
+          set_str NSCameraUsageDescription "Камера нужна для видеозвонков и отправки фото."
+          set_str NSMicrophoneUsageDescription "Микрофон нужен для звонков и голосовых сообщений."
+          set_str NSPhotoLibraryUsageDescription "Доступ к фото нужен, чтобы отправлять снимки в чатах."
+          set_str NSPhotoLibraryAddUsageDescription "Сохранение полученных фотографий в вашу галерею."
+          # Keep the WebSocket alive for calls and receive blind pushes.
+          /usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string remote-notification" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:1 string audio" "$PLIST"
+          # Invite deep link: svyaz-node://invite/<CODE>
+          /usr/libexec/PlistBuddy -c "Delete :CFBundleURLTypes" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string app.svyaz.node" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string svyaz-node" "$PLIST"
+          plutil -lint "$PLIST"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST"
+
+      - name: Import signing certificate and provisioning profile
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_PROVISIONING_PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: \
+            -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$APPLE_PROVISIONING_PROFILE" | base64 --decode \
+            > "$HOME/Library/MobileDevice/Provisioning Profiles/svyaz.mobileprovision"
+
+      - name: Build the IPA
+        working-directory: apps/client
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: pnpm exec tauri ios build --export-method app-store-connect --ci
+
+      - name: Upload to TestFlight
+        env:
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          IPA=$(find apps/client/src-tauri/gen/apple -name "*.ipa" | head -n 1)
+          if [ -z "$IPA" ]; then echo "no IPA produced"; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/private_keys"
+          echo "$APP_STORE_CONNECT_API_KEY" | base64 --decode \
+            > "$RUNNER_TEMP/private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          xcrun altool --upload-app --type ios --file "$IPA" \
+            --apiKey "$APP_STORE_CONNECT_KEY_ID" \
+            --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID" \
+            --private-keys-dir "$RUNNER_TEMP/private_keys"
+          echo "IPA uploaded: $IPA"
+
+      - name: Clean up the temporary keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true

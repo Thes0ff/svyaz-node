@@ -1,0 +1,16 @@
+[package]
+name = "messeger-media-sanitize"
+description = "Pure-Rust photo sanitizer: strips EXIF/GPS/XMP/IPTC and re-encodes photos locally"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# Pure-Rust codecs only (`image` default features are off): the same code must
+# cross-compile to Windows, aarch64-linux-android and wasm32-unknown-unknown.
+image = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

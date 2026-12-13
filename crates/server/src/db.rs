@@ -1,0 +1,4506 @@
+//! SQLite persistence for the relay server.
+//!
+//! One connection behind a `Mutex` is plenty for a local MVP relay and keeps the
+//! crate free of a connection-pool dependency.
+
+use messeger_shared::{
+    now_ms, AdminUserDto, BlockedUserDto, ChatDto, ChatKind, ChatMemberDevice, ChatMemberKey,
+    ChatMemberRole, FeedbackKind, FeedbackReportDto, FeedbackRequest, GroupInviteDto,
+    GroupInviteInfo, GroupInviteStatus, InviteCodeInfo, MediaInfo, MediaKind, MessageDeletionDto,
+    MessageDto, MessageKind, PendingMediaItem, ReactionDto, SessionInfo, SyncBundleDto, UserDto,
+    UserSearchResult, SESSION_TTL_MS, SYNC_BUNDLE_TTL_MS,
+};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid data: {0}")]
+    Invalid(String),
+}
+
+pub type DbResult<T> = Result<T, DbError>;
+
+/// One opaque push token registered by an installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushToken {
+    pub device_id: String,
+    pub platform: String,
+    pub token: String,
+    pub sandbox: bool,
+    /// Session currently bound to the device, if it still exists. Used to skip
+    /// pushes for devices that already hold a live socket.
+    pub session_id: Option<String>,
+}
+
+/// One browser push subscription row.
+#[derive(Debug, Clone)]
+pub struct WebPushRow {
+    pub id: String,
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+    /// Session bound to the browser's device, if the install is still online.
+    pub session_id: Option<String>,
+}
+
+/// One resumable upload session (metadata fixed at `init`).
+#[derive(Debug, Clone)]
+pub struct MediaUploadRow {
+    pub upload_id: String,
+    pub user_id: String,
+    pub session_id: Option<String>,
+    pub device_id: Option<String>,
+    pub message_id: String,
+    pub chat_id: String,
+    pub kind: MediaKind,
+    pub mime: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub size_bytes: i64,
+    pub chunk_count: u32,
+    pub sha256: Option<String>,
+    pub blake3: Option<String>,
+    pub e2e_envelope: Option<String>,
+    pub reply_to_message_id: Option<String>,
+    /// Set when the upload is a comment of a channel feed post.
+    pub thread_root_id: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub completed_media_id: Option<String>,
+}
+
+/// Account security state (2FA + recovery).
+#[derive(Debug, Clone, Default)]
+pub struct SecurityRow {
+    /// AEAD-sealed TOTP secret (`None` = never enrolled).
+    pub totp_secret: Option<String>,
+    pub totp_enabled: bool,
+    pub totp_last_step: i64,
+    pub backup_mode: messeger_shared::RecoveryMode,
+    /// AEAD-sealed `{device_id, identity_secret}` escrow (normal mode only).
+    pub identity_backup: Option<String>,
+    pub recovery_auth_hash: Option<String>,
+    pub recovery_wrapped: Option<String>,
+    pub recovery_created_at: Option<i64>,
+    pub backup_codes_left: i64,
+}
+
+/// A pending second-factor login.
+#[derive(Debug, Clone)]
+pub struct ChallengeRow {
+    pub user_id: String,
+    pub device_name: String,
+    pub device_id: String,
+    pub public_key: Option<String>,
+    pub attempts: i64,
+    pub expires_at: i64,
+}
+
+/// `(id, chat_id, inviter_id, invitee_id, status)` for one `group_invites` row.
+type GroupInviteRow = (String, String, String, String, GroupInviteStatus);
+
+pub struct Db {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+}
+
+impl Db {
+    pub fn open(path: impl AsRef<Path>) -> DbResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| DbError::Invalid(format!("create dir {parent:?}: {e}")))?;
+        }
+        let conn = Connection::open(&path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let db = Self {
+            conn: Mutex::new(conn),
+            path,
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> DbResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let db = Self {
+            conn: Mutex::new(conn),
+            path: PathBuf::from(":memory:"),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn migrate(&self) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS users (
+                id           TEXT PRIMARY KEY,
+                username     TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                created_at   INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL,
+                public_key   TEXT,
+                password_hash TEXT,
+                is_server_admin INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token      TEXT PRIMARY KEY,
+                id         TEXT,
+                user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                device_name TEXT NOT NULL DEFAULT '',
+                device_id  TEXT NOT NULL DEFAULT '',
+                last_used_at INTEGER,
+                expires_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS user_devices (
+                device_id   TEXT PRIMARY KEY,
+                user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                session_id  TEXT,
+                device_name TEXT NOT NULL DEFAULT '',
+                public_key  TEXT,
+                created_at  INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_devices_user ON user_devices(user_id);
+
+            CREATE TABLE IF NOT EXISTS invite_codes (
+                code       TEXT PRIMARY KEY,
+                created_by TEXT,
+                max_uses   INTEGER NOT NULL DEFAULT 1,
+                uses       INTEGER NOT NULL DEFAULT 0,
+                expires_at INTEGER,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chats (
+                id              TEXT PRIMARY KEY,
+                kind            TEXT NOT NULL,
+                title           TEXT NOT NULL DEFAULT '',
+                created_at      INTEGER NOT NULL,
+                last_message_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_members (
+                chat_id   TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                user_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                joined_at INTEGER NOT NULL,
+                role      TEXT NOT NULL DEFAULT 'member',
+                PRIMARY KEY (chat_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS group_invites (
+                id           TEXT PRIMARY KEY,
+                chat_id      TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                inviter_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                invitee_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                status       TEXT NOT NULL DEFAULT 'pending',
+                created_at   INTEGER NOT NULL,
+                responded_at INTEGER
+            );
+            -- At most one live invitation per (chat, invitee). Partial, so old
+            -- declined/cancelled rows do not block a later invite.
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_group_invites_pending
+                ON group_invites(chat_id, invitee_id) WHERE status = 'pending';
+            CREATE INDEX IF NOT EXISTS idx_group_invites_invitee
+                ON group_invites(invitee_id, status);
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id                  TEXT PRIMARY KEY,
+                chat_id             TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                sender_id           TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                seq                 INTEGER NOT NULL,
+                kind                TEXT NOT NULL,
+                body                TEXT,
+                media_id            TEXT,
+                e2e_envelope        TEXT,
+                created_at          INTEGER NOT NULL,
+                deleted             INTEGER NOT NULL DEFAULT 0,
+                reply_to_message_id TEXT,
+                edited_at           INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, seq);
+
+            CREATE TABLE IF NOT EXISTS message_reactions (
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                user_id    TEXT NOT NULL,
+                emoji      TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (message_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_reactions_message ON message_reactions(message_id);
+
+            CREATE TABLE IF NOT EXISTS media_blobs (
+                media_id    TEXT PRIMARY KEY,
+                message_id  TEXT NOT NULL,
+                chat_id     TEXT NOT NULL,
+                sender_id   TEXT NOT NULL,
+                type        TEXT NOT NULL,
+                mime        TEXT NOT NULL,
+                size_bytes  INTEGER NOT NULL,
+                tmp_path    TEXT NOT NULL,
+                sha256      TEXT NOT NULL,
+                status      TEXT NOT NULL,
+                created_at  INTEGER NOT NULL,
+                expires_at  INTEGER NOT NULL,
+                width       INTEGER,
+                height      INTEGER,
+                duration_ms INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_media_expires ON media_blobs(expires_at);
+
+            -- Resumable chunked uploads. The metadata is fixed at init; each
+            -- chunk PUT only writes an opaque body plus its BLAKE3 hash.
+            CREATE TABLE IF NOT EXISTS media_upload_sessions (
+                upload_id     TEXT PRIMARY KEY,
+                user_id       TEXT NOT NULL,
+                session_id    TEXT,
+                device_id     TEXT,
+                message_id    TEXT NOT NULL,
+                chat_id       TEXT NOT NULL,
+                kind          TEXT NOT NULL,
+                mime          TEXT NOT NULL,
+                width         INTEGER,
+                height        INTEGER,
+                duration_ms   INTEGER,
+                size_bytes    INTEGER NOT NULL,
+                chunk_count   INTEGER NOT NULL,
+                sha256        TEXT,
+                blake3        TEXT,
+                e2e_envelope  TEXT,
+                reply_to_message_id TEXT,
+                created_at    INTEGER NOT NULL,
+                expires_at    INTEGER NOT NULL,
+                completed_media_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_media_uploads_expires
+                ON media_upload_sessions(expires_at);
+
+            CREATE TABLE IF NOT EXISTS media_upload_chunks (
+                upload_id    TEXT NOT NULL,
+                chunk_index  INTEGER NOT NULL,
+                size_bytes   INTEGER NOT NULL,
+                blake3       TEXT NOT NULL,
+                created_at   INTEGER NOT NULL,
+                PRIMARY KEY (upload_id, chunk_index)
+            );
+
+            CREATE TABLE IF NOT EXISTS media_recipients (
+                media_id    TEXT NOT NULL REFERENCES media_blobs(media_id) ON DELETE CASCADE,
+                device_id   TEXT NOT NULL,
+                user_id     TEXT NOT NULL,
+                state       TEXT NOT NULL,
+                delivered_at INTEGER,
+                PRIMARY KEY (media_id, device_id)
+            );
+            -- NOTE: do NOT create `idx_media_recipients_device` here. On a
+            -- pre-7.1 database this table has no `device_id` column yet, so the
+            -- index would fail before `migrate_media_recipients_to_devices`.
+            -- Indexes on migrated columns are created after their migration
+            -- (see the end of `migrate`).
+
+            CREATE TABLE IF NOT EXISTS avatars (
+                avatar_id  TEXT PRIMARY KEY,
+                owner_kind TEXT NOT NULL,
+                owner_id   TEXT NOT NULL,
+                bytes      BLOB NOT NULL,
+                mime       TEXT NOT NULL,
+                hash       TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_avatars_owner ON avatars(owner_kind, owner_id);
+            "#,
+        )?;
+
+        // Migrate databases created before E2E existed. `CREATE TABLE IF NOT
+        // EXISTS` does not add columns to an existing table, so do it explicitly.
+        ensure_column(&conn, "users", "public_key", "TEXT")?;
+        ensure_column(&conn, "messages", "e2e_envelope", "TEXT")?;
+        // Chunked media stores the ciphertext BLAKE3 root for Range responses.
+        ensure_column(&conn, "media_blobs", "blake3", "TEXT")?;
+        // Stage 6A: replies, edits and reactions.
+        ensure_column(&conn, "messages", "deleted", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "messages", "reply_to_message_id", "TEXT")?;
+        ensure_column(&conn, "messages", "edited_at", "INTEGER")?;
+        // Stage 5.5: group admins. Existing groups get their earliest member
+        // promoted so an old database never ends up without an admin.
+        ensure_column(
+            &conn,
+            "chat_members",
+            "role",
+            "TEXT NOT NULL DEFAULT 'member'",
+        )?;
+        ensure_group_admin_roles(&conn)?;
+        // Stage 6B: account passwords, server admins, richer sessions, invites.
+        ensure_column(&conn, "users", "password_hash", "TEXT")?;
+        ensure_column(
+            &conn,
+            "users",
+            "is_server_admin",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&conn, "sessions", "id", "TEXT")?;
+        ensure_column(&conn, "sessions", "device_name", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "sessions", "last_used_at", "INTEGER")?;
+        ensure_column(&conn, "sessions", "expires_at", "INTEGER")?;
+        // Stage 7.1: one persistent key per installation.
+        ensure_column(&conn, "sessions", "device_id", "TEXT NOT NULL DEFAULT ''")?;
+        // Stage 7.3: avatars and pinned messages.
+        ensure_column(&conn, "users", "avatar_id", "TEXT")?;
+        ensure_column(&conn, "users", "avatar_hash", "TEXT")?;
+        ensure_column(&conn, "chats", "pinned_message_id", "TEXT")?;
+        ensure_column(&conn, "chats", "avatar_id", "TEXT")?;
+        ensure_column(&conn, "chats", "avatar_hash", "TEXT")?;
+        // Stage 8.1: profile bio and chat description.
+        ensure_column(&conn, "users", "bio", "TEXT")?;
+        ensure_column(&conn, "chats", "description", "TEXT")?;
+        // Stage 8.2: read receipts and the personal “Saved messages” chat.
+        ensure_column(
+            &conn,
+            "users",
+            "read_receipts_enabled",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
+        ensure_column(
+            &conn,
+            "chat_members",
+            "last_read_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        // “Очистить историю” boundary must exist before any later `CREATE
+        // INDEX` runs on an old database. It stores only a sequence number.
+        ensure_column(
+            &conn,
+            "chat_members",
+            "cleared_before_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        // Stage 8.3: personal blacklist and short-lived device sync bundles.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS blocked_users (
+                 blocker_id TEXT NOT NULL,
+                 blocked_id TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (blocker_id, blocked_id)
+             );
+             CREATE TABLE IF NOT EXISTS sync_bundles (
+                 id TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL,
+                 device_id TEXT NOT NULL,
+                 bundle TEXT NOT NULL,
+                 target_device_id TEXT,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_sync_bundles_user
+                 ON sync_bundles(user_id, created_at DESC);",
+        )?; // Stage 8.6: consumer invite links. Columns must exist before the
+            // `idx_invites_created` index below runs on a very old database.
+        ensure_column(&conn, "invite_codes", "label", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(
+            &conn,
+            "invite_codes",
+            "revoked",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&conn, "users", "invited_by_code", "TEXT")?;
+        ensure_column(&conn, "sync_bundles", "target_device_id", "TEXT")?;
+        // Stage 8.7: one opaque push token per installation. The table is new,
+        // so its index can be created in the same batch.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS device_push_tokens (
+                 device_id  TEXT PRIMARY KEY,
+                 user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 platform   TEXT NOT NULL,
+                 token      TEXT NOT NULL,
+                 sandbox    INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_device_push_tokens_user
+                 ON device_push_tokens(user_id);",
+        )?;
+        // Stage 11: browser (Service Worker) push subscriptions. One row per
+        // browser endpoint; the unique index lets a re-subscribe of the same
+        // installation update its keys instead of piling up duplicates.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+                 id           TEXT PRIMARY KEY,
+                 user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 device_id    TEXT NOT NULL,
+                 endpoint     TEXT NOT NULL,
+                 p256dh       TEXT NOT NULL,
+                 auth         TEXT NOT NULL,
+                 created_at   INTEGER NOT NULL,
+                 last_seen_at INTEGER NOT NULL
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_web_push_endpoint
+                 ON web_push_subscriptions(endpoint);
+             CREATE INDEX IF NOT EXISTS idx_web_push_user
+                 ON web_push_subscriptions(user_id);",
+        )?;
+        // Stage 10: TOTP 2FA, short-lived login challenges, administrator-issued
+        // one-time recovery codes and the optional identity escrow. All tables
+        // are new, so their indexes are safe to create in the same batch.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS user_security (
+                 user_id            TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                 totp_secret        TEXT,
+                 totp_enabled       INTEGER NOT NULL DEFAULT 0,
+                 totp_last_step     INTEGER NOT NULL DEFAULT 0,
+                 backup_mode        TEXT NOT NULL DEFAULT 'server',
+                 identity_backup    TEXT,
+                 recovery_auth_hash TEXT,
+                 recovery_wrapped   TEXT,
+                 recovery_created_at INTEGER,
+                 updated_at         INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS totp_backup_codes (
+                 user_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 code_hash TEXT NOT NULL,
+                 used_at   INTEGER,
+                 PRIMARY KEY (user_id, code_hash)
+             );
+             CREATE TABLE IF NOT EXISTS auth_challenges (
+                 token_hash  TEXT PRIMARY KEY,
+                 user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 device_name TEXT NOT NULL DEFAULT '',
+                 device_id   TEXT NOT NULL DEFAULT '',
+                 public_key  TEXT,
+                 created_at  INTEGER NOT NULL,
+                 expires_at  INTEGER NOT NULL,
+                 attempts    INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_auth_challenges_expires
+                 ON auth_challenges(expires_at);
+             CREATE TABLE IF NOT EXISTS account_recovery_codes (
+                 code_hash  TEXT PRIMARY KEY,
+                 user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 created_by TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 used_at    INTEGER,
+                 revoked    INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_account_recovery_user
+                 ON account_recovery_codes(user_id, revoked);",
+        )?;
+        // Release 0.1.3: «Жалобы и предложения». `user_id` is NULL for anonymous
+        // reports from the login screen; the index follows the table.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS feedback_reports (
+                 id          TEXT PRIMARY KEY,
+                 user_id     TEXT,
+                 kind        TEXT NOT NULL,
+                 text        TEXT NOT NULL,
+                 contact     TEXT,
+                 logs        TEXT,
+                 platform    TEXT,
+                 app_version TEXT,
+                 client_ip   TEXT,
+                 status      TEXT NOT NULL DEFAULT 'new',
+                 created_at  INTEGER NOT NULL,
+                 resolved_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_feedback_reports_created
+                 ON feedback_reports(status, created_at);",
+        )?;
+        // Stage 12: news channels, post comments and the official «Новости
+        // Связи» feed. All columns are additive so an old database keeps
+        // working; indexes on the new column follow the migrations.
+        ensure_column(&conn, "chats", "is_channel", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(
+            &conn,
+            "chats",
+            "comments_enabled",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&conn, "chats", "is_official", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "messages", "thread_root_id", "TEXT")?;
+        // Delete-for-everyone tombstones: a monotonic per-chat stamp lets an
+        // offline device learn about deletions of rows it already synced.
+        ensure_column(&conn, "messages", "deleted_at", "INTEGER")?;
+        // Rows deleted for everyone before this column existed never reached
+        // devices that were offline at the time. Number them per chat (above the
+        // chat's current maximum) so the first sync after the update delivers
+        // each of them exactly once; new stamps are wall-clock values and are
+        // therefore always larger than any backfilled number.
+        conn.execute(
+            "UPDATE messages
+                SET deleted_at = numbered.base + numbered.rn
+               FROM (SELECT m.id,
+                            m.chat_id,
+                            ROW_NUMBER() OVER (PARTITION BY m.chat_id ORDER BY m.id) AS rn,
+                            COALESCE((SELECT MAX(m2.deleted_at) FROM messages m2
+                                       WHERE m2.chat_id = m.chat_id), 0) AS base
+                       FROM messages m
+                      WHERE m.deleted = 1 AND m.deleted_at IS NULL) AS numbered
+              WHERE messages.id = numbered.id",
+            [],
+        )?;
+        ensure_column(&conn, "media_upload_sessions", "thread_root_id", "TEXT")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS message_views (
+                 message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                 chat_id    TEXT NOT NULL,
+                 user_id    TEXT NOT NULL,
+                 viewed_at  INTEGER NOT NULL,
+                 PRIMARY KEY (message_id, user_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_message_views_chat
+                 ON message_views(chat_id, message_id);
+             CREATE INDEX IF NOT EXISTS idx_messages_thread
+                 ON messages(chat_id, thread_root_id, seq);
+             -- Tombstone cursor: `deleted_at > ?` per chat, oldest first.
+             CREATE INDEX IF NOT EXISTS idx_messages_chat_deleted
+                 ON messages(chat_id, deleted_at);",
+        )?;
+        migrate_media_recipients_to_devices(&conn)?;
+        backfill_session_ids(&conn)?;
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_id ON sessions(id);\n             CREATE INDEX IF NOT EXISTS idx_invites_created ON invite_codes(created_at);\n             -- Must run *after* the device_id migration above: on an old DB the\n             -- column only appears while rebuilding the table.\n             CREATE INDEX IF NOT EXISTS idx_media_recipients_device\n                 ON media_recipients(device_id, state);",
+        )?;
+        Ok(())
+    }
+
+    // -- users ------------------------------------------------------------
+
+    pub fn find_user_by_username(&self, username: &str) -> DbResult<Option<UserDto>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT id, username, display_name, created_at, public_key, is_server_admin,
+                        avatar_id, avatar_hash, bio, read_receipts_enabled
+                 FROM users WHERE username = ?1",
+                params![username],
+                map_user,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Account row plus its Argon2 PHC hash (`None` = legacy, passwordless user).
+    pub fn find_account_by_username(
+        &self,
+        username: &str,
+    ) -> DbResult<Option<(UserDto, Option<String>)>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT id, username, display_name, created_at, public_key, is_server_admin,
+                        avatar_id, avatar_hash, bio, read_receipts_enabled, password_hash
+                 FROM users WHERE username = ?1",
+                params![username],
+                |r| Ok((map_user(r)?, r.get(10)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn user_by_id(&self, id: &str) -> DbResult<Option<UserDto>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT id, username, display_name, created_at, public_key, is_server_admin,
+                        avatar_id, avatar_hash, bio, read_receipts_enabled
+                 FROM users WHERE id = ?1",
+                params![id],
+                map_user,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Create an account with a password hash. The first user of an empty
+    /// database always becomes the server administrator.
+    pub fn register_user(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        password_hash: &str,
+        public_key: Option<&str>,
+        invited_by_code: Option<&str>,
+    ) -> DbResult<UserDto> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let taken: Option<String> = tx
+            .query_row(
+                "SELECT id FROM users WHERE username = ?1",
+                params![username],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if taken.is_some() {
+            return Err(DbError::Invalid("username_taken".into()));
+        }
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        let is_admin = count == 0;
+        let user = UserDto {
+            id: uuid::Uuid::new_v4().to_string(),
+            username: username.to_string(),
+            display_name: display_name
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(username)
+                .to_string(),
+            created_at: now_ms(),
+            public_key: public_key.map(|s| s.to_string()),
+            is_server_admin: is_admin,
+            avatar_id: None,
+            avatar_hash: None,
+            bio: None,
+            read_receipts_enabled: true,
+        };
+        tx.execute(
+            "INSERT INTO users
+                (id, username, display_name, created_at, last_seen_at, public_key,
+                 password_hash, is_server_admin, invited_by_code)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                user.id,
+                user.username,
+                user.display_name,
+                user.created_at,
+                user.public_key,
+                password_hash,
+                i64::from(user.is_server_admin),
+                invited_by_code,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(user)
+    }
+
+    /// Store a new Argon2 hash for an existing account.
+    pub fn set_password_hash(&self, user_id: &str, password_hash: &str) -> DbResult<()> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            params![password_hash, user_id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound("user not found".into()));
+        }
+        Ok(())
+    }
+
+    /// Publish a new identity key. Returns `true` when an existing different key
+    /// was actually replaced (peers need a rotation warning).
+    pub fn update_public_key(&self, user_id: &str, public_key: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let current: Option<Option<String>> = conn
+            .query_row(
+                "SELECT public_key FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Err(DbError::NotFound("user not found".into()));
+        };
+        if current.as_deref() == Some(public_key) {
+            return Ok(false);
+        }
+        let rotated = current.is_some();
+        conn.execute(
+            "UPDATE users SET public_key = ?1 WHERE id = ?2",
+            params![public_key, user_id],
+        )?;
+        Ok(rotated)
+    }
+
+    pub fn count_users(&self) -> DbResult<i64> {
+        let conn = self.conn();
+        Ok(conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?)
+    }
+
+    pub fn get_or_create_user(&self, username: &str) -> DbResult<UserDto> {
+        Ok(self.upsert_user(username, None)?.0)
+    }
+
+    /// Create the user or refresh their published identity key.
+    ///
+    /// Returns `(user, key_changed)`; `key_changed` lets the login handler notify
+    /// peers when the same nickname comes back from a freshly generated profile.
+    pub fn upsert_user(
+        &self,
+        username: &str,
+        public_key: Option<&str>,
+    ) -> DbResult<(UserDto, bool)> {
+        if let Some(mut user) = self.find_user_by_username(username)? {
+            if let Some(key) = public_key {
+                if user.public_key.as_deref() != Some(key) {
+                    // Publish/rotate. Only replacing an existing *different* key is a
+                    // real rotation worth warning peers about; NULL -> key is just the
+                    // first E2E-capable login of a pre-E2E profile.
+                    let rotated = user.public_key.is_some();
+                    let conn = self.conn();
+                    conn.execute(
+                        "UPDATE users SET public_key = ?1 WHERE id = ?2",
+                        params![key, user.id],
+                    )?;
+                    user.public_key = Some(key.to_string());
+                    return Ok((user, rotated));
+                }
+            }
+            return Ok((user, false));
+        }
+        let user = UserDto {
+            id: uuid::Uuid::new_v4().to_string(),
+            username: username.to_string(),
+            display_name: username.to_string(),
+            created_at: now_ms(),
+            public_key: public_key.map(|s| s.to_string()),
+            is_server_admin: false,
+            avatar_id: None,
+            avatar_hash: None,
+            bio: None,
+            read_receipts_enabled: true,
+        };
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, created_at, last_seen_at, public_key)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            params![
+                user.id,
+                user.username,
+                user.display_name,
+                user.created_at,
+                user.public_key
+            ],
+        )?;
+        Ok((user, false))
+    }
+
+    /// Create a session and return `(token, session_id)`. A separate random `id`
+    /// is stored so the UI can address a device without ever seeing the token.
+    /// The session is bound to a persistent `device_id` (generated for legacy
+    /// callers that do not send one).
+    pub fn create_session(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        device_name: &str,
+    ) -> DbResult<(String, String)> {
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let device_id = match device_id.trim() {
+            "" => uuid::Uuid::new_v4().to_string(),
+            value => value.to_string(),
+        };
+        let now = now_ms();
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO sessions
+                (token, id, user_id, created_at, device_name, device_id, last_used_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?4, ?7)",
+            params![
+                token,
+                session_id,
+                user_id,
+                now,
+                device_name.trim(),
+                device_id,
+                now + SESSION_TTL_MS
+            ],
+        )?;
+        conn.execute(
+            "UPDATE users SET last_seen_at = ?1 WHERE id = ?2",
+            params![now, user_id],
+        )?;
+        Ok((token, session_id))
+    }
+
+    /// Map a secret token to `(user_id, session_id, device_id)` while it is valid.
+    pub fn session_identity(&self, token: &str) -> DbResult<Option<(String, String, String)>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT user_id, id, device_id FROM sessions
+                 WHERE token = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
+                params![token, now_ms()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Resolve the device behind a session id, if any.
+    pub fn session_device(&self, session_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT device_id FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(row.filter(|id| !id.trim().is_empty()))
+    }
+
+    /// Display name bound to a session (used when it repairs its device key).
+    pub fn session_device_name(&self, session_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT device_name FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// How many live sessions still use this device (a device may log in twice).
+    pub fn sessions_for_device(&self, device_id: &str) -> DbResult<i64> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE device_id = ?1
+             AND (expires_at IS NULL OR expires_at > ?2)",
+            params![device_id, now_ms()],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn user_by_token(&self, token: &str) -> DbResult<Option<UserDto>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT u.id, u.username, u.display_name, u.created_at, u.public_key,
+                        u.is_server_admin, u.avatar_id, u.avatar_hash, u.bio,
+                        u.read_receipts_enabled
+                 FROM sessions s JOIN users u ON u.id = s.user_id
+                 WHERE s.token = ?1 AND (s.expires_at IS NULL OR s.expires_at > ?2)",
+                params![token, now_ms()],
+                map_user,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Bump `last_used_at` for a request-authenticated token.
+    pub fn touch_session(&self, token: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE sessions SET last_used_at = ?1 WHERE token = ?2",
+            params![now_ms(), token],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sessions(&self, user_id: &str, current_id: &str) -> DbResult<Vec<SessionInfo>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.device_name, s.created_at, s.last_used_at, s.expires_at,
+                    d.public_key
+             FROM sessions s
+             LEFT JOIN user_devices d
+               ON d.device_id = s.device_id AND d.user_id = s.user_id
+             WHERE s.user_id = ?1 AND (s.expires_at IS NULL OR s.expires_at > ?2)
+             ORDER BY s.created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id, now_ms()], |r| {
+                let id: String = r.get(0)?;
+                let public_key: Option<String> = r.get(5)?;
+                Ok(SessionInfo {
+                    is_current: id == current_id,
+                    id,
+                    device_name: r.get(1)?,
+                    created_at: r.get(2)?,
+                    last_used_at: r.get(3)?,
+                    expires_at: r.get(4)?,
+                    has_e2e_key: public_key.is_some_and(|k| !k.trim().is_empty()),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Delete one session owned by `user_id`. Returns the session id on success.
+    pub fn revoke_session(&self, user_id: &str, session_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM sessions WHERE user_id = ?1 AND id = ?2",
+            params![user_id, session_id],
+        )?;
+        Ok((changed > 0).then(|| session_id.to_string()))
+    }
+
+    /// Ids of every other session of the user (used to close them one by one so
+    /// each device's pending media is cleaned up as well).
+    pub fn other_session_ids(&self, user_id: &str, keep_id: &str) -> DbResult<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM sessions WHERE user_id = ?1 AND id <> ?2
+             AND (expires_at IS NULL OR expires_at > ?3)",
+        )?;
+        let ids = stmt
+            .query_map(params![user_id, keep_id, now_ms()], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    // -- invite codes ------------------------------------------------------
+
+    pub fn create_invite(
+        &self,
+        code: &str,
+        created_by: Option<&str>,
+        max_uses: i64,
+        expires_at: Option<i64>,
+        label: &str,
+    ) -> DbResult<InviteCodeInfo> {
+        let created_at = now_ms();
+        let max_uses = max_uses.max(1);
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO invite_codes
+                (code, created_by, max_uses, uses, expires_at, created_at, label, revoked)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, 0)",
+            params![
+                code,
+                created_by,
+                max_uses,
+                expires_at,
+                created_at,
+                label.trim()
+            ],
+        )?;
+        Ok(InviteCodeInfo {
+            code: code.to_string(),
+            created_by: created_by.map(|s| s.to_string()),
+            max_uses,
+            uses: 0,
+            expires_at,
+            created_at,
+            label: label.trim().to_string(),
+            revoked: false,
+            invite_url: String::new(),
+            deep_link: String::new(),
+        })
+    }
+
+    pub fn list_invites(&self) -> DbResult<Vec<InviteCodeInfo>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT code, created_by, max_uses, uses, expires_at, created_at, label, revoked
+             FROM invite_codes ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(InviteCodeInfo {
+                    code: r.get(0)?,
+                    created_by: r.get(1)?,
+                    max_uses: r.get(2)?,
+                    uses: r.get(3)?,
+                    expires_at: r.get(4)?,
+                    created_at: r.get(5)?,
+                    label: r.get(6)?,
+                    revoked: r.get::<_, i64>(7)? != 0,
+                    invite_url: String::new(),
+                    deep_link: String::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// `None` = usable; otherwise a human reason the UI can show inline.
+    pub fn invite_problem(&self, code: &str, now: i64) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        let row: Option<(i64, i64, Option<i64>, i64)> = conn
+            .query_row(
+                "SELECT max_uses, uses, expires_at, revoked FROM invite_codes WHERE code = ?1",
+                params![code],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((max_uses, uses, expires_at, revoked)) = row else {
+            return Ok(Some("Ссылка-приглашение не найдена".into()));
+        };
+        if revoked != 0 {
+            return Ok(Some("Ссылка-приглашение отозвана".into()));
+        }
+        if expires_at.map(|ts| ts <= now).unwrap_or(false) {
+            return Ok(Some("Срок действия ссылки истёк".into()));
+        }
+        if uses >= max_uses {
+            return Ok(Some("Ссылка уже использована".into()));
+        }
+        Ok(None)
+    }
+
+    /// Mark an invite as revoked. Returns `false` for an unknown code.
+    pub fn revoke_invite(&self, code: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE invite_codes SET revoked = 1 WHERE code = ?1",
+            params![code],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // -- feedback ---------------------------------------------------------
+
+    pub fn insert_feedback(
+        &self,
+        id: &str,
+        user_id: Option<&str>,
+        req: &FeedbackRequest,
+        client_ip: &str,
+        now: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO feedback_reports
+                 (id, user_id, kind, text, contact, logs, platform, app_version, client_ip,
+                  status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'new', ?10)",
+            params![
+                id,
+                user_id,
+                req.kind.as_str(),
+                req.text,
+                req.contact,
+                req.logs,
+                req.platform,
+                req.app_version,
+                client_ip,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Newest first; unresolved reports before resolved ones.
+    pub fn list_feedback(&self, limit: i64) -> DbResult<Vec<FeedbackReportDto>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT f.id, f.kind, f.text, f.contact, f.logs, f.platform, f.app_version,
+                    f.user_id, u.username, f.status, f.created_at, f.resolved_at
+             FROM feedback_reports f LEFT JOIN users u ON u.id = f.user_id
+             ORDER BY (f.status = 'new') DESC, f.created_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                let kind: String = r.get(1)?;
+                Ok(FeedbackReportDto {
+                    id: r.get(0)?,
+                    kind: FeedbackKind::parse(&kind).unwrap_or(FeedbackKind::Bug),
+                    text: r.get(2)?,
+                    contact: r.get(3)?,
+                    logs: r.get(4)?,
+                    platform: r.get(5)?,
+                    app_version: r.get(6)?,
+                    user_id: r.get(7)?,
+                    username: r.get(8)?,
+                    status: r.get(9)?,
+                    created_at: r.get(10)?,
+                    resolved_at: r.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_feedback_status(&self, id: &str, status: &str, now: i64) -> DbResult<bool> {
+        let conn = self.conn();
+        let resolved_at = (status == "resolved").then_some(now);
+        let changed = conn.execute(
+            "UPDATE feedback_reports SET status = ?2, resolved_at = ?3 WHERE id = ?1",
+            params![id, status, resolved_at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn admin_users(&self) -> DbResult<Vec<AdminUserDto>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT u.id, u.username, u.display_name, u.created_at, u.invited_by_code,
+                    u.is_server_admin, COALESCE(s.totp_enabled, 0),
+                    COALESCE(s.backup_mode, 'server')
+             FROM users u LEFT JOIN user_security s ON s.user_id = u.id
+             ORDER BY u.created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let mode: String = r.get(7)?;
+                Ok(AdminUserDto {
+                    user_id: r.get(0)?,
+                    username: r.get(1)?,
+                    display_name: r.get(2)?,
+                    created_at: r.get(3)?,
+                    invited_by_code: r.get(4)?,
+                    is_server_admin: r.get(5)?,
+                    totp_enabled: r.get::<_, i64>(6)? != 0,
+                    backup_mode: if mode == "strict" {
+                        messeger_shared::RecoveryMode::Strict
+                    } else {
+                        messeger_shared::RecoveryMode::Server
+                    },
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // -- security: 2FA, identity escrow, recovery -------------------------
+
+    fn ensure_security_row(conn: &Connection, user_id: &str) -> DbResult<()> {
+        conn.execute(
+            "INSERT OR IGNORE INTO user_security (user_id, updated_at) VALUES (?1, ?2)",
+            params![user_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn security_row(&self, user_id: &str) -> DbResult<SecurityRow> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT totp_secret, totp_enabled, totp_last_step, backup_mode,
+                        identity_backup, recovery_auth_hash, recovery_wrapped,
+                        recovery_created_at,
+                        (SELECT COUNT(*) FROM totp_backup_codes c
+                          WHERE c.user_id = s.user_id AND c.used_at IS NULL)
+                 FROM user_security s WHERE s.user_id = ?1",
+                params![user_id],
+                |r| {
+                    let mode: String = r.get(3)?;
+                    Ok(SecurityRow {
+                        totp_secret: r.get(0)?,
+                        totp_enabled: r.get::<_, i64>(1)? != 0,
+                        totp_last_step: r.get(2)?,
+                        backup_mode: if mode == "strict" {
+                            messeger_shared::RecoveryMode::Strict
+                        } else {
+                            messeger_shared::RecoveryMode::Server
+                        },
+                        identity_backup: r.get(4)?,
+                        recovery_auth_hash: r.get(5)?,
+                        recovery_wrapped: r.get(6)?,
+                        recovery_created_at: r.get(7)?,
+                        backup_codes_left: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or_default())
+    }
+
+    /// Store a freshly generated (not yet enabled) TOTP secret.
+    pub fn set_totp_secret(&self, user_id: &str, sealed: &str) -> DbResult<()> {
+        let conn = self.conn();
+        Self::ensure_security_row(&conn, user_id)?;
+        conn.execute(
+            "UPDATE user_security SET totp_secret = ?2, totp_enabled = 0,
+                    totp_last_step = 0, updated_at = ?3 WHERE user_id = ?1",
+            params![user_id, sealed, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Turn TOTP on. The caller stores the code consumed for confirmation so a
+    /// replay of that same code cannot log in later.
+    pub fn enable_totp(&self, user_id: &str, last_step: i64) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE user_security SET totp_enabled = 1, totp_last_step = ?2,
+                    updated_at = ?3 WHERE user_id = ?1",
+            params![user_id, last_step, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Turn TOTP off and wipe both the secret and the backup codes.
+    pub fn disable_totp(&self, user_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE user_security SET totp_secret = NULL, totp_enabled = 0,
+                    totp_last_step = 0, updated_at = ?2 WHERE user_id = ?1",
+            params![user_id, now_ms()],
+        )?;
+        conn.execute(
+            "DELETE FROM totp_backup_codes WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        Ok(())
+    }
+
+    /// Anti-replay: accept a TOTP step only if it is newer than the last one
+    /// already used by this account.
+    pub fn consume_totp_step(&self, user_id: &str, step: i64) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE user_security SET totp_last_step = ?2, updated_at = ?3
+             WHERE user_id = ?1 AND totp_last_step < ?2",
+            params![user_id, step, now_ms()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Replace the whole backup-code set (issuing a new batch invalidates old).
+    pub fn replace_backup_codes(&self, user_id: &str, hashes: &[String]) -> DbResult<()> {
+        let conn = self.conn();
+        Self::ensure_security_row(&conn, user_id)?;
+        conn.execute(
+            "DELETE FROM totp_backup_codes WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        for hash in hashes {
+            conn.execute(
+                "INSERT INTO totp_backup_codes (user_id, code_hash) VALUES (?1, ?2)",
+                params![user_id, hash],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Consume one backup code. Returns `false` when it is unknown or used.
+    pub fn take_backup_code(&self, user_id: &str, hash: &str, now: i64) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE totp_backup_codes SET used_at = ?3
+             WHERE user_id = ?1 AND code_hash = ?2 AND used_at IS NULL",
+            params![user_id, hash, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Store (or clear) the server-side identity escrow.
+    pub fn set_identity_backup(&self, user_id: &str, sealed: Option<&str>) -> DbResult<()> {
+        let conn = self.conn();
+        Self::ensure_security_row(&conn, user_id)?;
+        conn.execute(
+            "UPDATE user_security SET identity_backup = ?2, updated_at = ?3 WHERE user_id = ?1",
+            params![user_id, sealed, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn identity_backup(&self, user_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT identity_backup FROM user_security WHERE user_id = ?1",
+                params![user_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_backup_mode(
+        &self,
+        user_id: &str,
+        mode: messeger_shared::RecoveryMode,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        Self::ensure_security_row(&conn, user_id)?;
+        let raw = match mode {
+            messeger_shared::RecoveryMode::Server => "server",
+            messeger_shared::RecoveryMode::Strict => "strict",
+        };
+        conn.execute(
+            "UPDATE user_security SET backup_mode = ?2,
+                    identity_backup = CASE WHEN ?2 = 'strict' THEN NULL ELSE identity_backup END,
+                    updated_at = ?3 WHERE user_id = ?1",
+            params![user_id, raw, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_recovery_key(
+        &self,
+        user_id: &str,
+        auth_hash: &str,
+        wrapped: &str,
+        now: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        Self::ensure_security_row(&conn, user_id)?;
+        conn.execute(
+            "UPDATE user_security SET recovery_auth_hash = ?2, recovery_wrapped = ?3,
+                    recovery_created_at = ?4, updated_at = ?4 WHERE user_id = ?1",
+            params![user_id, auth_hash, wrapped, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_recovery_key(&self, user_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE user_security SET recovery_auth_hash = NULL, recovery_wrapped = NULL,
+                    recovery_created_at = NULL, updated_at = ?2 WHERE user_id = ?1",
+            params![user_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// One pending 2FA login challenge, keyed by `sha256(challenge_token)`.
+    pub fn create_challenge(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        device_name: &str,
+        device_id: &str,
+        public_key: Option<&str>,
+        ttl_ms: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        let now = now_ms();
+        conn.execute(
+            "DELETE FROM auth_challenges WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        conn.execute(
+            "INSERT INTO auth_challenges
+                (token_hash, user_id, device_name, device_id, public_key, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                token_hash,
+                user_id,
+                device_name,
+                device_id,
+                public_key,
+                now,
+                now + ttl_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn challenge(&self, token_hash: &str, now: i64) -> DbResult<Option<ChallengeRow>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT user_id, device_name, device_id, public_key, attempts, expires_at
+                 FROM auth_challenges WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, now],
+                |r| {
+                    Ok(ChallengeRow {
+                        user_id: r.get(0)?,
+                        device_name: r.get(1)?,
+                        device_id: r.get(2)?,
+                        public_key: r.get(3)?,
+                        attempts: r.get(4)?,
+                        expires_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn bump_challenge_attempts(&self, token_hash: &str) -> DbResult<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE auth_challenges SET attempts = attempts + 1 WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(conn.query_row(
+            "SELECT attempts FROM auth_challenges WHERE token_hash = ?1",
+            params![token_hash],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn delete_challenge(&self, token_hash: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM auth_challenges WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(())
+    }
+
+    /// Administrator-issued one-time reset code (only one active per account).
+    pub fn create_recovery_code(
+        &self,
+        user_id: &str,
+        code_hash: &str,
+        created_by: &str,
+        ttl_ms: i64,
+    ) -> DbResult<i64> {
+        let conn = self.conn();
+        let now = now_ms();
+        conn.execute(
+            "UPDATE account_recovery_codes SET revoked = 1
+             WHERE user_id = ?1 AND used_at IS NULL AND revoked = 0",
+            params![user_id],
+        )?;
+        conn.execute(
+            "INSERT INTO account_recovery_codes
+                (code_hash, user_id, created_by, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![code_hash, user_id, created_by, now, now + ttl_ms],
+        )?;
+        Ok(now + ttl_ms)
+    }
+
+    pub fn revoke_recovery_codes(&self, user_id: &str) -> DbResult<usize> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE account_recovery_codes SET revoked = 1
+             WHERE user_id = ?1 AND used_at IS NULL AND revoked = 0",
+            params![user_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Consume a reset code atomically.
+    pub fn take_recovery_code(&self, user_id: &str, code_hash: &str, now: i64) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE account_recovery_codes SET used_at = ?3
+             WHERE code_hash = ?2 AND user_id = ?1 AND used_at IS NULL AND revoked = 0
+               AND expires_at > ?3",
+            params![user_id, code_hash, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically consume one use of an invite code.    ///
+    /// Returns `Ok(false)` for unknown, expired or already-exhausted codes; the
+    /// conditional `UPDATE` guarantees two concurrent registrations can never
+    /// both take the last use.
+    pub fn redeem_invite(&self, code: &str, now: i64) -> DbResult<bool> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let row: Option<(i64, i64, Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT max_uses, uses, expires_at, revoked FROM invite_codes WHERE code = ?1",
+                params![code],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((max_uses, uses, expires_at, revoked)) = row else {
+            return Ok(false);
+        };
+        if revoked != 0 || uses >= max_uses || expires_at.map(|ts| ts <= now).unwrap_or(false) {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE invite_codes SET uses = uses + 1
+             WHERE code = ?1 AND uses < max_uses AND revoked = 0
+               AND (expires_at IS NULL OR expires_at > ?2)",
+            params![code, now],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    // -- blocked users ----------------------------------------------------
+
+    pub fn block_user(&self, blocker_id: &str, blocked_id: &str) -> DbResult<()> {
+        if blocker_id == blocked_id {
+            return Err(DbError::Invalid("нельзя заблокировать себя".into()));
+        }
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO blocked_users (blocker_id, blocked_id, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(blocker_id, blocked_id) DO NOTHING",
+            params![blocker_id, blocked_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn unblock_user(&self, blocker_id: &str, blocked_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM blocked_users WHERE blocker_id = ?1 AND blocked_id = ?2",
+            params![blocker_id, blocked_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn blocked_users(&self, blocker_id: &str) -> DbResult<Vec<BlockedUserDto>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT u.id, u.username, u.display_name, b.created_at
+             FROM blocked_users b JOIN users u ON u.id = b.blocked_id
+             WHERE b.blocker_id = ?1
+             ORDER BY b.created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![blocker_id], |r| {
+                Ok(BlockedUserDto {
+                    user_id: r.get(0)?,
+                    username: r.get(1)?,
+                    display_name: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn is_blocked(&self, blocker_id: &str, blocked_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM blocked_users WHERE blocker_id = ?1 AND blocked_id = ?2",
+            params![blocker_id, blocked_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Case-insensitive substring search over `username` and `display_name`.
+    /// The caller is excluded, and so is anyone with a block in either
+    /// direction (a person you blocked must not appear as an invite candidate).
+    pub fn search_users(
+        &self,
+        query: &str,
+        exclude_id: &str,
+        limit: i64,
+    ) -> DbResult<Vec<UserSearchResult>> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Escape LIKE wildcards so a literal `%` or `_` does not match everything.
+        let escaped = needle
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT u.id, u.username, u.display_name, u.avatar_id, u.avatar_hash
+             FROM users u
+             WHERE u.id <> ?1
+               AND (LOWER(u.username) LIKE ?2 ESCAPE '\\'
+                    OR LOWER(u.display_name) LIKE ?2 ESCAPE '\\')
+               AND NOT EXISTS (
+                    SELECT 1 FROM blocked_users b
+                    WHERE (b.blocker_id = ?1 AND b.blocked_id = u.id)
+                       OR (b.blocker_id = u.id AND b.blocked_id = ?1)
+               )
+             ORDER BY u.username ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![exclude_id, pattern, limit.clamp(1, 50)], |r| {
+                Ok(UserSearchResult {
+                    user_id: r.get(0)?,
+                    username: r.get(1)?,
+                    display_name: r.get(2)?,
+                    avatar_id: r.get(3)?,
+                    avatar_hash: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // -- group invitations ---------------------------------------------------
+
+    /// Create a `pending` invite unless this pair already has one. Returns the
+    /// new invite id, or `None` when a live invite already existed.
+    pub fn create_group_invite(
+        &self,
+        chat_id: &str,
+        inviter_id: &str,
+        invitee_id: &str,
+        now: i64,
+    ) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        let id = uuid::Uuid::new_v4().to_string();
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO group_invites
+                 (id, chat_id, inviter_id, invitee_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+            params![id, chat_id, inviter_id, invitee_id, now],
+        )?;
+        Ok((changed > 0).then_some(id))
+    }
+
+    pub fn has_pending_group_invite(&self, chat_id: &str, invitee_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM group_invites
+             WHERE chat_id = ?1 AND invitee_id = ?2 AND status = 'pending'",
+            params![chat_id, invitee_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// One invite row with its current status.
+    pub fn group_invite(&self, invite_id: &str) -> DbResult<Option<GroupInviteRow>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT id, chat_id, inviter_id, invitee_id, status
+                 FROM group_invites WHERE id = ?1",
+                params![invite_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(
+            row.and_then(|(id, chat_id, inviter_id, invitee_id, status)| {
+                GroupInviteStatus::from_str_opt(&status)
+                    .map(|status| (id, chat_id, inviter_id, invitee_id, status))
+            }),
+        )
+    }
+
+    /// Move a live invite to a terminal state. Returns `false` when someone
+    /// else already answered/cancelled it.
+    pub fn finish_group_invite(
+        &self,
+        invite_id: &str,
+        invitee_id: Option<&str>,
+        status: GroupInviteStatus,
+        now: i64,
+    ) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = match invitee_id {
+            Some(invitee) => conn.execute(
+                "UPDATE group_invites SET status = ?3, responded_at = ?4
+                 WHERE id = ?1 AND invitee_id = ?2 AND status = 'pending'",
+                params![invite_id, invitee, status.as_str(), now],
+            )?,
+            None => conn.execute(
+                "UPDATE group_invites SET status = ?2, responded_at = ?3
+                 WHERE id = ?1 AND status = 'pending'",
+                params![invite_id, status.as_str(), now],
+            )?,
+        };
+        Ok(changed > 0)
+    }
+
+    /// Atomically flip a `pending` invite to `accepted` and add the invitee to
+    /// the group. Returns the chat id, or `None` when the invite is not theirs
+    /// or was already answered/cancelled.
+    pub fn accept_group_invite(
+        &self,
+        invite_id: &str,
+        invitee_id: &str,
+        role: ChatMemberRole,
+        now: i64,
+    ) -> DbResult<Option<String>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let row = tx
+            .query_row(
+                "SELECT chat_id, invitee_id, status FROM group_invites WHERE id = ?1",
+                params![invite_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((chat_id, owner, status)) = row else {
+            return Ok(None);
+        };
+        if owner != invitee_id || status != GroupInviteStatus::Pending.as_str() {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE group_invites SET status = 'accepted', responded_at = ?2
+             WHERE id = ?1 AND status = 'pending'",
+            params![invite_id, now],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO chat_members (chat_id, user_id, joined_at, role)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![chat_id, invitee_id, now, role.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(Some(chat_id))
+    }
+
+    /// `pending` invites of one group, for the admin card.
+    pub fn pending_group_invites(&self, chat_id: &str) -> DbResult<Vec<GroupInviteInfo>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT gi.id, gi.chat_id, gi.invitee_id, u.username, u.display_name,
+                    u.avatar_id, u.avatar_hash, gi.inviter_id, gi.created_at
+             FROM group_invites gi JOIN users u ON u.id = gi.invitee_id
+             WHERE gi.chat_id = ?1 AND gi.status = 'pending'
+             ORDER BY gi.created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![chat_id], |r| {
+                Ok(GroupInviteInfo {
+                    id: r.get(0)?,
+                    chat_id: r.get(1)?,
+                    invitee_id: r.get(2)?,
+                    invitee_username: r.get(3)?,
+                    invitee_display_name: r.get(4)?,
+                    avatar_id: r.get(5)?,
+                    avatar_hash: r.get(6)?,
+                    inviter_id: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Incoming `pending` invites of one user, with a group snapshot.
+    pub fn incoming_group_invites(&self, user_id: &str) -> DbResult<Vec<GroupInviteDto>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT gi.id, gi.chat_id, c.title, c.description, c.avatar_hash,
+                    (SELECT COUNT(*) FROM chat_members cm WHERE cm.chat_id = c.id),
+                    gi.inviter_id, u.username, u.display_name, gi.created_at
+             FROM group_invites gi
+             JOIN chats c ON c.id = gi.chat_id
+             JOIN users u ON u.id = gi.inviter_id
+             WHERE gi.invitee_id = ?1 AND gi.status = 'pending'
+             ORDER BY gi.created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(GroupInviteDto {
+                    id: r.get(0)?,
+                    chat_id: r.get(1)?,
+                    chat_title: r.get(2)?,
+                    chat_description: r.get(3)?,
+                    chat_avatar_hash: r.get(4)?,
+                    member_count: r.get(5)?,
+                    inviter_id: r.get(6)?,
+                    inviter_username: r.get(7)?,
+                    inviter_display_name: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Same shape as `incoming_group_invites`, but for exactly one invite.
+    pub fn group_invite_dto(&self, invite_id: &str) -> DbResult<Option<GroupInviteDto>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT gi.id, gi.chat_id, c.title, c.description, c.avatar_hash,
+                        (SELECT COUNT(*) FROM chat_members cm WHERE cm.chat_id = c.id),
+                        gi.inviter_id, u.username, u.display_name, gi.created_at
+                 FROM group_invites gi
+                 JOIN chats c ON c.id = gi.chat_id
+                 JOIN users u ON u.id = gi.inviter_id
+                 WHERE gi.id = ?1",
+                params![invite_id],
+                |r| {
+                    Ok(GroupInviteDto {
+                        id: r.get(0)?,
+                        chat_id: r.get(1)?,
+                        chat_title: r.get(2)?,
+                        chat_description: r.get(3)?,
+                        chat_avatar_hash: r.get(4)?,
+                        member_count: r.get(5)?,
+                        inviter_id: r.get(6)?,
+                        inviter_username: r.get(7)?,
+                        inviter_display_name: r.get(8)?,
+                        created_at: r.get(9)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    // -- device-to-device history bundles ----------------------------------
+
+    /// Store an already-encrypted bundle and drop this user's expired ones.
+    /// Returns the row id so a sealed bundle can be announced over WS.
+    pub fn store_sync_bundle(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        bundle: &str,
+        target_device_id: Option<&str>,
+    ) -> DbResult<String> {
+        let conn = self.conn();
+        let now = now_ms();
+        conn.execute(
+            "DELETE FROM sync_bundles WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        let id = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO sync_bundles
+                (id, user_id, device_id, bundle, target_device_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                user_id,
+                device_id,
+                bundle,
+                target_device_id,
+                now,
+                now + SYNC_BUNDLE_TTL_MS
+            ],
+        )?;
+        Ok(id)
+    }
+
+    /// Newest live bundle addressed to this device: a sealed automatic snapshot
+    /// first, then a legacy passphrase bundle from another device.
+    pub fn latest_sync_bundle(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> DbResult<Option<SyncBundleDto>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT id, bundle, created_at, expires_at FROM sync_bundles
+                 WHERE user_id = ?1 AND device_id <> ?2 AND expires_at > ?3
+                   AND (target_device_id IS NULL OR target_device_id = ?2)
+                 ORDER BY (target_device_id = ?2) DESC, created_at DESC LIMIT 1",
+                params![user_id, device_id, now_ms()],
+                |r| {
+                    Ok(SyncBundleDto {
+                        id: r.get(0)?,
+                        bundle: r.get(1)?,
+                        created_at: r.get(2)?,
+                        expires_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// One bundle addressed to this device (or to any device of the account
+    /// when `target_device_id` is NULL). Reading consumes it.
+    pub fn take_sync_bundle(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        bundle_id: &str,
+    ) -> DbResult<Option<SyncBundleDto>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT id, bundle, created_at, expires_at FROM sync_bundles
+                 WHERE id = ?1 AND user_id = ?2
+                   AND (target_device_id IS NULL OR target_device_id = ?3)
+                   AND expires_at > ?4",
+                params![bundle_id, user_id, device_id, now_ms()],
+                |r| {
+                    Ok(SyncBundleDto {
+                        id: r.get(0)?,
+                        bundle: r.get(1)?,
+                        created_at: r.get(2)?,
+                        expires_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        if row.is_some() {
+            conn.execute("DELETE FROM sync_bundles WHERE id = ?1", params![bundle_id])?;
+        }
+        Ok(row)
+    }
+
+    pub fn delete_sync_bundle(&self, user_id: &str, bundle_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM sync_bundles WHERE id = ?1 AND user_id = ?2",
+            params![bundle_id, user_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // -- chats ------------------------------------------------------------
+
+    /// Explicit group chat. Used by the UI/tests; direct chats keep using
+    /// [`Db::get_or_create_direct_chat`].
+    pub fn create_group_chat(&self, title: &str) -> DbResult<String> {
+        self.create_group_chat_with_flags(title, false, false)
+    }
+
+    /// Group chat that may also be a news channel (only the admin publishes
+    /// feed posts, members read and optionally comment).
+    pub fn create_group_chat_with_flags(
+        &self,
+        title: &str,
+        is_channel: bool,
+        comments_enabled: bool,
+    ) -> DbResult<String> {
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let now = now_ms();
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO chats (id, kind, title, created_at, last_message_at,
+                    is_channel, comments_enabled)
+             VALUES (?1, 'group', ?2, ?3, ?3, ?4, ?5)",
+            params![
+                chat_id,
+                title,
+                now,
+                i64::from(is_channel),
+                i64::from(comments_enabled && is_channel)
+            ],
+        )?;
+        Ok(chat_id)
+    }
+
+    /// Direct chat between exactly two users, reusing an existing one.
+    pub fn get_or_create_direct_chat(&self, a: &str, b: &str) -> DbResult<String> {
+        let conn = self.conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT c.id FROM chats c
+                 JOIN chat_members m1 ON m1.chat_id = c.id AND m1.user_id = ?1
+                 JOIN chat_members m2 ON m2.chat_id = c.id AND m2.user_id = ?2
+                 WHERE c.kind = 'direct'
+                   AND (SELECT COUNT(*) FROM chat_members m3 WHERE m3.chat_id = c.id) = 2
+                 LIMIT 1",
+                params![a, b],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO chats (id, kind, title, created_at, last_message_at) VALUES (?1, 'direct', '', ?2, ?2)",
+            params![chat_id, now],
+        )?;
+        conn.execute(
+            "INSERT INTO chat_members (chat_id, user_id, joined_at) VALUES (?1, ?2, ?3), (?1, ?4, ?3)",
+            params![chat_id, a, now, b],
+        )?;
+        Ok(chat_id)
+    }
+
+    /// The owner's single “Saved messages” chat, created on first use.
+    pub fn get_or_create_saved_chat(&self, user_id: &str) -> DbResult<String> {
+        let conn = self.conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT c.id FROM chats c
+                 JOIN chat_members m ON m.chat_id = c.id AND m.user_id = ?1
+                 WHERE c.kind = 'saved'
+                 LIMIT 1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO chats (id, kind, title, created_at, last_message_at)
+             VALUES (?1, 'saved', 'Избранное', ?2, ?2)",
+            params![chat_id, now],
+        )?;
+        conn.execute(
+            "INSERT INTO chat_members (chat_id, user_id, joined_at, role)
+             VALUES (?1, ?2, ?3, 'admin')",
+            params![chat_id, user_id, now],
+        )?;
+        Ok(chat_id)
+    }
+
+    pub fn chats_for_user(&self, user_id: &str) -> DbResult<Vec<ChatDto>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.kind, c.title, c.created_at, c.last_message_at,
+                    c.pinned_message_id, c.avatar_id, c.avatar_hash, c.description,
+                    cm.last_read_seq, cm.cleared_before_seq,
+                    c.is_channel, c.comments_enabled, c.is_official
+             FROM chats c JOIN chat_members cm ON cm.chat_id = c.id
+             WHERE cm.user_id = ?1
+             ORDER BY c.last_message_at DESC, c.created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                let kind_s: String = r.get(1)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    kind_s,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, i64>(11)? != 0,
+                    r.get::<_, i64>(12)? != 0,
+                    r.get::<_, i64>(13)? != 0,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (
+            chat_id,
+            kind_s,
+            chat_title,
+            created_at,
+            last_message_at,
+            pinned,
+            chat_avatar_id,
+            chat_avatar_hash,
+            chat_description,
+            my_read_seq,
+            my_cleared_seq,
+            is_channel,
+            comments_enabled,
+            is_official,
+        ) in rows
+        {
+            let kind = ChatKind::from_str_opt(&kind_s).unwrap_or(ChatKind::Direct);
+            let role_s: String = conn.query_row(
+                "SELECT role FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+                params![chat_id, user_id],
+                |r| r.get(0),
+            )?;
+            let role = ChatMemberRole::from_str_opt(&role_s).unwrap_or_default();
+            let peer_read_seq: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(last_read_seq), 0) FROM chat_members
+                 WHERE chat_id = ?1 AND user_id <> ?2",
+                params![chat_id, user_id],
+                |r| r.get(0),
+            )?;
+            let peer = if kind == ChatKind::Direct {
+                conn.query_row(
+                    "SELECT u.id, u.username, u.last_seen_at, u.avatar_id, u.avatar_hash
+                     FROM chat_members cm JOIN users u ON u.id = cm.user_id
+                     WHERE cm.chat_id = ?1 AND cm.user_id <> ?2 LIMIT 1",
+                    params![chat_id, user_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                        ))
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            };
+            let last = conn
+                .query_row(
+                    "SELECT kind, body, e2e_envelope, sender_id FROM messages
+                     WHERE chat_id = ?1 AND deleted = 0 AND thread_root_id IS NULL
+                       AND seq > ?2
+                     ORDER BY seq DESC LIMIT 1",
+                    params![chat_id, my_cleared_seq],
+                    |r| {
+                        let k: String = r.get(0)?;
+                        let body: Option<String> = r.get(1)?;
+                        let e2e: Option<String> = r.get(2)?;
+                        let sender: String = r.get(3)?;
+                        Ok((k, body, e2e, sender))
+                    },
+                )
+                .optional()?;
+            let last_sender_id = last.as_ref().map(|(_, _, _, sender)| sender.clone());
+            let last_message = last.map(|(k, body, e2e, _)| {
+                if e2e.is_some() {
+                    // Server cannot read E2E text; show a neutral marker.
+                    if k == "media" {
+                        "🔒 медиа".to_string()
+                    } else {
+                        "🔒 сообщение".to_string()
+                    }
+                } else {
+                    match body {
+                        Some(b) => b,
+                        None => {
+                            if k == "media" {
+                                "медиа".to_string()
+                            } else {
+                                String::new()
+                            }
+                        }
+                    }
+                }
+            });
+            out.push(ChatDto {
+                id: chat_id,
+                kind,
+                title: match &peer {
+                    Some((_, name, _, _, _)) => name.clone(),
+                    // Group chats keep the title chosen by the creator.
+                    None => chat_title,
+                },
+                peer_id: peer.as_ref().map(|(id, _, _, _, _)| id.clone()),
+                created_at,
+                last_message_at,
+                last_message,
+                last_message_sender_id: last_sender_id,
+                unread: 0,
+                role,
+                peer_online: false,
+                peer_presence_status: None,
+                peer_last_seen_at: peer.as_ref().map(|(_, _, seen, _, _)| *seen),
+                pinned_message_id: pinned,
+                avatar_id: peer
+                    .as_ref()
+                    .and_then(|(_, _, _, avatar, _)| avatar.clone())
+                    .or(chat_avatar_id),
+                avatar_hash: peer
+                    .as_ref()
+                    .and_then(|(_, _, _, _, hash)| hash.clone())
+                    .or(chat_avatar_hash),
+                description: chat_description,
+                last_read_seq: my_read_seq,
+                cleared_before_seq: my_cleared_seq,
+                peer_read_seq,
+                is_channel,
+                comments_enabled,
+                is_official,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Register/refresh one device identity and bind it to the newest session.
+    /// Returns `true` when this is a brand-new device (peers must refresh keys).
+    pub fn upsert_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        session_id: &str,
+        device_name: &str,
+        public_key: Option<&str>,
+    ) -> DbResult<bool> {
+        let device_id = device_id.trim();
+        if device_id.is_empty() {
+            return Ok(false);
+        }
+        let now = now_ms();
+        let conn = self.conn();
+        let existed: bool = conn
+            .query_row(
+                "SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_id = ?2",
+                params![device_id, user_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        conn.execute(
+            "INSERT INTO user_devices
+                (device_id, user_id, session_id, device_name, public_key, created_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(device_id) DO UPDATE SET
+                user_id = excluded.user_id,
+                session_id = excluded.session_id,
+                device_name = excluded.device_name,
+                public_key = COALESCE(excluded.public_key, user_devices.public_key),
+                last_seen_at = excluded.last_seen_at",
+            params![
+                device_id,
+                user_id,
+                session_id,
+                device_name.trim(),
+                public_key,
+                now
+            ],
+        )?;
+        Ok(!existed)
+    }
+
+    /// Move the current session onto a restored device identity (password
+    /// recovery on a clean install). The temporary device created by the
+    /// recovery login is dropped when nothing else uses it.
+    pub fn rebind_session_device(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        device_id: &str,
+        device_name: &str,
+        public_key: &str,
+    ) -> DbResult<bool> {
+        let device_id = device_id.trim();
+        if device_id.is_empty() {
+            return Err(DbError::Invalid("empty device id".into()));
+        }
+        let conn = self.conn();
+        let previous: Option<String> = conn
+            .query_row(
+                "SELECT device_id FROM sessions WHERE id = ?1 AND user_id = ?2",
+                params![session_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(previous) = previous else {
+            return Err(DbError::NotFound("session not found".into()));
+        };
+        // A device id belongs to exactly one account.
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT user_id FROM user_devices WHERE device_id = ?1",
+                params![device_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(owner) = owner {
+            if owner != user_id {
+                return Err(DbError::Invalid("device belongs to another user".into()));
+            }
+        }
+        conn.execute(
+            "UPDATE sessions SET device_id = ?2, device_name = ?3 WHERE id = ?1",
+            params![session_id, device_id, device_name.trim()],
+        )?;
+        drop(conn);
+        if !previous.trim().is_empty() && previous != device_id {
+            // Only drop the throwaway row this very session created.
+            self.remove_device_of_session(&previous, session_id)?;
+        }
+        self.upsert_device(
+            user_id,
+            device_id,
+            session_id,
+            device_name,
+            Some(public_key),
+        )
+    }
+
+    fn remove_device_of_session(&self, device_id: &str, session_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM user_devices WHERE device_id = ?1 AND session_id = ?2",
+            params![device_id, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_device(&self, device_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM user_devices WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Publish (or repair) the E2E public key of one device. Returns `true` when
+    /// peers must refresh their member-key snapshot: a new device row appeared
+    /// or a previously keyless/outdated row got a different key.
+    pub fn publish_device_key(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        session_id: &str,
+        device_name: &str,
+        public_key: &str,
+    ) -> DbResult<bool> {
+        let device_id = device_id.trim();
+        let public_key = public_key.trim();
+        if device_id.is_empty() || public_key.is_empty() {
+            return Ok(false);
+        }
+        let now = now_ms();
+        let conn = self.conn();
+        let previous: Option<Option<String>> = conn
+            .query_row(
+                "SELECT public_key FROM user_devices WHERE device_id = ?1 AND user_id = ?2",
+                params![device_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let changed = !matches!(&previous, Some(Some(key)) if key == public_key);
+        conn.execute(
+            "INSERT INTO user_devices
+                (device_id, user_id, session_id, device_name, public_key, created_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(device_id) DO UPDATE SET
+                user_id = excluded.user_id,
+                session_id = excluded.session_id,
+                device_name = CASE
+                    WHEN excluded.device_name = '' THEN user_devices.device_name
+                    ELSE excluded.device_name
+                END,
+                public_key = excluded.public_key,
+                last_seen_at = excluded.last_seen_at",
+            params![
+                device_id,
+                user_id,
+                session_id,
+                device_name.trim(),
+                public_key,
+                now
+            ],
+        )?;
+        Ok(changed)
+    }
+
+    /// One device row (used by tests / diagnostics).
+    pub fn device_row(
+        &self,
+        device_id: &str,
+    ) -> DbResult<Option<(String, String, Option<String>)>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT user_id, device_name, public_key FROM user_devices WHERE device_id = ?1",
+                params![device_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Devices of one user, newest session first. Rows are removed when their
+    /// session is revoked, so this is the set that can still decrypt new data.
+    pub fn devices_for_user(&self, user_id: &str) -> DbResult<Vec<ChatMemberDevice>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT device_id, device_name, public_key FROM user_devices
+             WHERE user_id = ?1 ORDER BY last_seen_at DESC, created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(ChatMemberDevice {
+                    device_id: r.get(0)?,
+                    device_name: r.get(1)?,
+                    public_key: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Whether `device_id` is an active device of `user_id`.
+    pub fn device_belongs_to(&self, user_id: &str, device_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let found = conn
+            .query_row(
+                "SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_id = ?2",
+                params![device_id, user_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        Ok(found)
+    }
+
+    /// Remember (or replace) the push token of one installation.
+    pub fn set_push_token(
+        &self,
+        device_id: &str,
+        user_id: &str,
+        platform: &str,
+        token: &str,
+        sandbox: bool,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO device_push_tokens
+                (device_id, user_id, platform, token, sandbox, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(device_id) DO UPDATE SET
+                user_id = excluded.user_id,
+                platform = excluded.platform,
+                token = excluded.token,
+                sandbox = excluded.sandbox,
+                updated_at = excluded.updated_at",
+            params![
+                device_id,
+                user_id,
+                platform,
+                token,
+                sandbox as i64,
+                now_ms()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Forget the token of one installation (logout / revoked session).
+    pub fn delete_push_token(&self, device_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM device_push_tokens WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Drop a token the push service reported as dead, unless the device has
+    /// meanwhile registered a fresh one.
+    pub fn delete_push_token_if(&self, device_id: &str, token: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM device_push_tokens WHERE device_id = ?1 AND token = ?2",
+            params![device_id, token],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Tokens that can receive a blind push for this user.
+    pub fn push_tokens_for_user(&self, user_id: &str) -> DbResult<Vec<PushToken>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT p.device_id, p.platform, p.token, p.sandbox, d.session_id
+             FROM device_push_tokens p
+             LEFT JOIN user_devices d ON d.device_id = p.device_id
+             WHERE p.user_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(PushToken {
+                    device_id: r.get(0)?,
+                    platform: r.get(1)?,
+                    token: r.get(2)?,
+                    sandbox: r.get::<_, i64>(3)? != 0,
+                    session_id: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Store (or refresh) one browser push subscription for a device.
+    /// Returns the subscription id.
+    pub fn upsert_web_push_subscription(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        endpoint: &str,
+        p256dh: &str,
+        auth: &str,
+    ) -> DbResult<String> {
+        let conn = self.conn();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO web_push_subscriptions
+                (id, user_id, device_id, endpoint, p256dh, auth, created_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(endpoint) DO UPDATE SET
+                user_id = excluded.user_id,
+                device_id = excluded.device_id,
+                p256dh = excluded.p256dh,
+                auth = excluded.auth,
+                last_seen_at = excluded.last_seen_at",
+            params![
+                uuid::Uuid::new_v4().simple().to_string(),
+                user_id,
+                device_id,
+                endpoint,
+                p256dh,
+                auth,
+                now
+            ],
+        )?;
+        let id: String = conn.query_row(
+            "SELECT id FROM web_push_subscriptions WHERE endpoint = ?1",
+            params![endpoint],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    }
+
+    /// Remove one subscription owned by `user_id`. A foreign id is reported as
+    /// "not found" so ids cannot be probed (IDOR-safe).
+    pub fn delete_web_push_subscription(&self, id: &str, user_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE id = ?1 AND user_id = ?2",
+            params![id, user_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Remove a subscription the push service reported gone (`404`/`410`).
+    pub fn delete_web_push_by_endpoint(&self, endpoint: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE endpoint = ?1",
+            params![endpoint],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Drop every subscription of a leaving installation (logout, revoke).
+    pub fn delete_web_push_for_device(&self, device_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        Ok(())
+    }
+
+    /// Subscriptions that may receive a blind push for this user, together with
+    /// the session currently bound to their device (to skip live sockets).
+    pub fn web_push_for_user(&self, user_id: &str) -> DbResult<Vec<WebPushRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT w.id, w.endpoint, w.p256dh, w.auth, d.session_id
+             FROM web_push_subscriptions w
+             LEFT JOIN user_devices d ON d.device_id = w.device_id
+             WHERE w.user_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(WebPushRow {
+                    id: r.get(0)?,
+                    endpoint: r.get(1)?,
+                    p256dh: r.get(2)?,
+                    auth: r.get(3)?,
+                    session_id: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Pending media acks of one device.
+    pub fn pending_media_for_device(&self, device_id: &str) -> DbResult<Vec<PendingMediaItem>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT mb.media_id, mb.type, mb.mime, mb.size_bytes, mb.sha256,
+                    mb.width, mb.height, mb.duration_ms,
+                    mb.message_id, mb.chat_id, mb.sender_id, m.e2e_envelope
+             FROM media_recipients r
+             JOIN media_blobs mb ON mb.media_id = r.media_id
+             LEFT JOIN messages m ON m.id = mb.message_id
+             WHERE r.device_id = ?1 AND r.state = 'pending' AND mb.status = 'relay'
+             ORDER BY mb.created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![device_id], |r| {
+                let kind_s: String = r.get(1)?;
+                let envelope: Option<String> = r.get(11)?;
+                Ok(PendingMediaItem {
+                    media: MediaInfo {
+                        media_id: r.get(0)?,
+                        kind: kind_s.parse::<MediaKind>().unwrap_or(MediaKind::File),
+                        mime: r.get(2)?,
+                        size_bytes: r.get(3)?,
+                        sha256: r.get(4)?,
+                        width: r.get(5)?,
+                        height: r.get(6)?,
+                        duration_ms: r.get(7)?,
+                    },
+                    message_id: r.get(8)?,
+                    chat_id: r.get(9)?,
+                    sender_id: r.get(10)?,
+                    e2e: envelope.and_then(|s| serde_json::from_str(&s).ok()),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Drop every pending ack of a revoked device. Returns `(media_id, path)`
+    /// for blobs whose last pending recipient disappeared.
+    pub fn drop_device_pending(&self, device_id: &str) -> DbResult<Vec<(String, String)>> {
+        let conn = self.conn();
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT media_id FROM media_recipients
+                 WHERE device_id = ?1 AND state = 'pending'",
+            )?;
+            let rows = stmt
+                .query_map(params![device_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        conn.execute(
+            "DELETE FROM media_recipients WHERE device_id = ?1 AND state = 'pending'",
+            params![device_id],
+        )?;
+        let mut released = Vec::new();
+        for media_id in ids {
+            let pending: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM media_recipients WHERE media_id = ?1 AND state = 'pending'",
+                params![media_id],
+                |r| r.get(0),
+            )?;
+            if pending == 0 {
+                let location: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT tmp_path, status FROM media_blobs WHERE media_id = ?1",
+                        params![media_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((path, status)) = location {
+                    if status != "deleted" {
+                        released.push((media_id, path));
+                    }
+                }
+            }
+        }
+        Ok(released)
+    }
+
+    /// Published identity keys of every member of a chat. The sender needs these
+    /// to wrap the per-message key separately for each active device.
+    pub fn chat_member_keys(&self, chat_id: &str) -> DbResult<Vec<ChatMemberKey>> {
+        let members = self.chat_member_ids(chat_id)?;
+        let mut out = Vec::with_capacity(members.len());
+        for user_id in members {
+            let Some(user) = self.user_by_id(&user_id)? else {
+                continue;
+            };
+            let role = self
+                .chat_member_role(chat_id, &user_id)?
+                .unwrap_or_default();
+            let devices = self.devices_for_user(&user_id)?;
+            let devices = devices
+                .into_iter()
+                .filter(|d| {
+                    d.public_key
+                        .as_deref()
+                        .is_some_and(|key| !key.trim().is_empty())
+                })
+                .collect();
+            out.push(ChatMemberKey {
+                user_id,
+                username: user.username,
+                display_name: user.display_name,
+                public_key: user.public_key,
+                role,
+                devices,
+                avatar_id: user.avatar_id,
+                avatar_hash: user.avatar_hash,
+            });
+        }
+        out.sort_by(|a, b| a.username.cmp(&b.username));
+        Ok(out)
+    }
+
+    pub fn chat_member_ids(&self, chat_id: &str) -> DbResult<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT user_id FROM chat_members WHERE chat_id = ?1")?;
+        let ids = stmt
+            .query_map(params![chat_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// Direct-chat peers of `user_id`. Presence only matters for one-to-one
+    /// chats, so group members are deliberately left out of the fan-out.
+    pub fn direct_chat_peers_for_user(&self, user_id: &str) -> DbResult<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT cm2.user_id
+             FROM chat_members cm1
+             JOIN chats c ON c.id = cm1.chat_id AND c.kind = 'direct'
+             JOIN chat_members cm2 ON cm2.chat_id = cm1.chat_id
+             WHERE cm1.user_id = ?1 AND cm2.user_id <> ?1",
+        )?;
+        let ids = stmt
+            .query_map(params![user_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    pub fn add_chat_member(&self, chat_id: &str, user_id: &str) -> DbResult<()> {
+        self.add_chat_member_with_role(chat_id, user_id, ChatMemberRole::Member)
+    }
+
+    pub fn add_chat_member_with_role(
+        &self,
+        chat_id: &str,
+        user_id: &str,
+        role: ChatMemberRole,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_members (chat_id, user_id, joined_at, role)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![chat_id, user_id, now_ms(), role.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Role of one user inside a chat, or `None` when they are not a member.
+    pub fn chat_member_role(
+        &self,
+        chat_id: &str,
+        user_id: &str,
+    ) -> DbResult<Option<ChatMemberRole>> {
+        let conn = self.conn();
+        let role: Option<String> = conn
+            .query_row(
+                "SELECT role FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+                params![chat_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(role.and_then(|s| ChatMemberRole::from_str_opt(&s)))
+    }
+
+    pub fn chat_kind(&self, chat_id: &str) -> DbResult<Option<ChatKind>> {
+        let conn = self.conn();
+        let kind: Option<String> = conn
+            .query_row(
+                "SELECT kind FROM chats WHERE id = ?1",
+                params![chat_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(kind.and_then(|s| ChatKind::from_str_opt(&s)))
+    }
+
+    pub fn is_member(&self, chat_id: &str, user_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+            params![chat_id, user_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn member_count(&self, chat_id: &str) -> DbResult<i64> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM chat_members WHERE chat_id = ?1",
+            params![chat_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn admin_count(&self, chat_id: &str) -> DbResult<i64> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM chat_members WHERE chat_id = ?1 AND role = 'admin'",
+            params![chat_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The member who joined earliest (used for automatic admin transfer).
+    pub fn earliest_member(&self, chat_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT user_id FROM chat_members WHERE chat_id = ?1
+                 ORDER BY joined_at ASC, rowid ASC LIMIT 1",
+                params![chat_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn update_chat_title(&self, chat_id: &str, title: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE chats SET title = ?2 WHERE id = ?1",
+            params![chat_id, title],
+        )?;
+        Ok(())
+    }
+
+    /// Set or clear the chat description (`None` clears it).
+    pub fn update_chat_description(
+        &self,
+        chat_id: &str,
+        description: Option<&str>,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE chats SET description = ?2 WHERE id = ?1",
+            params![chat_id, description],
+        )?;
+        Ok(())
+    }
+
+    /// Update the owner's display name, bio and/or read-receipt preference.
+    /// `None` leaves a field alone; an empty bio is stored as NULL.
+    pub fn update_user_profile(
+        &self,
+        user_id: &str,
+        display_name: Option<&str>,
+        bio: Option<&str>,
+        read_receipts_enabled: Option<bool>,
+    ) -> DbResult<UserDto> {
+        let conn = self.conn();
+        if let Some(name) = display_name {
+            conn.execute(
+                "UPDATE users SET display_name = ?2 WHERE id = ?1",
+                params![user_id, name],
+            )?;
+        }
+        if let Some(bio) = bio {
+            let value = (!bio.trim().is_empty()).then(|| bio.trim());
+            conn.execute(
+                "UPDATE users SET bio = ?2 WHERE id = ?1",
+                params![user_id, value],
+            )?;
+        }
+        if let Some(enabled) = read_receipts_enabled {
+            conn.execute(
+                "UPDATE users SET read_receipts_enabled = ?2 WHERE id = ?1",
+                params![user_id, i64::from(enabled)],
+            )?;
+        }
+        // IMPORTANT: release the connection guard before calling another `Db`
+        // method. `conn()` is a non-reentrant `std::sync::Mutex`; re-locking it
+        // on the same thread deadlocks the whole relay forever (this exact
+        // pattern froze production on a 1 vCPU VPS).
+        drop(conn);
+        self.user_by_id(user_id)?
+            .ok_or_else(|| DbError::NotFound("user not found".into()))
+    }
+
+    /// Advance the user's read position in a chat. Returns `true` when it moved
+    /// forward (so the relay only broadcasts real changes).
+    pub fn mark_chat_read(
+        &self,
+        chat_id: &str,
+        user_id: &str,
+        last_read_seq: i64,
+    ) -> DbResult<bool> {
+        let conn = self.conn();
+        let current: Option<i64> = conn
+            .query_row(
+                "SELECT last_read_seq FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+                params![chat_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        if last_read_seq <= current {
+            return Ok(false);
+        }
+        conn.execute(
+            "UPDATE chat_members SET last_read_seq = ?3 WHERE chat_id = ?1 AND user_id = ?2",
+            params![chat_id, user_id, last_read_seq],
+        )?;
+        Ok(true)
+    }
+
+    /// Read the requesting member's “clear history” boundary. A non-member gets
+    /// `0`; callers check membership separately when they need a 404.
+    pub fn cleared_before_seq(&self, chat_id: &str, user_id: &str) -> DbResult<i64> {
+        let conn = self.conn();
+        let boundary: Option<i64> = conn
+            .query_row(
+                "SELECT cleared_before_seq FROM chat_members
+                 WHERE chat_id = ?1 AND user_id = ?2",
+                params![chat_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(boundary.unwrap_or(0))
+    }
+
+    /// Raise the member's per-device “clear history” boundary monotonically.
+    /// Returns the effective boundary and whether it actually moved, so callers
+    /// only broadcast a redundant no-op to the account's other sessions.
+    pub fn set_cleared_before_seq(
+        &self,
+        chat_id: &str,
+        user_id: &str,
+        cleared_before_seq: i64,
+    ) -> DbResult<(i64, bool)> {
+        let conn = self.conn();
+        let current: Option<i64> = conn
+            .query_row(
+                "SELECT cleared_before_seq FROM chat_members
+                 WHERE chat_id = ?1 AND user_id = ?2",
+                params![chat_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Err(DbError::NotFound("chat member not found".into()));
+        };
+        let target = current.max(cleared_before_seq.max(0));
+        let advanced = target > current;
+        if advanced {
+            conn.execute(
+                "UPDATE chat_members SET cleared_before_seq = MAX(cleared_before_seq, ?3)
+                 WHERE chat_id = ?1 AND user_id = ?2",
+                params![chat_id, user_id, target],
+            )?;
+        }
+        Ok((target, advanced))
+    }
+
+    pub fn read_receipts_enabled(&self, user_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let value: Option<i64> = conn
+            .query_row(
+                "SELECT read_receipts_enabled FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(value.unwrap_or(1) != 0)
+    }
+
+    pub fn remove_chat_member(&self, chat_id: &str, user_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+            params![chat_id, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_member_role(
+        &self,
+        chat_id: &str,
+        user_id: &str,
+        role: ChatMemberRole,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE chat_members SET role = ?3 WHERE chat_id = ?1 AND user_id = ?2",
+            params![chat_id, user_id, role.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Drop a group nobody belongs to any more (messages cascade).
+    pub fn delete_chat(&self, chat_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM chats WHERE id = ?1", params![chat_id])?;
+        Ok(())
+    }
+
+    // -- avatars ----------------------------------------------------------
+
+    /// Store (or replace) an avatar for a user or a chat. The old blob row is
+    /// removed so a re-upload does not leak stale bytes.
+    pub fn set_avatar(
+        &self,
+        owner_kind: &str,
+        owner_id: &str,
+        avatar_id: &str,
+        bytes: &[u8],
+        mime: &str,
+        hash: &str,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM avatars WHERE owner_kind = ?1 AND owner_id = ?2",
+            params![owner_kind, owner_id],
+        )?;
+        conn.execute(
+            "INSERT INTO avatars (avatar_id, owner_kind, owner_id, bytes, mime, hash, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![avatar_id, owner_kind, owner_id, bytes, mime, hash, now_ms()],
+        )?;
+        let (table, column) = match owner_kind {
+            "user" => ("users", "id"),
+            "chat" => ("chats", "id"),
+            _ => return Ok(()),
+        };
+        conn.execute(
+            &format!("UPDATE {table} SET avatar_id = ?2, avatar_hash = ?3 WHERE {column} = ?1"),
+            params![owner_id, avatar_id, hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_avatar(&self, owner_kind: &str, owner_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM avatars WHERE owner_kind = ?1 AND owner_id = ?2",
+            params![owner_kind, owner_id],
+        )?;
+        let (table, column) = match owner_kind {
+            "user" => ("users", "id"),
+            "chat" => ("chats", "id"),
+            _ => return Ok(()),
+        };
+        conn.execute(
+            &format!("UPDATE {table} SET avatar_id = NULL, avatar_hash = NULL WHERE {column} = ?1"),
+            params![owner_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn avatar(&self, avatar_id: &str) -> DbResult<Option<(Vec<u8>, String, String)>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT bytes, mime, hash FROM avatars WHERE avatar_id = ?1",
+                params![avatar_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    // -- pinned messages ---------------------------------------------------
+
+    /// `None` unpins. The caller enforces group-admin / direct-chat rights.
+    pub fn set_pinned_message(&self, chat_id: &str, message_id: Option<&str>) -> DbResult<()> {
+        let conn = self.conn();
+        if let Some(message_id) = message_id {
+            let belongs: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND chat_id = ?2 AND deleted = 0)",
+                params![message_id, chat_id],
+                |r| r.get(0),
+            )?;
+            if !belongs {
+                return Err(DbError::Invalid(
+                    "message does not belong to the chat".into(),
+                ));
+            }
+        }
+        conn.execute(
+            "UPDATE chats SET pinned_message_id = ?2 WHERE id = ?1",
+            params![chat_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_last_seen(&self, user_id: &str, ts: i64) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE users SET last_seen_at = ?2 WHERE id = ?1",
+            params![user_id, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn last_seen_at(&self, user_id: &str) -> DbResult<Option<i64>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT last_seen_at FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Media ids attached to a message (for delete-for-everyone cleanup).
+    pub fn media_ids_for_message(&self, message_id: &str) -> DbResult<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT media_id FROM media_blobs WHERE message_id = ?1")?;
+        let ids = stmt
+            .query_map(params![message_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    // -- messages ---------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_message(
+        &self,
+        id: &str,
+        chat_id: &str,
+        sender_id: &str,
+        kind: MessageKind,
+        body: Option<&str>,
+        media_id: Option<&str>,
+        e2e_envelope: Option<&str>,
+        created_at: i64,
+        reply_to_message_id: Option<&str>,
+    ) -> DbResult<i64> {
+        self.insert_thread_message(
+            id,
+            chat_id,
+            sender_id,
+            kind,
+            body,
+            media_id,
+            e2e_envelope,
+            created_at,
+            reply_to_message_id,
+            None,
+        )
+    }
+
+    /// Insert one row, optionally as a comment of a channel feed post. Only
+    /// top-level rows (posts, normal messages, system lines) bump the chat's
+    /// `last_message_at`, so comments never reorder the chat list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_thread_message(
+        &self,
+        id: &str,
+        chat_id: &str,
+        sender_id: &str,
+        kind: MessageKind,
+        body: Option<&str>,
+        media_id: Option<&str>,
+        e2e_envelope: Option<&str>,
+        created_at: i64,
+        reply_to_message_id: Option<&str>,
+        thread_root_id: Option<&str>,
+    ) -> DbResult<i64> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE chat_id = ?1",
+            params![chat_id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO messages
+                (id, chat_id, sender_id, seq, kind, body, media_id, e2e_envelope, created_at,
+                 reply_to_message_id, thread_root_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                chat_id,
+                sender_id,
+                next_seq,
+                kind.as_str(),
+                body,
+                media_id,
+                e2e_envelope,
+                created_at,
+                reply_to_message_id,
+                thread_root_id
+            ],
+        )?;
+        if thread_root_id.is_none() {
+            tx.execute(
+                "UPDATE chats SET last_message_at = ?1 WHERE id = ?2",
+                params![created_at, chat_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(next_seq)
+    }
+
+    /// Insert a server-generated timeline event (group changes). Returns the
+    /// stored message so it can be broadcast.
+    pub fn insert_system_message(
+        &self,
+        chat_id: &str,
+        sender_id: &str,
+        body: &str,
+        created_at: i64,
+    ) -> DbResult<MessageDto> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let seq = self.insert_message(
+            &id,
+            chat_id,
+            sender_id,
+            MessageKind::System,
+            Some(body),
+            None,
+            None,
+            created_at,
+            None,
+        )?;
+        Ok(MessageDto {
+            id,
+            chat_id: chat_id.to_string(),
+            sender_id: sender_id.to_string(),
+            seq,
+            kind: MessageKind::System,
+            body: Some(body.to_string()),
+            created_at,
+            media: None,
+            e2e: None,
+            reply_to_message_id: None,
+            edited_at: None,
+            deleted: false,
+            reactions: Vec::new(),
+            thread_root_id: None,
+            comments_count: 0,
+            views_count: 0,
+        })
+    }
+
+    pub fn message_by_id(&self, id: &str) -> DbResult<Option<MessageDto>> {
+        let row = {
+            let conn = self.conn();
+            conn.query_row(
+                "SELECT m.id, m.chat_id, m.sender_id, m.seq, m.kind, m.body, m.media_id,
+                        m.created_at, m.e2e_envelope, m.reply_to_message_id, m.edited_at,
+                        m.deleted, m.thread_root_id,
+                        (SELECT COUNT(*) FROM messages c
+                          WHERE c.chat_id = m.chat_id AND c.thread_root_id = m.id
+                            AND c.deleted = 0),
+                        (SELECT COUNT(*) FROM message_views v WHERE v.message_id = m.id)
+                 FROM messages m WHERE m.id = ?1",
+                params![id],
+                map_message,
+            )
+            .optional()?
+            // Drop the connection guard before resolving media rows: `media_info`
+            // locks the same mutex, so holding it here would deadlock.
+        };
+        match row {
+            Some(mut m) => {
+                if let Some(media) = &m.media {
+                    let full = self.media_info(&media.media_id)?;
+                    if let Some(info) = full {
+                        m.media = Some(info);
+                    }
+                }
+                m.reactions = self.reactions_for(&m.id)?;
+                Ok(Some(m))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Aggregate reactions of one message as emoji groups.
+    pub fn reactions_for(&self, message_id: &str) -> DbResult<Vec<ReactionDto>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT emoji, user_id FROM message_reactions
+             WHERE message_id = ?1 ORDER BY created_at ASC, emoji ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![message_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(group_reactions(rows))
+    }
+
+    /// Toggle one user's reaction on a message. One reaction per user per
+    /// message; picking the same emoji removes it. Returns the new aggregate.
+    pub fn toggle_reaction(
+        &self,
+        message_id: &str,
+        user_id: &str,
+        emoji: &str,
+    ) -> DbResult<Vec<ReactionDto>> {
+        let conn = self.conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT emoji FROM message_reactions WHERE message_id = ?1 AND user_id = ?2",
+                params![message_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.as_deref() == Some(emoji) {
+            conn.execute(
+                "DELETE FROM message_reactions WHERE message_id = ?1 AND user_id = ?2",
+                params![message_id, user_id],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO message_reactions (message_id, user_id, emoji, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji,
+                    created_at = excluded.created_at",
+                params![message_id, user_id, emoji, now_ms()],
+            )?;
+        }
+        drop(conn);
+        self.reactions_for(message_id)
+    }
+
+    /// Author edit: replace the ciphertext and stamp `edited_at`. The plaintext
+    /// `body` column is never written for E2E messages.
+    pub fn edit_message(&self, id: &str, e2e_envelope: &str, edited_at: i64) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE messages SET e2e_envelope = ?2, edited_at = ?3
+             WHERE id = ?1 AND deleted = 0 AND kind = 'text'",
+            params![id, e2e_envelope, edited_at],
+        )?;
+        Ok(())
+    }
+
+    /// Delete for everyone: wipe body, envelope and media pointer, stamp a
+    /// monotonic per-chat tombstone and roll the chat preview back.
+    ///
+    /// Returns the tombstone stamp (`deleted_at`). Repeating the call for an
+    /// already-deleted row is idempotent and returns the original stamp.
+    pub fn delete_message_for_all(&self, id: &str) -> DbResult<i64> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let row: Option<(String, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT chat_id, deleted, deleted_at FROM messages WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((chat_id, already_deleted, existing_at)) = row else {
+            return Ok(0);
+        };
+        if already_deleted != 0 {
+            return Ok(existing_at.unwrap_or(0));
+        }
+        let max_at: Option<i64> = tx.query_row(
+            "SELECT MAX(deleted_at) FROM messages WHERE chat_id = ?1",
+            params![chat_id],
+            |r| r.get(0),
+        )?;
+        // `now_ms` can repeat inside one millisecond (and the wall clock can
+        // step back), so the stamp is `max(now, previous + 1)` per chat.
+        let deleted_at = now_ms().max(max_at.unwrap_or(0) + 1).max(1);
+        tx.execute(
+            "UPDATE messages SET deleted = 1, body = NULL, e2e_envelope = NULL,
+                media_id = NULL, edited_at = NULL, deleted_at = ?2 WHERE id = ?1",
+            params![id, deleted_at],
+        )?;
+        tx.execute(
+            "DELETE FROM message_reactions WHERE message_id = ?1",
+            params![id],
+        )?;
+        // The last message can be gone now: rewind the chat list timestamp to
+        // the newest surviving root post (comments never reorder a chat) and
+        // drop a pin that pointed at the tombstone.
+        tx.execute(
+            "UPDATE chats SET
+                 last_message_at = COALESCE(
+                     (SELECT MAX(m.created_at) FROM messages m
+                       WHERE m.chat_id = ?1 AND m.deleted = 0
+                         AND m.thread_root_id IS NULL), created_at),
+                 pinned_message_id = CASE WHEN pinned_message_id = ?2
+                     THEN NULL ELSE pinned_message_id END
+              WHERE id = ?1",
+            params![chat_id, id],
+        )?;
+        tx.commit()?;
+        Ok(deleted_at)
+    }
+
+    /// Tombstones of one chat newer than `after`, oldest first.
+    pub fn deletions_since(
+        &self,
+        chat_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> DbResult<Vec<MessageDeletionDto>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, chat_id, deleted_at, thread_root_id FROM messages
+             WHERE chat_id = ?1 AND deleted = 1 AND deleted_at IS NOT NULL
+               AND deleted_at > ?2
+             ORDER BY deleted_at ASC LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![chat_id, after, limit], |r| {
+                Ok(MessageDeletionDto {
+                    message_id: r.get(0)?,
+                    chat_id: r.get(1)?,
+                    deleted_at: r.get(2)?,
+                    thread_root_id: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Current pinned message of a chat (`None` when nothing is pinned).
+    pub fn pinned_message_id(&self, chat_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT pinned_message_id FROM chats WHERE id = ?1",
+                params![chat_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn messages_after(
+        &self,
+        chat_id: &str,
+        after_seq: i64,
+        limit: i64,
+    ) -> DbResult<Vec<MessageDto>> {
+        let rows = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.chat_id, m.sender_id, m.seq, m.kind, m.body, m.media_id,
+                        m.created_at, m.e2e_envelope, m.reply_to_message_id, m.edited_at,
+                        m.deleted, m.thread_root_id,
+                        (SELECT COUNT(*) FROM messages c
+                          WHERE c.chat_id = m.chat_id AND c.thread_root_id = m.id
+                            AND c.deleted = 0),
+                        (SELECT COUNT(*) FROM message_views v WHERE v.message_id = m.id)
+                 FROM messages m
+                 WHERE m.chat_id = ?1 AND m.seq > ?2 AND m.deleted = 0
+                   AND m.thread_root_id IS NULL
+                 ORDER BY m.seq ASC LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![chat_id, after_seq, limit], map_message)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+            // Guard released here; `media_info` below takes the same mutex.
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for mut m in rows {
+            if let Some(media) = &m.media {
+                m.media = self.media_info(&media.media_id)?;
+            }
+            m.reactions = self.reactions_for(&m.id)?;
+            out.push(m);
+        }
+        Ok(out)
+    }
+
+    /// Comments of one channel feed post, newest-first window returned in
+    /// ascending order (same shape as history pagination, but per thread).
+    pub fn comments_for_post(
+        &self,
+        chat_id: &str,
+        root_message_id: &str,
+        before_seq: Option<i64>,
+        limit: i64,
+    ) -> DbResult<Vec<MessageDto>> {
+        let rows = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.chat_id, m.sender_id, m.seq, m.kind, m.body, m.media_id,
+                        m.created_at, m.e2e_envelope, m.reply_to_message_id, m.edited_at,
+                        m.deleted, m.thread_root_id,
+                        (SELECT COUNT(*) FROM messages c
+                          WHERE c.chat_id = m.chat_id AND c.thread_root_id = m.id
+                            AND c.deleted = 0),
+                        (SELECT COUNT(*) FROM message_views v WHERE v.message_id = m.id)
+                 FROM messages m
+                 WHERE m.chat_id = ?1 AND m.thread_root_id = ?2 AND m.deleted = 0
+                   AND (?3 IS NULL OR m.seq < ?3)
+                 ORDER BY m.seq DESC LIMIT ?4",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![chat_id, root_message_id, before_seq, limit],
+                    map_message,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for mut m in rows {
+            if let Some(media) = &m.media {
+                m.media = self.media_info(&media.media_id)?;
+            }
+            m.reactions = self.reactions_for(&m.id)?;
+            out.push(m);
+        }
+        // Newest-first window -> ascending for rendering.
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Number of live comments under one feed post.
+    pub fn comments_count(&self, chat_id: &str, root_message_id: &str) -> DbResult<i64> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE chat_id = ?1 AND thread_root_id = ?2 AND deleted = 0",
+            params![chat_id, root_message_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Mark feed posts as viewed by one account (idempotent). Returns the fresh
+    /// unique-viewer count for every post that exists in this chat.
+    pub fn record_message_views(
+        &self,
+        chat_id: &str,
+        message_ids: &[String],
+        user_id: &str,
+    ) -> DbResult<Vec<(String, i64)>> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut out = Vec::new();
+        for id in message_ids {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM messages
+                     WHERE id = ?1 AND chat_id = ?2 AND thread_root_id IS NULL AND deleted = 0",
+                    params![id, chat_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO message_views (message_id, chat_id, user_id, viewed_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, chat_id, user_id, now],
+            )?;
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM message_views WHERE message_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            out.push((id.clone(), count));
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Channel flags of one chat: `(is_channel, comments_enabled, is_official)`.
+    pub fn chat_channel_flags(&self, chat_id: &str) -> DbResult<Option<(bool, bool, bool)>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT is_channel, comments_enabled, is_official FROM chats WHERE id = ?1",
+                params![chat_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? != 0,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, i64>(2)? != 0,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    /// Toggle news-channel flags. Comments can only be enabled on a channel.
+    pub fn set_channel_settings(
+        &self,
+        chat_id: &str,
+        is_channel: Option<bool>,
+        comments_enabled: Option<bool>,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        if let Some(value) = is_channel {
+            conn.execute(
+                "UPDATE chats SET is_channel = ?2 WHERE id = ?1",
+                params![chat_id, i64::from(value)],
+            )?;
+            if !value {
+                conn.execute(
+                    "UPDATE chats SET comments_enabled = 0 WHERE id = ?1",
+                    params![chat_id],
+                )?;
+            }
+        }
+        if let Some(value) = comments_enabled {
+            let channel: i64 = conn.query_row(
+                "SELECT is_channel FROM chats WHERE id = ?1",
+                params![chat_id],
+                |r| r.get(0),
+            )?;
+            if channel != 0 {
+                conn.execute(
+                    "UPDATE chats SET comments_enabled = ?2 WHERE id = ?1",
+                    params![chat_id, i64::from(value)],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The single official «Новости Связи» channel. Idempotent: creates it on
+    /// first start, heals its title/description/flags afterwards and enrolls
+    /// every existing account. Returns the chat id.
+    pub fn ensure_official_channel(&self) -> DbResult<String> {
+        const TITLE: &str = "Новости Связи";
+        const DESCRIPTION: &str = "Официальные обновления и новости мессенджера «Связь»";
+        let conn = self.conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM chats WHERE is_official = 1 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let chat_id = match existing {
+            Some(id) => {
+                conn.execute(
+                    "UPDATE chats SET kind = 'group', title = ?2, description = ?3,
+                            is_channel = 1, comments_enabled = 1
+                     WHERE id = ?1",
+                    params![id, TITLE, DESCRIPTION],
+                )?;
+                id
+            }
+            None => {
+                let id = uuid::Uuid::new_v4().to_string();
+                let now = now_ms();
+                conn.execute(
+                    "INSERT INTO chats (id, kind, title, description, created_at,
+                            last_message_at, is_channel, comments_enabled, is_official)
+                     VALUES (?1, 'group', ?2, ?3, ?4, ?4, 1, 1, 1)",
+                    params![id, TITLE, DESCRIPTION, now],
+                )?;
+                id
+            }
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_members (chat_id, user_id, joined_at, role)
+             SELECT ?1, id, ?2, 'member' FROM users",
+            params![chat_id, now_ms()],
+        )?;
+        Ok(chat_id)
+    }
+
+    /// Id of the official channel, without creating it.
+    pub fn official_channel_id(&self) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT id FROM chats WHERE is_official = 1 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Replace the plaintext body of a server-authored post (official news).
+    pub fn set_message_body(
+        &self,
+        message_id: &str,
+        body: Option<&str>,
+        edited_at: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE messages SET body = ?2, edited_at = ?3 WHERE id = ?1",
+            params![message_id, body, edited_at],
+        )?;
+        Ok(())
+    }
+
+    /// Enroll one account (a freshly registered user) into the official channel
+    /// when it exists. Returns the chat id so the caller can greet it.
+    pub fn enroll_in_official_channel(&self, user_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        let chat_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM chats WHERE is_official = 1 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(chat_id) = chat_id else {
+            return Ok(None);
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_members (chat_id, user_id, joined_at, role)
+             VALUES (?1, ?2, ?3, 'member')",
+            params![chat_id, user_id, now_ms()],
+        )?;
+        Ok(Some(chat_id))
+    }
+
+    /// Grant group-admin role in the official channel to the listed usernames.
+    pub fn grant_official_channel_admins(&self, usernames: &[String]) -> DbResult<usize> {
+        let conn = self.conn();
+        let chat_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM chats WHERE is_official = 1 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(chat_id) = chat_id else {
+            return Ok(0);
+        };
+        let mut granted = 0;
+        for name in usernames {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            granted += conn.execute(
+                "UPDATE chat_members SET role = 'admin'
+                 WHERE chat_id = ?1 AND user_id IN (SELECT id FROM users WHERE LOWER(username) = LOWER(?2))",
+                params![chat_id, trimmed],
+            )?;
+        }
+        Ok(granted)
+    }
+
+    /// Feed post / comment lookup for permission checks: `(thread_root_id,
+    /// deleted)`, or `None` when the message is not in this chat.
+    pub fn message_thread(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+    ) -> DbResult<Option<(Option<String>, bool)>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT thread_root_id, deleted FROM messages WHERE id = ?1 AND chat_id = ?2",
+                params![message_id, chat_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?)
+    }
+
+    // -- media ------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_media_blob(
+        &self,
+        media: &MediaInfo,
+        message_id: &str,
+        chat_id: &str,
+        sender_id: &str,
+        tmp_path: &str,
+        created_at: i64,
+        expires_at: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO media_blobs
+                (media_id, message_id, chat_id, sender_id, type, mime, size_bytes, tmp_path,
+                 sha256, status, created_at, expires_at, width, height, duration_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'relay', ?10, ?11, ?12, ?13, ?14)",
+            params![
+                media.media_id,
+                message_id,
+                chat_id,
+                sender_id,
+                media.kind.as_str(),
+                media.mime,
+                media.size_bytes,
+                tmp_path,
+                media.sha256,
+                created_at,
+                expires_at,
+                media.width,
+                media.height,
+                media.duration_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_media_recipient(
+        &self,
+        media_id: &str,
+        device_id: &str,
+        user_id: &str,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR IGNORE INTO media_recipients (media_id, device_id, user_id, state)
+             VALUES (?1, ?2, ?3, 'pending')",
+            params![media_id, device_id, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn media_info(&self, media_id: &str) -> DbResult<Option<MediaInfo>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT media_id, type, mime, size_bytes, sha256, width, height, duration_ms
+                 FROM media_blobs WHERE media_id = ?1",
+                params![media_id],
+                |r| {
+                    let kind_s: String = r.get(1)?;
+                    Ok(MediaInfo {
+                        media_id: r.get(0)?,
+                        kind: kind_s.parse::<MediaKind>().unwrap_or(MediaKind::File),
+                        mime: r.get(2)?,
+                        size_bytes: r.get(3)?,
+                        sha256: r.get(4)?,
+                        width: r.get(5)?,
+                        height: r.get(6)?,
+                        duration_ms: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Path + status of a relayed blob.
+    pub fn media_location(&self, media_id: &str) -> DbResult<Option<(String, String, String)>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT tmp_path, status, chat_id FROM media_blobs WHERE media_id = ?1",
+                params![media_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn media_message_id(&self, media_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT message_id FROM media_blobs WHERE media_id = ?1",
+                params![media_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Mark one device as delivered; returns how many device acks are pending.
+    pub fn acknowledge_delivery(&self, media_id: &str, device_id: &str) -> DbResult<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE media_recipients SET state = 'delivered', delivered_at = ?1
+             WHERE media_id = ?2 AND device_id = ?3",
+            params![now_ms(), media_id, device_id],
+        )?;
+        let pending: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM media_recipients WHERE media_id = ?1 AND state = 'pending'",
+            params![media_id],
+            |r| r.get(0),
+        )?;
+        Ok(pending)
+    }
+
+    pub fn mark_media_deleted(&self, media_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE media_blobs SET status = 'deleted' WHERE media_id = ?1",
+            params![media_id],
+        )?;
+        Ok(())
+    }
+
+    /// Rows whose TTL expired while still sitting in the relay.
+    pub fn expired_media(&self, now: i64) -> DbResult<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT media_id, tmp_path FROM media_blobs
+             WHERE status = 'relay' AND expires_at <= ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn all_live_relay_paths(&self) -> DbResult<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT tmp_path FROM media_blobs WHERE status <> 'deleted'")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn relay_status_counts(&self) -> DbResult<(i64, i64, i64)> {
+        let conn = self.conn();
+        let count = |s: &str| -> DbResult<i64> {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM media_blobs WHERE status = ?1",
+                params![s],
+                |r| r.get(0),
+            )?)
+        };
+        Ok((count("relay")?, count("delivered")?, count("deleted")?))
+    }
+
+    // -- resumable chunked uploads ---------------------------------------
+
+    pub fn create_media_upload(&self, row: &MediaUploadRow) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO media_upload_sessions
+                (upload_id, user_id, session_id, device_id, message_id, chat_id, kind, mime,
+                 width, height, duration_ms, size_bytes, chunk_count, sha256, blake3,
+                 e2e_envelope, reply_to_message_id, thread_root_id, created_at, expires_at,
+                 completed_media_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                     ?16, ?17, ?18, ?19, ?20, NULL)",
+            params![
+                row.upload_id,
+                row.user_id,
+                row.session_id,
+                row.device_id,
+                row.message_id,
+                row.chat_id,
+                row.kind.as_str(),
+                row.mime,
+                row.width,
+                row.height,
+                row.duration_ms,
+                row.size_bytes,
+                i64::from(row.chunk_count),
+                row.sha256,
+                row.blake3,
+                row.e2e_envelope,
+                row.reply_to_message_id,
+                row.thread_root_id,
+                row.created_at,
+                row.expires_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn media_upload(&self, upload_id: &str) -> DbResult<Option<MediaUploadRow>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT upload_id, user_id, session_id, device_id, message_id, chat_id, kind,
+                        mime, width, height, duration_ms, size_bytes, chunk_count, sha256,
+                        blake3, e2e_envelope, reply_to_message_id, thread_root_id, created_at,
+                        expires_at, completed_media_id
+                 FROM media_upload_sessions WHERE upload_id = ?1",
+                params![upload_id],
+                |r| {
+                    let kind: String = r.get(6)?;
+                    Ok(MediaUploadRow {
+                        upload_id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        session_id: r.get(2)?,
+                        device_id: r.get(3)?,
+                        message_id: r.get(4)?,
+                        chat_id: r.get(5)?,
+                        kind: kind.parse::<MediaKind>().unwrap_or(MediaKind::File),
+                        mime: r.get(7)?,
+                        width: r.get(8)?,
+                        height: r.get(9)?,
+                        duration_ms: r.get(10)?,
+                        size_bytes: r.get(11)?,
+                        chunk_count: r.get::<_, i64>(12)?.max(0) as u32,
+                        sha256: r.get(13)?,
+                        blake3: r.get(14)?,
+                        e2e_envelope: r.get(15)?,
+                        reply_to_message_id: r.get(16)?,
+                        thread_root_id: r.get(17)?,
+                        created_at: r.get(18)?,
+                        expires_at: r.get(19)?,
+                        completed_media_id: r.get(20)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// The unfinished session for a client message id, so a retry after a
+    /// crash resumes the same staging directory instead of starting over.
+    pub fn media_upload_for_message(
+        &self,
+        user_id: &str,
+        message_id: &str,
+    ) -> DbResult<Option<MediaUploadRow>> {
+        let conn = self.conn();
+        let upload_id = conn
+            .query_row(
+                "SELECT upload_id FROM media_upload_sessions
+                 WHERE user_id = ?1 AND message_id = ?2 AND completed_media_id IS NULL
+                 ORDER BY created_at DESC LIMIT 1",
+                params![user_id, message_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        drop(conn);
+        match upload_id {
+            Some(id) => self.media_upload(&id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn media_upload_chunk_blake3(
+        &self,
+        upload_id: &str,
+        chunk_index: u32,
+    ) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        let value = conn
+            .query_row(
+                "SELECT blake3 FROM media_upload_chunks
+                 WHERE upload_id = ?1 AND chunk_index = ?2",
+                params![upload_id, i64::from(chunk_index)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    /// `(chunk_index, size_bytes)` of the chunks already stored.
+    pub fn media_upload_chunks(&self, upload_id: &str) -> DbResult<Vec<(u32, i64)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT chunk_index, size_bytes FROM media_upload_chunks
+             WHERE upload_id = ?1 ORDER BY chunk_index ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![upload_id], |r| {
+                Ok((r.get::<_, i64>(0)?.max(0) as u32, r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn put_media_upload_chunk(
+        &self,
+        upload_id: &str,
+        chunk_index: u32,
+        size_bytes: i64,
+        blake3: &str,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO media_upload_chunks
+                (upload_id, chunk_index, size_bytes, blake3, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(upload_id, chunk_index) DO UPDATE SET
+                size_bytes = excluded.size_bytes,
+                blake3 = excluded.blake3,
+                created_at = excluded.created_at",
+            params![
+                upload_id,
+                i64::from(chunk_index),
+                size_bytes,
+                blake3,
+                now_ms()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn complete_media_upload(&self, upload_id: &str, media_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE media_upload_sessions SET completed_media_id = ?2 WHERE upload_id = ?1",
+            params![upload_id, media_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn expired_media_uploads(&self, now: i64) -> DbResult<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT upload_id FROM media_upload_sessions WHERE expires_at <= ?1")?;
+        let rows = stmt
+            .query_map(params![now], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_media_upload(&self, upload_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM media_upload_chunks WHERE upload_id = ?1",
+            params![upload_id],
+        )?;
+        conn.execute(
+            "DELETE FROM media_upload_sessions WHERE upload_id = ?1",
+            params![upload_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_media_blake3(&self, media_id: &str, blake3: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE media_blobs SET blake3 = ?2 WHERE media_id = ?1",
+            params![media_id, blake3],
+        )?;
+        Ok(())
+    }
+
+    pub fn media_blake3(&self, media_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        let value = conn
+            .query_row(
+                "SELECT blake3 FROM media_blobs WHERE media_id = ?1",
+                params![media_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(value)
+    }
+}
+
+/// Give every group without an admin its earliest member as the owner.
+fn ensure_group_admin_roles(conn: &Connection) -> rusqlite::Result<()> {
+    let groups = {
+        let mut stmt = conn.prepare("SELECT id FROM chats WHERE kind = 'group'")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for chat_id in groups {
+        let admins: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chat_members WHERE chat_id = ?1 AND role = 'admin'",
+            params![chat_id],
+            |r| r.get(0),
+        )?;
+        if admins > 0 {
+            continue;
+        }
+        conn.execute(
+            "UPDATE chat_members SET role = 'admin'
+             WHERE rowid = (SELECT rowid FROM chat_members
+                            WHERE chat_id = ?1
+                            ORDER BY joined_at ASC, rowid ASC LIMIT 1)",
+            params![chat_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Old databases stored sessions with `token` only. Give each row a stable id
+/// so the UI can address sessions without ever exposing the token.
+fn backfill_session_ids(conn: &Connection) -> rusqlite::Result<()> {
+    let tokens = {
+        let mut stmt = conn.prepare("SELECT token FROM sessions WHERE id IS NULL OR id = ''")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for token in tokens {
+        conn.execute(
+            "UPDATE sessions SET id = ?2, last_used_at = COALESCE(last_used_at, created_at),
+                expires_at = COALESCE(expires_at, created_at + ?3)
+             WHERE token = ?1",
+            params![token, uuid::Uuid::new_v4().to_string(), SESSION_TTL_MS],
+        )?;
+    }
+    Ok(())
+}
+
+/// Stage 7.1: acks are per device now. Older tables keyed by `user_id` cannot
+/// express two devices of one account, so an ephemeral ack table is rebuilt.
+/// Blobs that lose their acks are simply reaped by the relay TTL.
+fn migrate_media_recipients_to_devices(conn: &Connection) -> rusqlite::Result<()> {
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(media_recipients)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let has_device = columns.iter().any(|name| name == "device_id");
+    if has_device {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS media_recipients;
+         CREATE TABLE media_recipients (
+            media_id    TEXT NOT NULL REFERENCES media_blobs(media_id) ON DELETE CASCADE,
+            device_id   TEXT NOT NULL,
+            user_id     TEXT NOT NULL,
+            state       TEXT NOT NULL,
+            delivered_at INTEGER,
+            PRIMARY KEY (media_id, device_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_media_recipients_device
+            ON media_recipients(device_id, state);",
+    )?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|name| name == column);
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn map_user(r: &Row<'_>) -> rusqlite::Result<UserDto> {
+    Ok(UserDto {
+        id: r.get(0)?,
+        username: r.get(1)?,
+        display_name: r.get(2)?,
+        created_at: r.get(3)?,
+        public_key: r.get(4)?,
+        is_server_admin: r.get(5)?,
+        avatar_id: r.get(6)?,
+        avatar_hash: r.get(7)?,
+        bio: r.get(8)?,
+        read_receipts_enabled: r.get(9)?,
+    })
+}
+
+/// Group raw `(emoji, user_id)` rows into pill DTOs, preserving first use order.
+fn group_reactions(rows: Vec<(String, String)>) -> Vec<ReactionDto> {
+    let mut out: Vec<ReactionDto> = Vec::new();
+    for (emoji, user_id) in rows {
+        match out.iter_mut().find(|r| r.emoji == emoji) {
+            Some(pill) => {
+                if !pill.user_ids.contains(&user_id) {
+                    pill.user_ids.push(user_id);
+                }
+            }
+            None => out.push(ReactionDto {
+                emoji,
+                user_ids: vec![user_id],
+            }),
+        }
+    }
+    out
+}
+
+fn map_message(r: &Row<'_>) -> rusqlite::Result<MessageDto> {
+    let kind_s: String = r.get(4)?;
+    let media_id: Option<String> = r.get(6)?;
+    let e2e_json: Option<String> = r.get(8)?;
+    Ok(MessageDto {
+        id: r.get(0)?,
+        chat_id: r.get(1)?,
+        sender_id: r.get(2)?,
+        seq: r.get(3)?,
+        kind: MessageKind::from_str_opt(&kind_s).unwrap_or(MessageKind::Text),
+        body: r.get(5)?,
+        created_at: r.get(7)?,
+        reply_to_message_id: r.get(9)?,
+        edited_at: r.get(10)?,
+        deleted: r.get::<_, i64>(11)? != 0,
+        reactions: Vec::new(),
+        thread_root_id: r.get(12)?,
+        comments_count: r.get(13)?,
+        views_count: r.get(14)?,
+        media: media_id.map(|id| MediaInfo {
+            media_id: id,
+            // Filled in by the caller when the full row is needed.
+            kind: MediaKind::File,
+            mime: String::new(),
+            size_bytes: 0,
+            sha256: String::new(),
+            width: None,
+            height: None,
+            duration_ms: None,
+        }),
+        e2e: e2e_json.and_then(|s| serde_json::from_str(&s).ok()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_users_chats_and_messages() {
+        let db = Db::open_in_memory().unwrap();
+        let alice = db.get_or_create_user("alice").unwrap();
+        let bob = db.get_or_create_user("bob").unwrap();
+        // Idempotent by username.
+        assert_eq!(db.get_or_create_user("alice").unwrap().id, alice.id);
+
+        let chat_id = db.get_or_create_direct_chat(&alice.id, &bob.id).unwrap();
+        let same = db.get_or_create_direct_chat(&alice.id, &bob.id).unwrap();
+        assert_eq!(chat_id, same, "direct chat must be reused");
+
+        let seq1 = db
+            .insert_message(
+                "m1",
+                &chat_id,
+                &alice.id,
+                MessageKind::Text,
+                Some("hi"),
+                None,
+                None,
+                1,
+                None,
+            )
+            .unwrap();
+        let seq2 = db
+            .insert_message(
+                "m2",
+                &chat_id,
+                &bob.id,
+                MessageKind::Text,
+                Some("yo"),
+                None,
+                None,
+                2,
+                None,
+            )
+            .unwrap();
+        assert_eq!((seq1, seq2), (1, 2));
+
+        let msgs = db.messages_after(&chat_id, 0, 50).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(db.messages_after(&chat_id, 1, 50).unwrap().len(), 1);
+
+        let chats = db.chats_for_user(&alice.id).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].peer_id.as_deref(), Some(bob.id.as_str()));
+        assert_eq!(chats[0].last_message.as_deref(), Some("yo"));
+    }
+
+    /// Fetching a media message over HTTP used to self-deadlock: the query held
+    /// the connection mutex while `media_info` tried to lock it again.
+    #[test]
+    fn messages_after_resolves_media_without_deadlock() {
+        let db = Db::open_in_memory().unwrap();
+        let alice = db.get_or_create_user("alice").unwrap();
+        let bob = db.get_or_create_user("bob").unwrap();
+        let chat_id = db.get_or_create_direct_chat(&alice.id, &bob.id).unwrap();
+
+        let media_id = "media-1";
+        db.insert_message(
+            "m-media",
+            &chat_id,
+            &alice.id,
+            MessageKind::Media,
+            None,
+            Some(media_id),
+            None,
+            1,
+            None,
+        )
+        .unwrap();
+        let info = MediaInfo {
+            media_id: media_id.to_string(),
+            kind: MediaKind::Photo,
+            mime: "application/octet-stream".to_string(),
+            size_bytes: 128,
+            sha256: "deadbeef".to_string(),
+            width: Some(64),
+            height: Some(64),
+            duration_ms: None,
+        };
+        db.insert_media_blob(&info, "m-media", &chat_id, &alice.id, "x", 1, i64::MAX)
+            .unwrap();
+
+        let msgs = db.messages_after(&chat_id, 0, 50).unwrap();
+        assert_eq!(msgs.len(), 1);
+        let media = msgs[0].media.as_ref().expect("media resolved");
+        assert_eq!(media.media_id, media_id);
+        assert_eq!(media.width, Some(64));
+        assert_eq!(
+            db.message_by_id("m-media").unwrap().unwrap().media,
+            Some(info)
+        );
+    }
+
+    #[test]
+    fn sessions_resolve_to_users() {
+        let db = Db::open_in_memory().unwrap();
+        let u = db.get_or_create_user("carol").unwrap();
+        let token = db.create_session(&u.id, "dev-test", "test").unwrap().0;
+        assert_eq!(db.user_by_token(&token).unwrap().unwrap().id, u.id);
+        assert!(db.user_by_token("nope").unwrap().is_none());
+    }
+
+    /// Regression: a pre-7.1 database has `media_recipients` without
+    /// `device_id`. `CREATE INDEX idx_media_recipients_device` used to run in the
+    /// first schema batch, i.e. before the rebuild, and aborted startup with
+    /// “no such column: device_id”.
+    #[test]
+    fn migrates_legacy_media_recipients_before_creating_the_index() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("server.db");
+        {
+            let raw = Connection::open(&path).expect("raw db");
+            raw.execute_batch(
+                "CREATE TABLE media_blobs (
+                     media_id TEXT PRIMARY KEY,
+                     message_id TEXT NOT NULL,
+                     chat_id TEXT NOT NULL,
+                     sender_id TEXT NOT NULL,
+                     type TEXT NOT NULL,
+                     mime TEXT NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     tmp_path TEXT NOT NULL,
+                     sha256 TEXT NOT NULL,
+                     status TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     expires_at INTEGER NOT NULL,
+                     width INTEGER,
+                     height INTEGER,
+                     duration_ms INTEGER
+                 );
+                 CREATE TABLE media_recipients (
+                     media_id    TEXT NOT NULL,
+                     user_id     TEXT NOT NULL,
+                     state       TEXT NOT NULL,
+                     delivered_at INTEGER,
+                     PRIMARY KEY (media_id, user_id)
+                 );
+                 INSERT INTO media_recipients VALUES ('old-media', 'u1', 'pending', NULL);",
+            )
+            .expect("legacy schema");
+        }
+
+        let db = Db::open(&path).expect("opening an old database must not fail");
+        {
+            let conn = db.conn();
+            let has_device: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('media_recipients')
+                     WHERE name = 'device_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_device, 1, "device_id was added by the rebuild");
+            let has_index: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'index' AND name = 'idx_media_recipients_device'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_index, 1, "index is created after the migration");
+        }
+
+        // The migrated table serves per-device acks like a fresh one.
+        let info = MediaInfo {
+            media_id: "m1".to_string(),
+            kind: MediaKind::File,
+            mime: "application/octet-stream".to_string(),
+            size_bytes: 1,
+            sha256: "deadbeef".to_string(),
+            width: None,
+            height: None,
+            duration_ms: None,
+        };
+        db.insert_media_blob(&info, "msg", "chat", "sender", "x", 1, i64::MAX)
+            .unwrap();
+        db.add_media_recipient("m1", "device-a", "u1").unwrap();
+        assert_eq!(db.acknowledge_delivery("m1", "device-a").unwrap(), 0);
+    }
+}

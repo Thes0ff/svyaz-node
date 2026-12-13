@@ -1,0 +1,33 @@
+[package]
+name = "messeger-audio-engine"
+description = "Native audio capture/playback (WASAPI/AAudio), RNNoise denoising and the voice DSP pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# Pure-Rust RNNoise (no C, no CMake). Default features pull the training CLI and
+# `dasp`; the library itself needs none of that.
+nnnoiseless = { version = "0.5", default-features = false }
+# libopus transpiled to Rust by c2rust: encoder + decoder, pure Rust, same
+# formats as the native library. No CMake/NDK toolchain.
+unsafe-libopus = "0.2"
+
+# Host audio I/O. On Windows cpal talks to WASAPI through the `windows` crate.
+# Android does not need `cpal` at all: the AAudio backend talks to the NDK
+# directly (see below), so keeping cpal out of the Android build avoids
+# compiling its unused AAudio host and the extra C++/Oboe plumbing.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+cpal = "0.17"
+
+# Android: open AAudio streams directly so the voice-communication usage and
+# input preset are set. `cpal`'s aaudio host does not expose either, and the OS
+# only enables echo cancellation / noise suppression for the voice profile.
+# `api-level-28` gates `AudioUsage`/`AudioInputPreset`: the NDK added those
+# symbols in Android 9, so `bundle.android.minSdkVersion` is 28 as well.
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", features = ["audio", "api-level-28"] }

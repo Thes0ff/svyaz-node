@@ -1,0 +1,10 @@
+# Disk safety: drive C: has almost no free space on this machine.
+# ALL build artifacts go to G:\Messeger\.cache\ — never to C:.
+[build]
+target-dir = "G:/Messeger/.cache/cargo-target"
+
+[net]
+git-fetch-with-cli = true
+
+[term]
+color = "auto"

@@ -1,0 +1,47 @@
+[package]
+name = "messeger-client-core"
+description = "Headless client core: local SQLite, media cache with LRU eviction, compression, relay networking"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+messeger-shared = { workspace = true }
+messeger-crypto = { workspace = true }
+messeger-media-sanitize = { workspace = true }
+messeger-transport = { workspace = true }
+messeger-audio-engine = { workspace = true }
+messeger-native-call = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+sha2 = { workspace = true }
+blake3 = { workspace = true }
+hex = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+rusqlite = { workspace = true }
+base64 = { workspace = true }
+image = { workspace = true }
+reqwest = { workspace = true }
+quinn = { workspace = true }
+hyper = { workspace = true }
+bytes = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+mime_guess = { workspace = true }
+x25519-dalek = { workspace = true }
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+rand = { workspace = true }
+argon2 = { workspace = true }
+zeroize = { workspace = true }
+tantivy = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+messeger-server = { workspace = true }
+base64 = { workspace = true }

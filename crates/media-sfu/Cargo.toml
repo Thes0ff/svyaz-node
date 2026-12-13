@@ -1,0 +1,28 @@
+[package]
+name = "messeger-media-sfu"
+description = "Embedded STUN/TURN relay and WebRTC SFU for group calls"
+version.workspace = true
+edition.workspace = true
+# `str0m` (the WebRTC stack) requires 1.89 / edition 2024; the rest of the
+# workspace is still on 1.80, so this crate pins its own floor.
+rust-version = "1.89"
+license.workspace = true
+
+[dependencies]
+messeger-shared = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+sha1 = "0.10"
+hmac = "0.12"
+md-5 = "0.10"
+hex = { workspace = true }
+str0m = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

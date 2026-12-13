@@ -1,0 +1,49 @@
+# Universal systemd unit for a self-hosted «Связь» node.
+#
+# This is a template, not a working deployment: copy it to
+# /etc/systemd/system/svyaz-server.service, adjust the paths to match your
+# server, then:
+#
+#   systemctl daemon-reload
+#   systemctl enable --now svyaz-server
+#
+# Layout used below (create it yourself):
+#   /opt/svyaz/svyaz-server      the release binary (built locally, never on the node)
+#   /etc/svyaz/server.env        secrets: DPI_TRANSPORT_KEY, TURN_SECRET, VAPID_*,
+#                                APNS_*, SUPER_ADMIN_USERNAMES, PUBLIC_URL, ...
+#   /var/lib/svyaz/              SQLite, tmp_relay/, releases/, search data
+#   /opt/svyaz/web/              `pnpm build:web` output served as the PWA
+#
+# The HTTP port is 8443 by default. Terminate TLS in nginx (or another reverse
+# proxy) on 443 and proxy to 127.0.0.1:8443, with the same proxy handling
+# `/ws`; the embedded UDP transports listen on their own ports (TURN 3578,
+# SFU 3579, optional obfuscated QUIC listener via DPI_UDP_LISTEN).
+
+[Unit]
+Description=Svyaz node (messenger relay, embedded SFU/TURN)
+Documentation=https://boosty.to/svyaz
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=svyaz
+Group=svyaz
+WorkingDirectory=/opt/svyaz
+ExecStart=/opt/svyaz/svyaz-server
+EnvironmentFile=-/etc/svyaz/server.env
+Environment=MESSENGER_BIND=127.0.0.1
+Environment=MESSENGER_PORT=8443
+Environment=MESSENGER_DATA_DIR=/var/lib/svyaz
+Restart=on-failure
+RestartSec=2
+# Keep the relay cheap on a small VPS and harden it a little.
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/svyaz
+
+[Install]
+WantedBy=multi-user.target

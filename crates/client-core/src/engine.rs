@@ -1,0 +1,8145 @@
+//! Headless client engine: auth, sync, relay upload/download, cache orchestration.
+//!
+//! The UI never talks to the network or SQLite directly — it calls these methods
+//! and listens to `EngineEvent`s.
+
+use crate::cache::{MediaCache, StoreOutcome};
+use crate::compress::{prepare_media, PreparedMedia};
+use crate::crypto::{
+    chunk_frame_ranges, decrypt_media, encrypt_media, encrypt_media_chunked, encrypt_message,
+    fingerprint, CryptoError, MessagePayload, RecipientKey,
+};
+use crate::db::{
+    ChatView, ClientDb, ClientDbError, DownloadedFile, MediaCategoryCount, MessageView,
+    PendingUploadRow, SearchHit, StorageStats,
+};
+use crate::http::Client as HttpClient;
+use crate::transport::{
+    ActiveTransport, HttpsWs, Transport, TransportMode, TransportSettings, TransportWs,
+};
+use futures_util::{SinkExt, StreamExt};
+use messeger_audio_engine::{
+    AudioDevices, AudioEngine, AudioError, AudioSettings, ErrorCallback, LevelCallback,
+    DEFAULT_DEVICE_ID,
+};
+use messeger_native_call::{
+    CallMode, IceServerConfig as NativeIceServerConfig, NativeCallConfig, NativeCallEvent,
+    NativeCallSession, SdpKind,
+};
+use messeger_shared::{
+    now_ms, AddMemberRequest, AdminRecoveryCodeResponse, AdminUserDto, ApiErrorBody,
+    BackupCodesResponse, BlockedUserDto, CallDto, CallKind, CallSignal, ChangePasswordRequest,
+    ChannelViewCount, ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatMemberDevice,
+    ChatMemberKey, ChatMemberRole, ClientEvent, CreateChatRequest, CreateGroupChatRequest,
+    CreateInviteRequest, CreateInvitesRequest, EditMessageRequest, FeedbackCreated,
+    FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo, GroupCallParticipant,
+    GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse, IceServerConfig,
+    IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge,
+    LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
+    MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto,
+    MessageDto, MessageKind, PasswordConfirmRequest, PresenceStatus, PublishDeviceKeyRequest,
+    PushTokenRequest, ReactionDto, RebindDeviceRequest, RecoverWithAdminCodeRequest,
+    RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
+    RegisterRequest, ReleaseInfo, SecurityStatus, SendReactionRequest, SendTextRequest,
+    ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest,
+    SyncBundleDto, SyncBundleRequest, TotpEnableRequest, TotpEnableResponse, TotpSetupResponse,
+    UpdateChannelSettingsRequest, UpdateChatRequest, UpdateProfileRequest, UserDto,
+    UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES, E2E_VERSION,
+    MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::broadcast;
+use tracing::{debug, info, warn};
+use zeroize::Zeroize;
+
+/// Settings key: files up to this size are downloaded automatically; bigger
+/// ones stay `deferred` until the user asks for them explicitly.
+pub const SETTING_AUTO_DOWNLOAD: &str = "auto_download_max_bytes";
+
+/// Voice preferences (stage 3A). They live in the profile's local SQLite and
+/// are never sent to the relay: which microphone someone uses is theirs alone.
+pub const SETTING_AUDIO_NOISE: &str = "audio_noise_suppression";
+pub const SETTING_AUDIO_INPUT: &str = "audio_input_device";
+pub const SETTING_AUDIO_OUTPUT: &str = "audio_output_device";
+/// Whether calls use the native `str0m` media plane instead of the WebView's
+/// WebRTC. Kept local to the profile: the relay never learns the choice.
+pub const SETTING_AUDIO_NATIVE_CALLS: &str = "audio_native_calls";
+
+fn setting_is_on(value: Option<String>, fallback: bool) -> bool {
+    match value.as_deref() {
+        Some("0" | "false" | "off") => false,
+        Some(_) => true,
+        None => fallback,
+    }
+}
+
+fn load_audio_settings(db: &ClientDb) -> AudioSettings {
+    AudioSettings {
+        noise_suppression: setting_is_on(db.get_setting(SETTING_AUDIO_NOISE).ok().flatten(), true),
+        input_device_id: db
+            .get_setting(SETTING_AUDIO_INPUT)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| DEFAULT_DEVICE_ID.to_string()),
+        output_device_id: db
+            .get_setting(SETTING_AUDIO_OUTPUT)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| DEFAULT_DEVICE_ID.to_string()),
+    }
+    .normalized()
+}
+
+/// Settings key: device ids this profile has already seen in its own account.
+/// A device missing from the list is “new” and receives a history snapshot.
+const KNOWN_OWN_DEVICES: &str = "known_own_devices";
+/// The relay pings every 25 s; this much silence means the socket is dead.
+const WS_SILENCE_TIMEOUT: Duration = Duration::from_secs(70);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Exponential reconnect backoff: 1, 2, 4, 8, 16, 30 s (capped) plus up to
+/// 25 % pseudo-random jitter so many clients do not reconnect in lockstep.
+fn reconnect_delay(attempt: u32) -> Duration {
+    let base_ms = 1000u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(5));
+    let capped = base_ms.min(30_000);
+    let jitter = (now_ms().unsigned_abs() % 1000) * capped / 4000;
+    Duration::from_millis(capped + jitter)
+}
+
+/// Upload chunk; progress is reported per chunk (throttled to ~1 % steps).
+const UPLOAD_CHUNK: usize = 64 * 1024;
+
+/// Stream `data` as a request body, reporting progress and honouring a cancel
+/// flag (a stream error aborts the request).
+fn progress_body(
+    data: Vec<u8>,
+    events: broadcast::Sender<EngineEvent>,
+    message_id: String,
+    chat_id: String,
+    cancel: Arc<AtomicBool>,
+) -> crate::http::Body {
+    let total = data.len() as u64;
+    let step = (total / 100).max(UPLOAD_CHUNK as u64);
+    let mut offset = 0usize;
+    let mut last_report = 0u64;
+    let stream = futures_util::stream::poll_fn(move |_| {
+        if cancel.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "upload cancelled",
+            ))));
+        }
+        if offset >= data.len() {
+            return std::task::Poll::Ready(None);
+        }
+        let end = (offset + UPLOAD_CHUNK).min(data.len());
+        let chunk = bytes::Bytes::from(data[offset..end].to_vec());
+        offset = end;
+        let sent = offset as u64;
+        if sent - last_report >= step || sent == total {
+            last_report = sent;
+            let _ = events.send(EngineEvent::UploadProgress {
+                message_id: message_id.clone(),
+                chat_id: chat_id.clone(),
+                stage: "uploading".into(),
+                sent,
+                total,
+                bytes_sent: sent,
+                bytes_total: total,
+                chunks_done: 0,
+                chunks_total: 0,
+                state: "uploading".into(),
+            });
+        }
+        std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(chunk)))
+    });
+    crate::http::Body::wrap_stream(stream)
+}
+
+fn upload_cancelled() -> EngineError {
+    EngineError::Other("загрузка отменена".into())
+}
+
+fn is_upload_cancelled(e: &EngineError) -> bool {
+    matches!(e, EngineError::Other(message) if message == "загрузка отменена")
+}
+
+/// Catch-up page size for `GET /api/messages` (server caps at 1000).
+const SYNC_PAGE: i64 = 500;
+/// Upper bound of pages per chat and pass (50 000 messages).
+const SYNC_MAX_PAGES: usize = 100;
+/// Rows handed to the UI when a chat is opened. Decrypting the whole 500-row
+/// window on every click cost tens of milliseconds per switch; the rest of the
+/// local history is pulled on demand by [`Engine::older_messages`] while the
+/// user scrolls up.
+pub const CHAT_INITIAL_WINDOW: i64 = 60;
+/// Page size for “load older messages”. Also mirrored in the frontend.
+pub const CHAT_HISTORY_PAGE: i64 = 80;
+
+/// Latest-wins guard shared with the relay paging helpers. `None` means the
+/// caller must not be cancelled; `Some` stops at the next page boundary once a
+/// newer chat switch has bumped the generation.
+type SwitchCancel<'a> = Option<(&'a AtomicU64, u64)>;
+
+fn switch_cancelled(cancel: SwitchCancel<'_>) -> bool {
+    cancel.is_some_and(|(generation, value)| generation.load(Ordering::SeqCst) != value)
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub profile: String,
+    pub profile_dir: PathBuf,
+    pub server_url: String,
+}
+
+impl EngineConfig {
+    pub fn media_dir(&self) -> PathBuf {
+        self.profile_dir.join("media")
+    }
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.profile_dir.join("tmp")
+    }
+    pub fn db_path(&self) -> PathBuf {
+        self.profile_dir.join("client.db")
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("нужно войти в аккаунт")]
+    NotAuthenticated,
+    #[error("сеть: {0}")]
+    Http(#[from] crate::http::Error),
+    #[error("локальная БД: {0}")]
+    Db(#[from] ClientDbError),
+    #[error("файлы: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("шифрование: {0}")]
+    Crypto(#[from] crate::crypto::CryptoError),
+    #[error("{message}")]
+    Api { code: String, message: String },
+    #[error("аудио: {0}")]
+    Audio(#[from] AudioError),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<reqwest::Error> for EngineError {
+    fn from(error: reqwest::Error) -> Self {
+        EngineError::Http(crate::http::Error::Reqwest(error))
+    }
+}
+
+/// Result of `Engine::login`: a real session, or a pending second factor.
+#[derive(Debug, Clone)]
+pub enum LoginOutcome {
+    Done(UserDto),
+    TwoFactor { challenge_token: String },
+}
+
+/// Result of a password recovery.
+#[derive(Debug, Clone)]
+pub struct RecoveryOutcome {
+    pub user: UserDto,
+    /// The account is in “maximum privacy” mode.
+    pub strict: bool,
+    /// The original device identity was restored, so old messages decrypt.
+    pub restored_identity: bool,
+    /// A fresh personal recovery key when the previous one was spent (the
+    /// server invalidates a used key, so the UI must show the replacement).
+    pub new_recovery_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum EngineEvent {
+    Log {
+        message: String,
+    },
+    Message(Box<MessageView>),
+    Chats(Vec<ChatView>),
+    Storage(StorageStats),
+    MediaStored {
+        message_id: String,
+    },
+    /// Blob stayed in the relay because it is bigger than the auto-download
+    /// threshold. The UI shows a “download” action instead of the media.
+    MediaDeferred {
+        message_id: String,
+        size_bytes: i64,
+    },
+    Warning {
+        message: String,
+    },
+    /// AEAD/integrity failure: the message or blob was rejected and not cached.
+    IntegrityError {
+        message_id: String,
+        message: String,
+    },
+    /// A peer rotated their identity key; older messages are undecryptable.
+    PeerKeyChanged {
+        user_id: String,
+        username: String,
+        fingerprint: String,
+    },
+    Connection {
+        online: bool,
+    },
+    Auth {
+        user: UserDto,
+    },
+    /// The server revoked this session (another device ended it, or the password
+    /// changed). The UI must drop the token and return to the login screen.
+    SessionRevoked {
+        reason: String,
+    },
+    /// Delivered only when this user was explicitly invited to a group call.
+    CallIncoming {
+        call: CallDto,
+    },
+    CallUpdated {
+        call: CallDto,
+    },
+    CallEnded {
+        call_id: String,
+        chat_id: String,
+        reason: String,
+    },
+    CallSignal {
+        call_id: String,
+        from_user_id: String,
+        signal: CallSignal,
+    },
+    /// One participant changed mic/camera/screen state inside the active call.
+    CallMediaState {
+        call_id: String,
+        user_id: String,
+        muted: bool,
+        camera_on: bool,
+        screen_sharing: bool,
+    },
+    /// The message was deleted for everyone (or for me): drop it from the UI.
+    MessageDeleted {
+        chat_id: String,
+        message_id: String,
+    },
+    /// A shared-chat peer changed presence.
+    Presence {
+        user_id: String,
+        online: bool,
+        /// Tri-state value; `None` when an older relay only sent `online`.
+        #[serde(default)]
+        presence_status: Option<PresenceStatus>,
+        last_seen_at: i64,
+    },
+    /// Ephemeral "typing…" indicator from another member.
+    Typing {
+        chat_id: String,
+        user_id: String,
+        is_typing: bool,
+    },
+    /// The local user is no longer a member of the chat (kicked/left).
+    ChatRemoved {
+        chat_id: String,
+    },
+    /// Someone invited this user into a group. The chat does not exist locally
+    /// until the invite is accepted.
+    GroupInviteReceived {
+        invite: GroupInviteDto,
+    },
+    /// An invitation changed state (cancelled/declined/accepted).
+    GroupInviteUpdated {
+        invite_id: String,
+        chat_id: String,
+        status: GroupInviteStatus,
+    },
+    /// Installer download progress (bytes written so far and the expected total).
+    UpdateProgress {
+        downloaded: u64,
+        total: u64,
+    },
+    /// The active front door changed (anti-DPI QUIC ⇄ HTTPS, or lost).
+    TransportChanged {
+        active_transport: ActiveTransport,
+        mode: TransportMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<u64>,
+    },
+    /// Several stored messages of a chat changed at once (catch-up after a
+    /// reconnect, old history decrypted with a newly available key). The UI
+    /// reloads the chat if it is open.
+    ChatHistoryUpdated {
+        chat_id: String,
+    },
+    /// Media upload progress for an outgoing message (`stage`: `encrypting`
+    /// | `uploading` | `done` | `failed` | `cancelled`; `state`: `uploading`
+    /// | `paused` | `failed`). Chunked uploads also report per-chunk counters.
+    UploadProgress {
+        message_id: String,
+        chat_id: String,
+        stage: String,
+        sent: u64,
+        total: u64,
+        #[serde(default)]
+        bytes_sent: u64,
+        #[serde(default)]
+        bytes_total: u64,
+        #[serde(default)]
+        chunks_done: u32,
+        #[serde(default)]
+        chunks_total: u32,
+        #[serde(default)]
+        state: String,
+    },
+    /// Saving one attachment into the user's download folder (`stage`:
+    /// `downloading` | `decrypting` | `ready` | `failed` | `cancelled`).
+    /// `received`/`total` are the bytes seen on the wire, so the UI can show a
+    /// real bar; `saved_path`/`saved_name` arrive with `ready`.
+    FileDownloadProgress {
+        message_id: String,
+        chat_id: String,
+        stage: String,
+        received: u64,
+        total: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Current participants of a group-call SFU room for one chat.
+    GroupCallParticipants {
+        chat_id: String,
+        participants: Vec<GroupCallParticipant>,
+    },
+    /// SFU offer/answer for this device (`kind` = `offer`/`answer`).
+    GroupCallSdp {
+        chat_id: String,
+        sdp: String,
+        kind: String,
+    },
+    /// Trickle ICE candidate produced by the SFU.
+    GroupCallIce {
+        chat_id: String,
+        candidate: String,
+    },
+    /// The group-call room of this chat is gone.
+    GroupCallEnded {
+        chat_id: String,
+    },
+    /// The server refused a group-call signalling frame: a channel, a direct
+    /// chat, a missing membership or a disabled SFU. Surfacing it as an event
+    /// lets the overlay stop waiting instead of showing a false timeout.
+    GroupCallError {
+        code: String,
+        message: String,
+    },
+}
+
+/// Live WebSocket state. Kept in the engine (not only in the UI) so a window
+/// rebuilt from the Windows cold tray can read the truth after `restore_session`:
+/// the socket may still be connected while the fresh WebView starts from a
+/// blank “connecting” indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+impl ConnectionState {
+    fn as_u8(self) -> u8 {
+        match self {
+            ConnectionState::Disconnected => 0,
+            ConnectionState::Connecting => 1,
+            ConnectionState::Connected => 2,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            2 => ConnectionState::Connected,
+            1 => ConnectionState::Connecting,
+            _ => ConnectionState::Disconnected,
+        }
+    }
+
+    /// UI indicator: only a live socket counts as “на связи”.
+    pub fn is_online(self) -> bool {
+        matches!(self, ConnectionState::Connected)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaPayload {
+    /// `local` | `evicted` | `deferred` | `expired` | `missing`
+    pub status: String,
+    pub mime: String,
+    pub size_bytes: i64,
+    pub data_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileInfo {
+    pub profile: String,
+    pub profile_dir: String,
+    pub server_url: String,
+    pub username: Option<String>,
+    pub user_id: Option<String>,
+    /// Short fingerprint of the local identity key.
+    pub identity_fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct E2eDeviceInfo {
+    pub device_id: String,
+    pub device_name: String,
+    pub fingerprint: Option<String>,
+    pub is_me: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct E2eMemberInfo {
+    pub user_id: String,
+    pub username: String,
+    pub fingerprint: Option<String>,
+    pub is_me: bool,
+    /// `admin` | `member` inside the group.
+    pub role: String,
+    /// Every active device of this member (empty for legacy clients).
+    #[serde(default)]
+    pub devices: Vec<E2eDeviceInfo>,
+    #[serde(default)]
+    pub avatar_id: Option<String>,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+}
+
+/// Header data for the `🔒 E2E` panel: own + peer key fingerprints.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatE2eInfo {
+    pub encrypted: bool,
+    pub members: Vec<E2eMemberInfo>,
+}
+
+/// Identity of the session a live WebSocket worker belongs to. Reusing the
+/// socket is only safe while it is the same login on the same device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WsSessionKey {
+    token: String,
+    user_id: String,
+    device_id: String,
+}
+
+/// Whether `start_ws` may keep the running worker instead of aborting it and
+/// dialling again. The Windows cold tray keeps this worker alive after the
+/// WebView is unloaded; `restore_session` runs again when the window is rebuilt.
+/// Dropping a healthy socket there would lose in-flight relay frames — exactly
+/// the ringing `CallIncoming` that woke the UI up.
+fn ws_worker_is_reusable(
+    alive: bool,
+    task_finished: bool,
+    existing: Option<&WsSessionKey>,
+    wanted: &WsSessionKey,
+) -> bool {
+    alive && !task_finished && existing == Some(wanted)
+}
+
+pub struct Engine {
+    cfg: EngineConfig,
+    db: Arc<ClientDb>,
+    cache: Arc<MediaCache>,
+    /// Local plaintext chunk store used to deduplicate outbound media.
+    cas: Arc<crate::chunk_cas::ChunkCas>,
+    identity: RwLock<Arc<crate::crypto::IdentityKeys>>,
+    http: HttpClient,
+    server_url: RwLock<String>,
+    token: RwLock<Option<String>>,
+    me: RwLock<Option<UserDto>>,
+    events: broadcast::Sender<EngineEvent>,
+    ws_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Session the running worker belongs to. `start_ws` reuses the socket when
+    /// it still matches, so rebuilding the cold-tray window does not drop frames.
+    ws_session: Mutex<Option<WsSessionKey>>,
+    /// Live status shared with the worker, readable by the UI at any time.
+    ws_state: Arc<AtomicU8>,
+    alive: Arc<AtomicBool>,
+    /// Chat currently visible in the UI. Live messages for it do not raise the
+    /// unread badge.
+    active_chat: Arc<RwLock<Option<String>>>,
+    /// Whether the desktop window is actually in front of the user. A hidden or
+    /// cold-tray window must keep counting messages for the visible chat,
+    /// otherwise the tray badge and the AFK summary would miss them.
+    window_focused: Arc<AtomicBool>,
+    /// Last presence reported by this process (`PresenceStatus` encoded as `u8`).
+    /// Shared with the WebSocket worker so a reconnect can replay it instead of
+    /// silently telling the relay the idle PC is active again.
+    presence: Arc<AtomicU8>,
+    /// The relay confirmed this device's E2E public key. Shared with the
+    /// WebSocket worker: a reconnect is the first moment a failed publication
+    /// can be repaired without a restart (P0-3).
+    device_key_published: Arc<AtomicBool>,
+    /// Outbound frames for the WebSocket worker (call signalling).
+    ws_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<ClientEvent>>>>,
+    /// The call room this user is currently ringing in or joined to.
+    current_call: Arc<RwLock<Option<CallDto>>>,
+    /// Cached `/api/calls/ice-config` response and the moment it was fetched.
+    ice_cache: RwLock<Option<(IceConfigResponse, i64)>>,
+    /// Cancel flags of in-flight media uploads, keyed by message id.
+    upload_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Cancel flags of in-flight attachment downloads, keyed by message id.
+    download_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Generation of the newest “open chat”. Background relay work compares
+    /// against it and stops as soon as the user has moved on.
+    switch_gen: Arc<AtomicU64>,
+    /// Native voice controller: device pickers, noise suppression and the
+    /// “проверить микрофон” test. Shared with the WS worker so an incoming call
+    /// can release the microphone before the UI opens it.
+    audio: Arc<AudioEngine>,
+    /// Running `str0m` call session (stage 3Б-2), if the shell started one.
+    native_call: Mutex<Option<NativeCallSession>>,
+}
+
+/// Plaintext payload moved between the user's own devices. It is encrypted
+/// before it leaves the machine; the relay only stores the opaque string.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SyncBundleFile {
+    version: u32,
+    exported_at: i64,
+    chats: Vec<ChatView>,
+    messages: Vec<MessageView>,
+}
+
+impl Engine {
+    pub fn new(cfg: EngineConfig) -> Result<Self, EngineError> {
+        std::fs::create_dir_all(&cfg.profile_dir)?;
+        std::fs::create_dir_all(cfg.media_dir())?;
+        std::fs::create_dir_all(cfg.tmp_dir())?;
+
+        let db = Arc::new(ClientDb::open(cfg.db_path())?);
+        if db.get_setting("max_cache_bytes")?.is_none() {
+            db.set_setting("max_cache_bytes", &DEFAULT_CACHE_LIMIT_BYTES.to_string())?;
+        }
+        if db.get_setting(SETTING_AUTO_DOWNLOAD)?.is_none() {
+            db.set_setting(
+                SETTING_AUTO_DOWNLOAD,
+                &DEFAULT_AUTO_DOWNLOAD_MAX_BYTES.to_string(),
+            )?;
+        }
+        // Self-heal profiles written by 0.1.6 and older: the history window used
+        // to be read from the head of the chat, so long chats looked frozen and
+        // a provisional outgoing `seq` could leave `chats.last_seq` drifted.
+        // Recompute the cursor once at startup; stored messages are untouched.
+        if let Err(e) = db.repair_history_state() {
+            warn!("history cursor repair skipped: {e}");
+        }
+        // Saved attachments live outside the cache and can be moved or deleted
+        // by the user. Forget those rows at startup so the card says «Скачать»
+        // instead of offering a dead «Открыть» for a file that is gone.
+        match db.prune_missing_downloaded_files() {
+            Ok(cleared) if !cleared.is_empty() => {
+                warn!("forgot {} missing downloaded file(s)", cleared.len());
+            }
+            Ok(_) => {}
+            Err(e) => warn!("downloaded file prune skipped: {e}"),
+        }
+        // The relay address is embedded at build time (`MESSEGER_SERVER_URL`) or
+        // supplied by the dev environment. It is never edited in the UI, so a
+        // saved value from an older profile is deliberately ignored.
+        let server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
+        let cache = Arc::new(MediaCache::new(db.clone(), cfg.media_dir())?);
+        let cas = Arc::new(crate::chunk_cas::ChunkCas::new(
+            db.clone(),
+            cfg.profile_dir.join("chunks"),
+        )?);
+        let identity = Arc::new(crate::crypto::load_or_create_identity(&db)?);
+        let raw_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(180))
+            .build()?;
+        let (events, _) = broadcast::channel(512);
+        let transport = Transport::new(db.clone(), events.clone(), raw_http.clone());
+        let http = HttpClient::with_transport(raw_http, transport);
+        let audio = Arc::new(AudioEngine::with_settings(
+            messeger_audio_engine::backend::default_backend(),
+            load_audio_settings(&db),
+        ));
+
+        let engine = Self {
+            cfg,
+            db,
+            cache,
+            cas,
+            identity: RwLock::new(identity),
+            http,
+            server_url: RwLock::new(server_url),
+            token: RwLock::new(None),
+            me: RwLock::new(None),
+            events,
+            ws_task: Mutex::new(None),
+            ws_session: Mutex::new(None),
+            ws_state: Arc::new(AtomicU8::new(ConnectionState::Disconnected.as_u8())),
+            alive: Arc::new(AtomicBool::new(false)),
+            active_chat: Arc::new(RwLock::new(None)),
+            window_focused: Arc::new(AtomicBool::new(true)),
+            presence: Arc::new(AtomicU8::new(presence_code(PresenceStatus::Online))),
+            device_key_published: Arc::new(AtomicBool::new(false)),
+            ws_tx: Arc::new(Mutex::new(None)),
+            current_call: Arc::new(RwLock::new(None)),
+            ice_cache: RwLock::new(None),
+            upload_cancels: Mutex::new(HashMap::new()),
+            download_cancels: Mutex::new(HashMap::new()),
+            switch_gen: Arc::new(AtomicU64::new(0)),
+            audio,
+            native_call: Mutex::new(None),
+        };
+        engine.restore_token_from_disk()?;
+        Ok(engine)
+    }
+
+    fn restore_token_from_disk(&self) -> Result<(), EngineError> {
+        if let Some(token) = self.db.get_setting("token")? {
+            *self.token.write().unwrap_or_else(|p| p.into_inner()) = Some(token);
+        }
+        Ok(())
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.cfg
+    }
+
+    pub fn db(&self) -> &Arc<ClientDb> {
+        &self.db
+    }
+
+    pub fn cache(&self) -> &Arc<MediaCache> {
+        &self.cache
+    }
+
+    /// Current transport selector and live front door for the settings screen.
+    pub async fn get_transport_settings(&self) -> TransportSettings {
+        let transport = self.http.transport();
+        if transport.config().is_none() && transport.mode() != TransportMode::Https {
+            let _ = transport.refresh(&self.server_url()).await;
+        }
+        transport.settings()
+    }
+
+    /// Switch between `auto`, anti-DPI-only and HTTPS-only. Persisted locally.
+    pub async fn set_transport_mode(
+        &self,
+        mode: TransportMode,
+    ) -> Result<TransportSettings, EngineError> {
+        let transport = self.http.transport().clone();
+        transport.set_mode(mode).await?;
+        if mode != TransportMode::Https && transport.config().is_none() {
+            let _ = transport.refresh(&self.server_url()).await;
+        }
+        Ok(transport.settings())
+    }
+
+    // -- native voice engine (stage 3A) ------------------------------------
+
+    /// The thread-safe audio controller, for the shell's level callbacks.
+    pub fn audio(&self) -> &AudioEngine {
+        &self.audio
+    }
+
+    /// Microphones and speakers of the running backend. `default` is always
+    /// listed, even when the OS hides its device list.
+    pub fn audio_devices(&self) -> Result<AudioDevices, EngineError> {
+        Ok(self.audio.list_devices()?)
+    }
+
+    /// Persisted voice preferences (noise suppression, chosen devices).
+    pub fn audio_settings(&self) -> AudioSettings {
+        self.audio.settings()
+    }
+
+    /// Apply and persist voice preferences. Noise suppression flips on the next
+    /// captured frame; changing a device restarts a running mic test on it.
+    pub fn set_audio_settings(
+        &self,
+        settings: AudioSettings,
+    ) -> Result<AudioSettings, EngineError> {
+        let saved = self.audio.set_settings(settings)?;
+        self.db.set_setting(
+            SETTING_AUDIO_NOISE,
+            if saved.noise_suppression { "1" } else { "0" },
+        )?;
+        self.db
+            .set_setting(SETTING_AUDIO_INPUT, &saved.input_device_id)?;
+        self.db
+            .set_setting(SETTING_AUDIO_OUTPUT, &saved.output_device_id)?;
+        Ok(saved)
+    }
+
+    /// Open the microphone (and, with `loopback`, the speakers) and report
+    /// levels until [`Engine::stop_audio_mic_test`]. Any previous test is
+    /// replaced, not stacked.
+    pub fn start_audio_mic_test(
+        &self,
+        loopback: bool,
+        on_level: LevelCallback,
+        on_error: ErrorCallback,
+    ) -> Result<(), EngineError> {
+        self.audio.start_mic_test(loopback, on_level, on_error)?;
+        Ok(())
+    }
+
+    /// Stop the mic test and join its threads. Safe on any shutdown path.
+    pub fn stop_audio_mic_test(&self) {
+        self.audio.stop_mic_test();
+    }
+
+    pub fn audio_mic_test_running(&self) -> bool {
+        self.audio.is_mic_test_running()
+    }
+
+    /// Whether this profile opts into the native `str0m` calls. Off by
+    /// default: the native media plane is an experimental opt-in until the
+    /// call hand-off is finished for 0.6.0, so a normal install keeps using the
+    /// WebView's WebRTC.
+    pub fn native_calls_enabled(&self) -> bool {
+        setting_is_on(
+            self.db
+                .get_setting(SETTING_AUDIO_NATIVE_CALLS)
+                .ok()
+                .flatten(),
+            false,
+        )
+    }
+
+    /// Persist the native-call preference and return the saved value.
+    pub fn set_native_calls_enabled(&self, enabled: bool) -> Result<bool, EngineError> {
+        self.db
+            .set_setting(SETTING_AUDIO_NATIVE_CALLS, if enabled { "1" } else { "0" })?;
+        Ok(enabled)
+    }
+
+    /// Start the native call media plane. Any mic test and any previous session
+    /// are released first: the microphone belongs to exactly one owner.
+    pub fn start_native_call(
+        &self,
+        mode: CallMode,
+        ice_servers: Vec<NativeIceServerConfig>,
+        on_event: Arc<dyn Fn(NativeCallEvent) + Send + Sync + 'static>,
+    ) -> Result<(), EngineError> {
+        self.stop_audio_mic_test();
+        self.stop_native_call();
+        let mut config = NativeCallConfig::new(mode);
+        config.ice_servers = ice_servers;
+        let session = NativeCallSession::start(config, Arc::clone(&self.audio), on_event)
+            .map_err(|error| EngineError::Other(format!("нативный звонок: {error}")))?;
+        *self
+            .native_call
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
+        Ok(())
+    }
+
+    /// Feed a remote SDP offer/answer into the running session.
+    pub fn native_call_apply_sdp(&self, kind: SdpKind, sdp: String) -> Result<(), EngineError> {
+        let guard = self
+            .native_call
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| EngineError::Other("нативный звонок не запущен".to_string()))?;
+        session
+            .apply_remote_sdp(kind, sdp)
+            .map_err(|error| EngineError::Other(error.to_string()))
+    }
+
+    /// Trickle a remote ICE candidate into the running session.
+    pub fn native_call_add_ice(&self, candidate: String) -> Result<(), EngineError> {
+        let guard = self
+            .native_call
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| EngineError::Other("нативный звонок не запущен".to_string()))?;
+        session
+            .add_remote_ice(candidate)
+            .map_err(|error| EngineError::Other(error.to_string()))
+    }
+
+    /// Mute or unmute the outgoing microphone of the native session.
+    pub fn native_call_set_muted(&self, muted: bool) {
+        if let Some(session) = self
+            .native_call
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            session.set_muted(muted);
+        }
+    }
+
+    /// Whether a native call session is currently alive. The shell uses this
+    /// together with `CALL_ACTIVE` so the cold tray never unloads a WebView
+    /// while the Rust media plane still owns the microphone.
+    pub fn has_native_call(&self) -> bool {
+        self.native_call
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    /// Stop the native session and release the microphone/speakers. Idempotent,
+    /// so every shutdown path may call it unconditionally.
+    pub fn stop_native_call(&self) {
+        let session = self
+            .native_call
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(session) = session {
+            session.stop();
+        }
+    }
+
+    pub fn identity_public_key(&self) -> String {
+        self.identity().public_b64()
+    }
+
+    pub fn identity_fingerprint(&self) -> String {
+        self.identity().fingerprint()
+    }
+
+    /// The current identity key. Read through a guard so a restored backup can
+    /// swap the key without restarting the process.
+    pub fn identity(&self) -> Arc<crate::crypto::IdentityKeys> {
+        self.identity
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Export the identity key under a password phrase.
+    pub fn export_identity_backup(&self, password: &str) -> Result<String, EngineError> {
+        let identity = self.identity();
+        let mut secret = identity.secret_bytes();
+        let backup = crate::crypto::export_backup(password, &self.device_id(), &secret);
+        secret.zeroize();
+        Ok(backup?)
+    }
+
+    /// Restore `device_id` + identity secret from a backup. The active key is
+    /// swapped in memory so a fresh login publishes the restored key.
+    pub fn import_identity_backup(
+        &self,
+        backup: &str,
+        password: &str,
+    ) -> Result<String, EngineError> {
+        let imported = crate::crypto::import_backup(backup, password)?;
+        let mut secret = imported.secret_bytes;
+        let identity = crate::crypto::IdentityKeys::from_secret_bytes(secret);
+        secret.zeroize();
+        crate::crypto::persist_identity(&self.db, &identity)?;
+        self.db.set_setting("device_id", &imported.device_id)?;
+        *self.identity.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(identity);
+        Ok(imported.device_id)
+    }
+
+    pub fn current_user(&self) -> Option<UserDto> {
+        self.me.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn profile_info(&self) -> ProfileInfo {
+        let me = self.current_user();
+        ProfileInfo {
+            profile: self.cfg.profile.clone(),
+            profile_dir: self.cfg.profile_dir.to_string_lossy().to_string(),
+            server_url: self.server_url(),
+            username: me.as_ref().map(|u| u.username.clone()),
+            user_id: me.map(|u| u.id),
+            identity_fingerprint: self.identity().fingerprint(),
+        }
+    }
+
+    pub fn server_url(&self) -> String {
+        self.server_url
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Persist a new relay address (login screen / phone pointing at the PC's LAN IP).
+    pub fn set_server_url(&self, url: &str) -> Result<String, EngineError> {
+        let trimmed = url.trim().trim_end_matches('/');
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|e| EngineError::Other(format!("некорректный адрес сервера: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(EngineError::Other(
+                "адрес сервера должен начинаться с http:// или https://".into(),
+            ));
+        }
+        if parsed.host_str().is_none() {
+            return Err(EngineError::Other("в адресе сервера нет хоста".into()));
+        }
+        self.db.set_setting("server_url", trimmed)?;
+        *self.server_url.write().unwrap_or_else(|p| p.into_inner()) = trimmed.to_string();
+        self.log(format!("адрес сервера: {trimmed}"));
+        Ok(trimmed.to_string())
+    }
+
+    fn emit(&self, ev: EngineEvent) {
+        let _ = self.events.send(ev);
+    }
+
+    fn log(&self, message: impl Into<String>) {
+        let message = message.into();
+        info!("[client] {}", message);
+        self.emit(EngineEvent::Log { message });
+    }
+
+    fn require_me(&self) -> Result<UserDto, EngineError> {
+        self.current_user().ok_or(EngineError::NotAuthenticated)
+    }
+
+    fn token(&self) -> Option<String> {
+        self.token.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.server_url().trim_end_matches('/'), path)
+    }
+
+    fn authed(
+        &self,
+        req: crate::http::RequestBuilder,
+    ) -> Result<crate::http::RequestBuilder, EngineError> {
+        let token = self.token().ok_or(EngineError::NotAuthenticated)?;
+        Ok(req.bearer_auth(token))
+    }
+
+    // -- auth -------------------------------------------------------------
+
+    fn device_name(&self) -> String {
+        // A human name for the device list: never the technical profile name.
+        if let Ok(name) = std::env::var("MESSEGER_DEVICE_NAME") {
+            let name = name.trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+        match std::env::consts::OS {
+            "android" => "Android".to_string(),
+            "windows" => "Windows ПК".to_string(),
+            "macos" => "Mac".to_string(),
+            "ios" => "iPhone".to_string(),
+            "linux" => "Linux ПК".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    /// Stable per-installation UUID kept in local SQLite. It never changes when
+    /// the same profile logs in again, so the relay keeps one key per device.
+    pub fn device_id(&self) -> String {
+        if let Ok(Some(saved)) = self.db.get_setting("device_id") {
+            if !saved.trim().is_empty() {
+                return saved;
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let _ = self.db.set_setting("device_id", &id);
+        id
+    }
+
+    async fn finish_auth(&self, data: LoginResponse) -> Result<UserDto, EngineError> {
+        self.db.set_setting("token", &data.token)?;
+        self.db.set_setting("username", &data.user.username)?;
+        self.db.set_setting("user_id", &data.user.id)?;
+        *self.token.write().unwrap_or_else(|p| p.into_inner()) = Some(data.token);
+        // Adopt the server device id only when the profile has none yet. A
+        // recovered install keeps the restored (original) device identity, and
+        // an ordinary login already sent its own id.
+        if !data.device_id.trim().is_empty()
+            && self
+                .db
+                .get_setting("device_id")?
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+        {
+            self.db.set_setting("device_id", &data.device_id)?;
+        }
+        *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(data.user.clone());
+        // After a logout the index directory is gone; rebuild it from the
+        // local history on the next login without blocking the UI.
+        self.db.ensure_search_index();
+
+        self.emit(EngineEvent::Auth {
+            user: data.user.clone(),
+        });
+        self.emit(EngineEvent::Log {
+            message: format!(
+                "вход: {} (профиль «{}»)",
+                data.user.username, self.cfg.profile
+            ),
+        });
+
+        // A publication may have been lost (interrupted login, old server);
+        // repair it before peers ask for this device's key. Peers cannot seal
+        // a message for a device without one, so a failure after the retries is
+        // fatal instead of the old silent `let _ =` (P0-3).
+        self.publish_device_key_with_retry().await?;
+        // Fetch the escrow before the first sync so history written before this
+        // device existed decrypts on the very first pass.
+        let escrow_new = self.adopt_escrow_for_history().await.unwrap_or(false);
+        self.sync_all().await?;
+        if escrow_new {
+            let _ = self.redecrypt_history().await;
+        }
+        let _ = self.refresh_blocked_users().await;
+        let _ = self.http.transport().refresh(&self.server_url()).await;
+        self.start_ws();
+        self.seed_known_devices().await;
+        self.spawn_history_pull();
+        // Normal (default) privacy mode keeps an encrypted device-identity copy
+        // on the server so an administrator reset restores history. Best effort
+        // and a no-op once it exists / in strict mode.
+        self.upload_identity_escrow_best_effort().await;
+        Ok(data.user)
+    }
+
+    /// Keep the server-side identity escrow in sync with the default privacy
+    /// mode. Ignored silently in “maximum privacy” mode.
+    async fn upload_identity_escrow_best_effort(&self) {
+        if let Ok(status) = self.security_status().await {
+            if status.backup_mode == RecoveryMode::Strict {
+                return;
+            }
+        } else {
+            return;
+        }
+        let identity = self.identity();
+        let mut payload = IdentityBackupRequest {
+            device_id: self.device_id(),
+            identity_secret: identity.secret_b64(),
+        };
+        if let Ok(req) = self.authed(self.http.put(self.url("/api/account/identity-backup"))) {
+            let _ = req.json(&payload).send().await;
+        }
+        // The escrow body is encrypted in transit, but the plaintext secret must
+        // not linger in our heap.
+        payload.identity_secret.zeroize();
+    }
+
+    /// Remember which own devices exist so the next new device can be detected.
+    async fn seed_known_devices(&self) {
+        if let Ok(devices) = self.my_devices().await {
+            let ids = devices
+                .iter()
+                .map(|d| d.device_id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = self.db.set_setting(KNOWN_OWN_DEVICES, &ids);
+        }
+    }
+
+    /// Poll briefly for a sealed snapshot uploaded by another device. Covers the
+    /// race where the “new device” notice was sent before this socket connected.
+    fn spawn_history_pull(&self) {
+        let Some(token) = self.token() else {
+            return;
+        };
+        let http = self.http.clone();
+        let base = self.server_url();
+        let db = self.db.clone();
+        let events = self.events.clone();
+        let identity = self.identity();
+        let device_id = self.device_id();
+        tokio::spawn(async move {
+            for _ in 0..10 {
+                if pull_auto_history(&http, &base, &token, &db, &events, &identity, &device_id)
+                    .await
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+
+    pub async fn login(&self, username: &str, password: &str) -> Result<LoginOutcome, EngineError> {
+        let resp = self
+            .http
+            .post(self.url("/api/auth/login"))
+            .json(&LoginRequest {
+                username: username.to_string(),
+                password: password.to_string(),
+                public_key: Some(self.identity().public_b64()),
+                device_name: Some(self.device_name()),
+                device_id: Some(self.device_id()),
+                no_device: false,
+            })
+            .send()
+            .await?;
+        let (status, bytes) = read_json_bytes(resp).await?;
+        if !status.is_success() {
+            return Err(api_error_from(bytes, status));
+        }
+        // Success is a `LoginResponse`; TOTP-enabled accounts answer with a
+        // `LoginChallenge` instead.
+        if let Ok(challenge) = serde_json::from_slice::<LoginChallenge>(&bytes) {
+            if challenge.requires_2fa {
+                return Ok(LoginOutcome::TwoFactor {
+                    challenge_token: challenge.challenge_token,
+                });
+            }
+        }
+        let data: LoginResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| EngineError::Other(format!("ответ сервера: {e}")))?;
+        Ok(LoginOutcome::Done(self.finish_auth(data).await?))
+    }
+
+    /// Second step of a two-factor login: six-digit TOTP or a backup code.
+    pub async fn login_two_factor(
+        &self,
+        challenge_token: &str,
+        code: &str,
+    ) -> Result<UserDto, EngineError> {
+        let resp = self
+            .http
+            .post(self.url("/api/auth/login/2fa"))
+            .json(&LoginTwoFactorRequest {
+                challenge_token: challenge_token.to_string(),
+                code: code.trim().to_string(),
+                public_key: Some(self.identity().public_b64()),
+                device_name: Some(self.device_name()),
+                device_id: Some(self.device_id()),
+                no_device: false,
+            })
+            .send()
+            .await?;
+        let data: LoginResponse = parse_json(resp).await?;
+        self.finish_auth(data).await
+    }
+
+    pub async fn register(
+        &self,
+        username: &str,
+        password: &str,
+        display_name: Option<&str>,
+        invite_code: Option<&str>,
+    ) -> Result<UserDto, EngineError> {
+        let resp = self
+            .http
+            .post(self.url("/api/auth/register"))
+            .json(&RegisterRequest {
+                username: username.to_string(),
+                password: password.to_string(),
+                display_name: display_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                public_key: Some(self.identity().public_b64()),
+                invite_code: invite_code
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                device_name: Some(self.device_name()),
+                device_id: Some(self.device_id()),
+            })
+            .send()
+            .await?;
+        let data: LoginResponse = parse_json(resp).await?;
+        self.finish_auth(data).await
+    }
+
+    /// Silent re-login on app start when a saved token is still valid.
+    pub async fn restore_session(&self) -> Result<Option<UserDto>, EngineError> {
+        let Some(token) = self.token() else {
+            return Ok(None);
+        };
+        let resp = self
+            .http
+            .get(self.url("/api/me"))
+            .bearer_auth(&token)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            self.db.delete_setting("token")?;
+            *self.token.write().unwrap_or_else(|p| p.into_inner()) = None;
+            return Ok(None);
+        }
+        let user: UserDto = parse_json(resp).await?;
+        *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(user.clone());
+        // Restore is the point where a missed key publication is noticed: the
+        // server may have a session but no usable E2E key for this device.
+        // An offline start must still work, so a failure only clears the flag —
+        // the next `Ready` keeps retrying until the relay confirms the key.
+        if let Err(e) = self.publish_device_key_with_retry().await {
+            warn!("device key publication deferred until the socket is ready: {e}");
+        }
+        let _ = self.refresh_blocked_users().await;
+        self.emit(EngineEvent::Auth { user: user.clone() });
+        let escrow_new = self.adopt_escrow_for_history().await.unwrap_or(false);
+        // Messages that arrived while the app was closed: a saved token alone
+        // used to bring the socket up without ever fetching them.
+        if let Err(e) = self.sync_all().await {
+            warn!("restore sync failed: {e}");
+        }
+        if escrow_new {
+            let _ = self.redecrypt_history().await;
+        }
+        let _ = self.http.transport().refresh(&self.server_url()).await;
+        self.start_ws();
+        self.seed_known_devices().await;
+        self.spawn_history_pull();
+        Ok(Some(user))
+    }
+
+    fn forget_escrow(&self) {
+        let _ = self.db.delete_setting(SETTING_ESCROW_SECRET);
+        let _ = self.db.delete_setting(SETTING_ESCROW_DEVICE_ID);
+    }
+
+    pub fn logout(&self) -> Result<(), EngineError> {
+        // The mic test must never survive the session that started it.
+        self.audio.stop_mic_test();
+        self.stop_native_call();
+        self.forget_escrow();
+        self.stop_ws();
+        self.http.transport().forget();
+        *self.current_call.write().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.ice_cache.write().unwrap_or_else(|p| p.into_inner()) = None;
+        self.db.delete_setting("token")?;
+        *self.token.write().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.me.write().unwrap_or_else(|p| p.into_inner()) = None;
+        // The next account must publish its own key before sending anything.
+        self.device_key_published.store(false, Ordering::SeqCst);
+        // Plaintext search data must not survive the session that produced it.
+        self.db.purge_search_index();
+        Ok(())
+    }
+
+    /// Tell the server to drop this session, then clear it locally.
+    pub async fn logout_remote(&self) -> Result<(), EngineError> {
+        if let Ok(req) = self.authed(self.http.post(self.url("/api/auth/logout"))) {
+            let _ = req.send().await;
+        }
+        self.logout()
+    }
+
+    // -- two-factor auth, recovery keys, identity escrow ------------------
+
+    pub async fn security_status(&self) -> Result<SecurityStatus, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/security/status")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn totp_setup(
+        &self,
+        current_password: &str,
+    ) -> Result<TotpSetupResponse, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/security/2fa/setup")))?
+            .json(&PasswordConfirmRequest {
+                current_password: current_password.to_string(),
+            })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn totp_enable(&self, code: &str) -> Result<TotpEnableResponse, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/security/2fa/enable")))?
+            .json(&TotpEnableRequest {
+                code: code.trim().to_string(),
+            })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn totp_disable(&self, current_password: &str) -> Result<(), EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/security/2fa/disable")))?
+            .json(&PasswordConfirmRequest {
+                current_password: current_password.to_string(),
+            })
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        Ok(())
+    }
+
+    pub async fn regenerate_backup_codes(
+        &self,
+        current_password: &str,
+    ) -> Result<BackupCodesResponse, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/security/2fa/backup-codes")))?
+            .json(&PasswordConfirmRequest {
+                current_password: current_password.to_string(),
+            })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Generate a personal recovery key, encrypt this device's identity under it
+    /// and register the result. The key itself is returned once to the UI; the
+    /// server only ever sees the derived verifier and the opaque ciphertext.
+    pub async fn create_recovery_key(&self, current_password: &str) -> Result<String, EngineError> {
+        let key = crate::crypto::generate_recovery_key();
+        let verifier = crate::crypto::recovery_auth_verifier(&key)?;
+        let identity = self.identity();
+        let mut secret = identity.secret_bytes();
+        let wrapped = crate::crypto::wrap_identity_for_recovery(&key, &self.device_id(), &secret);
+        secret.zeroize();
+        let wrapped = wrapped?;
+        let resp = self
+            .authed(self.http.put(self.url("/api/account/recovery-key")))?
+            .json(&SetRecoveryKeyRequest {
+                current_password: current_password.to_string(),
+                auth_verifier: verifier,
+                wrapped_backup: wrapped,
+            })
+            .send()
+            .await?;
+        let _: RecoveryKeyInfo = parse_json(resp).await?;
+        Ok(key)
+    }
+
+    pub async fn delete_recovery_key(&self, current_password: &str) -> Result<(), EngineError> {
+        let resp = self
+            .authed(self.http.delete(self.url("/api/account/recovery-key")))?
+            .json(&PasswordConfirmRequest {
+                current_password: current_password.to_string(),
+            })
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        Ok(())
+    }
+
+    /// Switch between the default server-side escrow and “maximum privacy”.
+    /// Going back to the default re-uploads the escrow afterwards.
+    pub async fn set_recovery_mode(
+        &self,
+        strict: bool,
+        current_password: &str,
+    ) -> Result<SecurityStatus, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/account/recovery-mode")))?
+            .json(&RecoveryModeRequest {
+                current_password: current_password.to_string(),
+                strict,
+            })
+            .send()
+            .await?;
+        let status: SecurityStatus = parse_json(resp).await?;
+        if !strict {
+            self.upload_identity_escrow_best_effort().await;
+        }
+        Ok(status)
+    }
+
+    /// Fetch the escrowed identity of this account (normal mode) and adopt it.
+    pub async fn restore_identity_from_escrow(&self) -> Result<bool, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/account/identity-backup")))?
+            .send()
+            .await?;
+        let backup: Option<IdentityBackupDto> = parse_json(resp).await?;
+        let Some(mut backup) = backup else {
+            return Ok(false);
+        };
+        let installed = self.install_identity(&backup.device_id, &backup.identity_secret);
+        backup.identity_secret.zeroize();
+        installed?;
+        self.rebind_current_session().await?;
+        Ok(true)
+    }
+
+    fn install_identity(&self, device_id: &str, secret_b64: &str) -> Result<(), EngineError> {
+        if device_id.trim().is_empty() {
+            return Err(EngineError::Other("пустой идентификатор устройства".into()));
+        }
+        let identity = crate::crypto::IdentityKeys::from_secret_b64(secret_b64)?;
+        crate::crypto::persist_identity(&self.db, &identity)?;
+        self.db.set_setting("device_id", device_id)?;
+        *self.identity.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(identity);
+        Ok(())
+    }
+
+    /// Move the freshly created recovery session onto the restored device id.
+    async fn rebind_current_session(&self) -> Result<(), EngineError> {
+        let identity = self.identity();
+        let resp = self
+            .authed(self.http.post(self.url("/api/auth/rebind-device")))?
+            .json(&RebindDeviceRequest {
+                device_id: self.device_id(),
+                device_name: self.device_name(),
+                public_key: identity.public_b64(),
+            })
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        Ok(())
+    }
+
+    async fn adopt_session_token(&self, token: &str) -> Result<(), EngineError> {
+        self.db.set_setting("token", token)?;
+        *self.token.write().unwrap_or_else(|p| p.into_inner()) = Some(token.to_string());
+        Ok(())
+    }
+
+    /// “An administrator issued me a one-time code.” In the default mode the
+    /// server hands back the escrowed identity, so the whole history opens even
+    /// on a clean installation.
+    pub async fn recover_with_admin_code(
+        &self,
+        username: &str,
+        code: &str,
+        new_password: &str,
+    ) -> Result<RecoveryOutcome, EngineError> {
+        let resp = self
+            .http
+            .post(self.url("/api/auth/recover/admin"))
+            .json(&RecoverWithAdminCodeRequest {
+                username: username.to_string(),
+                code: code.trim().to_string(),
+                new_password: new_password.to_string(),
+                device_id: None,
+                device_name: Some(self.device_name()),
+                public_key: None,
+            })
+            .send()
+            .await?;
+        let result: RecoveryResult = parse_json(resp).await?;
+        self.adopt_session_token(&result.session.token).await?;
+        let mut restored = false;
+        if let Some(mut backup) = result.identity_backup {
+            let installed = self.install_identity(&backup.device_id, &backup.identity_secret);
+            backup.identity_secret.zeroize();
+            installed?;
+            self.rebind_current_session().await?;
+            restored = true;
+        }
+        let user = self.finish_auth(result.session).await?;
+        Ok(RecoveryOutcome {
+            user,
+            strict: result.strict,
+            restored_identity: restored,
+            new_recovery_key: None,
+        })
+    }
+
+    /// “I still have my personal recovery key.” The server verifies the derived
+    /// verifier, returns the wrapped identity and burns the key.
+    pub async fn recover_with_key(
+        &self,
+        username: &str,
+        recovery_key: &str,
+        new_password: &str,
+    ) -> Result<RecoveryOutcome, EngineError> {
+        let verifier = crate::crypto::recovery_auth_verifier(recovery_key)?;
+        let resp = self
+            .http
+            .post(self.url("/api/auth/recover/key"))
+            .json(&RecoverWithKeyRequest {
+                username: username.to_string(),
+                recovery_key_verifier: verifier,
+                new_password: new_password.to_string(),
+                device_id: None,
+                device_name: Some(self.device_name()),
+                public_key: None,
+            })
+            .send()
+            .await?;
+        let result: RecoveryResult = parse_json(resp).await?;
+        self.adopt_session_token(&result.session.token).await?;
+        let mut restored = false;
+        if let Some(wrapped) = result.wrapped_backup.as_deref() {
+            let mut backup = crate::crypto::unwrap_identity_with_recovery(recovery_key, wrapped)?;
+            let mut secret = crate::crypto::secret_b64(&backup.secret_bytes);
+            let installed = self.install_identity(&backup.device_id, &secret);
+            secret.zeroize();
+            backup.secret_bytes.zeroize();
+            installed?;
+            self.rebind_current_session().await?;
+            restored = true;
+        }
+        let user = self.finish_auth(result.session).await?;
+        // The server burns a used recovery key. Mint a replacement right away so
+        // the account is never left without recovery material.
+        let new_recovery_key = self.create_recovery_key(new_password).await.ok();
+        Ok(RecoveryOutcome {
+            user,
+            strict: result.strict,
+            restored_identity: restored,
+            new_recovery_key,
+        })
+    }
+
+    // -- sessions / account security --------------------------------------
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/auth/sessions")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn revoke_session(&self, session_id: &str) -> Result<(), EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .delete(self.url(&format!("/api/auth/sessions/{session_id}"))),
+            )?
+            .send()
+            .await?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            let _: serde_json::Value = parse_json(resp).await?;
+            Ok(())
+        }
+    }
+
+    pub async fn change_password(
+        &self,
+        current_password: &str,
+        new_password: &str,
+        revoke_other_sessions: bool,
+    ) -> Result<(), EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/auth/change-password")))?
+            .json(&ChangePasswordRequest {
+                current_password: current_password.to_string(),
+                new_password: new_password.to_string(),
+                revoke_other_sessions,
+            })
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        Ok(())
+    }
+
+    /// Register the opaque APNs/FCM token of this installation. The relay only
+    /// stores it and uses it for blind “something arrived” alerts.
+    pub async fn register_push_token(
+        &self,
+        platform: &str,
+        token: &str,
+        sandbox: bool,
+    ) -> Result<(), EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/devices/push-token")))?
+            .json(&PushTokenRequest {
+                platform: platform.to_string(),
+                token: token.to_string(),
+                sandbox,
+            })
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        Ok(())
+    }
+
+    /// Forget this installation's token (best effort; session revoke does it too).
+    pub async fn unregister_push_token(&self) -> Result<(), EngineError> {
+        let resp = self
+            .authed(self.http.delete(self.url("/api/devices/push-token")))?
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        Ok(())
+    }
+
+    pub async fn create_invite(
+        &self,
+        max_uses: Option<i64>,
+        ttl_hours: Option<i64>,
+        label: Option<&str>,
+    ) -> Result<InviteCodeInfo, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/admin/invites")))?
+            .json(&CreateInviteRequest {
+                max_uses,
+                ttl_hours,
+                label: label
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn list_invites(&self) -> Result<Vec<InviteCodeInfo>, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/admin/invites")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn revoke_invite(&self, code: &str) -> Result<(), EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .delete(self.url(&format!("/api/admin/invites/{}", urlencoding(code)))),
+            )?
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        Ok(())
+    }
+
+    pub async fn admin_users(&self) -> Result<Vec<AdminUserDto>, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/admin/users")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// «Жалобы и предложения». Works without a session (login screen); `logs`
+    /// is the already-sanitized client diagnostic log.
+    pub async fn submit_feedback(
+        &self,
+        request: FeedbackRequest,
+    ) -> Result<FeedbackCreated, EngineError> {
+        let mut req = self.http.post(self.url("/api/feedback")).json(&request);
+        if let Some(token) = self.token() {
+            req = req.bearer_auth(token);
+        }
+        parse_json(req.send().await?).await
+    }
+
+    pub async fn admin_feedback(&self) -> Result<Vec<FeedbackReportDto>, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/admin/feedback")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn admin_set_feedback_status(
+        &self,
+        id: &str,
+        status: &str,
+    ) -> Result<(), EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .patch(self.url(&format!("/api/admin/feedback/{}", urlencoding(id))))
+                    .json(&FeedbackStatusRequest {
+                        status: status.to_string(),
+                    }),
+            )?
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        Ok(())
+    }
+
+    /// Issue a one-time password-reset code for another account (admin only).
+    pub async fn admin_issue_recovery_code(
+        &self,
+        user_id: &str,
+    ) -> Result<AdminRecoveryCodeResponse, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url(&format!(
+                "/api/admin/users/{}/recovery-code",
+                urlencoding(user_id)
+            ))))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn admin_revoke_recovery_codes(&self, user_id: &str) -> Result<(), EngineError> {
+        let resp = self
+            .authed(self.http.delete(self.url(&format!(
+                "/api/admin/users/{}/recovery-code",
+                urlencoding(user_id)
+            ))))?
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        Ok(())
+    }
+
+    /// Emergency removal of a lost authenticator (admin only, logged).
+    pub async fn admin_reset_totp(&self, user_id: &str) -> Result<(), EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .delete(self.url(&format!("/api/admin/users/{}/2fa", urlencoding(user_id)))),
+            )?
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        Ok(())
+    }
+
+    /// Public server description used by the login screen (`bootstrap_open`).
+    pub async fn server_info(&self) -> Result<ServerInfoResponse, EngineError> {
+        fetch_server_info(&self.server_url()).await
+    }
+
+    /// Public, rate-limited check of an invite link before registration.
+    pub async fn validate_invite(&self, code: &str) -> Result<InviteValidation, EngineError> {
+        let trimmed = invite_code_from_input(code);
+        let resp = self
+            .http
+            .get(self.url(&format!("/api/invites/validate/{}", urlencoding(&trimmed))))
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn my_devices(&self) -> Result<Vec<ChatMemberDevice>, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/auth/devices")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Repair a device key that failed to publish earlier (interrupted login,
+    /// server restart, old build). Returns `true` when the key was re-sent.
+    pub async fn ensure_device_key_published(&self) -> Result<bool, EngineError> {
+        let token = self.token().ok_or(EngineError::NotAuthenticated)?;
+        let sent = publish_device_key_if_missing(
+            &self.http,
+            &self.server_url(),
+            &token,
+            &self.device_id(),
+            &self.identity(),
+        )
+        .await?;
+        self.device_key_published.store(true, Ordering::SeqCst);
+        Ok(sent)
+    }
+
+    /// Three attempts with a short backoff. Login/register treat a failure as
+    /// fatal; restore logs it and leaves the flag clear so every `Ready` retries
+    /// the publication without blocking an offline start (P0-3).
+    async fn publish_device_key_with_retry(&self) -> Result<bool, EngineError> {
+        let token = self.token().ok_or(EngineError::NotAuthenticated)?;
+        let base = self.server_url();
+        let identity = self.identity();
+        let device_id = self.device_id();
+        let result = retry_device_key(3, || {
+            publish_device_key_if_missing(&self.http, &base, &token, &device_id, &identity)
+        })
+        .await;
+        self.device_key_published
+            .store(result.is_ok(), Ordering::SeqCst);
+        result
+    }
+
+    // -- call network config ----------------------------------------------
+
+    async fn fetch_ice_config(&self) -> Result<IceConfigResponse, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/calls/ice-config")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Cached ICE servers: refreshed once half of the TURN TTL has elapsed.
+    /// A failed refresh silently falls back to the stale value.
+    pub async fn ice_config(&self) -> Result<IceConfigResponse, EngineError> {
+        let cached = self
+            .ice_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some((config, fetched_at)) = &cached {
+            let half_ttl_ms = config.ttl_seconds.max(60) * 500;
+            if now_ms() - fetched_at < half_ttl_ms {
+                return Ok(config.clone());
+            }
+        }
+        match self.fetch_ice_config().await {
+            Ok(config) => {
+                *self.ice_cache.write().unwrap_or_else(|p| p.into_inner()) =
+                    Some((config.clone(), now_ms()));
+                Ok(config)
+            }
+            Err(e) => cached.map(|(config, _)| config).ok_or(e),
+        }
+    }
+
+    pub fn cached_ice_servers(&self) -> Vec<IceServerConfig> {
+        self.ice_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|(config, _)| config.ice_servers.clone())
+            .unwrap_or_default()
+    }
+
+    // -- sync -------------------------------------------------------------
+
+    pub async fn sync_all(&self) -> Result<(), EngineError> {
+        let me = self.require_me()?;
+        let resp = self
+            .authed(self.http.get(self.url("/api/chats")))?
+            .send()
+            .await?;
+        let chats: Vec<ChatDto> = parse_json(resp).await?;
+        for chat in &chats {
+            self.db.upsert_chat(chat)?;
+            if chat.cleared_before_seq > 0 {
+                let _ = self.apply_cleared_before_seq(&chat.id, chat.cleared_before_seq);
+            }
+        }
+        self.emit_chats();
+
+        for chat in &chats {
+            if let Err(e) = self.sync_chat(&chat.id, &me.id).await {
+                debug!("sync chat {} failed: {e}", chat.id);
+            }
+        }
+        self.emit_chats();
+        Ok(())
+    }
+
+    async fn sync_chat(&self, chat_id: &str, me_id: &str) -> Result<(), EngineError> {
+        let after = self.db.last_seq(chat_id)?;
+        if let Err(e) = self.sync_chat_deletions(chat_id).await {
+            debug!("sync deletions {chat_id} failed: {e}");
+        }
+        self.sync_chat_from_guarded(chat_id, me_id, after, None)
+            .await
+    }
+
+    /// Refresh one chat from the relay **after** its local window was handed to
+    /// the UI, so a click never waits for the network. The generation check
+    /// runs before each step and between pages: rapid A → B → C switching stops
+    /// the work of A and B instead of piling up requests and database writes.
+    pub async fn refresh_chat_in_background(&self, chat_id: String, generation: u64) {
+        let Some(me) = self.current_user() else {
+            return;
+        };
+        let cancel = Some((self.switch_gen.as_ref(), generation));
+        if !self.is_current_chat_switch(generation) {
+            return;
+        }
+        if let Err(error) = self.sync_chat_deletions_guarded(&chat_id, cancel).await {
+            debug!("background deletions {chat_id}: {error}");
+        }
+        if !self.is_current_chat_switch(generation) {
+            return;
+        }
+        let after = match self.db.last_seq(&chat_id) {
+            Ok(seq) => seq,
+            Err(error) => {
+                debug!("background last_seq {chat_id}: {error}");
+                return;
+            }
+        };
+        if let Err(error) = self
+            .sync_chat_from_guarded(&chat_id, &me.id, after, cancel)
+            .await
+        {
+            debug!("background chat sync {chat_id}: {error}");
+        }
+    }
+
+    /// Apply the delete-for-everyone tombstones this device has not seen yet.
+    ///
+    /// Live `MessageDeleted` frames are fire-and-forget, so a phone that was
+    /// offline — or a window that was unloaded in the cold tray — never gets a
+    /// replay. `messages?after_seq=` only returns live rows, so deletions of
+    /// already-synced messages need their own per-chat cursor.
+    pub async fn sync_chat_deletions(&self, chat_id: &str) -> Result<usize, EngineError> {
+        self.sync_chat_deletions_guarded(chat_id, None).await
+    }
+
+    async fn sync_chat_deletions_guarded(
+        &self,
+        chat_id: &str,
+        cancel: SwitchCancel<'_>,
+    ) -> Result<usize, EngineError> {
+        let me = self.require_me()?;
+        let token = self.token().ok_or(EngineError::NotAuthenticated)?;
+        let applied = fetch_deletions(
+            &self.http,
+            &self.server_url(),
+            &token,
+            &self.db,
+            &self.cache,
+            &me.id,
+            chat_id,
+            cancel,
+        )
+        .await?;
+        if applied > 0 {
+            self.emit(EngineEvent::ChatHistoryUpdated {
+                chat_id: chat_id.to_string(),
+            });
+            self.emit_chats();
+        }
+        Ok(applied)
+    }
+
+    /// Page through `GET /api/messages?after_seq=` until the relay has nothing
+    /// newer. A single request is capped by the server, so a device that was
+    /// offline for a long time would otherwise silently miss the tail.
+    async fn sync_chat_from_guarded(
+        &self,
+        chat_id: &str,
+        me_id: &str,
+        after: i64,
+        cancel: SwitchCancel<'_>,
+    ) -> Result<(), EngineError> {
+        let token = self.token().ok_or(EngineError::NotAuthenticated)?;
+        fetch_chat_after(
+            &self.http,
+            &self.server_url(),
+            &token,
+            &self.db,
+            &self.cache,
+            &self.events,
+            &self.identity(),
+            me_id,
+            &self.device_id(),
+            chat_id,
+            after,
+            cancel,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Normal privacy mode: remember the account escrow identity so history
+    /// written before this device existed becomes readable. The device keeps
+    /// its own id/key pair; the escrow is only a decryption fallback.
+    /// Returns `true` when a new (different) escrow identity was stored.
+    pub async fn adopt_escrow_for_history(&self) -> Result<bool, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/account/identity-backup")))?
+            .send()
+            .await?;
+        let backup: Option<IdentityBackupDto> = parse_json(resp).await?;
+        let Some(mut backup) = backup else {
+            // Strict mode (or no escrow): do not keep a local copy either.
+            self.forget_escrow();
+            return Ok(false);
+        };
+        if backup.device_id.trim().is_empty() || backup.device_id == self.device_id() {
+            backup.identity_secret.zeroize();
+            return Ok(false);
+        }
+        // Validate before storing: a broken escrow must not poison decryption.
+        if let Err(error) = crate::crypto::IdentityKeys::from_secret_b64(&backup.identity_secret) {
+            backup.identity_secret.zeroize();
+            return Err(error.into());
+        }
+        let known = self.db.get_setting(SETTING_ESCROW_DEVICE_ID)?;
+        let mut secret_known = self.db.get_setting(SETTING_ESCROW_SECRET)?;
+        let unchanged = known.as_deref() == Some(backup.device_id.as_str())
+            && secret_known.as_deref() == Some(backup.identity_secret.as_str());
+        if let Some(secret) = secret_known.as_mut() {
+            secret.zeroize();
+        }
+        if unchanged {
+            backup.identity_secret.zeroize();
+            return Ok(false);
+        }
+        let stored = self
+            .db
+            .set_setting(SETTING_ESCROW_SECRET, &backup.identity_secret)
+            .and_then(|_| {
+                self.db
+                    .set_setting(SETTING_ESCROW_DEVICE_ID, &backup.device_id)
+            });
+        backup.identity_secret.zeroize();
+        stored?;
+        self.emit(EngineEvent::Log {
+            message: "получена резервная копия ключей: старая история будет расшифрована".into(),
+        });
+        Ok(true)
+    }
+
+    /// Re-fetch chats that still hold undecryptable rows from the beginning so
+    /// a newly available key (escrow, re-published device) fills them in.
+    /// `upsert_message` keeps existing plaintext and clears `decrypt_error`.
+    pub async fn redecrypt_history(&self) -> Result<(), EngineError> {
+        let me = self.require_me()?;
+        let chats = self.db.chats_with_decrypt_errors()?;
+        for chat_id in &chats {
+            if let Err(e) = self.sync_chat_from_guarded(chat_id, &me.id, 0, None).await {
+                debug!("redecrypt {chat_id} failed: {e}");
+            }
+        }
+        if !chats.is_empty() {
+            self.emit_chats();
+            for chat_id in &chats {
+                self.emit(EngineEvent::ChatHistoryUpdated {
+                    chat_id: chat_id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    // -- chats ------------------------------------------------------------
+
+    pub fn list_chats(&self) -> Result<Vec<ChatView>, EngineError> {
+        Ok(self.db.list_chats()?)
+    }
+
+    /// Unread messages across every non-muted chat. Muted chats never raise the
+    /// tray/taskbar badge, matching the notification policy. Signed-out profiles
+    /// report `0`: the login screen must not inherit the previous badge.
+    pub fn unread_total(&self) -> i64 {
+        if self.current_user().is_none() {
+            return 0;
+        }
+        self.db
+            .list_chats()
+            .map(|chats| {
+                chats
+                    .iter()
+                    .filter(|chat| !chat.muted)
+                    .map(|chat| chat.unread.max(0))
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    /// The desktop shell reports whether the main window is actually in front of
+    /// the user. While it is hidden or unloaded to the cold tray the visible
+    /// chat must still count incoming messages, otherwise they never reach the
+    /// tray badge or the AFK summary.
+    pub fn set_window_focused(&self, focused: bool) {
+        self.window_focused.store(focused, Ordering::SeqCst);
+    }
+
+    /// Clear the badge of the chat open in the UI. Called when the window
+    /// regains focus: messages that arrived while it was hidden were counted as
+    /// unread because they could not have been shown.
+    pub fn mark_active_chat_read(&self) {
+        let chat_id = self
+            .active_chat
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(chat_id) = chat_id {
+            if self.db.mark_read(&chat_id).is_ok() {
+                self.mark_chat_read(&chat_id);
+                self.emit_chats();
+            }
+        }
+    }
+
+    /// Report this session's presence to the relay. The server aggregates every
+    /// live socket, so a desktop that reports `away` keeps the account reachable
+    /// (`peer_online` stays true for 0.6.0 peers) and a phone that reports
+    /// `offline` while hidden never drags a running PC down with it.
+    pub fn set_presence(&self, status: PresenceStatus) {
+        self.presence.store(presence_code(status), Ordering::SeqCst);
+        let _ = self.send_client_event(ClientEvent::SetPresence { status });
+    }
+
+    pub async fn create_chat(&self, peer_username: &str) -> Result<ChatView, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/chats")))?
+            .json(&CreateChatRequest {
+                peer_username: peer_username.to_string(),
+            })
+            .send()
+            .await?;
+        let chat: ChatDto = parse_json(resp).await?;
+        self.db.upsert_chat(&chat)?;
+        self.emit_chats();
+        self.db
+            .chat(&chat.id)?
+            .ok_or_else(|| EngineError::Other("чат не сохранился".into()))
+    }
+
+    /// Create a group chat. The creator becomes the admin immediately; every
+    /// id in `invitee_ids` gets a pending invite and joins only after accepting.
+    pub async fn create_group_chat(
+        &self,
+        title: &str,
+        description: Option<&str>,
+        invitee_ids: &[String],
+    ) -> Result<ChatView, EngineError> {
+        self.create_group_chat_with_flags(title, description, invitee_ids, false, false)
+            .await
+    }
+
+    /// Same as `create_group_chat`, but may create a news channel and decide
+    /// whether members can comment under feed posts.
+    pub async fn create_group_chat_with_flags(
+        &self,
+        title: &str,
+        description: Option<&str>,
+        invitee_ids: &[String],
+        is_channel: bool,
+        comments_enabled: bool,
+    ) -> Result<ChatView, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/chats/group")))?
+            .json(&CreateGroupChatRequest {
+                title: title.to_string(),
+                description: description.map(|d| d.to_string()),
+                invitee_ids: invitee_ids.to_vec(),
+                members: Vec::new(),
+                member_usernames: Vec::new(),
+                is_channel,
+                comments_enabled: comments_enabled && is_channel,
+            })
+            .send()
+            .await?;
+        let chat: ChatDto = parse_json(resp).await?;
+        self.db.upsert_chat(&chat)?;
+        self.emit_chats();
+        self.db
+            .chat(&chat.id)?
+            .ok_or_else(|| EngineError::Other("группа не сохранилась".into()))
+    }
+
+    /// Toggle the news-channel flags of a regular group. Only the owner/admin
+    /// may call this; the official channel is server-managed.
+    pub async fn update_channel_settings(
+        &self,
+        chat_id: &str,
+        is_channel: Option<bool>,
+        comments_enabled: Option<bool>,
+    ) -> Result<ChatView, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .patch(self.url(&format!("/api/chats/{chat_id}/channel"))),
+            )?
+            .json(&UpdateChannelSettingsRequest {
+                is_channel,
+                comments_enabled,
+            })
+            .send()
+            .await?;
+        let chat: ChatDto = parse_json(resp).await?;
+        self.db.upsert_chat(&chat)?;
+        self.emit_chats();
+        self.db
+            .chat(&chat.id)?
+            .ok_or_else(|| EngineError::Other("канал не сохранился".into()))
+    }
+
+    /// Registered users matching `query` (username or display name).
+    pub async fn search_users(
+        &self,
+        query: &str,
+        limit: Option<i64>,
+    ) -> Result<Vec<UserSearchResult>, EngineError> {
+        let limit = limit.unwrap_or(20).clamp(1, 50).to_string();
+        let resp = self
+            .authed(self.http.get(self.url("/api/users/search")))?
+            .query(&[("q", query), ("limit", limit.as_str())])
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Recent contacts for the empty search field: peers of direct chats and
+    /// members of shared groups, freshest chat first.
+    pub async fn recent_contacts(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Vec<UserSearchResult>, EngineError> {
+        let me = self.require_me()?;
+        let limit = limit.unwrap_or(20).clamp(1, 50);
+        let mut out: Vec<UserSearchResult> = Vec::new();
+        for chat in self.db.list_chats()? {
+            if out.len() >= limit {
+                break;
+            }
+            if !matches!(chat.kind.as_str(), "direct" | "group") {
+                continue;
+            }
+            let resp = self
+                .authed(
+                    self.http
+                        .get(self.url(&format!("/api/chats/{}/members", chat.id))),
+                )?
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                continue;
+            }
+            let keys: Vec<ChatMemberKey> = parse_json(resp).await?;
+            for key in keys {
+                if key.user_id == me.id || out.iter().any(|c| c.user_id == key.user_id) {
+                    continue;
+                }
+                out.push(UserSearchResult {
+                    user_id: key.user_id,
+                    username: key.username,
+                    display_name: key.display_name,
+                    avatar_id: key.avatar_id,
+                    avatar_hash: key.avatar_hash,
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Incoming pending group invitations of the local user.
+    pub async fn group_invites(&self) -> Result<Vec<GroupInviteDto>, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/group-invites")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Accept an invitation and return the freshly joined chat.
+    pub async fn accept_group_invite(&self, invite_id: &str) -> Result<ChatView, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/group-invites/{invite_id}/accept"))),
+            )?
+            .send()
+            .await?;
+        let chat: ChatDto = parse_json(resp).await?;
+        self.db.upsert_chat(&chat)?;
+        self.emit_chats();
+        self.db
+            .chat(&chat.id)?
+            .ok_or_else(|| EngineError::Other("группа не сохранилась".into()))
+    }
+
+    /// Decline an invitation; returns the remaining incoming invites.
+    pub async fn decline_group_invite(
+        &self,
+        invite_id: &str,
+    ) -> Result<Vec<GroupInviteDto>, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/group-invites/{invite_id}/decline"))),
+            )?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Pending invitations of one group (admins only).
+    pub async fn group_chat_invites(
+        &self,
+        chat_id: &str,
+    ) -> Result<Vec<GroupInviteInfo>, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .get(self.url(&format!("/api/chats/{chat_id}/invites"))),
+            )?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Invite registered users into an existing group (admins only).
+    pub async fn invite_to_group(
+        &self,
+        chat_id: &str,
+        user_ids: &[String],
+    ) -> Result<Vec<GroupInviteInfo>, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/chats/{chat_id}/invites"))),
+            )?
+            .json(&CreateInvitesRequest {
+                user_ids: user_ids.to_vec(),
+            })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Revoke a pending invitation (admins only).
+    pub async fn cancel_group_invite(
+        &self,
+        chat_id: &str,
+        invite_id: &str,
+    ) -> Result<Vec<GroupInviteInfo>, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .delete(self.url(&format!("/api/chats/{chat_id}/invites/{invite_id}"))),
+            )?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Personal “Saved messages” chat. The server keeps exactly one per user.
+    pub async fn create_saved_chat(&self) -> Result<ChatView, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/chats/saved")))?
+            .send()
+            .await?;
+        let chat: ChatDto = parse_json(resp).await?;
+        self.db.upsert_chat(&chat)?;
+        self.emit_chats();
+        self.db
+            .chat(&chat.id)?
+            .ok_or_else(|| EngineError::Other("чат не сохранился".into()))
+    }
+
+    /// Mark a chat as read and remember it as the visible one.
+    pub fn open_chat(&self, chat_id: &str) -> Result<Vec<MessageView>, EngineError> {
+        self.enter_chat(chat_id)?;
+        self.messages(chat_id, 500)
+    }
+
+    /// The cheap, ordering-sensitive half of `open_chat`: remember the visible
+    /// chat and clear its unread badge. Kept separate so the UI can call it on
+    /// the IPC thread and read the feed itself on the blocking pool — the
+    /// "which chat is visible" state must never be set out of order.
+    pub fn enter_chat(&self, chat_id: &str) -> Result<(), EngineError> {
+        *self.active_chat.write().unwrap_or_else(|p| p.into_inner()) = Some(chat_id.to_string());
+        self.db.mark_read(chat_id)?;
+        self.mark_chat_read(chat_id);
+        self.emit_chats();
+        Ok(())
+    }
+
+    /// Open a new “chat switch” generation. Every newer switch invalidates the
+    /// background relay work of an older one, so the network reply for chat A
+    /// can never overwrite the feed the user is looking at in chat B.
+    pub fn begin_chat_switch(&self) -> u64 {
+        self.switch_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Whether `generation` is still the newest switch.
+    pub fn is_current_chat_switch(&self, generation: u64) -> bool {
+        self.switch_gen.load(Ordering::SeqCst) == generation
+    }
+
+    /// Report the local read position to the relay (no-op when receipts are off).
+    pub fn mark_chat_read(&self, chat_id: &str) {
+        let enabled = self
+            .current_user()
+            .map(|u| u.read_receipts_enabled)
+            .unwrap_or(false);
+        if !enabled {
+            return;
+        }
+        let seq = self.db.last_seq(chat_id).unwrap_or(0);
+        if seq > 0 {
+            let _ = self.send_client_event(ClientEvent::MarkChatRead {
+                chat_id: chat_id.to_string(),
+                last_read_seq: seq,
+            });
+        }
+    }
+
+    /// Stop suppressing unread counters (mobile back to the chat list).
+    pub fn leave_chat(&self) {
+        *self.active_chat.write().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    pub fn messages(&self, chat_id: &str, limit: i64) -> Result<Vec<MessageView>, EngineError> {
+        let me = self.require_me()?;
+        let mut msgs = self.db.messages(chat_id, limit)?;
+        for m in &mut msgs {
+            m.is_mine = m.sender_id == me.id;
+        }
+        Ok(msgs)
+    }
+
+    /// The compact tail returned when a chat is opened (newest
+    /// [`CHAT_INITIAL_WINDOW`] rows, oldest first). Opening a chat must never
+    /// decrypt the entire local history — the rest is loaded on demand.
+    pub fn chat_window(&self, chat_id: &str) -> Result<Vec<MessageView>, EngineError> {
+        self.messages(chat_id, CHAT_INITIAL_WINDOW)
+    }
+
+    /// One page of history older than `before_message_id`, read from the local
+    /// database only. The relay already delivered it during catch-up; a scroll
+    /// to the top of the feed must not wait for the network.
+    pub fn older_messages(
+        &self,
+        chat_id: &str,
+        before_message_id: &str,
+        limit: i64,
+    ) -> Result<Vec<MessageView>, EngineError> {
+        let me = self.require_me()?;
+        let mut msgs = self.db.older_messages(chat_id, before_message_id, limit)?;
+        for m in &mut msgs {
+            m.is_mine = m.sender_id == me.id;
+        }
+        Ok(msgs)
+    }
+
+    /// Where one message lives (chat + channel thread root). `None` when the
+    /// row is gone (deleted for everyone, expired, never delivered), so the UI
+    /// can report “сообщение не найдено” instead of jumping into the void.
+    pub fn message_location(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<crate::db::MessageLocation>, EngineError> {
+        Ok(self.db.message_location(message_id)?)
+    }
+
+    /// Open a chat **at** one message: the regular newest-500 feed is replaced
+    /// by a window centred on the target (`before` older rows, `after` newer
+    /// ones). Used by search hits, pinned/replied messages and the chat-info
+    /// media tabs, where the target may be far older than the live window.
+    /// A target outside the feed (a channel comment) falls back to the newest
+    /// window — the caller routes those to the comment thread instead.
+    pub fn open_chat_at(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+    ) -> Result<Vec<MessageView>, EngineError> {
+        self.enter_chat(chat_id)?;
+        self.messages_at(chat_id, message_id)
+    }
+
+    /// The read half of [`Self::open_chat_at`], without touching the visible
+    /// chat state, so a command can keep the ordering-sensitive bookkeeping on
+    /// the IPC thread and run the SQLite work on the blocking pool.
+    pub fn messages_at(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+    ) -> Result<Vec<MessageView>, EngineError> {
+        let me = self.require_me()?;
+        let located = self.db.message_location(message_id)?;
+        let mut msgs = match located {
+            Some(location) if location.chat_id == chat_id && location.thread_root_id.is_none() => {
+                let window = self.db.messages_around(chat_id, message_id, 500, 250)?;
+                if window.is_empty() {
+                    self.db.messages(chat_id, 500)?
+                } else {
+                    window
+                }
+            }
+            _ => self.db.messages(chat_id, 500)?,
+        };
+        for m in &mut msgs {
+            m.is_mine = m.sender_id == me.id;
+        }
+        Ok(msgs)
+    }
+
+    // -- calls ------------------------------------------------------------
+
+    /// The room this user is ringing in or joined to (survives a UI reload).
+    pub fn active_call(&self) -> Option<CallDto> {
+        self.current_call
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Ask the relay to open a room. In a group chat only `invitee_ids` are
+    /// invited — the rest of the group never sees the call.
+    pub fn start_call(
+        &self,
+        chat_id: &str,
+        kind: CallKind,
+        invitee_ids: &[String],
+    ) -> Result<(), EngineError> {
+        if invitee_ids.is_empty() {
+            return Err(EngineError::Other(
+                "выберите хотя бы одного участника".into(),
+            ));
+        }
+        // A running mic test holds the microphone in exclusive mode on some
+        // Windows drivers, so it has to go before the call opens the device.
+        self.audio.stop_mic_test();
+        self.send_client_event(ClientEvent::StartCall {
+            chat_id: chat_id.to_string(),
+            kind,
+            invitee_ids: invitee_ids.to_vec(),
+        })
+    }
+
+    /// Accept an invite. Refuses a second call while already joined to one.
+    pub fn accept_call(&self, call_id: &str) -> Result<(), EngineError> {
+        let me = self.require_me()?;
+        let busy = self
+            .current_call
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|call| {
+                call.call_id != call_id
+                    && call.state_of(&me.id) == Some(messeger_shared::CallParticipantState::Joined)
+            })
+            .unwrap_or(false);
+        if busy {
+            let _ = self.send_client_event(ClientEvent::DeclineCall {
+                call_id: call_id.to_string(),
+            });
+            return Err(EngineError::Other(
+                "вы уже участвуете в другом звонке".into(),
+            ));
+        }
+        self.audio.stop_mic_test();
+        self.send_client_event(ClientEvent::AcceptCall {
+            call_id: call_id.to_string(),
+        })
+    }
+
+    pub fn decline_call(&self, call_id: &str) -> Result<(), EngineError> {
+        let result = self.send_client_event(ClientEvent::DeclineCall {
+            call_id: call_id.to_string(),
+        });
+        self.forget_call(call_id);
+        result
+    }
+
+    pub fn leave_call(&self, call_id: &str) -> Result<(), EngineError> {
+        let result = self.send_client_event(ClientEvent::LeaveCall {
+            call_id: call_id.to_string(),
+        });
+        self.forget_call(call_id);
+        result
+    }
+
+    /// Group admin only: close the room for every participant.
+    pub fn end_call(&self, call_id: &str) -> Result<(), EngineError> {
+        self.send_client_event(ClientEvent::EndCall {
+            call_id: call_id.to_string(),
+        })
+    }
+
+    /// Report own mic/camera/screen flags to the relay room.
+    pub fn set_call_media_state(
+        &self,
+        call_id: &str,
+        muted: bool,
+        camera_on: bool,
+        screen_sharing: bool,
+    ) -> Result<(), EngineError> {
+        self.send_client_event(ClientEvent::SetCallMediaState {
+            call_id: call_id.to_string(),
+            muted,
+            camera_on,
+            screen_sharing,
+        })
+    }
+
+    pub fn send_call_signal(
+        &self,
+        call_id: &str,
+        to_user_id: &str,
+        signal: CallSignal,
+    ) -> Result<(), EngineError> {
+        self.send_client_event(ClientEvent::CallSignal {
+            call_id: call_id.to_string(),
+            to_user_id: to_user_id.to_string(),
+            signal,
+        })
+    }
+
+    // -- group calls (SFU) ------------------------------------------------
+
+    /// Current SFU room of a group chat (`GET /api/chats/:id/call`). Lets the UI
+    /// discover a running call without waiting for a WS frame.
+    pub async fn group_call_info(&self, chat_id: &str) -> Result<GroupCallInfo, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .get(self.url(&format!("/api/chats/{chat_id}/call"))),
+            )?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Join the SFU room of a group chat; the SFU answers with an offer.
+    pub fn group_call_join(&self, chat_id: &str) -> Result<(), EngineError> {
+        self.send_client_event(ClientEvent::GroupCallJoin {
+            chat_id: chat_id.to_string(),
+        })
+    }
+
+    pub fn group_call_sdp(&self, chat_id: &str, sdp: &str, kind: &str) -> Result<(), EngineError> {
+        self.send_client_event(ClientEvent::GroupCallSdp {
+            chat_id: chat_id.to_string(),
+            sdp: sdp.to_string(),
+            kind: kind.to_string(),
+        })
+    }
+
+    pub fn group_call_ice(&self, chat_id: &str, candidate: &str) -> Result<(), EngineError> {
+        self.send_client_event(ClientEvent::GroupCallIce {
+            chat_id: chat_id.to_string(),
+            candidate: candidate.to_string(),
+        })
+    }
+
+    /// Report own mic/camera/screen flags (and optional mic level) to the SFU.
+    pub fn group_call_state(
+        &self,
+        chat_id: &str,
+        muted: Option<bool>,
+        camera_on: Option<bool>,
+        screen_sharing: Option<bool>,
+        audio_level: Option<f32>,
+    ) -> Result<(), EngineError> {
+        self.send_client_event(ClientEvent::GroupCallState {
+            chat_id: chat_id.to_string(),
+            muted,
+            camera_on,
+            screen_sharing,
+            audio_level,
+        })
+    }
+
+    pub fn group_call_leave(&self, chat_id: &str) -> Result<(), EngineError> {
+        self.send_client_event(ClientEvent::GroupCallLeave {
+            chat_id: chat_id.to_string(),
+        })
+    }
+
+    fn forget_call(&self, call_id: &str) {
+        let mut guard = self.current_call.write().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .as_ref()
+            .map(|c| c.call_id == call_id)
+            .unwrap_or(false)
+        {
+            *guard = None;
+        }
+    }
+
+    fn send_client_event(&self, event: ClientEvent) -> Result<(), EngineError> {
+        let guard = self.ws_tx.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(tx) => tx.send(event).map_err(|_| {
+                EngineError::Other("нет соединения с relay — звонок недоступен".into())
+            }),
+            None => Err(EngineError::Other(
+                "нет соединения с relay — звонок недоступен".into(),
+            )),
+        }
+    }
+
+    pub fn message(&self, id: &str) -> Result<Option<MessageView>, EngineError> {
+        let me = self.current_user();
+        let mut view = self.db.message(id)?;
+        if let Some(v) = &mut view {
+            v.is_mine = me.as_ref().map(|u| u.id == v.sender_id).unwrap_or(false);
+        }
+        Ok(view)
+    }
+
+    // -- messaging actions ------------------------------------------------
+
+    /// Edit a message. Encrypted chats re-encrypt the new text for the current
+    /// member list and publish a fresh envelope (the relay keeps `body = NULL`).
+    /// The official channel is plaintext, so an admin edits any post by sending
+    /// the new body directly.
+    pub async fn edit_message(
+        &self,
+        message_id: &str,
+        body: &str,
+    ) -> Result<MessageView, EngineError> {
+        let me = self.require_me()?;
+        let body = body.trim();
+        if body.is_empty() {
+            return Err(EngineError::Other("пустое сообщение".into()));
+        }
+        let existing = self
+            .db
+            .message(message_id)?
+            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        let chat = self.db.chat(&existing.chat_id)?;
+        let is_official = chat.as_ref().map(|c| c.is_official).unwrap_or(false);
+        let is_admin = chat.as_ref().map(|c| c.role.is_admin()).unwrap_or(false);
+        if is_official {
+            if !is_admin {
+                return Err(EngineError::Other(
+                    "редактировать посты канала может только администратор".into(),
+                ));
+            }
+        } else if existing.sender_id != me.id {
+            return Err(EngineError::Other(
+                "редактировать можно только свои сообщения".into(),
+            ));
+        }
+        if existing.kind != "text" {
+            return Err(EngineError::Other(
+                "это сообщение нельзя редактировать".into(),
+            ));
+        }
+        let resp = if is_official {
+            self.authed(
+                self.http
+                    .patch(self.url(&format!("/api/messages/{message_id}"))),
+            )?
+            .json(&EditMessageRequest {
+                envelope: None,
+                body: Some(body.to_string()),
+            })
+            .send()
+            .await?
+        } else {
+            let recipients = self.recipients_for(&existing.chat_id, &me.id).await?;
+            let payload = MessagePayload::text(body);
+            let envelope = encrypt_message(&payload, &existing.chat_id, &recipients)?;
+            self.authed(
+                self.http
+                    .patch(self.url(&format!("/api/messages/{message_id}"))),
+            )?
+            .json(&EditMessageRequest {
+                envelope: Some(envelope),
+                body: None,
+            })
+            .send()
+            .await?
+        };
+        let dto: MessageDto = parse_json(resp).await?;
+        let envelope_json = dto.e2e.as_ref().and_then(|e| serde_json::to_string(e).ok());
+        let edited_at = dto.edited_at.unwrap_or_else(now_ms);
+        self.db
+            .apply_edit(message_id, body, envelope_json.as_deref(), edited_at)?;
+        self.emit_message(message_id);
+        self.emit_chats();
+        self.message(message_id)?
+            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))
+    }
+
+    /// Delete a message. `for_everyone` asks the relay first (author or group
+    /// admin only); either way the local row and cached media are purged.
+    pub async fn delete_message(
+        &self,
+        message_id: &str,
+        for_everyone: bool,
+    ) -> Result<(), EngineError> {
+        let me = self.require_me()?;
+        let existing = self
+            .db
+            .message(message_id)?
+            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        if for_everyone {
+            let resp = self
+                .authed(
+                    self.http
+                        .delete(self.url(&format!("/api/messages/{message_id}"))),
+                )?
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(EngineError::Api {
+                    code: status.as_u16().to_string(),
+                    message: text.chars().take(300).collect(),
+                });
+            }
+        }
+        self.cache.remove_for_message(message_id)?;
+        // A group admin may wipe someone else's unread message: the badge must
+        // drop here, because the echoed tombstone finds no local row to count.
+        if existing.sender_id != me.id && existing.thread_root_id.is_none() {
+            let _ = self.db.decrement_unread(&existing.chat_id);
+        }
+        self.db.delete_message_local(message_id)?;
+        self.db.recompute_chat_tail(&existing.chat_id)?;
+        self.emit(EngineEvent::MessageDeleted {
+            chat_id: existing.chat_id,
+            message_id: message_id.to_string(),
+        });
+        self.emit_chats();
+        self.emit_storage();
+        Ok(())
+    }
+
+    /// Toggle one emoji reaction and return the new aggregate.
+    pub async fn toggle_reaction(
+        &self,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<Vec<ReactionDto>, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/messages/{message_id}/reactions"))),
+            )?
+            .json(&SendReactionRequest {
+                emoji: emoji.to_string(),
+            })
+            .send()
+            .await?;
+        let reactions: Vec<ReactionDto> = parse_json(resp).await?;
+        self.db.set_reactions(message_id, &reactions)?;
+        self.emit_message(message_id);
+        Ok(reactions)
+    }
+
+    // -- group management -------------------------------------------------
+
+    pub async fn rename_chat(&self, chat_id: &str, title: &str) -> Result<ChatView, EngineError> {
+        self.update_chat(chat_id, Some(title), None).await
+    }
+
+    /// Update editable chat metadata. Absent fields stay untouched; an empty
+    /// description clears it. In groups the server requires an admin.
+    pub async fn update_chat(
+        &self,
+        chat_id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<ChatView, EngineError> {
+        let resp = self
+            .authed(self.http.patch(self.url(&format!("/api/chats/{chat_id}"))))?
+            .json(&UpdateChatRequest {
+                title: title.map(|s| s.to_string()),
+                description: description.map(|s| s.to_string()),
+            })
+            .send()
+            .await?;
+        let chat: ChatDto = parse_json(resp).await?;
+        self.db.upsert_chat(&chat)?;
+        self.emit_chats();
+        self.db
+            .chat(chat_id)?
+            .ok_or_else(|| EngineError::Other("чат не найден".into()))
+    }
+
+    pub async fn update_chat_description(
+        &self,
+        chat_id: &str,
+        description: &str,
+    ) -> Result<ChatView, EngineError> {
+        self.update_chat(chat_id, None, Some(description)).await
+    }
+
+    /// Update the owner's display name and/or bio; returns the fresh profile.
+    pub async fn set_profile(
+        &self,
+        display_name: Option<&str>,
+        bio: Option<&str>,
+    ) -> Result<UserDto, EngineError> {
+        let resp = self
+            .authed(self.http.patch(self.url("/api/users/me/profile")))?
+            .json(&UpdateProfileRequest {
+                display_name: display_name.map(|s| s.to_string()),
+                bio: bio.map(|s| s.to_string()),
+                read_receipts_enabled: None,
+            })
+            .send()
+            .await?;
+        let user: UserDto = parse_json(resp).await?;
+        *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(user.clone());
+        Ok(user)
+    }
+
+    /// Privacy toggle: stop/start sharing read receipts. Takes effect on the
+    /// next `MarkChatRead`; already shared positions are not erased.
+    pub async fn set_read_receipts(&self, enabled: bool) -> Result<UserDto, EngineError> {
+        let resp = self
+            .authed(self.http.patch(self.url("/api/users/me/profile")))?
+            .json(&UpdateProfileRequest {
+                display_name: None,
+                bio: None,
+                read_receipts_enabled: Some(enabled),
+            })
+            .send()
+            .await?;
+        let user: UserDto = parse_json(resp).await?;
+        *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(user.clone());
+        Ok(user)
+    }
+
+    // -- local PIN lock ----------------------------------------------------
+
+    pub fn pin_enabled(&self) -> Result<bool, EngineError> {
+        Ok(self.db.get_setting("pin_hash")?.is_some())
+    }
+
+    pub fn set_pin(&self, pin: &str) -> Result<(), EngineError> {
+        let (salt, mut hash) = crate::crypto::hash_pin(pin)?;
+        let stored = self
+            .db
+            .set_setting("pin_salt", &salt)
+            .and_then(|_| self.db.set_setting("pin_hash", &hash));
+        hash.zeroize();
+        stored?;
+        Ok(())
+    }
+
+    pub fn verify_pin(&self, pin: &str) -> Result<bool, EngineError> {
+        let Some(mut hash) = self.db.get_setting("pin_hash")? else {
+            return Ok(true);
+        };
+        let salt = self.db.get_setting("pin_salt")?.unwrap_or_default();
+        let verified = crate::crypto::verify_pin(pin, &salt, &hash);
+        hash.zeroize();
+        Ok(verified)
+    }
+
+    /// Remove the PIN lock only after the current code is confirmed.
+    pub fn clear_pin(&self, pin: &str) -> Result<bool, EngineError> {
+        if !self.verify_pin(pin)? {
+            return Ok(false);
+        }
+        self.db.delete_setting("pin_hash")?;
+        self.db.delete_setting("pin_salt")?;
+        Ok(true)
+    }
+
+    // -- blacklist ---------------------------------------------------------
+
+    pub async fn refresh_blocked_users(&self) -> Result<Vec<BlockedUserDto>, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/users/blocked")))?
+            .send()
+            .await?;
+        let users: Vec<BlockedUserDto> = parse_json(resp).await?;
+        self.db.set_blocked_users(&users)?;
+        Ok(users)
+    }
+
+    pub async fn block_user(&self, user_id: &str) -> Result<Vec<BlockedUserDto>, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/users/{user_id}/block"))),
+            )?
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        self.refresh_blocked_users().await
+    }
+
+    pub async fn unblock_user(&self, user_id: &str) -> Result<Vec<BlockedUserDto>, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .delete(self.url(&format!("/api/users/{user_id}/block"))),
+            )?
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        self.refresh_blocked_users().await
+    }
+
+    // -- device-to-device history sync --------------------------------------
+
+    /// Encrypt the local history and park it on the relay for 15 minutes so a
+    /// second device of the same account can pull it once.
+    pub async fn export_sync_bundle(&self, passphrase: &str) -> Result<(), EngineError> {
+        let payload = SyncBundleFile {
+            version: 1,
+            exported_at: now_ms(),
+            chats: self.db.list_chats()?,
+            messages: self.db.all_messages(10_000)?,
+        };
+        let json = serde_json::to_string(&payload)
+            .map_err(|e| EngineError::Other(format!("sync payload: {e}")))?;
+        let bundle = crate::crypto::export_sync_bundle(passphrase, &json)?;
+        let resp = self
+            .authed(self.http.post(self.url("/api/sync/history-bundle")))?
+            .json(&SyncBundleRequest {
+                bundle,
+                target_device_id: None,
+            })
+            .send()
+            .await?;
+        let _: serde_json::Value = parse_json(resp).await?;
+        Ok(())
+    }
+
+    /// Download the newest bundle from another device and merge it locally.
+    /// Returns the number of messages merged.
+    pub async fn import_sync_bundle(&self, passphrase: &str) -> Result<usize, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/sync/history-bundle")))?
+            .send()
+            .await?;
+        let bundle: Option<SyncBundleDto> = parse_json(resp).await?;
+        let Some(bundle) = bundle else {
+            return Err(EngineError::Other(
+                "нет доступного пакета синхронизации (он живёт 15 минут)".into(),
+            ));
+        };
+        let json = crate::crypto::import_sync_bundle(&bundle.bundle, passphrase)?;
+        let payload: SyncBundleFile = serde_json::from_str(&json)
+            .map_err(|e| EngineError::Other(format!("sync payload: {e}")))?;
+        for chat in &payload.chats {
+            self.db.insert_synced_chat(chat)?;
+        }
+        let mut imported = 0usize;
+        for message in &payload.messages {
+            if self.db.insert_synced_message(message).is_ok() {
+                imported += 1;
+            }
+        }
+        self.emit_chats();
+        Ok(imported)
+    }
+
+    /// Local disappearing-message TTL for one chat.
+    pub fn set_disappear_ttl(&self, chat_id: &str, ttl_secs: i64) -> Result<ChatView, EngineError> {
+        self.db.set_disappear_ttl(chat_id, ttl_secs)?;
+        let chat = self
+            .db
+            .chat(chat_id)?
+            .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
+        self.emit_chats();
+        Ok(chat)
+    }
+
+    // -- self-hosted updates ------------------------------------------------
+
+    /// Latest build published for this platform (`None` when the channel is
+    /// empty or the server is old and has no releases route).
+    pub async fn check_update(&self, platform: &str) -> Result<Option<ReleaseInfo>, EngineError> {
+        let resp = self
+            .http
+            .get(self.url("/api/releases/latest"))
+            .query(&[("platform", platform)])
+            .send()
+            .await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        let release: Option<ReleaseInfo> = parse_json(resp).await?;
+        Ok(release)
+    }
+
+    /// Download an installer into `<profile>/updates` and verify its sha256.
+    ///
+    /// The body is streamed straight to a `.part` file (never buffered whole) so
+    /// a 200 MB installer does not balloon the client heap. Progress is
+    /// broadcast as [`EngineEvent::UpdateProgress`].
+    pub async fn download_update(&self, release: &ReleaseInfo) -> Result<PathBuf, EngineError> {
+        let filename = release.filename.trim();
+        if !Self::safe_update_filename(filename) {
+            return Err(EngineError::Other(
+                "недопустимое имя файла обновления".into(),
+            ));
+        }
+        let mut resp = self
+            .http
+            .get(self.url(&format!("/api/releases/download/{filename}")))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(EngineError::Other(format!(
+                "загрузка обновления: HTTP {}",
+                resp.status()
+            )));
+        }
+        let dir = self.cfg.profile_dir.join("updates");
+        tokio::fs::create_dir_all(&dir).await?;
+        let path = dir.join(filename);
+        let tmp = dir.join(format!("{filename}.part"));
+        let total = release.size;
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let _ = self
+            .events
+            .send(EngineEvent::UpdateProgress { downloaded, total });
+        while let Some(chunk) = resp.chunk().await? {
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+            let _ = self.events.send(EngineEvent::UpdateProgress {
+                downloaded,
+                total: if total > 0 { total } else { downloaded },
+            });
+        }
+        file.flush().await?;
+        drop(file);
+        let digest = hex::encode(hasher.finalize());
+        if !release.sha256.is_empty() && !digest.eq_ignore_ascii_case(release.sha256.trim()) {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(EngineError::Other(
+                "контрольная сумма обновления не совпадает".into(),
+            ));
+        }
+        tokio::fs::rename(&tmp, &path).await?;
+        let _ = self.events.send(EngineEvent::UpdateProgress {
+            downloaded,
+            total: if total > 0 { total } else { downloaded },
+        });
+        Ok(path)
+    }
+
+    /// Save the installer only inside `<profile>/updates`; the manifest is fed by
+    /// the server, so never trust it as a path component.
+    fn safe_update_filename(name: &str) -> bool {
+        let trimmed = name.trim();
+        !trimmed.is_empty()
+            && trimmed.len() <= 200
+            && !trimmed.contains('/')
+            && !trimmed.contains('\\')
+            && !trimmed.contains("..")
+            && !trimmed.starts_with('.')
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    }
+
+    /// Media messages of one chat bucket, newest first.
+    pub fn chat_media(
+        &self,
+        chat_id: &str,
+        category: &str,
+    ) -> Result<Vec<MessageView>, EngineError> {
+        self.db
+            .list_chat_media(chat_id, category)
+            .map_err(EngineError::from)
+    }
+
+    pub fn chat_media_counts(&self, chat_id: &str) -> Result<Vec<MediaCategoryCount>, EngineError> {
+        self.db
+            .chat_media_counts(chat_id)
+            .map_err(EngineError::from)
+    }
+
+    pub async fn add_member(
+        &self,
+        chat_id: &str,
+        username: &str,
+    ) -> Result<Vec<ChatMemberKey>, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/chats/{chat_id}/members"))),
+            )?
+            .json(&AddMemberRequest {
+                username: username.to_string(),
+            })
+            .send()
+            .await?;
+        let keys: Vec<ChatMemberKey> = parse_json(resp).await?;
+        Ok(keys)
+    }
+
+    pub async fn kick_member(
+        &self,
+        chat_id: &str,
+        user_id: &str,
+    ) -> Result<Vec<ChatMemberKey>, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .delete(self.url(&format!("/api/chats/{chat_id}/members/{user_id}"))),
+            )?
+            .send()
+            .await?;
+        let keys: Vec<ChatMemberKey> = parse_json(resp).await?;
+        Ok(keys)
+    }
+
+    pub async fn set_member_role(
+        &self,
+        chat_id: &str,
+        user_id: &str,
+        role: ChatMemberRole,
+    ) -> Result<Vec<ChatMemberKey>, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .patch(self.url(&format!("/api/chats/{chat_id}/members/{user_id}/role"))),
+            )?
+            .json(&SetRoleRequest { role })
+            .send()
+            .await?;
+        let keys: Vec<ChatMemberKey> = parse_json(resp).await?;
+        Ok(keys)
+    }
+
+    /// Leave a group: relay first, then drop the chat and its cached media.
+    pub async fn leave_group(&self, chat_id: &str) -> Result<(), EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/chats/{chat_id}/leave"))),
+            )?
+            .send()
+            .await?;
+        parse_json::<serde_json::Value>(resp).await?;
+        self.drop_chat_local(chat_id)?;
+        Ok(())
+    }
+
+    /// Ephemeral typing indicator (never stored).
+    pub fn send_typing(&self, chat_id: &str, is_typing: bool) -> Result<(), EngineError> {
+        self.send_client_event(ClientEvent::Typing {
+            chat_id: chat_id.to_string(),
+            is_typing,
+        })
+    }
+
+    /// On-device plaintext search. `chat_id == None` spans every chat.
+    pub fn search_messages(
+        &self,
+        chat_id: Option<&str>,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<SearchHit>, EngineError> {
+        Ok(self.db.search_messages(chat_id, query, limit)?)
+    }
+
+    /// Decrypted cache bytes for export-to-device (Windows save dialog / Android).
+    pub fn cached_media_bytes(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<(Vec<u8>, crate::db::MediaRow)>, EngineError> {
+        Ok(self.cache.read_by_message(message_id)?)
+    }
+
+    /// A decrypted copy of this attachment, but only while the file still exists
+    /// where it was saved. A moved/deleted file silently forgets the row, so the
+    /// UI falls back to “Скачать” instead of showing a dead “Открыть” button.
+    pub fn downloaded_file(&self, message_id: &str) -> Result<Option<DownloadedFile>, EngineError> {
+        let Some(row) = self.db.downloaded_file(message_id)? else {
+            return Ok(None);
+        };
+        if std::path::Path::new(&row.path).exists() {
+            Ok(Some(row))
+        } else {
+            self.db.clear_downloaded_file(message_id)?;
+            Ok(None)
+        }
+    }
+
+    /// Stop an in-flight [`Self::download_file_to`]. The partial `.download`
+    /// part stays on disk so pressing «Скачать» again resumes where it stopped.
+    pub fn cancel_file_download(&self, message_id: &str) {
+        let flag = self
+            .download_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(message_id)
+            .cloned();
+        if let Some(flag) = flag {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Save one attachment into `dir` (desktop `Downloads/Связь`, Android app
+    /// files) and stream its progress to the UI.
+    ///
+    /// This never goes through the WebView: the ciphertext is written to disk,
+    /// decrypted frame by frame and only the final path is handed back. A file
+    /// already present in `media_cache` (own outgoing message or auto-download)
+    /// is copied locally, and a previously saved file is reused untouched — so
+    /// “Открыть” can never trigger a second network transfer.
+    pub async fn download_file_to(
+        &self,
+        message_id: &str,
+        dir: &std::path::Path,
+    ) -> Result<DownloadedFile, EngineError> {
+        let view = self
+            .db
+            .message(message_id)?
+            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        let chat_id = view.chat_id.clone();
+
+        if let Some(existing) = self.downloaded_file(message_id)? {
+            let size = existing.size_bytes.max(0) as u64;
+            emit_file_progress(
+                &self.events,
+                message_id,
+                &chat_id,
+                FileProgress {
+                    stage: "ready",
+                    received: size,
+                    total: size,
+                    saved: Some((&existing.path, &existing.file_name)),
+                    error: None,
+                },
+            );
+            return Ok(existing);
+        }
+
+        let media_id = view
+            .media_id
+            .clone()
+            .ok_or_else(|| EngineError::Other("у сообщения нет файла".into()))?;
+        let mime = view
+            .media_mime
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let mut mime = mime;
+        let total_hint = view.media_size.unwrap_or(0).max(0) as u64;
+        std::fs::create_dir_all(dir)?;
+        let mut name = file_name_for(&view, &mime);
+
+        // Own outgoing file (or one auto-downloaded earlier): the plaintext is
+        // already on disk, so copy the bytes without pulling them into RAM or
+        // asking the relay for the same file again.
+        if let Some((source, _row)) = self.cache.live_path_by_message(message_id)? {
+            let path = crate::files::unique_target_path(dir, &name);
+            std::fs::copy(&source, &path)
+                .map_err(|e| EngineError::Other(blob_save_message(io_fail(e))))?;
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let _ = self.db.set_message_media_meta(
+                message_id,
+                &mime,
+                size as i64,
+                view.media_duration_ms,
+                Some(&name),
+            );
+            return self.finish_downloaded(message_id, &chat_id, &path, size, &mime);
+        }
+
+        if view.media_state == "expired" {
+            emit_file_progress(
+                &self.events,
+                message_id,
+                &chat_id,
+                FileProgress {
+                    stage: "failed",
+                    received: 0,
+                    total: total_hint,
+                    saved: None,
+                    error: Some("Срок хранения файла на сервере истёк"),
+                },
+            );
+            return Err(EngineError::Other(
+                "срок хранения файла на сервере истёк".into(),
+            ));
+        }
+
+        // Unwrap the E2E envelope so the downloader knows the media key. A null
+        // envelope means a legacy open blob: the relay body is the file itself.
+        let payload = match self.db.message_envelope(message_id)? {
+            Some(raw) => {
+                let envelope: messeger_shared::E2eEnvelope = serde_json::from_str(&raw)
+                    .map_err(|e| EngineError::Other(format!("E2E-конверт: {e}")))?;
+                let me = self.require_me()?;
+                let device_id = self.device_id();
+                let bytes =
+                    match self
+                        .identity()
+                        .decrypt(&envelope, &view.chat_id, &me.id, &device_id)
+                    {
+                        Err(CryptoError::NoWrappedKey) => decrypt_with_escrow(
+                            &self.db,
+                            &envelope,
+                            &view.chat_id,
+                            &me.id,
+                            &device_id,
+                        )
+                        .unwrap_or(Err(CryptoError::NoWrappedKey))?,
+                        other => other?,
+                    };
+                Some(
+                    serde_json::from_slice::<MessagePayload>(&bytes)
+                        .map_err(|e| EngineError::Other(format!("E2E payload: {e}")))?,
+                )
+            }
+            None => None,
+        };
+
+        // A deferred file has no name in the local row: the server is blind, so
+        // the original name only exists inside the decrypted payload. Use it
+        // (and the payload's MIME) before the target path is chosen, otherwise
+        // every manual download would be saved as «файл.bin».
+        if let Some(payload) = payload.as_ref() {
+            if let Some(raw) = payload
+                .media_file_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                name = crate::files::sanitize_file_name(raw);
+            }
+            if let Some(payload_mime) = payload
+                .media_mime
+                .as_deref()
+                .map(str::trim)
+                .filter(|mime| !mime.is_empty())
+            {
+                mime = payload_mime.to_string();
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.download_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(message_id.to_string(), cancel.clone());
+        let part = self
+            .cache
+            .media_dir()
+            .join(format!("{}.download", safe_media_id(&media_id)));
+        let result = save_blob_streaming(
+            &self.http,
+            &self.server_url(),
+            self.token().as_deref().unwrap_or_default(),
+            &media_id,
+            &part,
+            dir,
+            &name,
+            payload.as_ref(),
+            total_hint,
+            &cancel,
+            &self.events,
+            message_id,
+            &chat_id,
+        )
+        .await;
+        self.download_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(message_id);
+
+        match result {
+            Ok((path, size)) => {
+                if let Some(payload) = payload.as_ref() {
+                    let _ = self.db.set_message_media_meta(
+                        message_id,
+                        &mime,
+                        size as i64,
+                        payload.media_duration_ms,
+                        Some(&name),
+                    );
+                }
+                self.ack_media(&media_id).await;
+                self.finish_downloaded(message_id, &chat_id, &path, size, &mime)
+            }
+            Err(BlobSaveError::Cancelled) => {
+                emit_file_progress(
+                    &self.events,
+                    message_id,
+                    &chat_id,
+                    FileProgress {
+                        stage: "cancelled",
+                        received: 0,
+                        total: total_hint,
+                        saved: None,
+                        error: None,
+                    },
+                );
+                Err(EngineError::Other("скачивание отменено".into()))
+            }
+            Err(BlobSaveError::Expired) => {
+                let _ = self.db.set_media_state_for_message(message_id, "expired");
+                emit_file_progress(
+                    &self.events,
+                    message_id,
+                    &chat_id,
+                    FileProgress {
+                        stage: "failed",
+                        received: 0,
+                        total: total_hint,
+                        saved: None,
+                        error: Some("Срок хранения файла на сервере истёк"),
+                    },
+                );
+                self.emit_message(message_id);
+                Err(EngineError::Other(
+                    "срок хранения файла на сервере истёк".into(),
+                ))
+            }
+            Err(BlobSaveError::Failed(message)) => {
+                emit_file_progress(
+                    &self.events,
+                    message_id,
+                    &chat_id,
+                    FileProgress {
+                        stage: "failed",
+                        received: 0,
+                        total: total_hint,
+                        saved: None,
+                        error: Some(&message),
+                    },
+                );
+                Err(EngineError::Other(message))
+            }
+        }
+    }
+
+    /// Persist the saved-file row and tell the UI the file is ready.
+    fn finish_downloaded(
+        &self,
+        message_id: &str,
+        chat_id: &str,
+        path: &std::path::Path,
+        size: u64,
+        mime: &str,
+    ) -> Result<DownloadedFile, EngineError> {
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file")
+            .to_string();
+        self.db.set_downloaded_file(
+            message_id,
+            chat_id,
+            &path.to_string_lossy(),
+            &file_name,
+            size as i64,
+            mime,
+        )?;
+        let row = self
+            .db
+            .downloaded_file(message_id)?
+            .ok_or_else(|| EngineError::Other("не удалось сохранить запись о файле".into()))?;
+        emit_file_progress(
+            &self.events,
+            message_id,
+            chat_id,
+            FileProgress {
+                stage: "ready",
+                received: size,
+                total: size,
+                saved: Some((&row.path, &row.file_name)),
+                error: None,
+            },
+        );
+        self.emit_message(message_id);
+        Ok(row)
+    }
+
+    /// Release the relay copy once this device holds the file (same contract as
+    /// an automatic download). Failures are irrelevant: the TTL will clean up.
+    async fn ack_media(&self, media_id: &str) {
+        let Some(token) = self.token() else {
+            return;
+        };
+        let url = format!(
+            "{}/api/media/{media_id}/delivered",
+            self.server_url().trim_end_matches('/')
+        );
+        match self.http.post(url).bearer_auth(token).send().await {
+            Ok(resp) if resp.status().is_success() => {}
+            Ok(resp) => warn!("media ack rejected: {}", resp.status()),
+            Err(e) => warn!("media ack failed: {e}"),
+        }
+    }
+
+    fn drop_chat_local(&self, chat_id: &str) -> Result<(), EngineError> {
+        self.cache.remove_for_chat(chat_id)?;
+        self.db.delete_chat(chat_id)?;
+        self.emit(EngineEvent::ChatRemoved {
+            chat_id: chat_id.to_string(),
+        });
+        self.emit_chats();
+        self.emit_storage();
+        Ok(())
+    }
+
+    // -- sending ----------------------------------------------------------
+
+    /// Fetch every chat member's published identity key. The relay only
+    /// forwards public keys; wrapping happens entirely on the client.
+    async fn recipients_for(
+        &self,
+        chat_id: &str,
+        me_id: &str,
+    ) -> Result<Vec<RecipientKey>, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .get(self.url(&format!("/api/chats/{chat_id}/members"))),
+            )?
+            .send()
+            .await?;
+        let keys: Vec<ChatMemberKey> = parse_json(resp).await?;
+        let is_saved = self
+            .db
+            .chat(chat_id)?
+            .map(|chat| chat.kind == "saved")
+            .unwrap_or(false);
+        let mut recipients = Vec::with_capacity(keys.len() + 1);
+        let mut peer_with_key = false;
+        for key in keys {
+            let is_me = key.user_id == me_id;
+            if key.devices.is_empty() {
+                // Legacy client that only published an account-level key: keep
+                // matching the server's synthetic `legacy:<user>` recipient.
+                let public_key = key
+                    .public_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty());
+                let Some(public_key) = public_key else {
+                    continue;
+                };
+                recipients.push(RecipientKey {
+                    user_id: key.user_id.clone(),
+                    device_id: format!("legacy:{}", key.user_id),
+                    public_key: crate::crypto::parse_public_key(public_key)?,
+                });
+                if !is_me {
+                    peer_with_key = true;
+                }
+                continue;
+            }
+            for device in key.devices {
+                // A device row can exist without a published key (an old or
+                // interrupted login, or a service session). It cannot decrypt
+                // anything, so skip it instead of failing the whole send.
+                let public_key = device
+                    .public_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty());
+                let Some(public_key) = public_key else {
+                    continue;
+                };
+                recipients.push(RecipientKey {
+                    user_id: key.user_id.clone(),
+                    device_id: device.device_id,
+                    public_key: crate::crypto::parse_public_key(public_key)?,
+                });
+                if !is_me {
+                    peer_with_key = true;
+                }
+            }
+        }
+        // Always keep a copy for our own current device (the relay may lag a
+        // just-registered device by one round trip).
+        let my_device = self.device_id();
+        if !recipients
+            .iter()
+            .any(|r| r.user_id == me_id && r.device_id == my_device)
+        {
+            recipients.push(RecipientKey {
+                user_id: me_id.to_string(),
+                device_id: my_device,
+                public_key: self.identity().public_key(),
+            });
+        }
+        // “Saved messages” only need the owner's devices. Any other chat needs
+        // at least one recipient that can actually decrypt the message.
+        if !is_saved && !peer_with_key {
+            return Err(EngineError::Other(
+                "у получателя нет ни одного устройства с ключом E2E — попросите его войти в приложение"
+                    .into(),
+            ));
+        }
+        if recipients.is_empty() {
+            return Err(EngineError::Other(
+                "в чате нет получателей с ключами E2E".into(),
+            ));
+        }
+        Ok(recipients)
+    }
+
+    /// Own + peer fingerprints for the `🔒 E2E` header panel.
+    pub async fn chat_e2e_info(&self, chat_id: &str) -> Result<ChatE2eInfo, EngineError> {
+        let me = self.require_me()?;
+        let resp = self
+            .authed(
+                self.http
+                    .get(self.url(&format!("/api/chats/{chat_id}/members"))),
+            )?
+            .send()
+            .await?;
+        let keys: Vec<ChatMemberKey> = parse_json(resp).await?;
+        let my_device = self.device_id();
+        let members = keys
+            .into_iter()
+            .map(|k| {
+                let fp = k.public_key.as_deref().map(fingerprint);
+                let devices = k
+                    .devices
+                    .into_iter()
+                    .map(|d| E2eDeviceInfo {
+                        is_me: k.user_id == me.id && d.device_id == my_device,
+                        fingerprint: d.public_key.as_deref().map(fingerprint),
+                        device_name: if d.device_name.trim().is_empty() {
+                            d.device_id.clone()
+                        } else {
+                            d.device_name
+                        },
+                        device_id: d.device_id,
+                    })
+                    .collect::<Vec<_>>();
+                E2eMemberInfo {
+                    is_me: k.user_id == me.id,
+                    user_id: k.user_id,
+                    username: k.username,
+                    fingerprint: fp,
+                    role: k.role.as_str().to_string(),
+                    devices,
+                    avatar_id: k.avatar_id,
+                    avatar_hash: k.avatar_hash,
+                }
+            })
+            .collect::<Vec<_>>();
+        let encrypted = members.iter().all(|m| {
+            if m.devices.is_empty() {
+                m.fingerprint.is_some()
+            } else {
+                m.devices.iter().all(|d| d.fingerprint.is_some())
+            }
+        });
+        Ok(ChatE2eInfo { encrypted, members })
+    }
+
+    pub async fn send_text(
+        &self,
+        chat_id: &str,
+        body: &str,
+        reply_to: Option<&str>,
+    ) -> Result<MessageView, EngineError> {
+        self.send_text_inner(chat_id, body, reply_to, MessageKind::Text, None, None, None)
+            .await
+    }
+
+    /// Comment under a channel feed post. The permission matrix (comments
+    /// enabled, root exists) is enforced by the relay; the official channel
+    /// stores comments in the public format, user channels keep E2EE.
+    pub async fn send_post_comment(
+        &self,
+        chat_id: &str,
+        post_id: &str,
+        body: &str,
+        reply_to: Option<&str>,
+    ) -> Result<MessageView, EngineError> {
+        self.send_text_inner(
+            chat_id,
+            body,
+            reply_to,
+            MessageKind::Text,
+            None,
+            Some(post_id),
+            None,
+        )
+        .await
+    }
+
+    /// Comments of one channel feed post, oldest first. Each fresh row is
+    /// ingested (decrypting E2EE user-channel comments, keeping official ones
+    /// plaintext) and the local thread is returned.
+    pub async fn get_post_comments(
+        &self,
+        chat_id: &str,
+        post_id: &str,
+        before_seq: Option<i64>,
+    ) -> Result<Vec<MessageView>, EngineError> {
+        let mut req = self
+            .authed(
+                self.http
+                    .get(self.url(&format!("/api/chats/{chat_id}/posts/{post_id}/comments"))),
+            )?
+            .query(&[("limit", "200")]);
+        if let Some(seq) = before_seq {
+            req = req.query(&[("before_seq", seq.to_string())]);
+        }
+        let resp = req.send().await?;
+        let comments: Vec<MessageDto> = parse_json(resp).await?;
+        let me = self.require_me()?;
+        let base = self.server_url();
+        let token = self.token().unwrap_or_default();
+        let device_id = self.device_id();
+        let identity = self.identity();
+        for dto in &comments {
+            let _ = ingest_message(
+                &self.http,
+                &base,
+                &token,
+                &self.db,
+                &self.cache,
+                &self.events,
+                &identity,
+                &me.id,
+                &device_id,
+                dto,
+            )
+            .await;
+        }
+        let mut rows = self.db.thread_messages(chat_id, post_id, before_seq, 200)?;
+        for row in &mut rows {
+            row.is_mine = row.sender_id == me.id;
+        }
+        Ok(rows)
+    }
+
+    /// Report that this account viewed the given feed posts. The relay counts
+    /// unique viewers idempotently and returns fresh totals; local rows are
+    /// patched so the UI updates immediately.
+    pub async fn mark_channel_views(
+        &self,
+        chat_id: &str,
+        message_ids: &[String],
+    ) -> Result<Vec<ChannelViewCount>, EngineError> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/chats/{chat_id}/views"))),
+            )?
+            .json(&ChannelViewsRequest {
+                message_ids: message_ids.to_vec(),
+            })
+            .send()
+            .await?;
+        let updated: ChannelViewsResponse = parse_json(resp).await?;
+        let me = self.require_me()?;
+        for item in &updated.views {
+            let _ = self.db.set_views_count(&item.message_id, item.views_count);
+            if let Ok(Some(mut view)) = self.db.message(&item.message_id) {
+                view.is_mine = view.sender_id == me.id;
+                let _ = self.events.send(EngineEvent::Message(Box::new(view)));
+            }
+        }
+        Ok(updated.views)
+    }
+
+    /// Call-history card: the JSON is encrypted in the E2E payload, the relay
+    /// only sees `kind = "call"`. The message id is derived from `call_id`, so
+    /// a retry (or a second session that nonetheless tries) hits the relay's
+    /// `client_id` idempotency check instead of adding another card.
+    pub async fn send_call_history(
+        &self,
+        chat_id: &str,
+        compact_json: &str,
+        call_id: Option<&str>,
+    ) -> Result<MessageView, EngineError> {
+        let client_id = call_id.map(|id| format!("call-{id}"));
+        self.send_text_inner(
+            chat_id,
+            compact_json,
+            None,
+            MessageKind::Call,
+            None,
+            None,
+            client_id.as_deref(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_text_inner(
+        &self,
+        chat_id: &str,
+        body: &str,
+        reply_to: Option<&str>,
+        kind: MessageKind,
+        forwarded_from: Option<&str>,
+        thread_root_id: Option<&str>,
+        client_id: Option<&str>,
+    ) -> Result<MessageView, EngineError> {
+        let me = self.require_me()?;
+        let body = body.trim();
+        if body.is_empty() {
+            return Err(EngineError::Other("пустое сообщение".into()));
+        }
+        // The official «Новости Связи» channel is public by design: posts and
+        // comments travel as plaintext, every other chat stays E2EE.
+        let is_official = self
+            .db
+            .chat(chat_id)?
+            .map(|chat| chat.is_official)
+            .unwrap_or(false);
+        let (request_body, request_envelope, local_encrypted) = if is_official {
+            (body.to_string(), None, false)
+        } else {
+            let recipients = self.recipients_for(chat_id, &me.id).await?;
+            let mut payload = MessagePayload::text(body);
+            payload.forwarded_from = forwarded_from.map(|s| s.to_string());
+            let envelope = encrypt_message(&payload, chat_id, &recipients)?;
+            (String::new(), Some(envelope), true)
+        };
+
+        let id = client_id
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        self.db.insert_local_text_message_full(
+            &id,
+            chat_id,
+            &me.id,
+            body,
+            now_ms(),
+            reply_to,
+            kind,
+            forwarded_from,
+            thread_root_id,
+            local_encrypted,
+        )?;
+        self.emit_message(&id);
+        self.emit_chats();
+
+        let request = SendTextRequest {
+            client_id: Some(id.clone()),
+            chat_id: chat_id.to_string(),
+            body: request_body,
+            envelope: request_envelope,
+            reply_to_message_id: reply_to.map(|s| s.to_string()),
+            kind: Some(kind),
+            thread_root_id: thread_root_id.map(|s| s.to_string()),
+        };
+        let result = async {
+            let resp = self
+                .authed(self.http.post(self.url("/api/messages")))?
+                .json(&request)
+                .send()
+                .await?;
+            let dto: MessageDto = parse_json(resp).await?;
+            // The server never echoes E2E plaintext; keep our local copy.
+            let local = local_encrypted.then_some(body);
+            self.db.upsert_message(&dto, &me.id, local, None, false)?;
+            Ok::<(), EngineError>(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => {
+                self.db.set_message_status(&id, "sent")?;
+                self.emit_message(&id);
+                Ok(self
+                    .message(&id)?
+                    .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?)
+            }
+            Err(e) => {
+                self.db.set_message_status(&id, "failed")?;
+                self.emit_message(&id);
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_media(
+        &self,
+        chat_id: &str,
+        kind: MediaKind,
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+        duration_ms: Option<i64>,
+        caption: Option<&str>,
+    ) -> Result<MessageView, EngineError> {
+        self.send_media_inner(
+            chat_id,
+            kind,
+            filename,
+            mime,
+            bytes,
+            duration_ms,
+            caption,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Media comment under a channel feed post. Official-channel comments are
+    /// public only; their attachments are not supported yet.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_post_comment_media(
+        &self,
+        chat_id: &str,
+        post_id: &str,
+        kind: MediaKind,
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+        duration_ms: Option<i64>,
+        caption: Option<&str>,
+    ) -> Result<MessageView, EngineError> {
+        self.send_media_inner(
+            chat_id,
+            kind,
+            filename,
+            mime,
+            bytes,
+            duration_ms,
+            caption,
+            None,
+            Some(post_id),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_media_inner(
+        &self,
+        chat_id: &str,
+        kind: MediaKind,
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+        duration_ms: Option<i64>,
+        caption: Option<&str>,
+        forwarded_from: Option<&str>,
+        thread_root_id: Option<&str>,
+    ) -> Result<MessageView, EngineError> {
+        let me = self.require_me()?;
+        if bytes.is_empty() {
+            return Err(EngineError::Other("пустой файл".into()));
+        }
+        // The official channel publishes plaintext only; encrypted attachments
+        // must never leak into it.
+        if thread_root_id.is_some()
+            && self
+                .db
+                .chat(chat_id)?
+                .map(|chat| chat.is_official)
+                .unwrap_or(false)
+        {
+            return Err(EngineError::Other(
+                "вложения в комментариях официального канала пока недоступны".into(),
+            ));
+        }
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let local_media_id = uuid::Uuid::new_v4().to_string();
+
+        // Compression/transcoding is CPU heavy -> keep the async runtime free.
+        let work_dir = self.cfg.tmp_dir();
+        let kind_for_job = kind;
+        let prepare = tokio::task::spawn_blocking(move || {
+            prepare_media(kind_for_job, &mime, bytes, &work_dir)
+        })
+        .await
+        .map_err(|e| EngineError::Other(format!("подготовка медиа: {e}")))?;
+        let prepared: PreparedMedia =
+            prepare.map_err(|e| EngineError::Other(format!("сжатие: {e}")))?;
+
+        let sha256 = hex::encode(Sha256::digest(&prepared.bytes));
+        let size_bytes = prepared.bytes.len() as i64;
+
+        if prepared.bytes.len() as u64 > MEDIA_CHUNKED_THRESHOLD_BYTES {
+            return self
+                .send_media_chunked(
+                    chat_id,
+                    kind,
+                    filename,
+                    prepared,
+                    duration_ms,
+                    caption,
+                    forwarded_from,
+                    thread_root_id,
+                    &me,
+                )
+                .await;
+        }
+
+        self.emit_upload(&message_id, chat_id, "encrypting", 0, size_bytes as u64);
+        // Encrypt the blob and wrap its key inside an E2E message envelope.
+        let recipients = self.recipients_for(chat_id, &me.id).await?;
+        let (ciphertext, media_key, media_nonce) = encrypt_media(&prepared.bytes);
+        let payload = MessagePayload {
+            body: caption.unwrap_or("").to_string(),
+            media_key_b64: Some(crate::crypto::b64_encode(media_key.as_bytes())),
+            media_nonce_b64: Some(crate::crypto::b64_encode(&media_nonce)),
+            media_mime: Some(prepared.mime.clone()),
+            media_plaintext_sha256: Some(sha256.clone()),
+            media_duration_ms: duration_ms,
+            media_file_name: (kind == MediaKind::File && !filename.is_empty())
+                .then(|| filename.clone()),
+            forwarded_from: forwarded_from.map(|s| s.to_string()),
+            min_protocol_version: None,
+        };
+        let envelope = encrypt_message(&payload, chat_id, &recipients)?;
+        let envelope_json = serde_json::to_string(&envelope)
+            .map_err(|e| EngineError::Other(format!("e2e envelope: {e}")))?;
+
+        // Only the plaintext copy is cached locally; the relay gets ciphertext.
+        let outcome: StoreOutcome = self
+            .cache
+            .store(
+                &local_media_id,
+                &message_id,
+                chat_id,
+                kind,
+                &prepared.mime,
+                &prepared.bytes,
+                &sha256,
+                true,
+            )
+            .map_err(|e| EngineError::Other(format!("кэш: {e}")))?;
+        if outcome.eviction.over_limit {
+            let message = format!(
+                "Файл {} больше лимита кэша — оставлен локально без вытеснения. Увеличьте лимит в настройках.",
+                messeger_shared::format_bytes(size_bytes as u64)
+            );
+            info!("[client] {message}");
+            self.emit(EngineEvent::Warning {
+                message: message.clone(),
+            });
+        }
+
+        self.db.insert_local_media_message_thread(
+            &message_id,
+            chat_id,
+            &me.id,
+            &local_media_id,
+            kind.as_str(),
+            &prepared.mime,
+            size_bytes,
+            duration_ms,
+            now_ms(),
+            (kind == MediaKind::File && !filename.is_empty()).then_some(filename.as_str()),
+            caption.filter(|c| !c.trim().is_empty()),
+            thread_root_id,
+        )?;
+        if let Some(author) = forwarded_from {
+            self.db
+                .set_message_forwarded_from(&message_id, Some(author))?;
+        }
+        self.emit_message(&message_id);
+        self.emit_chats();
+        self.emit_storage();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.upload_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(message_id.clone(), cancel.clone());
+        let total = ciphertext.len() as u64;
+        let body = progress_body(
+            ciphertext,
+            self.events.clone(),
+            message_id.clone(),
+            chat_id.to_string(),
+            cancel.clone(),
+        );
+        let file_part = crate::http::Part::stream_with_length(body, total)
+            .mime_str("application/octet-stream")
+            .map_err(|e| EngineError::Other(format!("multipart: {e}")))?;
+        let form = crate::http::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("message_id", message_id.clone())
+            .text("kind", kind.as_str().to_string())
+            .text("width", prepared.width.unwrap_or(0).to_string())
+            .text("height", prepared.height.unwrap_or(0).to_string())
+            .text("duration_ms", duration_ms.unwrap_or(0).to_string())
+            .text("e2e", envelope_json)
+            .text("thread_root_id", thread_root_id.unwrap_or("").to_string())
+            .part("file", file_part);
+        self.emit_upload(&message_id, chat_id, "uploading", 0, total);
+
+        let result = async {
+            let resp = self
+                .authed(self.http.post(self.url("/api/media/upload")))?
+                .multipart(form)
+                .send()
+                .await?;
+            let dto: MessageDto = parse_json(resp).await?;
+            if let Some(server_media) = &dto.media {
+                // Re-key the local cache row to the server-assigned media id.
+                let _ = self.db.rekey_media(&local_media_id, &server_media.media_id);
+                self.db
+                    .set_message_media_id(&message_id, &server_media.media_id)?;
+            }
+            self.db.upsert_message(&dto, &me.id, None, None, false)?;
+            // The relay only knows ciphertext size; keep the real local metadata.
+            self.db.set_message_media_meta(
+                &message_id,
+                &prepared.mime,
+                size_bytes,
+                duration_ms,
+                (kind == MediaKind::File && !filename.is_empty()).then_some(filename.as_str()),
+            )?;
+            Ok::<(), EngineError>(())
+        }
+        .await;
+        self.upload_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&message_id);
+
+        match result {
+            Ok(()) => {
+                self.emit_upload(&message_id, chat_id, "done", total, total);
+                self.db.set_message_status(&message_id, "sent")?;
+                self.emit_message(&message_id);
+                self.emit_chats();
+                self.emit_storage();
+                self.message(&message_id)?
+                    .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))
+            }
+            Err(_) if cancel.load(Ordering::SeqCst) => {
+                // The user gave up on this upload: drop the local draft row.
+                self.emit_upload(&message_id, chat_id, "cancelled", 0, total);
+                let _ = self.cache.remove_for_message(&message_id);
+                let _ = self.db.delete_message_local(&message_id);
+                self.emit(EngineEvent::MessageDeleted {
+                    chat_id: chat_id.to_string(),
+                    message_id: message_id.clone(),
+                });
+                self.emit_chats();
+                self.emit_storage();
+                Err(EngineError::Other("загрузка отменена".into()))
+            }
+            Err(e) => {
+                self.emit_upload(&message_id, chat_id, "failed", 0, total);
+                self.db.set_message_status(&message_id, "failed")?;
+                self.emit_message(&message_id);
+                Err(e)
+            }
+        }
+    }
+
+    /// Chunked (`SVYZCH01`) send path for files above
+    /// `MEDIA_CHUNKED_THRESHOLD_BYTES`: resumable, locally deduplicated, and
+    /// restart-safe through the `pending_uploads` table.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_media_chunked(
+        &self,
+        chat_id: &str,
+        kind: MediaKind,
+        filename: String,
+        prepared: PreparedMedia,
+        duration_ms: Option<i64>,
+        caption: Option<&str>,
+        forwarded_from: Option<&str>,
+        thread_root_id: Option<&str>,
+        me: &UserDto,
+    ) -> Result<MessageView, EngineError> {
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let local_media_id = uuid::Uuid::new_v4().to_string();
+        let sha256 = hex::encode(Sha256::digest(&prepared.bytes));
+        let size_bytes = prepared.bytes.len() as i64;
+        self.emit_upload(&message_id, chat_id, "encrypting", 0, size_bytes as u64);
+
+        let recipients = self.recipients_for(chat_id, &me.id).await?;
+        let (container, media_key, media_nonce) = encrypt_media_chunked(&prepared.bytes)?;
+        let payload = MessagePayload {
+            body: caption.unwrap_or("").to_string(),
+            media_key_b64: Some(crate::crypto::b64_encode(media_key.as_bytes())),
+            media_nonce_b64: Some(crate::crypto::b64_encode(&media_nonce)),
+            media_mime: Some(prepared.mime.clone()),
+            media_plaintext_sha256: Some(sha256.clone()),
+            media_duration_ms: duration_ms,
+            media_file_name: (kind == MediaKind::File && !filename.is_empty())
+                .then(|| filename.clone()),
+            forwarded_from: forwarded_from.map(|s| s.to_string()),
+            min_protocol_version: None,
+        };
+        let envelope = encrypt_message(&payload, chat_id, &recipients)?;
+        let envelope_json = serde_json::to_string(&envelope)
+            .map_err(|e| EngineError::Other(format!("e2e envelope: {e}")))?;
+
+        // The plaintext copy stays in the normal cache; the relay gets chunks.
+        let outcome: StoreOutcome = self
+            .cache
+            .store(
+                &local_media_id,
+                &message_id,
+                chat_id,
+                kind,
+                &prepared.mime,
+                &prepared.bytes,
+                &sha256,
+                true,
+            )
+            .map_err(|e| EngineError::Other(format!("кэш: {e}")))?;
+        if outcome.eviction.over_limit {
+            let message = format!(
+                "Файл {} больше лимита кэша — оставлен локально без вытеснения. Увеличьте лимит в настройках.",
+                messeger_shared::format_bytes(size_bytes as u64)
+            );
+            info!("[client] {message}");
+            self.emit(EngineEvent::Warning { message });
+        }
+
+        self.db.insert_local_media_message_thread(
+            &message_id,
+            chat_id,
+            &me.id,
+            &local_media_id,
+            kind.as_str(),
+            &prepared.mime,
+            size_bytes,
+            duration_ms,
+            now_ms(),
+            (kind == MediaKind::File && !filename.is_empty()).then_some(filename.as_str()),
+            caption.filter(|c| !c.trim().is_empty()),
+            thread_root_id,
+        )?;
+        if let Some(author) = forwarded_from {
+            self.db
+                .set_message_forwarded_from(&message_id, Some(author))?;
+        }
+        self.emit_message(&message_id);
+        self.emit_chats();
+        self.emit_storage();
+
+        // Local dedup: identical content-defined chunks are written once.
+        match self.cas_pin_message(&message_id, &prepared.bytes) {
+            Ok(saved) if saved > 0 => {
+                info!(
+                    "[client] dedup saved {}",
+                    messeger_shared::format_bytes(saved)
+                );
+            }
+            Ok(_) => {}
+            Err(e) => warn!("[client] dedup index: {e}"),
+        }
+
+        let uploads_dir = self.cfg.profile_dir.join("uploads");
+        std::fs::create_dir_all(&uploads_dir)?;
+        let container_path = uploads_dir.join(format!("{message_id}.svyz"));
+        std::fs::write(&container_path, &container)?;
+        let chunk_count = chunk_frame_ranges(&container)?.len() as i64;
+        let now = now_ms();
+        let row = PendingUploadRow {
+            message_id: message_id.clone(),
+            chat_id: chat_id.to_string(),
+            upload_id: None,
+            kind: kind.as_str().to_string(),
+            mime: prepared.mime.clone(),
+            file_name: (kind == MediaKind::File && !filename.is_empty()).then(|| filename.clone()),
+            duration_ms,
+            width: prepared.width,
+            height: prepared.height,
+            caption: caption.filter(|c| !c.trim().is_empty()).map(str::to_string),
+            forwarded_from: forwarded_from.map(str::to_string),
+            thread_root_id: thread_root_id.map(str::to_string),
+            plaintext_sha256: sha256,
+            ciphertext_sha256: hex::encode(Sha256::digest(&container)),
+            ciphertext_blake3: blake3::hash(&container).to_hex().to_string(),
+            ciphertext_size: container.len() as i64,
+            plaintext_size: size_bytes,
+            local_media_id,
+            chunk_count,
+            container_path: container_path.to_string_lossy().to_string(),
+            envelope_json,
+            state: "uploading".into(),
+            attempts: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        self.db.upsert_pending_upload(&row)?;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.upload_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(message_id.clone(), cancel);
+        self.emit_upload_full(
+            &message_id,
+            chat_id,
+            "uploading",
+            0,
+            container.len() as u64,
+            0,
+            chunk_count as u32,
+            "uploading",
+        );
+        let result = self.upload_chunked_container(&row).await;
+        self.upload_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&message_id);
+        self.finish_chunked_attempt(&row, result).await
+    }
+
+    /// Open (or reopen) the relay upload and push only the missing frames.
+    async fn upload_chunked_container(
+        &self,
+        row: &PendingUploadRow,
+    ) -> Result<MessageDto, EngineError> {
+        let container = std::fs::read(&row.container_path)?;
+        let ranges = chunk_frame_ranges(&container)?;
+        if ranges.len() as i64 != row.chunk_count {
+            return Err(EngineError::Other("контейнер медиа изменился".into()));
+        }
+        let chunk_count = ranges.len() as u32;
+        let bytes_total = container.len() as u64;
+        let kind: MediaKind = row.kind.parse().unwrap_or(MediaKind::File);
+        let init = MediaUploadInitRequest {
+            message_id: row.message_id.clone(),
+            chat_id: row.chat_id.clone(),
+            kind,
+            mime: row.mime.clone(),
+            width: row.width,
+            height: row.height,
+            duration_ms: row.duration_ms,
+            size_bytes: row.ciphertext_size,
+            chunk_count,
+            sha256: Some(row.ciphertext_sha256.clone()),
+            blake3: Some(row.ciphertext_blake3.clone()),
+            e2e: Some(row.envelope_json.clone()),
+            reply_to_message_id: None,
+            thread_root_id: row.thread_root_id.clone(),
+        };
+        let resp = self
+            .authed(self.http.post(self.url("/api/media/uploads/init")))?
+            .json(&init)
+            .send()
+            .await?;
+        let init_resp: MediaUploadInitResponse = parse_json(resp).await?;
+        let upload_id = init_resp.upload_id;
+        self.db.set_pending_upload_state(
+            &row.message_id,
+            Some(&upload_id),
+            "uploading",
+            row.attempts,
+        )?;
+
+        let status: MediaUploadStatus = parse_json(
+            self.authed(
+                self.http
+                    .get(self.url(&format!("/api/media/uploads/{upload_id}"))),
+            )?
+            .send()
+            .await?,
+        )
+        .await?;
+        if status.completed {
+            // Crashed between `complete` and cleanup: the message already exists.
+            return parse_json(
+                self.authed(
+                    self.http
+                        .post(self.url(&format!("/api/media/uploads/{upload_id}/complete"))),
+                )?
+                .send()
+                .await?,
+            )
+            .await;
+        }
+        let have: HashSet<u32> = status.chunks.iter().copied().collect();
+        let chunks_done = have.len() as u32;
+        let bytes_sent: u64 = have
+            .iter()
+            .filter_map(|index| ranges.get(*index as usize))
+            .map(|range| (range.end - range.start) as u64)
+            .sum();
+        let cancel = self
+            .upload_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&row.message_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        self.emit_upload_full(
+            &row.message_id,
+            &row.chat_id,
+            "uploading",
+            bytes_sent,
+            bytes_total,
+            chunks_done,
+            chunk_count,
+            "uploading",
+        );
+
+        let pending: Vec<u32> = (0..chunk_count)
+            .filter(|index| !have.contains(index))
+            .collect();
+        let container = Arc::new(container);
+        let ranges = Arc::new(ranges);
+        let upload_id = Arc::new(upload_id);
+        let mut stream = futures_util::stream::iter(pending.into_iter().map(|index| {
+            let container = container.clone();
+            let ranges = ranges.clone();
+            let upload_id = upload_id.clone();
+            let cancel = cancel.clone();
+            let engine = self;
+            async move {
+                let range = ranges[index as usize].clone();
+                let len = (range.end - range.start) as u64;
+                let body = container[range].to_vec();
+                engine
+                    .put_upload_chunk(&upload_id, index, body, &cancel)
+                    .await
+                    .map(|status| (index, len, status))
+            }
+        }))
+        .buffer_unordered(3);
+        let mut chunks_done = chunks_done;
+        let mut bytes_sent = bytes_sent;
+        while let Some(item) = stream.next().await {
+            let (_, len, _status) = item?;
+            chunks_done += 1;
+            bytes_sent += len;
+            self.emit_upload_full(
+                &row.message_id,
+                &row.chat_id,
+                "uploading",
+                bytes_sent.min(bytes_total),
+                bytes_total,
+                chunks_done,
+                chunk_count,
+                "uploading",
+            );
+        }
+
+        let dto: MessageDto = parse_json(
+            self.authed(
+                self.http
+                    .post(self.url(&format!("/api/media/uploads/{upload_id}/complete"))),
+            )?
+            .send()
+            .await?,
+        )
+        .await?;
+        Ok(dto)
+    }
+
+    /// PUT one encrypted frame. `X-Chunk-Blake3` lets the relay verify the body
+    /// before touching disk; transient failures back off instead of failing the
+    /// whole transfer.
+    async fn put_upload_chunk(
+        &self,
+        upload_id: &str,
+        index: u32,
+        body: Vec<u8>,
+        cancel: &AtomicBool,
+    ) -> Result<MediaUploadStatus, EngineError> {
+        let url = self.url(&format!("/api/media/uploads/{upload_id}/chunks/{index}"));
+        let hash = blake3::hash(&body).to_hex().to_string();
+        let mut attempt = 0u32;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(upload_cancelled());
+            }
+            let sent = self
+                .authed(self.http.put(url.clone()))?
+                .header("X-Chunk-Blake3", hash.as_str())
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(body.clone())
+                .send()
+                .await;
+            match sent {
+                Ok(resp) if resp.status().is_success() => return parse_json(resp).await,
+                Ok(resp) => {
+                    let status = resp.status();
+                    let retryable = status.is_server_error()
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                    if !retryable || attempt >= 2 {
+                        let text = resp.text().await.unwrap_or_default();
+                        return Err(EngineError::Api {
+                            code: status.as_u16().to_string(),
+                            message: text.chars().take(200).collect(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    if attempt >= 2 {
+                        return Err(e.into());
+                    }
+                }
+            }
+            attempt += 1;
+            let delay = 200u64.saturating_mul(3u64.pow(attempt - 1));
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
+
+    /// Commit a finished (or failed/cancelled) chunked attempt to the UI state.
+    async fn finish_chunked_attempt(
+        &self,
+        row: &PendingUploadRow,
+        result: Result<MessageDto, EngineError>,
+    ) -> Result<MessageView, EngineError> {
+        match result {
+            Ok(dto) => {
+                let me = self.require_me()?;
+                if let Some(server_media) = &dto.media {
+                    if !row.local_media_id.is_empty() {
+                        let _ = self
+                            .db
+                            .rekey_media(&row.local_media_id, &server_media.media_id);
+                        self.db
+                            .set_message_media_id(&row.message_id, &server_media.media_id)?;
+                    }
+                }
+                self.db.upsert_message(&dto, &me.id, None, None, false)?;
+                self.db.set_message_media_meta(
+                    &row.message_id,
+                    &row.mime,
+                    row.plaintext_size,
+                    row.duration_ms,
+                    row.file_name.as_deref(),
+                )?;
+                self.db.set_message_status(&row.message_id, "sent")?;
+                self.db.delete_pending_upload(&row.message_id)?;
+                let _ = std::fs::remove_file(&row.container_path);
+                self.cas_release_message(&row.message_id);
+                self.emit_upload_full(
+                    &row.message_id,
+                    &row.chat_id,
+                    "done",
+                    row.ciphertext_size as u64,
+                    row.ciphertext_size as u64,
+                    row.chunk_count as u32,
+                    row.chunk_count as u32,
+                    "done",
+                );
+                self.emit_message(&row.message_id);
+                self.emit_chats();
+                self.emit_storage();
+                self.message(&row.message_id)?
+                    .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))
+            }
+            Err(e) => {
+                let cancelled = is_upload_cancelled(&e);
+                self.emit_upload_full(
+                    &row.message_id,
+                    &row.chat_id,
+                    if cancelled { "cancelled" } else { "failed" },
+                    0,
+                    row.ciphertext_size as u64,
+                    0,
+                    row.chunk_count as u32,
+                    if cancelled { "paused" } else { "failed" },
+                );
+                if cancelled {
+                    self.db.delete_pending_upload(&row.message_id)?;
+                    let _ = std::fs::remove_file(&row.container_path);
+                    self.cas_release_message(&row.message_id);
+                    let _ = self.cache.remove_for_message(&row.message_id);
+                    let _ = self.db.delete_message_local(&row.message_id);
+                    self.emit(EngineEvent::MessageDeleted {
+                        chat_id: row.chat_id.clone(),
+                        message_id: row.message_id.clone(),
+                    });
+                    self.emit_chats();
+                    self.emit_storage();
+                } else {
+                    self.db.set_message_status(&row.message_id, "failed")?;
+                    self.db.set_pending_upload_state(
+                        &row.message_id,
+                        None,
+                        "failed",
+                        row.attempts + 1,
+                    )?;
+                    self.emit_message(&row.message_id);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Retry an unfinished chunked upload from the first missing frame.
+    pub async fn resume_upload(&self, message_id: &str) -> Result<MessageView, EngineError> {
+        let row = self
+            .db
+            .pending_upload(message_id)?
+            .ok_or_else(|| EngineError::Other("нет незавершённой загрузки".into()))?;
+        if !std::path::Path::new(&row.container_path).exists() {
+            self.db.delete_pending_upload(message_id)?;
+            self.cas_release_message(message_id);
+            return Err(EngineError::Other(
+                "черновик загрузки потерян — отправьте файл заново".into(),
+            ));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.upload_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(message_id.to_string(), cancel);
+        self.emit_upload_full(
+            &row.message_id,
+            &row.chat_id,
+            "uploading",
+            0,
+            row.ciphertext_size as u64,
+            0,
+            row.chunk_count as u32,
+            "uploading",
+        );
+        let result = self.upload_chunked_container(&row).await;
+        self.upload_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(message_id);
+        self.finish_chunked_attempt(&row, result).await
+    }
+
+    /// Every unfinished chunked upload, for the “retry” affordance.
+    pub fn pending_uploads(&self) -> Result<Vec<PendingUploadRow>, EngineError> {
+        Ok(self.db.pending_uploads()?)
+    }
+
+    fn cas_pin_message(&self, message_id: &str, bytes: &[u8]) -> Result<u64, EngineError> {
+        let report = self.cas.put_plaintext(bytes)?;
+        let json = serde_json::to_string(&report.hashes)
+            .map_err(|e| EngineError::Other(format!("cas refs: {e}")))?;
+        self.db
+            .set_setting(&format!("cas_refs:{message_id}"), &json)?;
+        Ok(report.saved_bytes)
+    }
+
+    fn cas_release_message(&self, message_id: &str) {
+        let key = format!("cas_refs:{message_id}");
+        if let Ok(Some(json)) = self.db.get_setting(&key) {
+            if let Ok(hashes) = serde_json::from_str::<Vec<String>>(&json) {
+                self.cas.release(&hashes);
+            }
+            let _ = self.db.delete_setting(&key);
+        }
+        let _ = self.cas.enforce_budget(crate::chunk_cas::CAS_BUDGET_BYTES);
+    }
+
+    fn emit_upload(&self, message_id: &str, chat_id: &str, stage: &str, sent: u64, total: u64) {
+        self.emit_upload_full(message_id, chat_id, stage, sent, total, 0, 0, stage);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_upload_full(
+        &self,
+        message_id: &str,
+        chat_id: &str,
+        stage: &str,
+        bytes_sent: u64,
+        bytes_total: u64,
+        chunks_done: u32,
+        chunks_total: u32,
+        state: &str,
+    ) {
+        self.emit(EngineEvent::UploadProgress {
+            message_id: message_id.to_string(),
+            chat_id: chat_id.to_string(),
+            stage: stage.to_string(),
+            sent: bytes_sent,
+            total: bytes_total,
+            bytes_sent,
+            bytes_total,
+            chunks_done,
+            chunks_total,
+            state: state.to_string(),
+        });
+    }
+
+    /// Abort an in-flight media upload. Returns `false` when nothing with this
+    /// id is uploading (already finished or never started).
+    pub fn cancel_upload(&self, message_id: &str) -> bool {
+        match self
+            .upload_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(message_id)
+        {
+            Some(flag) => {
+                flag.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
+    }
+
+    // -- forwarding -------------------------------------------------------
+
+    /// Re-send a stored message into another chat with a fresh E2E envelope.
+    /// `forwarded_from` travels only inside the ciphertext.
+    pub async fn forward_message(
+        &self,
+        message_id: &str,
+        target_chat_id: &str,
+    ) -> Result<MessageView, EngineError> {
+        let me = self.require_me()?;
+        let view = self
+            .db
+            .message(message_id)?
+            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        if view.decrypt_error.is_some() {
+            return Err(EngineError::Other(
+                "нельзя переслать нерасшифрованное сообщение".into(),
+            ));
+        }
+        if view.kind == "call" || view.kind == "system" {
+            return Err(EngineError::Other("это сообщение нельзя переслать".into()));
+        }
+        let author = self
+            .sender_display_name(&view.chat_id, &view.sender_id, &me.id)
+            .await;
+
+        if view.kind == "media" {
+            if view.media_state != "local" {
+                return Err(EngineError::Other(
+                    "нельзя переслать медиа, которого нет в локальном кэше".into(),
+                ));
+            }
+            let payload = self.media_payload(message_id)?;
+            let b64 = payload
+                .data_b64
+                .ok_or_else(|| EngineError::Other("файл недоступен".into()))?;
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| EngineError::Other(format!("файл: {e}")))?;
+            let kind: MediaKind = view
+                .media_kind
+                .as_deref()
+                .unwrap_or("file")
+                .parse()
+                .unwrap_or(MediaKind::File);
+            return self
+                .send_media_inner(
+                    target_chat_id,
+                    kind,
+                    view.media_name.clone().unwrap_or_default(),
+                    payload.mime,
+                    bytes,
+                    view.media_duration_ms,
+                    view.body.as_deref(),
+                    Some(&author),
+                    None,
+                )
+                .await;
+        }
+
+        let body = view.body.clone().unwrap_or_default();
+        if body.trim().is_empty() {
+            return Err(EngineError::Other(
+                "сообщение не содержит текста для пересылки".into(),
+            ));
+        }
+        self.send_text_inner(
+            target_chat_id,
+            &body,
+            None,
+            MessageKind::Text,
+            Some(&author),
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn sender_display_name(&self, chat_id: &str, sender_id: &str, me_id: &str) -> String {
+        if sender_id == me_id {
+            return "Вы".to_string();
+        }
+        if let Ok(info) = self.chat_e2e_info(chat_id).await {
+            if let Some(member) = info.members.into_iter().find(|m| m.user_id == sender_id) {
+                return member.username;
+            }
+        }
+        "пользователь".to_string()
+    }
+
+    // -- avatars / pins ---------------------------------------------------
+
+    fn avatars_dir(&self) -> PathBuf {
+        let dir = self.cfg.profile_dir.join("avatars");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Fetch an avatar, caching the decoded bytes on disk by content hash so a
+    /// re-upload invalidates the old entry automatically.
+    pub async fn avatar_bytes(&self, avatar_id: &str, hash: &str) -> Result<Vec<u8>, EngineError> {
+        let safe_hash: String = hash
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(40)
+            .collect();
+        let path = self.avatars_dir().join(format!("{safe_hash}.img"));
+        if path.exists() {
+            return Ok(std::fs::read(&path)?);
+        }
+        let resp = self
+            .authed(
+                self.http
+                    .get(self.url(&format!("/api/avatars/{}", urlencoding(avatar_id)))),
+            )?
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(EngineError::Api {
+                code: resp.status().as_u16().to_string(),
+                message: "не удалось загрузить аватар".into(),
+            });
+        }
+        let bytes = resp.bytes().await?.to_vec();
+        // Best-effort write; if it fails the UI still gets the bytes.
+        let _ = std::fs::write(&path, &bytes);
+        Ok(bytes)
+    }
+
+    /// Avatars are sanitized on the client as well: even when a UI skips its
+    /// canvas pipeline, no EXIF/GPS reaches the relay. Falls back to the
+    /// original bytes when the payload is not a decodable image.
+    fn sanitize_avatar_upload(bytes: Vec<u8>) -> Vec<u8> {
+        match messeger_media_sanitize::sanitize_avatar(&bytes) {
+            Ok(out) => out.bytes,
+            Err(err) => {
+                tracing::warn!("avatar sanitize failed ({err}); sending original");
+                bytes
+            }
+        }
+    }
+
+    pub async fn upload_my_avatar(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<messeger_shared::AvatarUploadResponse, EngineError> {
+        let bytes = Self::sanitize_avatar_upload(bytes);
+        let resp = self
+            .authed(self.http.post(self.url("/api/users/me/avatar")))?
+            .header(reqwest::header::CONTENT_TYPE, "image/jpeg")
+            .body(bytes)
+            .send()
+            .await?;
+        let out: messeger_shared::AvatarUploadResponse = parse_json(resp).await?;
+        self.set_my_avatar_local(Some(out.avatar_id.clone()), Some(out.avatar_hash.clone()));
+        self.emit_chats();
+        Ok(out)
+    }
+
+    pub async fn delete_my_avatar(&self) -> Result<(), EngineError> {
+        let resp = self
+            .authed(self.http.delete(self.url("/api/users/me/avatar")))?
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(EngineError::Api {
+                code: resp.status().as_u16().to_string(),
+                message: "не удалось удалить аватар".into(),
+            });
+        }
+        self.set_my_avatar_local(None, None);
+        self.emit_chats();
+        Ok(())
+    }
+
+    /// Keep the cached `me` in sync so the sidebar avatar refreshes without a reload.
+    fn set_my_avatar_local(&self, avatar_id: Option<String>, avatar_hash: Option<String>) {
+        let updated = {
+            let mut guard = self.me.write().unwrap_or_else(|p| p.into_inner());
+            guard.as_mut().map(|user| {
+                user.avatar_id = avatar_id;
+                user.avatar_hash = avatar_hash;
+                user.clone()
+            })
+        };
+        if let Some(user) = updated {
+            self.emit(EngineEvent::Auth { user });
+        }
+    }
+
+    pub async fn upload_chat_avatar(
+        &self,
+        chat_id: &str,
+        bytes: Vec<u8>,
+    ) -> Result<messeger_shared::AvatarUploadResponse, EngineError> {
+        let bytes = Self::sanitize_avatar_upload(bytes);
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/chats/{}/avatar", urlencoding(chat_id)))),
+            )?
+            .header(reqwest::header::CONTENT_TYPE, "image/jpeg")
+            .body(bytes)
+            .send()
+            .await?;
+        let out: messeger_shared::AvatarUploadResponse = parse_json(resp).await?;
+        // The relay also broadcasts `ChatUpdated`, but updating the local row
+        // here makes the new photo appear even before the WS frame is handled
+        // (and keeps the list correct if the socket is reconnecting).
+        self.db
+            .set_chat_avatar(chat_id, Some(&out.avatar_id), Some(&out.avatar_hash))?;
+        self.emit_chats();
+        Ok(out)
+    }
+
+    pub async fn delete_chat_avatar(&self, chat_id: &str) -> Result<(), EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .delete(self.url(&format!("/api/chats/{}/avatar", urlencoding(chat_id)))),
+            )?
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(EngineError::Api {
+                code: resp.status().as_u16().to_string(),
+                message: "не удалось удалить аватар".into(),
+            });
+        }
+        self.db.set_chat_avatar(chat_id, None, None)?;
+        self.emit_chats();
+        Ok(())
+    }
+
+    pub async fn pin_message(&self, chat_id: &str, message_id: &str) -> Result<(), EngineError> {
+        let body = serde_json::json!({ "message_id": message_id });
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/chats/{}/pin", urlencoding(chat_id)))),
+            )?
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let message = resp.text().await.unwrap_or_default();
+            return Err(EngineError::Api {
+                code: status.as_u16().to_string(),
+                message: if message.is_empty() {
+                    "не удалось закрепить сообщение".into()
+                } else {
+                    message
+                },
+            });
+        }
+        self.db.set_pinned_message(chat_id, Some(message_id))?;
+        self.emit_chats();
+        Ok(())
+    }
+
+    pub async fn unpin_message(&self, chat_id: &str) -> Result<(), EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .delete(self.url(&format!("/api/chats/{}/pin", urlencoding(chat_id)))),
+            )?
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let message = resp.text().await.unwrap_or_default();
+            return Err(EngineError::Api {
+                code: status.as_u16().to_string(),
+                message: if message.is_empty() {
+                    "не удалось открепить сообщение".into()
+                } else {
+                    message
+                },
+            });
+        }
+        self.db.set_pinned_message(chat_id, None)?;
+        self.emit_chats();
+        Ok(())
+    }
+
+    // -- local mute / drafts ---------------------------------------------
+
+    pub fn set_chat_muted(&self, chat_id: &str, muted: bool) -> Result<ChatView, EngineError> {
+        self.db.set_chat_muted(chat_id, muted)?;
+        let chat = self
+            .db
+            .chat(chat_id)?
+            .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
+        self.emit_chats();
+        Ok(chat)
+    }
+
+    pub fn set_chat_draft(&self, chat_id: &str, draft: Option<&str>) -> Result<(), EngineError> {
+        let cleaned = draft.map(str::trim).filter(|d| !d.is_empty());
+        self.db.set_chat_draft(chat_id, cleaned)?;
+        Ok(())
+    }
+
+    /// Pin/unpin a chat at the top of the sidebar (per device).
+    pub fn set_chat_pinned_chat(
+        &self,
+        chat_id: &str,
+        pinned: bool,
+    ) -> Result<ChatView, EngineError> {
+        self.db.set_chat_pinned_chat(chat_id, pinned)?;
+        let chat = self
+            .db
+            .chat(chat_id)?
+            .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
+        self.emit_chats();
+        Ok(chat)
+    }
+
+    /// Hide/unhide a chat in the “Archive” filter (per device).
+    pub fn set_chat_archived(
+        &self,
+        chat_id: &str,
+        archived: bool,
+    ) -> Result<ChatView, EngineError> {
+        self.db.set_chat_archived(chat_id, archived)?;
+        let chat = self
+            .db
+            .chat(chat_id)?
+            .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
+        self.emit_chats();
+        Ok(chat)
+    }
+
+    /// “Пометить как непрочитанное” and its read counterpart. Purely local: the
+    /// blue dot is a personal reminder, not a read receipt for the peer.
+    pub fn set_chat_marked_unread(
+        &self,
+        chat_id: &str,
+        unread: bool,
+    ) -> Result<ChatView, EngineError> {
+        self.db.set_chat_marked_unread(chat_id, unread)?;
+        let chat = self
+            .db
+            .chat(chat_id)?
+            .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
+        self.emit_chats();
+        Ok(chat)
+    }
+
+    /// “Очистить историю”: drop local rows, cached media and search documents,
+    /// but keep the chat and its cursor so catch-up cannot fetch them back. The
+    /// effective boundary is mirrored to the account's other devices best-effort;
+    /// the local wipe never waits for the relay.
+    pub fn clear_chat_history(&self, chat_id: &str) -> Result<(), EngineError> {
+        self.cache.remove_for_chat(chat_id)?;
+        let boundary = self.db.clear_chat_history(chat_id)?;
+        let _ = self.send_client_event(ClientEvent::ClearChatHistory {
+            chat_id: chat_id.to_string(),
+            cleared_before_seq: boundary,
+        });
+        self.emit(EngineEvent::ChatHistoryUpdated {
+            chat_id: chat_id.to_string(),
+        });
+        self.emit_chats();
+        self.emit_storage();
+        Ok(())
+    }
+
+    /// Apply a higher “clear history” boundary learned from another device (chat
+    /// snapshot or `ChatHistoryCleared`). Monotonic: a lower boundary is ignored,
+    /// and newer messages above the boundary survive.
+    fn apply_cleared_before_seq(&self, chat_id: &str, boundary: i64) -> Result<bool, EngineError> {
+        let current = self
+            .db
+            .chat(chat_id)?
+            .map(|chat| chat.cleared_before_seq)
+            .unwrap_or(0);
+        if boundary <= current {
+            return Ok(false);
+        }
+        let removed = self.db.clear_chat_history_until(chat_id, boundary)?;
+        for message_id in &removed {
+            let _ = self.cache.remove_for_message(message_id);
+        }
+        self.emit(EngineEvent::ChatHistoryUpdated {
+            chat_id: chat_id.to_string(),
+        });
+        self.emit_chats();
+        self.emit_storage();
+        Ok(true)
+    }
+
+    /// “Удалить чат” in a direct chat: wipe the local history and hide the row.
+    /// The relay is untouched; a new incoming message brings the chat back.
+    pub fn delete_chat_local(&self, chat_id: &str) -> Result<(), EngineError> {
+        self.cache.remove_for_chat(chat_id)?;
+        self.db.clear_chat_history(chat_id)?;
+        self.db.hide_chat(chat_id)?;
+        self.emit(EngineEvent::ChatRemoved {
+            chat_id: chat_id.to_string(),
+        });
+        self.emit_chats();
+        self.emit_storage();
+        Ok(())
+    }
+
+    // -- cache / storage --------------------------------------------------
+
+    pub fn storage_stats(&self) -> Result<StorageStats, EngineError> {
+        Ok(self.cache.stats()?)
+    }
+
+    pub fn set_cache_limit(&self, requested: u64) -> Result<StorageStats, EngineError> {
+        let (limit, report) = self.cache.set_limit(requested)?;
+        self.log(format!(
+            "лимит кэша: {} (вытеснено файлов: {}, освобождено {})",
+            messeger_shared::format_bytes(limit),
+            report.evicted.len(),
+            messeger_shared::format_bytes(report.bytes_freed)
+        ));
+        let stats = self.cache.stats()?;
+        self.emit(EngineEvent::Storage(stats.clone()));
+        Ok(stats)
+    }
+
+    pub fn clear_cache(&self) -> Result<StorageStats, EngineError> {
+        let ids = self.cache.clear_all()?;
+        self.log(format!("кэш очищен: {} файлов", ids.len()));
+        let stats = self.cache.stats()?;
+        self.emit(EngineEvent::Storage(stats.clone()));
+        Ok(stats)
+    }
+
+    /// Selective cleanup: one chat or all, selected media types, and an explicit
+    /// opt-in for protected files.
+    pub fn clear_cache_filtered(
+        &self,
+        chat_id: Option<String>,
+        types: Vec<String>,
+        include_protected: bool,
+    ) -> Result<StorageStats, EngineError> {
+        let report = self
+            .cache
+            .clear_filtered(chat_id.as_deref(), &types, include_protected)?;
+        self.log(format!(
+            "выборочная очистка: {} файлов, {} · защищённые {}",
+            report.evicted.len(),
+            messeger_shared::format_bytes(report.bytes_freed),
+            if include_protected {
+                "тоже удалены"
+            } else {
+                "сохранены"
+            }
+        ));
+        let stats = self.cache.stats()?;
+        self.emit(EngineEvent::Storage(stats.clone()));
+        Ok(stats)
+    }
+
+    /// Protect/unprotect the cached file of a message.
+    pub fn set_media_protected(
+        &self,
+        message_id: &str,
+        protected: bool,
+    ) -> Result<StorageStats, EngineError> {
+        let view = self
+            .db
+            .message(message_id)?
+            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        let media_id = view
+            .media_id
+            .ok_or_else(|| EngineError::Other("у сообщения нет медиа".into()))?;
+        if !self.cache.set_protected(&media_id, protected)? {
+            return Err(EngineError::Other("медиа ещё не сохранено в кэше".into()));
+        }
+        let stats = self.cache.stats()?;
+        self.emit(EngineEvent::Storage(stats.clone()));
+        Ok(stats)
+    }
+
+    pub fn auto_download_max_bytes(&self) -> u64 {
+        self.db
+            .get_setting(SETTING_AUTO_DOWNLOAD)
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_AUTO_DOWNLOAD_MAX_BYTES)
+    }
+
+    /// `0` means “manual only”. Returns the stored value.
+    pub fn set_auto_download_max_bytes(&self, bytes: u64) -> Result<u64, EngineError> {
+        let allowed = messeger_shared::AUTO_DOWNLOAD_STEPS.contains(&bytes);
+        let value = if allowed {
+            bytes
+        } else if bytes == 0 {
+            0
+        } else {
+            // Snap to the nearest allowed step below the request.
+            messeger_shared::AUTO_DOWNLOAD_STEPS
+                .iter()
+                .copied()
+                .filter(|step| *step <= bytes)
+                .max()
+                .unwrap_or(0)
+        };
+        self.db
+            .set_setting(SETTING_AUTO_DOWNLOAD, &value.to_string())?;
+        Ok(value)
+    }
+
+    /// Manually fetch a blob that was deferred by the auto-download threshold.
+    pub async fn download_deferred_media(
+        &self,
+        message_id: &str,
+    ) -> Result<MediaPayload, EngineError> {
+        let view = self
+            .db
+            .message(message_id)?
+            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        let media_id = view
+            .media_id
+            .clone()
+            .ok_or_else(|| EngineError::Other("у сообщения нет медиа".into()))?;
+        if view.media_state == "local" {
+            return self.media_payload(message_id);
+        }
+        if view.media_state == "expired" {
+            return self.media_payload(message_id);
+        }
+        let kind: MediaKind = view
+            .media_kind
+            .as_deref()
+            .unwrap_or("file")
+            .parse()
+            .unwrap_or(MediaKind::File);
+        let media = MediaInfo {
+            media_id,
+            kind,
+            mime: view.media_mime.clone().unwrap_or_default(),
+            size_bytes: view.media_size.unwrap_or(0),
+            sha256: String::new(),
+            width: None,
+            height: None,
+            duration_ms: view.media_duration_ms,
+        };
+        let me = self.require_me()?;
+        let payload = match self.db.message_envelope(message_id)? {
+            Some(raw) => {
+                let envelope: messeger_shared::E2eEnvelope = serde_json::from_str(&raw)
+                    .map_err(|e| EngineError::Other(format!("E2E-конверт: {e}")))?;
+                let device_id = self.device_id();
+                let bytes =
+                    match self
+                        .identity()
+                        .decrypt(&envelope, &view.chat_id, &me.id, &device_id)
+                    {
+                        Err(CryptoError::NoWrappedKey) => decrypt_with_escrow(
+                            &self.db,
+                            &envelope,
+                            &view.chat_id,
+                            &me.id,
+                            &device_id,
+                        )
+                        .unwrap_or(Err(CryptoError::NoWrappedKey))?,
+                        other => other?,
+                    };
+                Some(
+                    serde_json::from_slice::<MessagePayload>(&bytes)
+                        .map_err(|e| EngineError::Other(format!("E2E payload: {e}")))?,
+                )
+            }
+            None => None,
+        };
+        store_incoming(
+            &self.http,
+            &self.server_url(),
+            self.token().as_deref().unwrap_or_default(),
+            &self.db,
+            &self.cache,
+            &self.events,
+            &media,
+            message_id,
+            &view.chat_id,
+            payload.as_ref(),
+        )
+        .await?;
+        self.emit_message(message_id);
+        self.media_payload(message_id)
+    }
+
+    /// Status/metadata of a media message without the (potentially huge)
+    /// payload. The desktop shell fetches the bytes through [`Self::media_bytes`]
+    /// as a raw `ArrayBuffer`, so only the web build still uses base64.
+    pub fn media_payload_meta(&self, message_id: &str) -> Result<MediaPayload, EngineError> {
+        if let Some(row) = self.cache.meta_by_message(message_id)? {
+            return Ok(MediaPayload {
+                status: "local".into(),
+                mime: row.mime,
+                size_bytes: row.size_bytes,
+                data_b64: None,
+            });
+        }
+        if let Some(view) = self.db.message(message_id)? {
+            let status = match view.media_state.as_str() {
+                "evicted" => "evicted",
+                "deferred" => "deferred",
+                "expired" => "expired",
+                _ => "missing",
+            };
+            return Ok(MediaPayload {
+                status: status.into(),
+                mime: view.media_mime.unwrap_or_default(),
+                size_bytes: view.media_size.unwrap_or(0),
+                data_b64: None,
+            });
+        }
+        Ok(MediaPayload {
+            status: "missing".into(),
+            mime: String::new(),
+            size_bytes: 0,
+            data_b64: None,
+        })
+    }
+
+    /// Raw decrypted bytes of a cached file, or `None` when it is not on disk.
+    pub fn media_bytes(&self, message_id: &str) -> Result<Option<Vec<u8>>, EngineError> {
+        Ok(self
+            .cache
+            .read_by_message(message_id)?
+            .map(|(bytes, _)| bytes))
+    }
+
+    /// Base64 payload kept for the browser engine and older callers.
+    pub fn media_payload(&self, message_id: &str) -> Result<MediaPayload, EngineError> {
+        let mut payload = self.media_payload_meta(message_id)?;
+        if payload.status == "local" {
+            match self.media_bytes(message_id)? {
+                Some(bytes) => {
+                    use base64::Engine as _;
+                    payload.data_b64 =
+                        Some(base64::engine::general_purpose::STANDARD.encode(bytes));
+                }
+                None => payload.status = "missing".into(),
+            }
+        }
+        Ok(payload)
+    }
+
+    /// Fold the SQLite write-ahead log back into the database (tray/exit/idle).
+    pub fn checkpoint_db(&self) {
+        if let Err(error) = self.db.checkpoint_wal() {
+            tracing::warn!("wal checkpoint failed: {error}");
+        }
+    }
+
+    fn emit_chats(&self) {
+        if let Ok(chats) = self.db.list_chats() {
+            self.emit(EngineEvent::Chats(chats));
+        }
+    }
+
+    fn emit_storage(&self) {
+        if let Ok(stats) = self.cache.stats() {
+            self.emit(EngineEvent::Storage(stats));
+        }
+    }
+
+    fn emit_message(&self, id: &str) {
+        if let Ok(Some(view)) = self.message(id) {
+            self.emit(EngineEvent::Message(Box::new(view)));
+        }
+    }
+
+    // -- websocket --------------------------------------------------------
+
+    /// Snapshot of the live WebSocket status. The UI reads this after
+    /// `restore_session` because the `Connection` event may have been emitted
+    /// before the freshly rebuilt cold-tray window attached its listener.
+    pub fn connection_state(&self) -> ConnectionState {
+        if !self.alive.load(Ordering::SeqCst) {
+            return ConnectionState::Disconnected;
+        }
+        ConnectionState::from_u8(self.ws_state.load(Ordering::SeqCst))
+    }
+
+    pub fn start_ws(&self) {
+        let Some(token) = self.token() else {
+            self.stop_ws();
+            return;
+        };
+        let Some(me) = self.current_user() else {
+            self.stop_ws();
+            return;
+        };
+        let wanted = WsSessionKey {
+            token: token.clone(),
+            user_id: me.id.clone(),
+            device_id: self.device_id(),
+        };
+        let existing = self
+            .ws_session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let task_finished = match self
+            .ws_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            Some(handle) => handle.is_finished(),
+            None => true,
+        };
+        if ws_worker_is_reusable(
+            self.alive.load(Ordering::SeqCst),
+            task_finished,
+            existing.as_ref(),
+            &wanted,
+        ) {
+            debug!("[ws] keeping the live socket for this session");
+            // A window rebuilt from the cold tray missed the original
+            // `Connection` frame. Replay the current status into the bus.
+            let state = self.connection_state();
+            let _ = self.events.send(EngineEvent::Connection {
+                online: state.is_online(),
+            });
+            return;
+        }
+
+        self.stop_ws();
+        self.alive.store(true, Ordering::SeqCst);
+        self.ws_state
+            .store(ConnectionState::Connecting.as_u8(), Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.ws_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        let worker = WsWorker {
+            base: self.server_url(),
+            token,
+            db: self.db.clone(),
+            cache: self.cache.clone(),
+            identity: self.identity(),
+            http: self.http.clone(),
+            events: self.events.clone(),
+            me_id: me.id,
+            device_id: wanted.device_id.clone(),
+            state: self.ws_state.clone(),
+            alive: self.alive.clone(),
+            active_chat: self.active_chat.clone(),
+            window_focused: self.window_focused.clone(),
+            presence: self.presence.clone(),
+            device_key_published: self.device_key_published.clone(),
+            current_call: self.current_call.clone(),
+            audio: self.audio.clone(),
+            auto_sync_sent: HashSet::new(),
+            rx,
+        };
+        let handle = tokio::spawn(worker.run());
+        *self.ws_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+        *self.ws_session.lock().unwrap_or_else(|p| p.into_inner()) = Some(wanted);
+    }
+
+    pub fn stop_ws(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        *self.ws_session.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.ws_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(handle) = self
+            .ws_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+        self.ws_state
+            .store(ConnectionState::Disconnected.as_u8(), Ordering::SeqCst);
+    }
+
+    pub fn shutdown(&self) {
+        self.stop_ws();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Networking helpers shared by the engine and the WS worker
+// ---------------------------------------------------------------------------
+
+async fn read_json_bytes(
+    resp: crate::http::Response,
+) -> Result<(reqwest::StatusCode, Vec<u8>), EngineError> {
+    let status = resp.status();
+    let bytes = resp.bytes().await?;
+    Ok((status, bytes.to_vec()))
+}
+
+/// Build an `EngineError::Api` from an already-read body.
+fn api_error_from(bytes: Vec<u8>, status: reqwest::StatusCode) -> EngineError {
+    if let Ok(err) = serde_json::from_slice::<ApiErrorBody>(&bytes) {
+        EngineError::Api {
+            code: err.code,
+            message: err.message,
+        }
+    } else {
+        let text = String::from_utf8_lossy(&bytes);
+        EngineError::Api {
+            code: status.as_u16().to_string(),
+            message: text.chars().take(300).collect(),
+        }
+    }
+}
+
+async fn parse_json<T: serde::de::DeserializeOwned>(
+    resp: crate::http::Response,
+) -> Result<T, EngineError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp.json::<T>().await?);
+    }
+    let text = resp.text().await.unwrap_or_default();
+    if let Ok(err) = serde_json::from_str::<ApiErrorBody>(&text) {
+        Err(EngineError::Api {
+            code: err.code,
+            message: err.message,
+        })
+    } else {
+        Err(EngineError::Api {
+            code: status.as_u16().to_string(),
+            message: text.chars().take(300).collect(),
+        })
+    }
+}
+
+/// Minimal path-segment encoder (chat/avatar ids are UUIDs in practice).
+fn urlencoding(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+pub(crate) fn ws_base(http_base: &str) -> String {
+    if let Some(rest) = http_base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = http_base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        http_base.to_string()
+    }
+}
+
+/// Dial the ordinary WSS 443 socket (the fallback and the only web transport).
+async fn dial_https_ws(url: &str) -> Result<HttpsWs, EngineError> {
+    let (socket, _) =
+        tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url))
+            .await
+            .map_err(|_| EngineError::Other("ws connect: timeout".into()))?
+            .map_err(|error| EngineError::Other(format!("ws connect: {error}")))?;
+    Ok(socket)
+}
+
+/// Public `/api/server-info` lookup for the login screen (before any token).
+pub async fn fetch_server_info(server_url: &str) -> Result<ServerInfoResponse, EngineError> {
+    let http = crate::http::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let resp = http
+        .get(format!(
+            "{}/api/server-info",
+            server_url.trim_end_matches('/')
+        ))
+        .send()
+        .await?;
+    parse_json(resp).await
+}
+
+/// A message needs a newer build when a peer introduced an unknown kind, a
+/// newer E2E envelope version, or explicitly raised `min_protocol_version`
+/// inside the (already decrypted) payload.
+fn message_requires_update(
+    kind: MessageKind,
+    e2e_version: Option<u32>,
+    payload: Option<&MessagePayload>,
+) -> bool {
+    kind == MessageKind::Unknown
+        || e2e_version.map(|v| v > E2E_VERSION).unwrap_or(false)
+        || payload
+            .and_then(|p| p.min_protocol_version)
+            .map(|v| v > PROTOCOL_VERSION)
+            .unwrap_or(false)
+}
+
+/// Local settings holding the account's escrowed identity (normal privacy
+/// mode). It is only a read-side fallback for old history: this device keeps
+/// its own `device_id` and key pair for everything new.
+const SETTING_ESCROW_DEVICE_ID: &str = "escrow_device_id";
+const SETTING_ESCROW_SECRET: &str = "escrow_identity_secret";
+
+/// Try the escrowed identity. `None` when no usable escrow is stored or it is
+/// this very device (nothing new to try).
+fn decrypt_with_escrow(
+    db: &ClientDb,
+    envelope: &messeger_shared::E2eEnvelope,
+    chat_id: &str,
+    me_id: &str,
+    device_id: &str,
+) -> Option<Result<Vec<u8>, CryptoError>> {
+    let escrow_device = db.get_setting(SETTING_ESCROW_DEVICE_ID).ok()??;
+    if escrow_device.trim().is_empty() || escrow_device == device_id {
+        return None;
+    }
+    let mut secret = db.get_setting(SETTING_ESCROW_SECRET).ok()??;
+    let escrow = crate::crypto::IdentityKeys::from_secret_b64(&secret);
+    secret.zeroize();
+    let escrow = escrow.ok()?;
+    Some(escrow.decrypt(envelope, chat_id, me_id, &escrow_device))
+}
+
+/// Remove one locally stored row because the relay reported a tombstone.
+///
+/// Returns `true` when a row actually existed, so a repeated frame (the author
+/// receives their own live deletion) never double-counts. Unread is only
+/// decremented for an unread incoming feed message: channel comments never
+/// raised the badge, and the badge never goes below zero.
+fn apply_tombstone(
+    db: &ClientDb,
+    cache: &MediaCache,
+    me_id: &str,
+    chat_id: &str,
+    message_id: &str,
+    deleted_at: i64,
+    thread_root_id: Option<&str>,
+) -> bool {
+    let existing = db.message(message_id).ok().flatten();
+    if let Some(view) = &existing {
+        let is_comment = thread_root_id.is_some() || view.thread_root_id.is_some();
+        if view.sender_id != me_id && !is_comment {
+            let _ = db.decrement_unread(chat_id);
+        }
+    }
+    let _ = cache.remove_for_message(message_id);
+    let _ = db.delete_message_local(message_id);
+    if deleted_at > 0 {
+        let _ = db.set_chat_deleted_cursor(chat_id, deleted_at);
+    }
+    let _ = db.recompute_chat_tail(chat_id);
+    existing.is_some()
+}
+
+/// Page through `GET /api/chats/:id/deletions?after=<cursor>` and apply every
+/// tombstone the relay has, oldest first. Returns how many local rows changed.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_deletions(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    db: &ClientDb,
+    cache: &MediaCache,
+    me_id: &str,
+    chat_id: &str,
+    cancel: SwitchCancel<'_>,
+) -> Result<usize, EngineError> {
+    const DELETE_PAGE: i64 = 500;
+    let url = format!(
+        "{}/api/chats/{}/deletions",
+        base.trim_end_matches('/'),
+        chat_id
+    );
+    let mut cursor = db.chat_deleted_cursor(chat_id)?;
+    let mut applied = 0usize;
+    for _ in 0..SYNC_MAX_PAGES {
+        // Stop between pages when the user has already opened another chat.
+        if switch_cancelled(cancel) {
+            break;
+        }
+        let resp = http
+            .get(&url)
+            .bearer_auth(token)
+            .query(&[
+                ("after", cursor.to_string()),
+                ("limit", DELETE_PAGE.to_string()),
+            ])
+            .send()
+            .await?;
+        let tombstones: Vec<MessageDeletionDto> = parse_json(resp).await?;
+        let page_len = tombstones.len();
+        for tombstone in &tombstones {
+            cursor = cursor.max(tombstone.deleted_at);
+            if apply_tombstone(
+                db,
+                cache,
+                me_id,
+                chat_id,
+                &tombstone.message_id,
+                tombstone.deleted_at,
+                tombstone.thread_root_id.as_deref(),
+            ) {
+                applied += 1;
+            }
+        }
+        db.set_chat_deleted_cursor(chat_id, cursor)?;
+        if page_len < DELETE_PAGE as usize {
+            break;
+        }
+    }
+    Ok(applied)
+}
+
+/// Page through `GET /api/messages?after_seq=` until the relay has nothing
+/// newer and ingest every message. A single request is capped by the server,
+/// so a device that was offline for long would otherwise miss the tail.
+/// Returns the number of messages fetched.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_chat_after(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    db: &ClientDb,
+    cache: &MediaCache,
+    events: &broadcast::Sender<EngineEvent>,
+    identity: &crate::crypto::IdentityKeys,
+    me_id: &str,
+    device_id: &str,
+    chat_id: &str,
+    mut after: i64,
+    cancel: SwitchCancel<'_>,
+) -> Result<usize, EngineError> {
+    let url = format!("{}/api/messages", base.trim_end_matches('/'));
+    let mut total = 0usize;
+    for _ in 0..SYNC_MAX_PAGES {
+        // A newer chat switch makes this catch-up obsolete; leave the remaining
+        // pages for the next open instead of writing them into the background.
+        if switch_cancelled(cancel) {
+            break;
+        }
+        let resp = http
+            .get(&url)
+            .bearer_auth(token)
+            .query(&[
+                ("chat_id", chat_id.to_string()),
+                ("after_seq", after.to_string()),
+                ("limit", SYNC_PAGE.to_string()),
+            ])
+            .send()
+            .await?;
+        let messages: Vec<MessageDto> = parse_json(resp).await?;
+        let page_len = messages.len();
+        total += page_len;
+        for msg in &messages {
+            after = after.max(msg.seq);
+            if let Err(e) = ingest_message(
+                http, base, token, db, cache, events, identity, me_id, device_id, msg,
+            )
+            .await
+            {
+                debug!("ingest {} failed: {e}", msg.id);
+            }
+        }
+        if page_len < SYNC_PAGE as usize {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Reconnect catch-up: refresh the chat list and pull every message the relay
+/// stored while the socket was down. `NewMessage` frames are fire-and-forget;
+/// without this pass anything sent during a blip (or while a phone slept) only
+/// appeared after a full re-login.
+#[allow(clippy::too_many_arguments)]
+async fn catch_up_all(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    db: &ClientDb,
+    cache: &MediaCache,
+    events: &broadcast::Sender<EngineEvent>,
+    identity: &crate::crypto::IdentityKeys,
+    me_id: &str,
+    device_id: &str,
+) -> Result<usize, EngineError> {
+    let resp = http
+        .get(format!("{}/api/chats", base.trim_end_matches('/')))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let chats: Vec<ChatDto> = parse_json(resp).await?;
+    for chat in &chats {
+        db.upsert_chat(chat)?;
+        if chat.cleared_before_seq > 0 {
+            let current = db
+                .chat(&chat.id)?
+                .map(|row| row.cleared_before_seq)
+                .unwrap_or(0);
+            if chat.cleared_before_seq > current {
+                if let Ok(removed) = db.clear_chat_history_until(&chat.id, chat.cleared_before_seq)
+                {
+                    for message_id in &removed {
+                        let _ = cache.remove_for_message(message_id);
+                    }
+                    let _ = events.send(EngineEvent::ChatHistoryUpdated {
+                        chat_id: chat.id.clone(),
+                    });
+                }
+            }
+        }
+    }
+    let mut fetched = 0usize;
+    for chat in &chats {
+        match fetch_deletions(http, base, token, db, cache, me_id, &chat.id, None).await {
+            Ok(0) => {}
+            Ok(_) => {
+                let _ = events.send(EngineEvent::ChatHistoryUpdated {
+                    chat_id: chat.id.clone(),
+                });
+            }
+            Err(e) => debug!("catch-up deletions {} failed: {e}", chat.id),
+        }
+        let after = db.last_seq(&chat.id)?;
+        match fetch_chat_after(
+            http, base, token, db, cache, events, identity, me_id, device_id, &chat.id, after, None,
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(n) => {
+                fetched += n;
+                let _ = events.send(EngineEvent::ChatHistoryUpdated {
+                    chat_id: chat.id.clone(),
+                });
+            }
+            Err(e) => debug!("catch-up {} failed: {e}", chat.id),
+        }
+    }
+    if let Ok(list) = db.list_chats() {
+        let _ = events.send(EngineEvent::Chats(list));
+    }
+    Ok(fetched)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ingest_message(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    db: &ClientDb,
+    cache: &MediaCache,
+    events: &broadcast::Sender<EngineEvent>,
+    identity: &crate::crypto::IdentityKeys,
+    me_id: &str,
+    device_id: &str,
+    msg: &MessageDto,
+) -> Result<(), EngineError> {
+    let mut decrypted_body: Option<String> = None;
+    let mut decrypt_error: Option<String> = None;
+    let mut payload: Option<MessagePayload> = None;
+
+    if let Some(envelope) = &msg.e2e {
+        // A newer envelope cannot be decrypted by this build: keep the row so
+        // the UI can offer an update instead of reporting tampered data.
+        if envelope.e2e_version <= E2E_VERSION {
+            let attempt = match identity.decrypt(envelope, &msg.chat_id, me_id, device_id) {
+                // A fresh device has no wrapped key for history written before it
+                // existed; the account escrow (oldest device identity) may have.
+                Err(CryptoError::NoWrappedKey) => {
+                    decrypt_with_escrow(db, envelope, &msg.chat_id, me_id, device_id)
+                        .unwrap_or(Err(CryptoError::NoWrappedKey))
+                }
+                other => other,
+            };
+            match attempt {
+                Ok(bytes) => match serde_json::from_slice::<MessagePayload>(&bytes) {
+                    Ok(parsed) => {
+                        decrypted_body = Some(parsed.body.clone());
+                        payload = Some(parsed);
+                    }
+                    Err(e) => {
+                        let message = format!("некорректный E2E payload: {e}");
+                        decrypt_error = Some(message.clone());
+                        let _ = events.send(EngineEvent::IntegrityError {
+                            message_id: msg.id.clone(),
+                            message,
+                        });
+                    }
+                },
+                Err(e) => {
+                    let message = e.to_string();
+                    decrypt_error = Some(message.clone());
+                    // A new device of the same account legitimately has no key for
+                    // messages written before it existed. That is not tampering:
+                    // the silent history sync fills the plaintext in shortly.
+                    if !matches!(e, CryptoError::NoWrappedKey) {
+                        let _ = events.send(EngineEvent::IntegrityError {
+                            message_id: msg.id.clone(),
+                            message,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let requires_update = message_requires_update(
+        msg.kind,
+        msg.e2e.as_ref().map(|envelope| envelope.e2e_version),
+        payload.as_ref(),
+    );
+
+    db.upsert_message(
+        msg,
+        me_id,
+        decrypted_body.as_deref(),
+        decrypt_error.as_deref(),
+        requires_update,
+    )?;
+    if let Some(name) = payload.as_ref().and_then(|p| p.forwarded_from.as_deref()) {
+        let _ = db.set_message_forwarded_from(&msg.id, Some(name));
+    }
+
+    if let Some(media) = &msg.media {
+        // Encrypted but undecryptable: never download, cache or ack the blob.
+        if msg.e2e.is_some() && payload.is_none() {
+            return Ok(());
+        }
+        // The relay is blind, so the real name and MIME only exist inside the
+        // payload we just decrypted. Persist them now: the card can show the
+        // file name before the blob is fetched, and a later manual download no
+        // longer has to guess.
+        if let Some(payload) = payload.as_ref() {
+            let mime = payload
+                .media_mime
+                .as_deref()
+                .map(str::trim)
+                .filter(|mime| !mime.is_empty())
+                .unwrap_or(&media.mime);
+            let name = payload
+                .media_file_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let _ = db.set_message_media_meta(
+                &msg.id,
+                mime,
+                media.size_bytes,
+                payload.media_duration_ms,
+                name,
+            );
+        }
+        // Auto-download threshold: big blobs stay in the relay until the user
+        // explicitly asks for them, so no `MEDIA_DELIVERED` is sent yet.
+        if db.media_row_by_message(&msg.id)?.is_none() {
+            let threshold = db
+                .get_setting(SETTING_AUTO_DOWNLOAD)?
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(DEFAULT_AUTO_DOWNLOAD_MAX_BYTES);
+            let size = media.size_bytes.max(0) as u64;
+            if threshold == 0 || size > threshold {
+                db.set_media_state_for_message(&msg.id, "deferred")?;
+                let _ = events.send(EngineEvent::MediaDeferred {
+                    message_id: msg.id.clone(),
+                    size_bytes: media.size_bytes,
+                });
+                return Ok(());
+            }
+        }
+        store_incoming(
+            http,
+            base,
+            token,
+            db,
+            cache,
+            events,
+            media,
+            &msg.id,
+            &msg.chat_id,
+            payload.as_ref(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_incoming(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    db: &ClientDb,
+    cache: &MediaCache,
+    events: &broadcast::Sender<EngineEvent>,
+    media: &MediaInfo,
+    message_id: &str,
+    chat_id: &str,
+    payload: Option<&MessagePayload>,
+) -> Result<(), EngineError> {
+    if db.media_row_by_message(message_id)?.is_some() {
+        return Ok(());
+    }
+    let raw = match download_blob_resumable(http, base, token, &media.media_id, cache.media_dir())
+        .await?
+    {
+        Some(raw) => raw,
+        None => {
+            debug!("relay no longer holds media {}", media.media_id);
+            db.set_media_state_for_message(message_id, "expired")?;
+            let _ = events.send(EngineEvent::Warning {
+                message: "Файл больше не доступен на сервере (истёк срок хранения).".into(),
+            });
+            return Ok(());
+        }
+    };
+
+    let (bytes, mime, sha, duration_ms) = match payload {
+        Some(payload) => {
+            let key = payload
+                .media_key_b64
+                .as_deref()
+                .ok_or_else(|| EngineError::Other("E2E payload без media_key".into()))?;
+            let nonce = payload
+                .media_nonce_b64
+                .as_deref()
+                .ok_or_else(|| EngineError::Other("E2E payload без media_nonce".into()))?;
+            let plaintext = match decrypt_media(&raw, key, nonce) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let message = format!("медиа не расшифровано: {e}");
+                    let _ = events.send(EngineEvent::IntegrityError {
+                        message_id: message_id.to_string(),
+                        message: message.clone(),
+                    });
+                    return Err(EngineError::Crypto(e));
+                }
+            };
+            let actual = hex::encode(Sha256::digest(&plaintext));
+            match payload.media_plaintext_sha256.as_deref() {
+                Some(expected) if expected == actual => {}
+                Some(_) => {
+                    let message = "хеш расшифрованного файла не совпадает".to_string();
+                    let _ = events.send(EngineEvent::IntegrityError {
+                        message_id: message_id.to_string(),
+                        message: message.clone(),
+                    });
+                    return Err(EngineError::Other(message));
+                }
+                None => {
+                    let message = "в E2E payload нет хеша медиа".to_string();
+                    let _ = events.send(EngineEvent::IntegrityError {
+                        message_id: message_id.to_string(),
+                        message: message.clone(),
+                    });
+                    return Err(EngineError::Other(message));
+                }
+            }
+            (
+                plaintext,
+                payload
+                    .media_mime
+                    .clone()
+                    .unwrap_or_else(|| media.mime.clone()),
+                actual,
+                payload.media_duration_ms,
+            )
+        }
+        None => {
+            let sha = hex::encode(Sha256::digest(&raw));
+            (raw, media.mime.clone(), sha, media.duration_ms)
+        }
+    };
+
+    let outcome = cache
+        .store(
+            &media.media_id,
+            message_id,
+            chat_id,
+            media.kind,
+            &mime,
+            &bytes,
+            &sha,
+            true,
+        )
+        .map_err(|e| EngineError::Other(format!("кэш: {e}")))?;
+    if payload.is_some() {
+        let name = payload.and_then(|p| p.media_file_name.as_deref());
+        let _ = db.set_message_media_meta(message_id, &mime, bytes.len() as i64, duration_ms, name);
+    }
+    if outcome.eviction.over_limit {
+        let message = format!(
+            "Входящий файл {} больше лимита кэша — оставлен локально без вытеснения старых файлов.",
+            messeger_shared::format_bytes(bytes.len() as u64)
+        );
+        warn!("{message}");
+        let _ = events.send(EngineEvent::Warning { message });
+    }
+
+    // Every device that stored the blob must acknowledge it, including the
+    // sender's other devices (the uploading device never reaches this path).
+    {
+        let ack_url = format!(
+            "{}/api/media/{}/delivered",
+            base.trim_end_matches('/'),
+            media.media_id
+        );
+        let ack = http.post(ack_url).bearer_auth(token).send().await;
+        match ack {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) => warn!("ack rejected: {}", r.status()),
+            Err(e) => warn!("ack failed: {e}"),
+        }
+    }
+
+    let _ = events.send(EngineEvent::MediaStored {
+        message_id: message_id.to_string(),
+    });
+    if let Ok(stats) = cache.stats() {
+        let _ = events.send(EngineEvent::Storage(stats));
+    }
+    Ok(())
+}
+
+/// Download a relay blob with HTTP range resume. The partial body lives in
+/// `<media_dir>/<media_id>.download`, so a dropped connection continues from
+/// the last received byte instead of restarting a 100 MiB transfer.
+async fn download_blob_resumable(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    media_id: &str,
+    media_dir: &std::path::Path,
+) -> Result<Option<Vec<u8>>, EngineError> {
+    use std::io::Write as _;
+
+    let safe: String = media_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let part = media_dir.join(format!("{safe}.download"));
+    let url = format!("{}/api/media/{media_id}", base.trim_end_matches('/'));
+    let mut start = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut retried = false;
+
+    loop {
+        let mut req = http.get(&url).bearer_auth(token);
+        if start > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={start}-"));
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            let _ = std::fs::remove_file(&part);
+            return Ok(None);
+        }
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            let total = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.rsplit('/').next())
+                .and_then(|value| value.trim().parse::<u64>().ok());
+            if start > 0 && total == Some(start) {
+                let bytes = std::fs::read(&part)?;
+                let _ = std::fs::remove_file(&part);
+                return Ok(Some(bytes));
+            }
+            let _ = std::fs::remove_file(&part);
+            start = 0;
+            if retried {
+                return Err(EngineError::Api {
+                    code: status.as_u16().to_string(),
+                    message: "не удалось возобновить скачивание".into(),
+                });
+            }
+            retried = true;
+            continue;
+        }
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part)?;
+            let mut body = resp;
+            while let Some(chunk) = body.chunk().await? {
+                file.write_all(&chunk)?;
+            }
+            file.sync_all().ok();
+            let bytes = std::fs::read(&part)?;
+            let _ = std::fs::remove_file(&part);
+            return Ok(Some(bytes));
+        }
+        if status.is_success() {
+            let bytes = resp.bytes().await?.to_vec();
+            let _ = std::fs::remove_file(&part);
+            return Ok(Some(bytes));
+        }
+        let text = resp.text().await.unwrap_or_default();
+        return Err(EngineError::Api {
+            code: status.as_u16().to_string(),
+            message: text.chars().take(200).collect(),
+        });
+    }
+}
+
+/// Everything the streaming save can report back.
+enum BlobSaveError {
+    /// The relay no longer holds the blob (TTL expired).
+    Expired,
+    /// The user pressed «Отменить».
+    Cancelled,
+    Failed(String),
+}
+
+fn file_name_for(view: &MessageView, mime: &str) -> String {
+    if let Some(raw) = view.media_name.as_deref() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return crate::files::sanitize_file_name(trimmed);
+        }
+    }
+    let ext = crate::cache::ext_for_mime(mime);
+    let stem = match view.media_kind.as_deref() {
+        Some("audio") => "аудио",
+        Some("video") => "видео",
+        Some("photo") => "фото",
+        _ => "файл",
+    };
+    format!("{stem}.{ext}")
+}
+
+fn safe_media_id(media_id: &str) -> String {
+    media_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect()
+}
+
+fn io_fail(e: std::io::Error) -> BlobSaveError {
+    BlobSaveError::Failed(format!("файл: {e}"))
+}
+
+/// Human-readable text of a save failure for the engine error channel.
+fn blob_save_message(error: BlobSaveError) -> String {
+    match error {
+        BlobSaveError::Expired => "срок хранения файла на сервере истёк".into(),
+        BlobSaveError::Cancelled => "скачивание отменено".into(),
+        BlobSaveError::Failed(message) => message,
+    }
+}
+
+fn crypto_fail(e: CryptoError) -> BlobSaveError {
+    BlobSaveError::Failed(format!("расшифровка: {e}"))
+}
+
+fn sibling_part(path: &std::path::Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(".part");
+    path.with_file_name(name)
+}
+
+/// Write a small buffer atomically: `.part` first, then rename.
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), BlobSaveError> {
+    let tmp = sibling_part(path);
+    std::fs::write(&tmp, bytes).map_err(io_fail)?;
+    std::fs::rename(&tmp, path).map_err(io_fail)
+}
+
+/// Rename across the profile and download volumes (Windows refuses `rename`
+/// when the source and target live on different drives).
+fn move_file_atomic(from: &std::path::Path, to: &std::path::Path) -> Result<(), BlobSaveError> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(from, to).map_err(io_fail)?;
+    std::fs::remove_file(from).map_err(io_fail)?;
+    Ok(())
+}
+
+/// One progress frame for an attachment download.
+struct FileProgress<'a> {
+    stage: &'a str,
+    received: u64,
+    total: u64,
+    saved: Option<(&'a str, &'a str)>,
+    error: Option<&'a str>,
+}
+
+fn emit_file_progress(
+    events: &broadcast::Sender<EngineEvent>,
+    message_id: &str,
+    chat_id: &str,
+    frame: FileProgress<'_>,
+) {
+    let _ = events.send(EngineEvent::FileDownloadProgress {
+        message_id: message_id.to_string(),
+        chat_id: chat_id.to_string(),
+        stage: frame.stage.to_string(),
+        received: frame.received,
+        total: frame.total,
+        saved_path: frame.saved.map(|(path, _)| path.to_string()),
+        saved_name: frame.saved.map(|(_, name)| name.to_string()),
+        error: frame.error.map(str::to_string),
+    });
+}
+
+fn verify_plaintext_sha(payload: &MessagePayload, actual: &str) -> Result<(), BlobSaveError> {
+    match payload.media_plaintext_sha256.as_deref() {
+        Some(expected) if expected == actual => Ok(()),
+        Some(_) => Err(BlobSaveError::Failed(
+            "хеш расшифрованного файла не совпадает".into(),
+        )),
+        None => Err(BlobSaveError::Failed("в E2E payload нет хеша медиа".into())),
+    }
+}
+
+/// Decrypt `part` into `out`, streaming `SVYZCH01` frames and verifying both the
+/// BLAKE3 root and the relay-provided SHA-256.
+fn decrypt_part_to_file(
+    part: &std::path::Path,
+    out: &std::path::Path,
+    payload: &MessagePayload,
+) -> Result<u64, BlobSaveError> {
+    use std::io::{BufReader, BufWriter, Read as _, Write as _};
+
+    let key_b64 = payload
+        .media_key_b64
+        .as_deref()
+        .ok_or_else(|| BlobSaveError::Failed("в E2E payload нет ключа медиа".into()))?;
+    let nonce_b64 = payload
+        .media_nonce_b64
+        .as_deref()
+        .ok_or_else(|| BlobSaveError::Failed("в E2E payload нет nonce медиа".into()))?;
+
+    // Peek at the magic bytes without holding the file in memory.
+    let mut magic = [0u8; 8];
+    {
+        let mut probe = std::fs::File::open(part).map_err(io_fail)?;
+        let got = probe.read(&mut magic).map_err(io_fail)?;
+        if got != magic.len() {
+            return Err(BlobSaveError::Failed("файл на сервере обрезан".into()));
+        }
+    }
+
+    if magic == crate::crypto::CHUNK_MAGIC {
+        let (key, nonce) =
+            crate::crypto::decode_media_key(key_b64, nonce_b64).map_err(crypto_fail)?;
+        let mut src = BufReader::new(std::fs::File::open(part).map_err(io_fail)?);
+        let header = crate::crypto::read_chunked_header(&mut src).map_err(crypto_fail)?;
+        if header.base_nonce != nonce {
+            return Err(BlobSaveError::Failed(
+                "nonce контейнера не совпадает с сообщением".into(),
+            ));
+        }
+        let tmp = sibling_part(out);
+        let mut dst = BufWriter::new(std::fs::File::create(&tmp).map_err(io_fail)?);
+        let mut blake = blake3::Hasher::new();
+        let mut sha = Sha256::new();
+        let mut size = 0u64;
+        for index in 0..header.chunk_count {
+            let frame = crate::crypto::read_decrypted_frame(
+                &mut src,
+                &key,
+                &header.base_nonce,
+                index,
+                header.chunk_count,
+            )
+            .map_err(crypto_fail)?;
+            dst.write_all(&frame).map_err(io_fail)?;
+            blake.update(&frame);
+            sha.update(&frame);
+            size += frame.len() as u64;
+        }
+        dst.flush().map_err(io_fail)?;
+        drop(dst);
+        let mut extra = [0u8; 1];
+        if src.read(&mut extra).unwrap_or(0) != 0 {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(BlobSaveError::Failed(
+                "лишние байты после фрагментов".into(),
+            ));
+        }
+        if size != header.plaintext_size {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(BlobSaveError::Failed(
+                "размер после расшифровки не совпадает".into(),
+            ));
+        }
+        if blake.finalize().as_bytes() != &header.root {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(BlobSaveError::Failed(
+                "хеш контейнера медиа не совпадает".into(),
+            ));
+        }
+        verify_plaintext_sha(payload, &hex::encode(sha.finalize()))?;
+        std::fs::rename(&tmp, out).map_err(io_fail)?;
+        Ok(size)
+    } else {
+        // Legacy single blob: the AEAD frame needs the whole ciphertext at once.
+        let raw = std::fs::read(part).map_err(io_fail)?;
+        let plain = decrypt_media(&raw, key_b64, nonce_b64).map_err(crypto_fail)?;
+        verify_plaintext_sha(payload, &hex::encode(Sha256::digest(&plain)))?;
+        let size = plain.len() as u64;
+        write_file_atomic(out, &plain)?;
+        Ok(size)
+    }
+}
+
+/// Where a relay body is streamed to while it downloads.
+struct BlobPart<'a> {
+    media_id: &'a str,
+    part: &'a std::path::Path,
+    total_hint: u64,
+}
+
+/// Stream the relay body into `part`, honouring the cancel flag and reporting
+/// throttled progress (~100 ms or 1 % steps).
+async fn download_blob_to_part(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    target: BlobPart<'_>,
+    cancel: &AtomicBool,
+    progress: &mut impl FnMut(u64, u64),
+) -> Result<u64, BlobSaveError> {
+    use std::io::Write as _;
+
+    let BlobPart {
+        media_id,
+        part,
+        total_hint,
+    } = target;
+    let url = format!("{}/api/media/{media_id}", base.trim_end_matches('/'));
+    let mut start = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    let mut retried = false;
+
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BlobSaveError::Cancelled);
+        }
+        let mut req = http.get(&url).bearer_auth(token);
+        if start > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={start}-"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| BlobSaveError::Failed(format!("сеть: {e}")))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            let _ = std::fs::remove_file(part);
+            return Err(BlobSaveError::Expired);
+        }
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            let total = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.rsplit('/').next())
+                .and_then(|value| value.trim().parse::<u64>().ok());
+            if start > 0 && total == Some(start) {
+                return Ok(start);
+            }
+            let _ = std::fs::remove_file(part);
+            start = 0;
+            if retried {
+                return Err(BlobSaveError::Failed(
+                    "не удалось возобновить скачивание".into(),
+                ));
+            }
+            retried = true;
+            continue;
+        }
+        let partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        let total = if partial {
+            resp.content_length()
+                .map(|len| start + len)
+                .unwrap_or(total_hint)
+        } else {
+            resp.content_length().unwrap_or(total_hint)
+        };
+        let mut file = if partial {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(part)
+        } else {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(part)
+        }
+        .map_err(io_fail)?;
+        let mut received = if partial { start } else { 0 };
+        let mut body = resp;
+        while let Some(chunk) = body
+            .chunk()
+            .await
+            .map_err(|e| BlobSaveError::Failed(format!("сеть: {e}")))?
+        {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = file.flush();
+                return Err(BlobSaveError::Cancelled);
+            }
+            file.write_all(&chunk).map_err(io_fail)?;
+            received += chunk.len() as u64;
+            progress(received, total.max(received));
+        }
+        file.flush().map_err(io_fail)?;
+        file.sync_all().ok();
+        return Ok(received);
+    }
+}
+
+/// Download, decrypt and save one attachment. Returns the final path and the
+/// plaintext size.
+#[allow(clippy::too_many_arguments)]
+async fn save_blob_streaming(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    media_id: &str,
+    part: &std::path::Path,
+    dir: &std::path::Path,
+    name: &str,
+    payload: Option<&MessagePayload>,
+    total_hint: u64,
+    cancel: &AtomicBool,
+    events: &broadcast::Sender<EngineEvent>,
+    message_id: &str,
+    chat_id: &str,
+) -> Result<(PathBuf, u64), BlobSaveError> {
+    let mut last_emit = std::time::Instant::now();
+    let mut last_percent = u64::MAX;
+    let mut progress = |received: u64, total: u64| {
+        let percent = received.saturating_mul(100).checked_div(total).unwrap_or(0);
+        if last_emit.elapsed() < Duration::from_millis(100) && percent == last_percent {
+            return;
+        }
+        last_emit = std::time::Instant::now();
+        last_percent = percent;
+        emit_file_progress(
+            events,
+            message_id,
+            chat_id,
+            FileProgress {
+                stage: "downloading",
+                received,
+                total: total.max(received),
+                saved: None,
+                error: None,
+            },
+        );
+    };
+
+    download_blob_to_part(
+        http,
+        base,
+        token,
+        BlobPart {
+            media_id,
+            part,
+            total_hint,
+        },
+        cancel,
+        &mut progress,
+    )
+    .await?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(BlobSaveError::Cancelled);
+    }
+    emit_file_progress(
+        events,
+        message_id,
+        chat_id,
+        FileProgress {
+            stage: "decrypting",
+            received: total_hint,
+            total: total_hint,
+            saved: None,
+            error: None,
+        },
+    );
+    let path = crate::files::unique_target_path(dir, name);
+    let size = match payload {
+        Some(payload) => decrypt_part_to_file(part, &path, payload)?,
+        None => {
+            // Open relay blob: the body is already the file.
+            let size = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+            move_file_atomic(part, &path)?;
+            size
+        }
+    };
+    let _ = std::fs::remove_file(part);
+    Ok((path, size))
+}
+
+/// Download one sealed history snapshot addressed to this device, merge it and
+/// delete it from the relay. Returns `false` when nothing is waiting yet.
+async fn pull_auto_history(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    db: &ClientDb,
+    events: &broadcast::Sender<EngineEvent>,
+    identity: &crate::crypto::IdentityKeys,
+    device_id: &str,
+) -> bool {
+    let root = base.trim_end_matches('/');
+    let Ok(resp) = http
+        .get(format!("{root}/api/sync/history-bundle"))
+        .bearer_auth(token)
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(bundle) = resp.json::<Option<SyncBundleDto>>().await else {
+        return false;
+    };
+    let Some(bundle) = bundle else {
+        return false;
+    };
+    // A passphrase-protected bundle from the manual flow is not ours to open.
+    let Ok(json) = crate::crypto::open_sealed_for_device(identity, &bundle.bundle) else {
+        return true;
+    };
+    let Ok(payload) = serde_json::from_str::<SyncBundleFile>(&json) else {
+        return true;
+    };
+
+    for chat in &payload.chats {
+        let _ = db.insert_synced_chat(chat);
+    }
+    let mut merged = 0usize;
+    for message in &payload.messages {
+        if db.insert_synced_message(message).is_ok() {
+            merged += 1;
+        }
+    }
+    let _ = http
+        .delete(format!("{root}/api/sync/history-bundle/{}", bundle.id))
+        .bearer_auth(token)
+        .send()
+        .await;
+    if merged > 0 {
+        let _ = events.send(EngineEvent::Log {
+            message: format!("история синхронизирована: {merged} сообщений"),
+        });
+        debug!("[sync] merged {merged} messages for device {device_id}");
+    }
+    if let Ok(chats) = db.list_chats() {
+        let _ = events.send(EngineEvent::Chats(chats));
+    }
+    true
+}
+
+/// Compact encoding of [`PresenceStatus`] for the `AtomicU8` shared between the
+/// engine and its WebSocket worker.
+fn presence_code(status: PresenceStatus) -> u8 {
+    match status {
+        PresenceStatus::Online => 0,
+        PresenceStatus::Away => 1,
+        PresenceStatus::Offline => 2,
+    }
+}
+
+fn presence_from_code(code: u8) -> PresenceStatus {
+    match code {
+        1 => PresenceStatus::Away,
+        2 => PresenceStatus::Offline,
+        _ => PresenceStatus::Online,
+    }
+}
+
+/// Publish this device's E2E public key when the relay does not have it yet.
+///
+/// `Engine` (login, restore) and the live WebSocket worker (every `Ready`) share
+/// this path, so a publication lost during a relay restart is repaired on the
+/// next reconnect instead of needing a fresh login (P0-3).
+async fn publish_device_key_if_missing(
+    http: &HttpClient,
+    base: &str,
+    token: &str,
+    device_id: &str,
+    identity: &crate::crypto::IdentityKeys,
+) -> Result<bool, EngineError> {
+    let resp = http
+        .get(format!("{base}/api/auth/devices"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let (status, bytes) = read_json_bytes(resp).await?;
+        return Err(api_error_from(bytes, status));
+    }
+    let devices: Vec<ChatMemberDevice> = parse_json(resp).await?;
+    let published = devices
+        .iter()
+        .find(|device| device.device_id == device_id)
+        .and_then(|device| device.public_key.as_deref())
+        .map(str::trim)
+        .is_some_and(|key| key == identity.public_b64());
+    if published {
+        return Ok(false);
+    }
+    let resp = http
+        .post(format!("{base}/api/auth/device-key"))
+        .bearer_auth(token)
+        .json(&PublishDeviceKeyRequest {
+            public_key: identity.public_b64(),
+        })
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let (status, bytes) = read_json_bytes(resp).await?;
+        return Err(api_error_from(bytes, status));
+    }
+    Ok(true)
+}
+
+/// Run one publication up to `attempts` times with a short backoff.
+///
+/// A single 502 while the relay restarts used to be swallowed by `let _ = …`,
+/// leaving the account able to receive messages that no peer could seal for it.
+async fn retry_device_key<F, Fut>(attempts: usize, mut publish: F) -> Result<bool, EngineError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, EngineError>>,
+{
+    let attempts = attempts.max(1);
+    let mut last = None;
+    for attempt in 0..attempts {
+        match publish().await {
+            Ok(sent) => return Ok(sent),
+            Err(e) => {
+                last = Some(e);
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| EngineError::Other("device key publication failed".into())))
+}
+
+struct WsWorker {
+    base: String,
+    token: String,
+    db: Arc<ClientDb>,
+    cache: Arc<MediaCache>,
+    identity: Arc<crate::crypto::IdentityKeys>,
+    http: HttpClient,
+    events: broadcast::Sender<EngineEvent>,
+    me_id: String,
+    device_id: String,
+    /// Shared live status (`ConnectionState` encoded as `u8`).
+    state: Arc<AtomicU8>,
+    alive: Arc<AtomicBool>,
+    active_chat: Arc<RwLock<Option<String>>>,
+    window_focused: Arc<AtomicBool>,
+    /// Presence last reported by the shell; replayed on every reconnect.
+    presence: Arc<AtomicU8>,
+    /// Cleared by a failed publication so every `Ready` retries it (P0-3).
+    device_key_published: Arc<AtomicBool>,
+    current_call: Arc<RwLock<Option<CallDto>>>,
+    /// Shared so a ringing call can stop the mic test before the UI opens the
+    /// device for the call.
+    audio: Arc<AudioEngine>,
+    /// New own devices this socket already pushed a snapshot to (one per device).
+    auto_sync_sent: HashSet<String>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<ClientEvent>,
+}
+
+impl WsWorker {
+    fn identity(&self) -> Arc<crate::crypto::IdentityKeys> {
+        self.identity.clone()
+    }
+
+    /// Apply a higher “clear history” boundary announced by another device of
+    /// this account. Monotonic and best-effort; newer rows above the boundary
+    /// survive, and the UI is told to reload the open feed / preview.
+    fn apply_cleared_before_seq(&self, chat_id: &str, boundary: i64) {
+        let current = self
+            .db
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .map(|chat| chat.cleared_before_seq)
+            .unwrap_or(0);
+        if boundary <= current {
+            return;
+        }
+        let Ok(removed) = self.db.clear_chat_history_until(chat_id, boundary) else {
+            return;
+        };
+        for message_id in &removed {
+            let _ = self.cache.remove_for_message(message_id);
+        }
+        let _ = self.events.send(EngineEvent::ChatHistoryUpdated {
+            chat_id: chat_id.to_string(),
+        });
+        if let Ok(chats) = self.db.list_chats() {
+            let _ = self.events.send(EngineEvent::Chats(chats));
+        }
+        if let Ok(stats) = self.cache.stats() {
+            let _ = self.events.send(EngineEvent::Storage(stats));
+        }
+    }
+
+    /// Whether a live message for `chat_id` is already visible to the user, so it
+    /// must not raise the unread count. Only true when the window is in front of
+    /// the user **and** the chat is the open one: a minimized or cold-tray window
+    /// cannot show anything.
+    fn chat_visible_to_user(&self, chat_id: &str) -> bool {
+        self.window_focused.load(Ordering::SeqCst)
+            && self
+                .active_chat
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_deref()
+                == Some(chat_id)
+    }
+
+    fn set_state(&self, state: ConnectionState) {
+        self.state.store(state.as_u8(), Ordering::SeqCst);
+    }
+
+    /// Another device of this account appeared: seal the recent text history to
+    /// its key and park it on the relay. Only plain text, at most 500 messages.
+    async fn push_history_to(&mut self, members: &[ChatMemberKey]) {
+        let known_raw = self
+            .db
+            .get_setting(KNOWN_OWN_DEVICES)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let known: HashSet<String> = known_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
+        let own_devices: Vec<ChatMemberDevice> = members
+            .iter()
+            .find(|m| m.user_id == self.me_id)
+            .map(|m| m.devices.clone())
+            .unwrap_or_default();
+        let all_ids = own_devices
+            .iter()
+            .map(|d| d.device_id.clone())
+            .collect::<Vec<_>>();
+
+        let targets: Vec<(String, String)> = if known.is_empty() {
+            // First baseline of this profile: nothing to compare yet.
+            Vec::new()
+        } else {
+            own_devices
+                .iter()
+                .filter(|d| d.device_id != self.device_id && !known.contains(&d.device_id))
+                .filter(|d| !self.auto_sync_sent.contains(&d.device_id))
+                .filter_map(|d| {
+                    d.public_key
+                        .as_deref()
+                        .map(|key| (d.device_id.clone(), key.to_string()))
+                })
+                .collect()
+        };
+
+        for (device_id, public_key) in targets {
+            self.auto_sync_sent.insert(device_id.clone());
+            let chats = self.db.list_chats().unwrap_or_default();
+            let messages = self.db.recent_text_messages(500).unwrap_or_default();
+            if messages.is_empty() {
+                continue;
+            }
+            let payload = SyncBundleFile {
+                version: 1,
+                exported_at: now_ms(),
+                chats,
+                messages,
+            };
+            let Ok(json) = serde_json::to_string(&payload) else {
+                continue;
+            };
+            let Ok(sealed) = crate::crypto::seal_for_device(&public_key, &json) else {
+                continue;
+            };
+            let request = SyncBundleRequest {
+                bundle: sealed,
+                target_device_id: Some(device_id.clone()),
+            };
+            if let Ok(resp) = self
+                .http
+                .post(format!(
+                    "{}/api/sync/history-bundle",
+                    self.base.trim_end_matches('/')
+                ))
+                .bearer_auth(&self.token)
+                .json(&request)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    debug!("[sync] history snapshot sealed for device {device_id}");
+                }
+            }
+        }
+
+        if !all_ids.is_empty() {
+            let _ = self.db.set_setting(KNOWN_OWN_DEVICES, &all_ids.join(","));
+        }
+    }
+
+    /// Open the signalling socket through the mode's front door. `auto` keeps
+    /// the live QUIC connection when there is one, otherwise it tries the
+    /// obfuscated handshake and falls back to WSS 443 on any failure.
+    async fn open_socket(&self, url: &str) -> Result<TransportWs, EngineError> {
+        let transport = self.http.transport().clone();
+        match transport.mode() {
+            TransportMode::Https => Ok(TransportWs::Https(Box::new(dial_https_ws(url).await?))),
+            TransportMode::DpiQuic => {
+                let socket = transport.connect_ws(&self.base, &self.token).await?;
+                transport.note_quic_success();
+                transport.mark_active(ActiveTransport::DpiQuic);
+                Ok(TransportWs::Quic(Box::new(socket)))
+            }
+            TransportMode::Auto => {
+                if transport.config().is_some() && !transport.backing_off() {
+                    match transport.connect_ws(&self.base, &self.token).await {
+                        Ok(socket) => {
+                            transport.note_quic_success();
+                            transport.mark_active(ActiveTransport::DpiQuic);
+                            return Ok(TransportWs::Quic(Box::new(socket)));
+                        }
+                        Err(error) => {
+                            debug!("[ws] anti-DPI socket failed: {error}");
+                            transport.note_quic_failure();
+                        }
+                    }
+                }
+                let socket = dial_https_ws(url).await?;
+                transport.mark_active(ActiveTransport::Https);
+                Ok(TransportWs::Https(Box::new(socket)))
+            }
+        }
+    }
+
+    async fn run(mut self) {
+        let mut attempt: u32 = 0;
+        while self.alive.load(Ordering::SeqCst) {
+            self.set_state(ConnectionState::Connecting);
+            let started = std::time::Instant::now();
+            match self.connect_once().await {
+                Ok(()) => {}
+                Err(e) => debug!("ws error: {e}"),
+            }
+            self.set_state(ConnectionState::Disconnected);
+            // A link that stayed up for a while starts the backoff over.
+            if started.elapsed() > Duration::from_secs(30) {
+                attempt = 0;
+            }
+            attempt = attempt.saturating_add(1);
+            let _ = self.events.send(EngineEvent::Connection { online: false });
+            // The relay marks a dropped socket's participant as Left and ends
+            // rooms that nobody else occupies; mirror that locally.
+            let lost = self
+                .current_call
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(call) = lost {
+                let _ = self.events.send(EngineEvent::CallEnded {
+                    call_id: call.call_id,
+                    chat_id: call.chat_id,
+                    reason: "connection_lost".into(),
+                });
+            }
+            if !self.alive.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(reconnect_delay(attempt)).await;
+        }
+    }
+
+    /// Pull everything the relay stored while this socket was down. Runs in
+    /// its own task so call signalling on the fresh socket is not delayed;
+    /// `upsert_message` is idempotent, so overlap with live frames is harmless.
+    fn spawn_catch_up(&self) {
+        let http = self.http.clone();
+        let base = self.base.clone();
+        let token = self.token.clone();
+        let db = self.db.clone();
+        let cache = self.cache.clone();
+        let events = self.events.clone();
+        let identity = self.identity();
+        let me_id = self.me_id.clone();
+        let device_id = self.device_id.clone();
+        tokio::spawn(async move {
+            match catch_up_all(
+                &http, &base, &token, &db, &cache, &events, &identity, &me_id, &device_id,
+            )
+            .await
+            {
+                Ok(0) => {}
+                Ok(n) => {
+                    let _ = events.send(EngineEvent::Log {
+                        message: format!("догрузка после переподключения: {n} сообщений"),
+                    });
+                }
+                Err(e) => debug!("[ws] catch-up failed: {e}"),
+            }
+        });
+    }
+
+    async fn connect_once(&mut self) -> Result<(), EngineError> {
+        let url = format!("{}/ws?token={}", ws_base(&self.base), self.token);
+        let mut socket = self.open_socket(&url).await?;
+        self.set_state(ConnectionState::Connected);
+        let _ = self.events.send(EngineEvent::Connection { online: true });
+        self.spawn_catch_up();
+
+        loop {
+            let text = tokio::select! {
+                // The relay pings every 25 s; total silence means a half-open
+                // link (sleeping radio, NAT drop) that would swallow events.
+                _ = tokio::time::sleep(WS_SILENCE_TIMEOUT) => {
+                    warn!("[ws] no frames for {WS_SILENCE_TIMEOUT:?}, reconnecting");
+                    break;
+                }
+                outgoing = self.rx.recv() => {
+                    let Some(event) = outgoing else { break };
+                    let payload = serde_json::to_string(&event)
+                        .map_err(|e| EngineError::Other(format!("ws encode: {e}")))?;
+                    if socket
+                        .send(tokio_tungstenite::tungstenite::Message::Text(payload))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                frame = socket.next() => {
+                    let Some(frame) = frame else { break };
+                    let frame = frame.map_err(|e| EngineError::Other(format!("ws frame: {e}")))?;
+                    match frame {
+                        tokio_tungstenite::tungstenite::Message::Text(t) => t,
+                        tokio_tungstenite::tungstenite::Message::Close(_) => break,
+                        _ => continue,
+                    }
+                }
+            };
+            let event = ServerEvent::from_json(&text);
+            match event {
+                ServerEvent::Ready { .. } => {
+                    // The relay only confirms a key it actually stored. A login
+                    // that raced a restart leaves the account able to receive
+                    // messages no peer can seal for it, so every reconnect
+                    // re-checks the flag (P0-3).
+                    if !self.device_key_published.load(Ordering::SeqCst) {
+                        let http = self.http.clone();
+                        let base = self.base.clone();
+                        let token = self.token.clone();
+                        let device_id = self.device_id.clone();
+                        let identity = self.identity.clone();
+                        match retry_device_key(3, || {
+                            publish_device_key_if_missing(
+                                &http, &base, &token, &device_id, &identity,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(_) => self.device_key_published.store(true, Ordering::SeqCst),
+                            Err(e) => warn!("[ws] device key publication still failing: {e}"),
+                        }
+                    }
+                    // A reconnect builds a fresh server-side socket that starts
+                    // as `online`. Replay the last status the shell reported,
+                    // otherwise an idle PC would look active until the user
+                    // touches the mouse again.
+                    let status = presence_from_code(self.presence.load(Ordering::SeqCst));
+                    if status != PresenceStatus::Online {
+                        if let Ok(payload) =
+                            serde_json::to_string(&ClientEvent::SetPresence { status })
+                        {
+                            if socket
+                                .send(tokio_tungstenite::tungstenite::Message::Text(payload))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                ServerEvent::Pong => {}
+                ServerEvent::SessionRevoked { reason } => {
+                    warn!("[ws] session revoked: {reason}");
+                    let _ = self.db.delete_setting("token");
+                    self.alive.store(false, Ordering::SeqCst);
+                    let _ = self.events.send(EngineEvent::SessionRevoked { reason });
+                    break;
+                }
+                ServerEvent::Error { code, message } => {
+                    // A rejected group-call frame (a channel, a direct chat, a
+                    // disabled SFU) must reach the call UI at once: the log
+                    // line alone leaves the overlay on «Подключение…» until
+                    // its own 15 s timeout fires with a misleading message.
+                    if code.starts_with("group_call") {
+                        let _ = self.events.send(EngineEvent::GroupCallError {
+                            code: code.clone(),
+                            message: message.clone(),
+                        });
+                    }
+                    let _ = self.events.send(EngineEvent::Log {
+                        message: format!("{code}: {message}"),
+                    });
+                }
+                ServerEvent::PeerKeyChanged {
+                    user_id,
+                    username,
+                    public_key,
+                } => {
+                    let message =
+                        format!("{username} сменил ключ E2E — старые сообщения больше не читаются");
+                    let _ = self.events.send(EngineEvent::PeerKeyChanged {
+                        user_id,
+                        username,
+                        fingerprint: fingerprint(&public_key),
+                    });
+                    let _ = self.events.send(EngineEvent::Warning { message });
+                }
+                ServerEvent::CallIncoming { call } => {
+                    // Release the microphone so the ringing UI can open it for
+                    // the call without fighting the level meter.
+                    self.audio.stop_mic_test();
+                    *self.current_call.write().unwrap_or_else(|p| p.into_inner()) =
+                        Some(call.clone());
+                    let _ = self.events.send(EngineEvent::CallIncoming { call });
+                }
+                ServerEvent::CallUpdated { call } => {
+                    *self.current_call.write().unwrap_or_else(|p| p.into_inner()) =
+                        Some(call.clone());
+                    let _ = self.events.send(EngineEvent::CallUpdated { call });
+                }
+                ServerEvent::CallEnded {
+                    call_id,
+                    chat_id,
+                    reason,
+                } => {
+                    let mut guard = self.current_call.write().unwrap_or_else(|p| p.into_inner());
+                    if guard
+                        .as_ref()
+                        .map(|c| c.call_id == call_id)
+                        .unwrap_or(false)
+                    {
+                        *guard = None;
+                    }
+                    drop(guard);
+                    let _ = self.events.send(EngineEvent::CallEnded {
+                        call_id,
+                        chat_id,
+                        reason,
+                    });
+                }
+                ServerEvent::CallSignal {
+                    call_id,
+                    from_user_id,
+                    signal,
+                } => {
+                    let _ = self.events.send(EngineEvent::CallSignal {
+                        call_id,
+                        from_user_id,
+                        signal,
+                    });
+                }
+                ServerEvent::CallMediaState {
+                    call_id,
+                    user_id,
+                    muted,
+                    camera_on,
+                    screen_sharing,
+                } => {
+                    {
+                        let mut guard =
+                            self.current_call.write().unwrap_or_else(|p| p.into_inner());
+                        if let Some(call) = guard.as_mut() {
+                            if call.call_id == call_id {
+                                if let Some(participant) =
+                                    call.participants.iter_mut().find(|p| p.user_id == user_id)
+                                {
+                                    participant.muted = muted;
+                                    participant.camera_on = camera_on;
+                                    participant.screen_sharing = screen_sharing;
+                                }
+                            }
+                        }
+                    }
+                    let _ = self.events.send(EngineEvent::CallMediaState {
+                        call_id,
+                        user_id,
+                        muted,
+                        camera_on,
+                        screen_sharing,
+                    });
+                }
+                ServerEvent::NewMessage { message, chat } => {
+                    if let Some(chat) = &chat {
+                        let _ = self.db.upsert_chat(chat);
+                        if chat.cleared_before_seq > 0 {
+                            self.apply_cleared_before_seq(&chat.id, chat.cleared_before_seq);
+                        }
+                    }
+                    let blocked = self.db.is_user_blocked(&message.sender_id).unwrap_or(false);
+                    let hidden = message.sender_id != self.me_id
+                        && !self.chat_visible_to_user(&message.chat_id);
+                    let _ = ingest_message(
+                        &self.http,
+                        &self.base,
+                        &self.token,
+                        &self.db,
+                        &self.cache,
+                        &self.events,
+                        &self.identity(),
+                        &self.me_id,
+                        &self.device_id,
+                        &message,
+                    )
+                    .await;
+                    if hidden && !blocked && message.thread_root_id.is_none() {
+                        let _ = self.db.bump_unread(&message.chat_id);
+                    }
+                    // A live message from a peer is proof of activity even when
+                    // the chat snapshot attached to the event is missing.
+                    if !blocked && message.sender_id != self.me_id && message.created_at > 0 {
+                        let _ = self
+                            .db
+                            .touch_chat_presence(&message.sender_id, message.created_at);
+                    }
+                    if !blocked {
+                        if let Ok(Some(mut view)) = self.db.message(&message.id) {
+                            view.is_mine = view.sender_id == self.me_id;
+                            let _ = self.events.send(EngineEvent::Message(Box::new(view)));
+                        }
+                    }
+                    if let Ok(chats) = self.db.list_chats() {
+                        let _ = self.events.send(EngineEvent::Chats(chats));
+                    }
+                }
+                ServerEvent::ChatCreated { chat } => {
+                    let _ = self.db.upsert_chat(&chat);
+                    if chat.cleared_before_seq > 0 {
+                        self.apply_cleared_before_seq(&chat.id, chat.cleared_before_seq);
+                    }
+                    let _ = self.events.send(EngineEvent::Log {
+                        message: format!("добавлен в группу «{}»", chat.title),
+                    });
+                    if let Ok(chats) = self.db.list_chats() {
+                        let _ = self.events.send(EngineEvent::Chats(chats));
+                    }
+                }
+                ServerEvent::ChatUpdated { chat } => {
+                    let _ = self.db.upsert_chat(&chat);
+                    if chat.cleared_before_seq > 0 {
+                        self.apply_cleared_before_seq(&chat.id, chat.cleared_before_seq);
+                    }
+                    if let Ok(chats) = self.db.list_chats() {
+                        let _ = self.events.send(EngineEvent::Chats(chats));
+                    }
+                }
+                ServerEvent::ChatPinUpdated {
+                    chat_id,
+                    pinned_message_id,
+                } => {
+                    let _ = self
+                        .db
+                        .set_pinned_message(&chat_id, pinned_message_id.as_deref());
+                    if let Ok(chats) = self.db.list_chats() {
+                        let _ = self.events.send(EngineEvent::Chats(chats));
+                    }
+                }
+                ServerEvent::ThreadUpdated {
+                    root_message_id,
+                    comments_count,
+                    ..
+                } => {
+                    let _ = self.db.set_comments_count(&root_message_id, comments_count);
+                    if let Ok(Some(mut view)) = self.db.message(&root_message_id) {
+                        view.is_mine = view.sender_id == self.me_id;
+                        let _ = self.events.send(EngineEvent::Message(Box::new(view)));
+                    }
+                }
+                ServerEvent::ChatMembersUpdated { .. } => {
+                    // Only the group-info panel consumes this; the next
+                    // `chat_e2e_info` call fetches the authoritative list.
+                }
+                ServerEvent::GroupInviteReceived { invite } => {
+                    let _ = self
+                        .events
+                        .send(EngineEvent::GroupInviteReceived { invite });
+                }
+                ServerEvent::GroupInviteUpdated {
+                    invite_id,
+                    chat_id,
+                    status,
+                } => {
+                    let _ = self.events.send(EngineEvent::GroupInviteUpdated {
+                        invite_id,
+                        chat_id,
+                        status,
+                    });
+                }
+                ServerEvent::ChatRemoved { chat_id } => {
+                    if let Ok(Some(chat)) = self.db.chat(&chat_id) {
+                        let _ = self.events.send(EngineEvent::Log {
+                            message: format!("вы больше не участник «{}»", chat.title),
+                        });
+                    }
+                    let _ = self.cache.remove_for_chat(&chat_id);
+                    let _ = self.db.delete_chat(&chat_id);
+                    let _ = self.events.send(EngineEvent::ChatRemoved { chat_id });
+                    if let Ok(chats) = self.db.list_chats() {
+                        let _ = self.events.send(EngineEvent::Chats(chats));
+                    }
+                    if let Ok(stats) = self.cache.stats() {
+                        let _ = self.events.send(EngineEvent::Storage(stats));
+                    }
+                }
+                ServerEvent::MessageEdited { message } => {
+                    let _ = ingest_message(
+                        &self.http,
+                        &self.base,
+                        &self.token,
+                        &self.db,
+                        &self.cache,
+                        &self.events,
+                        &self.identity(),
+                        &self.me_id,
+                        &self.device_id,
+                        &message,
+                    )
+                    .await;
+                    if let Ok(Some(mut view)) = self.db.message(&message.id) {
+                        view.is_mine = view.sender_id == self.me_id;
+                        let _ = self.events.send(EngineEvent::Message(Box::new(view)));
+                    }
+                }
+                ServerEvent::MessageDeleted {
+                    message_id,
+                    chat_id,
+                    deleted_at,
+                    thread_root_id,
+                    ..
+                } => {
+                    let _ = apply_tombstone(
+                        &self.db,
+                        &self.cache,
+                        &self.me_id,
+                        &chat_id,
+                        &message_id,
+                        deleted_at,
+                        thread_root_id.as_deref(),
+                    );
+                    let _ = self.events.send(EngineEvent::MessageDeleted {
+                        chat_id: chat_id.clone(),
+                        message_id,
+                    });
+                    if let Ok(chats) = self.db.list_chats() {
+                        let _ = self.events.send(EngineEvent::Chats(chats));
+                    }
+                    if let Ok(stats) = self.cache.stats() {
+                        let _ = self.events.send(EngineEvent::Storage(stats));
+                    }
+                }
+                ServerEvent::ReactionUpdated {
+                    message_id,
+                    reactions,
+                    ..
+                } => {
+                    let _ = self.db.set_reactions(&message_id, &reactions);
+                    if let Ok(Some(mut view)) = self.db.message(&message_id) {
+                        view.is_mine = view.sender_id == self.me_id;
+                        let _ = self.events.send(EngineEvent::Message(Box::new(view)));
+                    }
+                }
+                ServerEvent::PresenceUpdated {
+                    user_id,
+                    online,
+                    presence_status,
+                    last_seen_at,
+                } => {
+                    let _ =
+                        self.db
+                            .set_chat_presence(&user_id, online, last_seen_at, presence_status);
+                    let _ = self.events.send(EngineEvent::Presence {
+                        user_id,
+                        online,
+                        presence_status,
+                        last_seen_at,
+                    });
+                    if let Ok(chats) = self.db.list_chats() {
+                        let _ = self.events.send(EngineEvent::Chats(chats));
+                    }
+                }
+                ServerEvent::Typing {
+                    chat_id,
+                    user_id,
+                    is_typing,
+                } => {
+                    // Typing comes straight from a live peer socket: mark them
+                    // active so the header stops claiming they were last seen
+                    // long ago during an active conversation.
+                    if is_typing && user_id != self.me_id {
+                        let _ = self.db.mark_chat_peer_online(&user_id);
+                        if let Ok(chats) = self.db.list_chats() {
+                            let _ = self.events.send(EngineEvent::Chats(chats));
+                        }
+                    }
+                    let _ = self.events.send(EngineEvent::Typing {
+                        chat_id,
+                        user_id,
+                        is_typing,
+                    });
+                }
+                ServerEvent::ReadReceiptUpdated {
+                    chat_id,
+                    user_id,
+                    last_read_seq,
+                } => {
+                    if user_id != self.me_id {
+                        // A peer advanced their read position; only `✓✓` moves.
+                        let _ = self.db.set_peer_read_seq(&chat_id, last_read_seq);
+                        if let Ok(chats) = self.db.list_chats() {
+                            let _ = self.events.send(EngineEvent::Chats(chats));
+                        }
+                    } else {
+                        // Another device of this account read the chat (phone →
+                        // desktop sync). Clear the local badge only when that
+                        // receipt covers everything this device already stored;
+                        // a behind receipt must not hide newer unread messages.
+                        let local_last = self.db.last_seq(&chat_id).unwrap_or(0);
+                        if (local_last == 0 || last_read_seq >= local_last)
+                            && self.db.mark_read(&chat_id).is_ok()
+                        {
+                            if let Ok(chats) = self.db.list_chats() {
+                                let _ = self.events.send(EngineEvent::Chats(chats));
+                            }
+                        }
+                    }
+                }
+                ServerEvent::ChatHistoryCleared {
+                    chat_id,
+                    cleared_before_seq,
+                } => {
+                    // Another device of this account cleared the history. Only the
+                    // integer arrives; the local wipe is monotonic and keeps rows
+                    // newer than the boundary.
+                    self.apply_cleared_before_seq(&chat_id, cleared_before_seq);
+                }
+                ServerEvent::MediaAvailable {
+                    media,
+                    message_id,
+                    chat_id,
+                    sender_id,
+                    e2e,
+                    ..
+                } => {
+                    let existed = self.db.message(&message_id).ok().flatten().is_some();
+                    let hidden =
+                        !existed && sender_id != self.me_id && !self.chat_visible_to_user(&chat_id);
+                    let dto = MessageDto {
+                        id: message_id.clone(),
+                        chat_id,
+                        sender_id,
+                        seq: 0,
+                        kind: MessageKind::Media,
+                        body: None,
+                        created_at: now_ms(),
+                        media: Some(media),
+                        e2e,
+                        reply_to_message_id: None,
+                        edited_at: None,
+                        deleted: false,
+                        reactions: Vec::new(),
+                        thread_root_id: None,
+                        comments_count: 0,
+                        views_count: 0,
+                    };
+                    let _ = ingest_message(
+                        &self.http,
+                        &self.base,
+                        &self.token,
+                        &self.db,
+                        &self.cache,
+                        &self.events,
+                        &self.identity(),
+                        &self.me_id,
+                        &self.device_id,
+                        &dto,
+                    )
+                    .await;
+                    if hidden {
+                        let is_comment = self
+                            .db
+                            .message(&dto.id)
+                            .ok()
+                            .flatten()
+                            .map(|view| view.thread_root_id.is_some())
+                            .unwrap_or(false);
+                        if !is_comment {
+                            let _ = self.db.bump_unread(&dto.chat_id);
+                        }
+                        if let Ok(chats) = self.db.list_chats() {
+                            let _ = self.events.send(EngineEvent::Chats(chats));
+                        }
+                    }
+                    if let Ok(Some(mut view)) = self.db.message(&message_id) {
+                        view.is_mine = view.sender_id == self.me_id;
+                        let _ = self.events.send(EngineEvent::Message(Box::new(view)));
+                    }
+                }
+                ServerEvent::PendingMedia { items } => {
+                    for item in items {
+                        let dto = MessageDto {
+                            id: item.message_id.clone(),
+                            chat_id: item.chat_id,
+                            sender_id: item.sender_id,
+                            seq: 0,
+                            kind: MessageKind::Media,
+                            body: None,
+                            created_at: now_ms(),
+                            media: Some(item.media),
+                            e2e: item.e2e,
+                            reply_to_message_id: None,
+                            edited_at: None,
+                            deleted: false,
+                            reactions: Vec::new(),
+                            thread_root_id: None,
+                            comments_count: 0,
+                            views_count: 0,
+                        };
+                        let _ = ingest_message(
+                            &self.http,
+                            &self.base,
+                            &self.token,
+                            &self.db,
+                            &self.cache,
+                            &self.events,
+                            &self.identity(),
+                            &self.me_id,
+                            &self.device_id,
+                            &dto,
+                        )
+                        .await;
+                    }
+                }
+                ServerEvent::HistoryBatch { messages, .. } => {
+                    for message in messages {
+                        let _ = ingest_message(
+                            &self.http,
+                            &self.base,
+                            &self.token,
+                            &self.db,
+                            &self.cache,
+                            &self.events,
+                            &self.identity(),
+                            &self.me_id,
+                            &self.device_id,
+                            &message,
+                        )
+                        .await;
+                    }
+                }
+                ServerEvent::DeviceKeysUpdated { members, .. } => {
+                    // Device keys are fetched fresh before every send, so the
+                    // notice itself only needs to reach the UI. It is also the
+                    // trigger for the silent history hand-off to a new own device.
+                    self.push_history_to(&members).await;
+                    let _ = self.events.send(EngineEvent::Log {
+                        message: "ключи устройств обновлены".into(),
+                    });
+                }
+                ServerEvent::AutoHistorySyncReady {
+                    bundle_id,
+                    target_device_id,
+                } => {
+                    if target_device_id == self.device_id {
+                        debug!("[sync] sealed history bundle {bundle_id} is ready");
+                        let _ = pull_auto_history(
+                            &self.http,
+                            &self.base,
+                            &self.token,
+                            &self.db,
+                            &self.events,
+                            &self.identity(),
+                            &self.device_id,
+                        )
+                        .await;
+                    }
+                }
+                ServerEvent::CallHandledElsewhere { call_id, .. } => {
+                    let mut guard = self.current_call.write().unwrap_or_else(|p| p.into_inner());
+                    if guard.as_ref().map(|c| c.call_id.as_str()) == Some(call_id.as_str()) {
+                        *guard = None;
+                        let _ = self.events.send(EngineEvent::CallEnded {
+                            call_id,
+                            chat_id: String::new(),
+                            reason: "handled_elsewhere".into(),
+                        });
+                    }
+                }
+                ServerEvent::GroupCallParticipants {
+                    chat_id,
+                    participants,
+                } => {
+                    let _ = self.events.send(EngineEvent::GroupCallParticipants {
+                        chat_id,
+                        participants,
+                    });
+                }
+                ServerEvent::GroupCallSdp { chat_id, sdp, kind } => {
+                    let _ = self
+                        .events
+                        .send(EngineEvent::GroupCallSdp { chat_id, sdp, kind });
+                }
+                ServerEvent::GroupCallIce { chat_id, candidate } => {
+                    let _ = self
+                        .events
+                        .send(EngineEvent::GroupCallIce { chat_id, candidate });
+                }
+                ServerEvent::GroupCallEnded { chat_id } => {
+                    let _ = self.events.send(EngineEvent::GroupCallEnded { chat_id });
+                }
+                // A frame from a newer server: keep the socket alive and let the
+                // UI simply not offer the feature.
+                ServerEvent::Unknown => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolve `--profile <name>` / `MESSENGER_PROFILE` and the profiles root dir.
+pub fn resolve_profile() -> (String, PathBuf) {
+    let args: Vec<String> = std::env::args().collect();
+    let mut profile = std::env::var("MESSENGER_PROFILE").unwrap_or_else(|_| "default".to_string());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--profile" {
+            if let Some(value) = args.get(i + 1) {
+                profile = value.clone();
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(value) = args[i].strip_prefix("--profile=") {
+            profile = value.to_string();
+        }
+        i += 1;
+    }
+    let sanitized: String = profile
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let profile = if sanitized.is_empty() {
+        "default".to_string()
+    } else {
+        sanitized
+    };
+
+    let root = std::env::var_os("MESSENGER_PROFILES_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_profiles_root);
+    let dir = root.join(&profile);
+    (profile, dir)
+}
+
+/// Per-user application data root used when `MESSENGER_PROFILES_DIR` is not set.
+///
+/// The folder is named after the technical id `svyaz-node`, so this build never
+/// reads or writes the profile of a locally installed legacy 0.6.x client. The
+/// dev scripts still point `MESSENGER_PROFILES_DIR` at the repo and win over
+/// this default.
+fn default_profiles_root() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(dir).join("svyaz-node");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("svyaz-node");
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
+            return PathBuf::from(dir).join("svyaz-node");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("svyaz-node");
+        }
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(".local-profiles")
+        .join("svyaz-node")
+}
+
+/// Accepts a bare code, `svyaz-node://invite/CODE`, the shared
+/// `svyaz://invite/CODE`, the legacy `messeger://invite/CODE` or a plain
+/// `https://host/invite/CODE` landing link.
+fn invite_code_from_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let candidate = if let Some(pos) = lower.find("/invite/") {
+        &trimmed[pos + "/invite/".len()..]
+    } else {
+        trimmed
+    };
+    candidate
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase()
+}
+
+/// Default server URL. A process env override is for local development only;
+/// otherwise the address embedded by the build (`MESSEGER_SERVER_URL`) is used.
+pub fn default_server_url() -> String {
+    let raw = std::env::var("MESSEGER_DEV_SERVER_URL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| option_env!("MESSEGER_SERVER_URL").map(|value| value.to_string()))
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", messeger_shared::DEFAULT_PORT));
+    raw.trim_end_matches('/').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config(dir: &std::path::Path) -> EngineConfig {
+        EngineConfig {
+            profile: "test".into(),
+            profile_dir: dir.to_path_buf(),
+            server_url: "http://127.0.0.1:8088".into(),
+        }
+    }
+
+    #[test]
+    fn server_url_comes_from_config_not_a_saved_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(test_config(dir.path())).unwrap();
+        assert_eq!(engine.server_url(), "http://127.0.0.1:8088");
+
+        // An address saved by an older build must not override the embedded one.
+        engine
+            .db()
+            .set_setting("server_url", "http://192.168.1.5:8088")
+            .unwrap();
+        drop(engine);
+
+        let reopened = Engine::new(test_config(dir.path())).unwrap();
+        assert_eq!(reopened.server_url(), "http://127.0.0.1:8088");
+    }
+
+    #[test]
+    fn invalid_server_url_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(test_config(dir.path())).unwrap();
+
+        assert!(engine.set_server_url("ftp://example.com").is_err());
+        assert!(engine.set_server_url("not a url").is_err());
+        assert_eq!(engine.server_url(), "http://127.0.0.1:8088");
+    }
+
+    #[test]
+    fn native_calls_are_off_by_default_and_the_choice_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(test_config(dir.path())).unwrap();
+        // The native media plane is an experimental opt-in for 0.6.0.
+        assert!(!engine.native_calls_enabled());
+
+        assert!(engine.set_native_calls_enabled(true).unwrap());
+        assert!(engine.native_calls_enabled());
+        drop(engine);
+
+        // The preference lives in the profile's SQLite, not just in memory.
+        let reopened = Engine::new(test_config(dir.path())).unwrap();
+        assert!(reopened.native_calls_enabled());
+        assert!(!reopened.set_native_calls_enabled(false).unwrap());
+        assert!(!reopened.native_calls_enabled());
+    }
+
+    #[test]
+    fn a_healthy_socket_for_the_same_session_is_reused() {
+        let key = WsSessionKey {
+            token: "token-1".into(),
+            user_id: "user-1".into(),
+            device_id: "device-1".into(),
+        };
+
+        // Cold-tray wake-up: same login, same device, worker still running.
+        assert!(ws_worker_is_reusable(true, false, Some(&key), &key));
+
+        // A different token (re-login, recovery, rebind) always redials.
+        let other_token = WsSessionKey {
+            token: "token-2".into(),
+            ..key.clone()
+        };
+        assert!(!ws_worker_is_reusable(
+            true,
+            false,
+            Some(&key),
+            &other_token
+        ));
+
+        // Another device or account must not inherit this socket.
+        let other_device = WsSessionKey {
+            device_id: "device-2".into(),
+            ..key.clone()
+        };
+        assert!(!ws_worker_is_reusable(
+            true,
+            false,
+            Some(&key),
+            &other_device
+        ));
+
+        // A stopped worker, a finished task and a first start all redial.
+        assert!(!ws_worker_is_reusable(false, false, Some(&key), &key));
+        assert!(!ws_worker_is_reusable(true, true, Some(&key), &key));
+        assert!(!ws_worker_is_reusable(true, false, None, &key));
+    }
+
+    #[test]
+    fn newer_payload_protocol_requires_update() {
+        let payload: MessagePayload =
+            serde_json::from_str(r#"{"body":"future","min_protocol_version":99}"#).unwrap();
+        assert!(message_requires_update(
+            MessageKind::Text,
+            Some(E2E_VERSION),
+            Some(&payload)
+        ));
+        // A normal message of today needs nothing.
+        assert!(!message_requires_update(
+            MessageKind::Text,
+            Some(E2E_VERSION),
+            Some(&MessagePayload::text("hi"))
+        ));
+        // Unknown kinds and newer envelopes are flagged too.
+        assert!(message_requires_update(
+            MessageKind::Unknown,
+            Some(E2E_VERSION),
+            None
+        ));
+        assert!(message_requires_update(
+            MessageKind::Text,
+            Some(E2E_VERSION + 1),
+            None
+        ));
+    }
+
+    #[test]
+    fn update_filename_cannot_escape_the_updates_dir() {
+        assert!(Engine::safe_update_filename("messeger-setup.exe"));
+        assert!(!Engine::safe_update_filename("../server.db"));
+        assert!(!Engine::safe_update_filename("sub/app.apk"));
+        assert!(!Engine::safe_update_filename(".hidden"));
+        assert!(!Engine::safe_update_filename("bad name.exe"));
+    }
+
+    /// The cold-tray window is rebuilt while the socket stays alive in Rust.
+    /// `start_ws` reuses that worker, so a fresh subscriber must receive the
+    /// current `Connected` status and `connection_state()` must report it.
+    #[test]
+    fn reused_socket_replays_the_live_status_to_a_new_subscriber() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(test_config(dir.path())).unwrap();
+        let token = "session-token".to_string();
+        let user = UserDto {
+            id: "user-1".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            created_at: 0,
+            public_key: None,
+            is_server_admin: false,
+            avatar_id: None,
+            avatar_hash: None,
+            bio: None,
+            read_receipts_enabled: true,
+        };
+        *engine.token.write().unwrap() = Some(token.clone());
+        *engine.me.write().unwrap() = Some(user);
+
+        // Pretend a healthy worker is already dialled for this exact session.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let task = runtime.spawn(async { std::future::pending::<()>().await });
+        *engine.ws_task.lock().unwrap() = Some(task);
+        engine.alive.store(true, Ordering::SeqCst);
+        *engine.ws_session.lock().unwrap() = Some(WsSessionKey {
+            token,
+            user_id: "user-1".into(),
+            device_id: engine.device_id(),
+        });
+        engine
+            .ws_state
+            .store(ConnectionState::Connected.as_u8(), Ordering::SeqCst);
+
+        let mut events = engine.subscribe();
+        engine.start_ws();
+
+        match events.try_recv() {
+            Ok(EngineEvent::Connection { online }) => assert!(online),
+            other => panic!("expected a Connected status, got {other:?}"),
+        }
+        assert_eq!(engine.connection_state(), ConnectionState::Connected);
+
+        engine.stop_ws();
+        assert_eq!(engine.connection_state(), ConnectionState::Disconnected);
+    }
+
+    // P0-3: the publication used to be `let _ = …`, so one restart of the relay
+    // silently left the account without a usable E2E key for this device.
+    #[tokio::test]
+    async fn a_device_key_publication_retries_until_it_sticks() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let result = retry_device_key(3, || {
+            let attempt = calls.get();
+            calls.set(attempt + 1);
+            async move {
+                if attempt < 2 {
+                    Err(EngineError::Other(format!("relay restarted ({attempt})")))
+                } else {
+                    Ok(true)
+                }
+            }
+        })
+        .await;
+        assert!(matches!(result, Ok(true)));
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_device_key_publication_gives_up_after_three_attempts() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let result = retry_device_key(3, || {
+            calls.set(calls.get() + 1);
+            async { Err(EngineError::Other("relay is down".into())) }
+        })
+        .await;
+        assert!(
+            result.is_err(),
+            "a dead relay must surface, not be swallowed"
+        );
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_already_published_key_is_not_resent() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let result = retry_device_key(3, || {
+            calls.set(calls.get() + 1);
+            async { Ok(false) }
+        })
+        .await;
+        assert!(matches!(result, Ok(false)));
+        assert_eq!(calls.get(), 1);
+    }
+}

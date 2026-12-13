@@ -1,0 +1,60 @@
+# Rust
+/target
+/.cache
+**/target/
+
+# Node / web
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Runtime data (local profiles, node storage, relay buffers)
+/.local-profiles
+/apps/client/src-tauri/.local-profiles
+/svyaz-data
+# Legacy local relay data from the pre-fork build still on this machine.
+/server-data
+
+# Release signing keystore and credentials (never committed)
+.secrets/
+*.jks
+*.keystore
+*.pem
+*.p8
+*.p12
+*.env
+.env
+/apps/client/dist
+
+# Local databases and WAL side files
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Tauri
+/apps/client/src-tauri/target
+/apps/client/src-tauri/gen
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+*.log
+
+.cache/
+target/
+dist-web/
+apps/client/src-tauri/gen/android/build/
+apps/client/src-tauri/gen/android/app/build/
+
+# Firebase secrets (never commit)
+**/google-services.json
+*firebase*service-account*.json
+
+# Local news draft for the official channel (gitignored, free-form notes)
+NEWS_DRAFT.md

@@ -1,0 +1,40 @@
+[package]
+name = "messeger-crypto-wasm"
+description = "wasm-bindgen bindings for the shared E2E primitives (PWA)"
+version = "0.6.2"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+publish = false
+
+# This crate is intentionally excluded from the root workspace: native builds
+# and `cargo test --workspace` must not pull wasm-bindgen. Build it explicitly:
+#   cargo build --release --target wasm32-unknown-unknown \
+#     --manifest-path crates/crypto-wasm/Cargo.toml
+
+[lib]
+name = "messeger_crypto"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+messeger-crypto = { path = "../crypto" }
+messeger-shared = { path = "../shared" }
+messeger-media-sanitize = { path = "../media-sanitize" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+zeroize = "1"
+wasm-bindgen = "=0.2.130"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `rand` 0.8 (pulled by x25519-dalek/argon2) needs the JS entropy source.
+getrandom = { version = "0.2", features = ["js"] }
+# DTOs use `uuid::Uuid::new_v4`, so the wasm build needs a randomness backend.
+uuid = { version = "1", features = ["js"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+# Strip debug info but keep custom sections: wasm-bindgen needs the
+# `target_features` section to enable SIMD and to strip unused exports itself.
+strip = "debuginfo"

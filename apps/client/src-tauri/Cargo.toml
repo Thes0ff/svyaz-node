@@ -1,0 +1,60 @@
+[package]
+name = "messeger-client"
+description = "Svyaz desktop client (Tauri v2 shell over messeger-client-core)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Embed `frontendDist` into the binary and serve it via the Tauri custom protocol.
+# Enabled by default so a plain `cargo build` can never fall back to the Vite dev URL.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[lib]
+# Required by Tauri mobile: Android links the app as a native library.
+name = "messeger_client_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+# `codegen` embeds the built frontend in the build script, so cargo tracks
+# `frontendDist` with rerun-if-changed and the binary can never keep stale UI.
+tauri-build = { version = "2", features = ["codegen"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+# Seamless self-update (Windows/macOS/Linux). Android updates through the APK
+# FileProvider bridge and iOS through TestFlight, so these plugins must never
+# be compiled for mobile targets.
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+
+[target.'cfg(windows)'.dependencies]
+# Windows autostart is a single HKCU Run value; winreg keeps quoting sane.
+winreg = "0.56"
+# Non-activating ShowWindow/SetWindowPos for the desktop toast overlay.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The downloader writes plaintext into app storage; handing it to another app
+# needs a `content://` URI from FileProvider, which is only reachable from the
+# JVM. `ndk-context` is the activity/VM handle wry already registered.
+jni = "0.21"
+ndk-context = "0.1"
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-notification = "2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+base64 = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+messeger-shared = { workspace = true }
+messeger-client-core = { workspace = true }

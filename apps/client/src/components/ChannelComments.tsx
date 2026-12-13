@@ -1,0 +1,501 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { commentsCountLabel } from "../channels";
+import { formatTime } from "../format";
+import { menuCapabilities, menuSurface } from "../messageMenu";
+import { centerScrollTop } from "../messageJump";
+import { clearTextSelectionDeferred } from "../selection";
+import type { ChatView, LoadedMedia, MessageView } from "../types";
+import type { FileAction, FileTransferView } from "../fileTransferState";
+import Avatar from "./Avatar";
+import Icon from "./Icon";
+import type { LightboxItem } from "./Lightbox";
+import { FileCard } from "./MessageBubble";
+import MessageActionMenu, { type ActionMenuTarget } from "./MessageActionMenu";
+import RichText from "./RichText";
+import { useMessageMenuGesture } from "./useMessageMenuGesture";
+
+type RequestMenu = (
+  m: MessageView,
+  element: HTMLElement,
+  point: { x: number; y: number } | null,
+) => void;
+
+/** Human label for the media attached to a post or comment. */
+export function mediaLabel(message: MessageView): string {
+  switch (message.media_kind) {
+    case "photo":
+      return "Фото";
+    case "video":
+      return "Видео";
+    case "video_note":
+      return "Видеосообщение";
+    case "voice":
+      return "Голосовое сообщение";
+    case "audio":
+      return "Аудио";
+    case "file":
+      return message.media_name || "Файл";
+    default:
+      return "Вложение";
+  }
+}
+
+function MediaLine({ message }: { message: MessageView }) {
+  if (message.kind !== "media") return null;
+  return (
+    <div className="comments-media-line">
+      <Icon name={message.media_kind === "photo" ? "image" : "paperclip"} size={15} />
+      <span>{mediaLabel(message)}</span>
+    </div>
+  );
+}
+
+function PostCard({
+  chat,
+  post,
+  media,
+  fileTransfer,
+  onRequestMenu,
+  onFileAction,
+}: {
+  chat: ChatView;
+  post: MessageView;
+  media?: LoadedMedia;
+  fileTransfer?: FileTransferView;
+  onRequestMenu: RequestMenu;
+  onFileAction?: (m: MessageView, action: FileAction) => void;
+}) {
+  const gesture = useMessageMenuGesture(post, onRequestMenu);
+  return (
+    <article
+      className="comments-post"
+      onContextMenu={gesture.onContextMenu}
+      onPointerDown={gesture.onPointerDown}
+      onPointerMove={gesture.onPointerMove}
+      onPointerUp={gesture.onPointerUp}
+      onPointerCancel={gesture.onPointerCancel}
+      onClickCapture={gesture.onClickCapture}
+    >
+      <div className="comments-post-author">
+        <Avatar avatarId={chat.avatar_id} hash={chat.avatar_hash} name={chat.title} />
+        <span className="comments-post-channel">{chat.title}</span>
+      </div>
+      {post.kind === "media" && media?.status === "local" && post.media_kind === "photo" && (
+        <img className="comments-post-photo" src={media.url} alt="вложение поста" />
+      )}
+      {post.kind === "media" && post.media_kind === "file" ? (
+        <FileCard m={post} view={fileTransfer} onAction={onFileAction} />
+      ) : post.kind === "media" ? (
+        <MediaLine message={post} />
+      ) : post.body ? (
+        <div className="comments-post-text">
+          <RichText text={post.body} />
+        </div>
+      ) : null}
+      <div className="comments-post-meta">
+        <span className="channel-views">
+          <Icon name="eye" size={14} />
+          {post.views_count > 0 ? post.views_count : "—"}
+        </span>
+        {post.edited_at && <span className="edited-mark">изменено</span>}
+        <span>{formatTime(post.created_at)}</span>
+      </div>
+    </article>
+  );
+}
+
+function CommentRow({
+  comment,
+  author,
+  highlight,
+  fileTransfer,
+  onRequestMenu,
+  onFileAction,
+}: {
+  comment: MessageView;
+  author: string;
+  highlight?: boolean;
+  fileTransfer?: FileTransferView;
+  onRequestMenu: RequestMenu;
+  onFileAction?: (m: MessageView, action: FileAction) => void;
+}) {
+  const gesture = useMessageMenuGesture(comment, onRequestMenu);
+  return (
+    <div
+      id={`msg-${comment.id}`}
+      data-message-id={comment.id}
+      className={`comment-row${comment.is_mine ? " mine" : ""}${highlight ? " highlight" : ""}`}
+      onContextMenu={gesture.onContextMenu}
+      onPointerDown={gesture.onPointerDown}
+      onPointerMove={gesture.onPointerMove}
+      onPointerUp={gesture.onPointerUp}
+      onPointerCancel={gesture.onPointerCancel}
+      onClickCapture={gesture.onClickCapture}
+    >
+      <div className="comment-head">
+        <span className="comment-author">{author}</span>
+        <span className="comment-time">
+          {comment.edited_at ? "изменено · " : ""}
+          {formatTime(comment.created_at)}
+        </span>
+      </div>
+      {comment.body ? (
+        <div className="comment-body">
+          <RichText text={comment.body} />
+        </div>
+      ) : null}
+      {comment.kind === "media" && comment.media_kind === "file" ? (
+        <FileCard m={comment} view={fileTransfer} onAction={onFileAction} />
+      ) : (
+        <MediaLine message={comment} />
+      )}
+      {comment.status === "sending" && <span className="comment-pending">отправляется…</span>}
+      {comment.status === "failed" && <span className="comment-pending failed">не отправлено</span>}
+    </div>
+  );
+}
+
+export default function ChannelComments({
+  chat,
+  post,
+  media,
+  comments,
+  highlightId,
+  meId,
+  names,
+  loading,
+  loadingMore,
+  hasMore,
+  fileTransfers,
+  onClose,
+  onLoadOlder,
+  onSendText,
+  onSendMedia,
+  onOpenPhoto,
+  onFileAction,
+  onReact,
+  onDelete,
+}: {
+  chat: ChatView;
+  post: MessageView;
+  media?: LoadedMedia;
+  comments: MessageView[];
+  highlightId?: string | null;
+  meId: string;
+  names: Map<string, string>;
+  loading: boolean;
+  loadingMore: boolean;
+  hasMore: boolean;
+  fileTransfers?: Record<string, FileTransferView>;
+  onClose: () => void;
+  onLoadOlder: () => void;
+  onSendText: (body: string) => Promise<boolean>;
+  onSendMedia: (files: File[], caption: string) => Promise<boolean>;
+  onOpenPhoto: (item: LightboxItem) => void;
+  onFileAction?: (m: MessageView, action: FileAction) => void;
+  onReact: (m: MessageView, emoji: string) => void;
+  onDelete: (m: MessageView, forEveryone: boolean) => void;
+}) {
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [actionTarget, setActionTarget] = useState<ActionMenuTarget | null>(null);
+  const closeActionMenu = useCallback(() => setActionTarget(null), []);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  // The jump target lives in a ref too: the retry loop must not be restarted by
+  // a render, while the scroll effect needs the current value.
+  const highlightRef = useRef<string | null>(null);
+  highlightRef.current = highlightId ?? null;
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const count = Math.max(post.comments_count, comments.length);
+  const disabled = !chat.comments_enabled;
+
+  const requestMenu = useCallback<RequestMenu>(
+    (m, element, point) => {
+      const rect = element.getBoundingClientRect();
+      let selectionText: string | null = null;
+      if (point) {
+        const selection = window.getSelection();
+        const text = selection?.toString() ?? "";
+        const anchor = selection?.anchorNode ?? null;
+        if (text.trim() && anchor && element.contains(anchor)) selectionText = text;
+      } else {
+        clearTextSelectionDeferred();
+      }
+      setActionTarget({
+        message: m,
+        surface: menuSurface(
+          window.innerWidth,
+          typeof window.matchMedia === "function" &&
+            window.matchMedia("(pointer: coarse)").matches,
+        ),
+        point,
+        rect: { top: rect.top, left: rect.left, width: rect.width, height: rect.height },
+        capabilities: menuCapabilities({
+          isMine: m.is_mine,
+          isGroup: chat.kind === "group",
+          isAdmin: chat.role === "admin",
+          isChannelPost: m.id === post.id,
+          isComment: m.id !== post.id,
+          isOfficial: Boolean(chat.is_official),
+          canPin: false,
+          pinned: false,
+          hasBody:
+            (m.kind === "text" && Boolean(m.body?.trim())) ||
+            (m.kind === "media" && Boolean(m.body?.trim())),
+          hasLocalMedia: false,
+          mediaProtected: Boolean(m.media_protected),
+          hasSelection: Boolean(selectionText),
+          allowReply: false,
+          allowEdit: false,
+        }),
+        meId,
+        author: m.is_mine ? "Вы" : names.get(m.sender_id) ?? "Участник",
+        selectionText,
+      });
+    },
+    [chat.is_official, chat.kind, chat.role, meId, names, post.id],
+  );
+
+  useEffect(() => {
+    setText("");
+    setError(null);
+    setSending(false);
+  }, [post.id]);
+
+  /** Centre one comment in the thread. `false` while the page is still loading. */
+  const centerOn = useCallback((id: string): boolean => {
+    const el = listRef.current;
+    const target = document.getElementById(`msg-${id}`);
+    if (!el || !target || !el.contains(target)) return false;
+    const elRect = el.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    el.scrollTop = centerScrollTop(
+      el.scrollTop,
+      targetRect.top - elRect.top,
+      targetRect.height,
+      el.clientHeight,
+      el.scrollHeight,
+    );
+    return true;
+  }, []);
+
+  // A jump to a comment (search hit) waits for the thread page: the comment is
+  // not in the DOM until `get_post_comments` answers, so retry instead of a
+  // single timer. Without a target the thread opens at its newest comment.
+  useLayoutEffect(() => {
+    if (!highlightId) return;
+    let tries = 0;
+    let timer: number | null = null;
+    const attempt = () => {
+      timer = null;
+      if (highlightRef.current !== highlightId) return;
+      if (centerOn(highlightId)) return;
+      // The thread page may still be on the wire; keep retrying long enough for
+      // a slow relay round-trip instead of giving up after one timer.
+      if (tries++ < 100) timer = window.setTimeout(attempt, 100);
+    };
+    attempt();
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [highlightId, comments.length, centerOn]);
+
+  useEffect(() => {
+    if (highlightRef.current) return;
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [comments.length]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  async function submit() {
+    const body = text.trim();
+    if (!body || sending || disabled) return;
+    setSending(true);
+    setError(null);
+    try {
+      const ok = await onSendText(body);
+      if (ok) setText("");
+      else setError("Не удалось отправить комментарий");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function attach(files: File[]) {
+    if (files.length === 0 || sending || disabled) return;
+    setSending(true);
+    setError(null);
+    try {
+      const ok = await onSendMedia(files, text.trim());
+      if (ok) setText("");
+      else setError("Не удалось отправить вложение");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <div className="comments-screen" role="dialog" aria-modal="true" aria-label="Комментарии">
+      <header className="comments-head">
+        <button
+          type="button"
+          className="icon comments-back"
+          onClick={onClose}
+          aria-label="Назад к каналу"
+        >
+          <Icon name="chevron-left" size={22} />
+        </button>
+        <div className="comments-head-text">
+          <span className="comments-title">Комментарии</span>
+          <span className="comments-subtitle">{commentsCountLabel(count)}</span>
+        </div>
+        <button
+          type="button"
+          className="icon comments-close"
+          onClick={onClose}
+          aria-label="Закрыть комментарии"
+        >
+          <Icon name="x" size={20} />
+        </button>
+      </header>
+
+      <div className="comments-scroll" ref={listRef}>
+        <PostCard
+          chat={chat}
+          post={post}
+          media={media}
+          fileTransfer={fileTransfers?.[post.id]}
+          onRequestMenu={requestMenu}
+          onFileAction={onFileAction}
+        />
+        <div className="comments-divider" />
+        {hasMore && (
+          <button
+            type="button"
+            className="comments-more"
+            onClick={onLoadOlder}
+            disabled={loadingMore}
+          >
+            {loadingMore ? "Загрузка…" : "Показать более ранние"}
+          </button>
+        )}
+        {loading && comments.length === 0 ? (
+          <div className="comments-empty muted">Загрузка комментариев…</div>
+        ) : comments.length === 0 ? (
+          <div className="comments-empty muted">
+            {disabled ? "Комментарии отключены" : "Пока нет комментариев — напишите первым."}
+          </div>
+        ) : (
+          comments.map((comment) => (
+            <CommentRow
+              key={comment.id}
+              comment={comment}
+              author={
+                comment.sender_id === meId
+                  ? "Вы"
+                  : names.get(comment.sender_id) ?? "Участник"
+              }
+              fileTransfer={fileTransfers?.[comment.id]}
+              highlight={highlightId === comment.id}
+              onRequestMenu={requestMenu}
+              onFileAction={onFileAction}
+            />
+          ))
+        )}
+        {post.kind === "media" && media?.status === "local" && (
+          <button
+            type="button"
+            className="comments-post-open"
+            onClick={() => {
+              if (!media.url) return;
+              onOpenPhoto({
+                url: media.url,
+                mime: post.media_mime ?? media.mime ?? null,
+                size: post.media_size ?? media.size ?? null,
+                message: post,
+              });
+            }}
+          >
+            Открыть вложение поста
+          </button>
+        )}
+      </div>
+
+      {disabled ? (
+        <div className="comments-disabled">
+          <Icon name="comment" size={16} /> Комментарии отключены
+        </div>
+      ) : (
+        <div className="comments-composer">
+          <input
+            ref={fileRef}
+            type="file"
+            multiple
+            hidden
+            onChange={(event) => {
+              const files = Array.from(event.target.files ?? []);
+              event.target.value = "";
+              void attach(files);
+            }}
+          />
+          <button
+            type="button"
+            className="icon comments-attach"
+            title="Прикрепить файл"
+            aria-label="Прикрепить файл"
+            onClick={() => fileRef.current?.click()}
+            disabled={sending}
+          >
+            <Icon name="paperclip" size={19} />
+          </button>
+          <textarea
+            name="comment"
+            rows={1}
+            value={text}
+            maxLength={4000}
+            placeholder="Комментарий…"
+            onChange={(event) => setText(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                void submit();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="comments-send"
+            title="Отправить"
+            aria-label="Отправить комментарий"
+            onClick={() => void submit()}
+            disabled={sending || !text.trim()}
+          >
+            <Icon name="send" size={19} />
+          </button>
+        </div>
+      )}
+      {error && <div className="comments-error">{error}</div>}
+
+      {actionTarget && (
+        <MessageActionMenu
+          target={actionTarget}
+          onClose={closeActionMenu}
+          onReact={onReact}
+          onDelete={onDelete}
+        />
+      )}
+    </div>
+  );
+}

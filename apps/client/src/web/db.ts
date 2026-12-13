@@ -1,0 +1,795 @@
+// IndexedDB persistence for the browser build.
+//
+// The native client keeps SQLite; the PWA keeps the same logical rows in
+// IndexedDB so a tab reload (or a PWA cold start) restores chats, decrypted
+// message previews, settings and the E2E identity. Blobs live in their own
+// object store so they can be evicted without touching message history.
+
+import type {
+  BlockedUserDto,
+  ChatView,
+  MessageView,
+  PresenceStatus,
+  StorageStats,
+  KindUsage,
+  ChatUsage,
+} from "../types";
+import type { ChatDto } from "./api";
+import { sortChats } from "../chatSort";
+import { mergePeerPresenceState } from "../presence";
+
+const DB_NAME = "svyaz-node-web";
+const DB_VERSION = 2;
+
+const STORE_KV = "kv";
+const STORE_CHATS = "chats";
+const STORE_MESSAGES = "messages";
+const STORE_MEDIA = "media";
+const STORE_BLOCKED = "blocked";
+const STORE_UPLOADS = "uploads";
+
+export interface StoredMedia {
+  message_id: string;
+  media_id: string;
+  mime: string;
+  size: number;
+  blob: Blob;
+}
+
+export interface StoredMessage extends MessageView {
+  /** Raw envelope, kept for a later deferred download without refetching history. */
+  e2e_json?: string | null;
+}
+
+/** One resumable chunked upload, kept so a reload continues from stored frames. */
+export interface StoredUpload {
+  message_id: string;
+  chat_id: string;
+  upload_id: string | null;
+  kind: string;
+  mime: string;
+  filename: string;
+  duration_ms: number | null;
+  width: number | null;
+  height: number | null;
+  caption: string | null;
+  forwarded_from: string | null;
+  /** Channel post id when this upload is a comment attachment. */
+  thread_root_id: string | null;
+  plaintext_sha256: string;
+  container_sha256: string;
+  container_blake3: string;
+  plaintext_size: number;
+  local_media_id: string;
+  ranges: Array<{ start: number; end: number }>;
+  envelope: unknown;
+  container: Blob;
+  state: "uploading" | "paused" | "failed";
+  attempts: number;
+  created_at: number;
+}
+
+function request<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error("IndexedDB error"));
+  });
+}
+
+function transaction(done: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    done.oncomplete = () => resolve();
+    done.onerror = () => reject(done.error ?? new Error("IndexedDB transaction failed"));
+    done.onabort = () => reject(done.error ?? new Error("IndexedDB transaction aborted"));
+  });
+}
+
+function openDatabase(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(DB_NAME, DB_VERSION);
+    open.onupgradeneeded = () => {
+      const db = open.result;
+      if (!db.objectStoreNames.contains(STORE_KV)) db.createObjectStore(STORE_KV);
+      if (!db.objectStoreNames.contains(STORE_CHATS)) db.createObjectStore(STORE_CHATS, { keyPath: "id" });
+      if (!db.objectStoreNames.contains(STORE_MESSAGES)) {
+        const store = db.createObjectStore(STORE_MESSAGES, { keyPath: "id" });
+        store.createIndex("chat_id", "chat_id", { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_MEDIA)) {
+        db.createObjectStore(STORE_MEDIA, { keyPath: "message_id" });
+      }
+      if (!db.objectStoreNames.contains(STORE_BLOCKED)) {
+        db.createObjectStore(STORE_BLOCKED, { keyPath: "user_id" });
+      }
+      if (!db.objectStoreNames.contains(STORE_UPLOADS)) {
+        db.createObjectStore(STORE_UPLOADS, { keyPath: "message_id" });
+      }
+    };
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error ?? new Error("cannot open IndexedDB"));
+  });
+}
+
+/** Preview line shown in the chat list, mirroring the native SQL CASE. */
+export function previewOf(message: StoredMessage | undefined): string | null {
+  if (!message || message.deleted) return null;
+  if (message.decrypt_error) return "⚠ не расшифровано";
+  if (message.kind === "call") return "📞 Звонок";
+  if (message.body && message.body !== "") return message.body;
+  if (message.media_id) return message.encrypted ? "🔒 медиа" : "медиа";
+  return message.encrypted ? "🔒 сообщение" : null;
+}
+
+export class WebStore {
+  private db!: IDBDatabase;
+
+  readonly chats = new Map<string, ChatView>();
+  readonly messages = new Map<string, StoredMessage>();
+  readonly settings = new Map<string, string>();
+  readonly blocked = new Map<string, BlockedUserDto>();
+
+  async init(): Promise<void> {
+    this.db = await openDatabase();
+    const [chats, messages, settings, blocked] = await Promise.all([
+      request(this.db.transaction(STORE_CHATS).objectStore(STORE_CHATS).getAll()),
+      request(this.db.transaction(STORE_MESSAGES).objectStore(STORE_MESSAGES).getAll()),
+      request(this.db.transaction(STORE_KV).objectStore(STORE_KV).getAllKeys()),
+      request(this.db.transaction(STORE_BLOCKED).objectStore(STORE_BLOCKED).getAll()),
+    ]);
+    for (const chat of chats as ChatView[]) this.chats.set(chat.id, chat);
+    for (const message of messages as StoredMessage[]) this.messages.set(message.id, message);
+    for (const key of settings as IDBValidKey[]) {
+      const value = await request(
+        this.db.transaction(STORE_KV).objectStore(STORE_KV).get(key),
+      );
+      if (typeof value === "string") this.settings.set(String(key), value);
+    }
+    for (const user of blocked as BlockedUserDto[]) this.blocked.set(user.user_id, user);
+  }
+
+  // -- key/value ----------------------------------------------------------
+
+  getSetting(key: string): string | null {
+    return this.settings.get(key) ?? null;
+  }
+
+  async setSetting(key: string, value: string | null): Promise<void> {
+    if (value === null) {
+      this.settings.delete(key);
+      const tx = this.db.transaction(STORE_KV, "readwrite");
+      tx.objectStore(STORE_KV).delete(key);
+      await transaction(tx);
+      return;
+    }
+    this.settings.set(key, value);
+    const tx = this.db.transaction(STORE_KV, "readwrite");
+    tx.objectStore(STORE_KV).put(value, key);
+    await transaction(tx);
+  }
+
+  // -- chats --------------------------------------------------------------
+
+  /** Merge a server snapshot without dropping local-only flags. */
+  async upsertChat(dto: ChatDto): Promise<ChatView> {
+    const existing = this.chats.get(dto.id);
+    // A list_chats/sync snapshot may be older than a live presence event that
+    // landed while the HTTP response was in flight. Never let it resurrect a
+    // stale “был(а) в сети … назад”.
+    const presence = mergePeerPresenceState(
+      existing
+        ? {
+            online: existing.peer_online,
+            status: existing.peer_presence_status,
+            lastSeenAt: existing.peer_last_seen_at,
+          }
+        : undefined,
+      dto.peer_online ?? false,
+      dto.peer_last_seen_at ?? null,
+      dto.peer_presence_status,
+    );
+    const isOfficial = dto.is_official ?? existing?.is_official ?? false;
+    // A higher server boundary means another device cleared history; the rows
+    // at or below it are deleted after the chat row is written.
+    const clearedBoundary = Math.max(
+      existing?.cleared_before_seq ?? 0,
+      dto.cleared_before_seq ?? 0,
+    );
+    const view: ChatView = {
+      id: dto.id,
+      kind: dto.kind,
+      title: dto.title,
+      peer_id: dto.peer_id ?? null,
+      last_message: existing?.last_message ?? dto.last_message ?? null,
+      last_message_sender_id:
+        existing?.last_message_sender_id ??
+        (existing?.last_message ? null : (dto.last_message_sender_id ?? null)),
+      last_message_at: Math.max(existing?.last_message_at ?? 0, dto.last_message_at ?? 0),
+      unread: dto.unread ?? 0,
+      last_seq: Math.max(existing?.last_seq ?? 0, dto.last_read_seq ?? 0, clearedBoundary),
+      role: dto.role ?? "member",
+      peer_online: presence.online,
+      peer_presence_status: presence.status,
+      peer_last_seen_at: presence.lastSeenAt,
+      pinned_message_id: dto.pinned_message_id ?? existing?.pinned_message_id ?? null,
+      avatar_id: dto.avatar_id ?? null,
+      avatar_hash: dto.avatar_hash ?? null,
+      description: dto.description ?? null,
+      peer_read_seq: Math.max(existing?.peer_read_seq ?? 0, dto.peer_read_seq ?? 0),
+      is_pinned_chat: existing?.is_pinned_chat ?? false,
+      // The official channel can never be archived; heal a stale local flag.
+      is_archived: isOfficial ? false : (existing?.is_archived ?? false),
+      marked_unread: existing?.marked_unread ?? false,
+      cleared_before_seq: clearedBoundary,
+      disappear_ttl_secs: existing?.disappear_ttl_secs ?? 0,
+      muted: existing?.muted ?? false,
+      draft: existing?.draft ?? null,
+      is_channel: dto.is_channel ?? existing?.is_channel ?? false,
+      comments_enabled: dto.comments_enabled ?? existing?.comments_enabled ?? false,
+      is_official: isOfficial,
+    };
+    this.chats.set(view.id, view);
+    await this.put(STORE_CHATS, view);
+    if (clearedBoundary > (existing?.cleared_before_seq ?? 0)) {
+      await this.deleteMessagesUpTo(view.id, clearedBoundary);
+      return this.chats.get(view.id) ?? view;
+    }
+    return view;
+  }
+
+  async saveChat(chat: ChatView): Promise<void> {
+    this.chats.set(chat.id, chat);
+    await this.put(STORE_CHATS, chat);
+  }
+
+  async removeChat(chatId: string): Promise<void> {
+    this.chats.delete(chatId);
+    const ids = [...this.messages.values()]
+      .filter((message) => message.chat_id === chatId)
+      .map((message) => message.id);
+    for (const id of ids) this.messages.delete(id);
+    const tx = this.db.transaction([STORE_CHATS, STORE_MESSAGES, STORE_MEDIA], "readwrite");
+    tx.objectStore(STORE_CHATS).delete(chatId);
+    for (const id of ids) {
+      tx.objectStore(STORE_MESSAGES).delete(id);
+      tx.objectStore(STORE_MEDIA).delete(id);
+    }
+    await transaction(tx);
+  }
+
+  listChats(): ChatView[] {
+    // Official channel above “Избранное”, then user pins, then recency. A chat
+    // deleted locally stays hidden until it gets a message or is opened again.
+    return sortChats([...this.chats.values()].filter((chat) => !this.isChatHidden(chat.id)));
+  }
+
+  /** Local “Удалить чат” flag, kept in the KV store so it survives reloads. */
+  isChatHidden(chatId: string): boolean {
+    return this.settings.get(`hidden_chat:${chatId}`) === "1";
+  }
+
+  async setChatHidden(chatId: string, hidden: boolean): Promise<void> {
+    await this.setSetting(`hidden_chat:${chatId}`, hidden ? "1" : null);
+  }
+
+  chat(chatId: string): ChatView | null {
+    return this.chats.get(chatId) ?? null;
+  }
+
+  // -- messages -----------------------------------------------------------
+
+  async upsertMessage(message: StoredMessage): Promise<StoredMessage> {
+    const existing = this.messages.get(message.id);
+    const merged: StoredMessage = {
+      ...message,
+      is_mine: message.is_mine,
+      body: message.body ?? existing?.body ?? null,
+      media_id: message.media_id ?? existing?.media_id ?? null,
+      media_kind: message.media_kind ?? existing?.media_kind ?? null,
+      media_mime: message.media_mime ?? existing?.media_mime ?? null,
+      media_size: message.media_size ?? existing?.media_size ?? null,
+      media_duration_ms: message.media_duration_ms ?? existing?.media_duration_ms ?? null,
+      media_name: message.media_name ?? existing?.media_name ?? null,
+      media_protected: message.media_protected || (existing?.media_protected ?? false),
+      // A fresh plaintext (late key, escrow re-decrypt) always clears the old
+      // error; a repeated undecryptable relay copy never hides a stored body.
+      decrypt_error:
+        message.body !== null
+          ? (message.decrypt_error ?? null)
+          : existing?.body
+            ? null
+            : (message.decrypt_error ?? existing?.decrypt_error ?? null),
+      status: message.status === "sending" && existing?.status === "sent" ? "sent" : message.status,
+      seq: Math.max(message.seq, existing?.seq ?? 0),
+      e2e_json: message.e2e_json ?? existing?.e2e_json ?? null,
+      thread_root_id: message.thread_root_id ?? existing?.thread_root_id ?? null,
+      comments_count: Math.max(message.comments_count ?? 0, existing?.comments_count ?? 0),
+      views_count: Math.max(message.views_count ?? 0, existing?.views_count ?? 0),
+    };
+    this.messages.set(merged.id, merged);
+    await this.put(STORE_MESSAGES, merged);
+    const chat = this.chats.get(merged.chat_id);
+    if (chat) {
+      // Only root feed posts change the chat preview; comments belong to a
+      // thread and must not leak into the sidebar.
+      const preview = merged.thread_root_id ? null : previewOf(merged);
+      if (preview !== null && merged.created_at >= chat.last_message_at) {
+        const updated: ChatView = {
+          ...chat,
+          last_message: preview,
+          last_message_sender_id: merged.sender_id,
+          last_message_at: merged.created_at,
+          last_seq: Math.max(chat.last_seq, merged.seq),
+          marked_unread: false,
+        };
+        this.chats.set(updated.id, updated);
+        await this.put(STORE_CHATS, updated);
+        if (this.isChatHidden(updated.id)) await this.setChatHidden(updated.id, false);
+      } else if (merged.seq > chat.last_seq) {
+        const updated = { ...chat, last_seq: merged.seq };
+        this.chats.set(updated.id, updated);
+        await this.put(STORE_CHATS, updated);
+      }
+    }
+    return merged;
+  }
+
+  message(messageId: string): StoredMessage | null {
+    return this.messages.get(messageId) ?? null;
+  }
+
+  messagesFor(chatId: string): StoredMessage[] {
+    return [...this.messages.values()]
+      .filter((message) => message.chat_id === chatId)
+      .sort((a, b) => a.created_at - b.created_at || a.seq - b.seq);
+  }
+
+  lastSeq(chatId: string): number {
+    let max = this.chats.get(chatId)?.cleared_before_seq ?? 0;
+    for (const message of this.messages.values()) {
+      if (message.chat_id === chatId) max = Math.max(max, message.seq);
+    }
+    return max;
+  }
+
+  /**
+   * “Очистить историю”: drop every local row but keep the chat itself. The
+   * last sequence seen becomes `cleared_before_seq`, so the catch-up asks for
+   * `after_seq` past it and the cleared history never comes back. Returns the
+   * boundary so the caller can mirror it to the account's other devices.
+   */
+  async clearChatHistory(chatId: string): Promise<number> {
+    const chat = this.chats.get(chatId);
+    const boundary = Math.max(
+      chat?.cleared_before_seq ?? 0,
+      ...[...this.messages.values()]
+        .filter((message) => message.chat_id === chatId)
+        .map((message) => message.seq),
+      0,
+    );
+    await this.deleteMessagesForChat(chatId);
+    const staleUploads = (await this.listUploads()).filter((upload) => upload.chat_id === chatId);
+    if (staleUploads.length > 0) {
+      const tx = this.db.transaction(STORE_UPLOADS, "readwrite");
+      for (const upload of staleUploads) tx.objectStore(STORE_UPLOADS).delete(upload.message_id);
+      await transaction(tx);
+    }
+    if (!chat) return boundary;
+    const updated: ChatView = {
+      ...chat,
+      unread: 0,
+      marked_unread: false,
+      last_message: null,
+      last_message_sender_id: null,
+      last_message_at: 0,
+      pinned_message_id: null,
+      cleared_before_seq: Math.max(chat.cleared_before_seq, boundary),
+      last_seq: Math.max(chat.last_seq, boundary),
+    };
+    this.chats.set(chatId, updated);
+    await this.put(STORE_CHATS, updated);
+    return boundary;
+  }
+
+  /**
+   * Apply another device's higher clear boundary. Monotonic: a stale snapshot
+   * cannot roll it back, and messages newer than the boundary survive.
+   */
+  async applyClearedBoundary(chatId: string, boundary: number): Promise<boolean> {
+    const chat = this.chats.get(chatId);
+    if (!chat) return false;
+    const target = Math.max(chat.cleared_before_seq ?? 0, boundary);
+    if (target <= (chat.cleared_before_seq ?? 0)) return false;
+    const updated: ChatView = {
+      ...chat,
+      unread: 0,
+      marked_unread: false,
+      cleared_before_seq: target,
+      last_seq: Math.max(chat.last_seq, target),
+    };
+    this.chats.set(chatId, updated);
+    await this.put(STORE_CHATS, updated);
+    await this.deleteMessagesUpTo(chatId, target);
+    return true;
+  }
+
+  /** Delete rows at or below a clear boundary and roll the preview back. */
+  private async deleteMessagesUpTo(chatId: string, boundary: number): Promise<void> {
+    const ids = [...this.messages.values()]
+      .filter((message) => message.chat_id === chatId && message.seq > 0 && message.seq <= boundary)
+      .map((message) => message.id);
+    const staleUploads = (await this.listUploads()).filter((upload) =>
+      ids.includes(upload.message_id),
+    );
+    if (ids.length > 0) {
+      for (const id of ids) this.messages.delete(id);
+      const tx = this.db.transaction(
+        [STORE_MESSAGES, STORE_MEDIA, STORE_UPLOADS],
+        "readwrite",
+      );
+      for (const id of ids) {
+        tx.objectStore(STORE_MESSAGES).delete(id);
+        tx.objectStore(STORE_MEDIA).delete(id);
+      }
+      for (const upload of staleUploads) {
+        tx.objectStore(STORE_UPLOADS).delete(upload.message_id);
+      }
+      await transaction(tx);
+    }
+    await this.recomputeChatTail(chatId);
+  }
+
+  async deleteMessage(messageId: string): Promise<void> {
+    this.messages.delete(messageId);
+    const tx = this.db.transaction([STORE_MESSAGES, STORE_MEDIA], "readwrite");
+    tx.objectStore(STORE_MESSAGES).delete(messageId);
+    tx.objectStore(STORE_MEDIA).delete(messageId);
+    await transaction(tx);
+  }
+
+  async deleteMessagesForChat(chatId: string): Promise<void> {
+    const ids = [...this.messages.values()]
+      .filter((message) => message.chat_id === chatId)
+      .map((message) => message.id);
+    for (const id of ids) this.messages.delete(id);
+    const tx = this.db.transaction([STORE_MESSAGES, STORE_MEDIA], "readwrite");
+    for (const id of ids) {
+      tx.objectStore(STORE_MESSAGES).delete(id);
+      tx.objectStore(STORE_MEDIA).delete(id);
+    }
+    await transaction(tx);
+  }
+
+  // -- delete-for-everyone cursor -----------------------------------------
+
+  /** Largest tombstone stamp already applied for the chat (0 = none). */
+  deletedCursor(chatId: string): number {
+    return Number(this.settings.get(this.deletedCursorKey(chatId)) ?? 0) || 0;
+  }
+
+  async setDeletedCursor(chatId: string, cursor: number): Promise<void> {
+    if (!(cursor > 0) || cursor <= this.deletedCursor(chatId)) return;
+    await this.setSetting(this.deletedCursorKey(chatId), String(cursor));
+  }
+
+  private deletedCursorKey(chatId: string): string {
+    return `deleted_cursor:${chatId}`;
+  }
+
+  /**
+   * Roll the chat order back to the newest surviving feed message after a
+   * tombstone. The merge in `upsertChat` only ever moves `last_message_at`
+   * forward, so a deletion needs this explicit repair (and a dangling pin is
+   * dropped here too).
+   */
+  async recomputeChatTail(chatId: string): Promise<void> {
+    const chat = this.chats.get(chatId);
+    if (!chat) return;
+    let newest: StoredMessage | null = null;
+    for (const message of this.messages.values()) {
+      if (message.chat_id !== chatId || message.deleted || message.thread_root_id) continue;
+      if (
+        !newest ||
+        message.created_at > newest.created_at ||
+        (message.created_at === newest.created_at && message.seq > newest.seq)
+      ) {
+        newest = message;
+      }
+    }
+    let pinned = chat.pinned_message_id;
+    if (pinned) {
+      const row = this.messages.get(pinned);
+      if (!row || row.deleted) pinned = null;
+    }
+    const lastMessageAt = newest?.created_at ?? 0;
+    const preview = newest ? previewOf(newest) : null;
+    const senderId = newest?.sender_id ?? null;
+    if (
+      chat.last_message_at === lastMessageAt &&
+      chat.last_message === preview &&
+      (chat.last_message_sender_id ?? null) === senderId &&
+      chat.pinned_message_id === pinned
+    ) {
+      return;
+    }
+    const updated: ChatView = {
+      ...chat,
+      last_message_at: lastMessageAt,
+      last_message: preview,
+      last_message_sender_id: senderId,
+      pinned_message_id: pinned,
+    };
+    this.chats.set(chatId, updated);
+    await this.put(STORE_CHATS, updated);
+  }
+
+  async markRead(chatId: string): Promise<void> {
+    const chat = this.chats.get(chatId);
+    if (!chat) return;
+    if (this.isChatHidden(chatId)) await this.setChatHidden(chatId, false);
+    if (chat.unread === 0 && !chat.marked_unread) return;
+    const updated = { ...chat, unread: 0, marked_unread: false };
+    this.chats.set(chatId, updated);
+    await this.put(STORE_CHATS, updated);
+  }
+
+  /** Manual unread dot: no counter, just a blue mark until the chat is opened. */
+  async setMarkedUnread(chatId: string, unread: boolean): Promise<void> {
+    const chat = this.chats.get(chatId);
+    if (!chat) return;
+    const updated = { ...chat, unread: 0, marked_unread: unread };
+    this.chats.set(chatId, updated);
+    await this.put(STORE_CHATS, updated);
+  }
+
+  async bumpUnread(chatId: string): Promise<void> {
+    const chat = this.chats.get(chatId);
+    if (!chat) return;
+    if (this.isChatHidden(chatId)) await this.setChatHidden(chatId, false);
+    const updated = { ...chat, unread: chat.unread + 1, marked_unread: false };
+    this.chats.set(chatId, updated);
+    await this.put(STORE_CHATS, updated);
+  }
+
+  /** One tombstone removed an unread incoming message (never below zero). */
+  async decrementUnread(chatId: string): Promise<void> {
+    const chat = this.chats.get(chatId);
+    if (!chat || chat.unread <= 0) return;
+    const updated = { ...chat, unread: chat.unread - 1 };
+    this.chats.set(chatId, updated);
+    await this.put(STORE_CHATS, updated);
+  }
+
+  async setChatPresence(
+    userId: string,
+    online: boolean,
+    lastSeenAt: number,
+    status?: PresenceStatus | null,
+  ): Promise<void> {
+    for (const chat of [...this.chats.values()]) {
+      if (chat.peer_id !== userId) continue;
+      // Server events are timestamped by the relay: an older one must never
+      // undo a newer state.
+      const presence = mergePeerPresenceState(
+        {
+          online: chat.peer_online,
+          status: chat.peer_presence_status,
+          lastSeenAt: chat.peer_last_seen_at,
+        },
+        online,
+        lastSeenAt,
+        status,
+      );
+      const updated: ChatView = {
+        ...chat,
+        peer_online: presence.online,
+        peer_presence_status: presence.status,
+        peer_last_seen_at: presence.lastSeenAt,
+      };
+      this.chats.set(updated.id, updated);
+      await this.put(STORE_CHATS, updated);
+    }
+  }
+
+  /** A typing frame proves the peer is live right now; no timestamp is implied. */
+  async markPeerOnline(userId: string): Promise<void> {
+    for (const chat of [...this.chats.values()]) {
+      if (chat.peer_id !== userId || chat.peer_online) continue;
+      const updated: ChatView = {
+        ...chat,
+        peer_online: true,
+        peer_presence_status: "online",
+      };
+      this.chats.set(updated.id, updated);
+      await this.put(STORE_CHATS, updated);
+    }
+  }
+
+  /** A fresh incoming message bumps `last_seen_at` without asserting online. */
+  async touchChatPresence(userId: string, lastSeenAt: number): Promise<void> {
+    for (const chat of [...this.chats.values()]) {
+      if (chat.peer_id !== userId) continue;
+      const previousSeen = chat.peer_last_seen_at ?? 0;
+      const updated: ChatView = {
+        ...chat,
+        peer_last_seen_at: Math.max(previousSeen, lastSeenAt) || null,
+      };
+      this.chats.set(updated.id, updated);
+      await this.put(STORE_CHATS, updated);
+    }
+  }
+
+  async purgeExpired(chatId: string): Promise<void> {
+    const chat = this.chats.get(chatId);
+    if (!chat || chat.disappear_ttl_secs <= 0) return;
+    const cutoff = Date.now() - chat.disappear_ttl_secs * 1000;
+    const expired = [...this.messages.values()].filter(
+      (message) => message.chat_id === chatId && message.created_at < cutoff,
+    );
+    for (const message of expired) {
+      this.messages.delete(message.id);
+      const tx = this.db.transaction([STORE_MESSAGES, STORE_MEDIA], "readwrite");
+      tx.objectStore(STORE_MESSAGES).delete(message.id);
+      tx.objectStore(STORE_MEDIA).delete(message.id);
+      await transaction(tx);
+    }
+  }
+
+  // -- media --------------------------------------------------------------
+
+  async putMedia(record: StoredMedia): Promise<void> {
+    const tx = this.db.transaction(STORE_MEDIA, "readwrite");
+    tx.objectStore(STORE_MEDIA).put(record);
+    await transaction(tx);
+  }
+
+  async getMedia(messageId: string): Promise<StoredMedia | null> {
+    const tx = this.db.transaction(STORE_MEDIA);
+    const value = await request(tx.objectStore(STORE_MEDIA).get(messageId));
+    return (value as StoredMedia | undefined) ?? null;
+  }
+
+  async hasMedia(messageId: string): Promise<boolean> {
+    return (await this.getMedia(messageId)) !== null;
+  }
+
+  async deleteMedia(messageId: string): Promise<void> {
+    const tx = this.db.transaction(STORE_MEDIA, "readwrite");
+    tx.objectStore(STORE_MEDIA).delete(messageId);
+    await transaction(tx);
+  }
+
+  async clearMedia(includeProtected: boolean): Promise<void> {
+    const tx = this.db.transaction(STORE_MEDIA, "readwrite");
+    tx.objectStore(STORE_MEDIA).clear();
+    await transaction(tx);
+    for (const message of [...this.messages.values()]) {
+      if (message.media_id === null) continue;
+      if (message.media_protected && !includeProtected) continue;
+      const updated: StoredMessage = {
+        ...message,
+        media_state: "evicted",
+        media_protected: includeProtected ? false : message.media_protected,
+      };
+      this.messages.set(updated.id, updated);
+      await this.put(STORE_MESSAGES, updated);
+    }
+  }
+
+  // -- resumable uploads ---------------------------------------------------
+
+  async putUpload(record: StoredUpload): Promise<void> {
+    await this.put(STORE_UPLOADS, record);
+  }
+
+  async getUpload(messageId: string): Promise<StoredUpload | null> {
+    const tx = this.db.transaction(STORE_UPLOADS);
+    const value = await request(tx.objectStore(STORE_UPLOADS).get(messageId));
+    return (value as StoredUpload | undefined) ?? null;
+  }
+
+  async listUploads(): Promise<StoredUpload[]> {
+    const tx = this.db.transaction(STORE_UPLOADS);
+    const value = await request(tx.objectStore(STORE_UPLOADS).getAll());
+    return (value as StoredUpload[] | undefined) ?? [];
+  }
+
+  async deleteUpload(messageId: string): Promise<void> {
+    const tx = this.db.transaction(STORE_UPLOADS, "readwrite");
+    tx.objectStore(STORE_UPLOADS).delete(messageId);
+    await transaction(tx);
+  }
+
+  // -- blocked ------------------------------------------------------------
+
+  setBlocked(users: BlockedUserDto[]): void {
+    this.blocked.clear();
+    for (const user of users) this.blocked.set(user.user_id, user);
+  }
+
+  isBlocked(userId: string): boolean {
+    return this.blocked.has(userId);
+  }
+
+  // -- storage ------------------------------------------------------------
+
+  storageStats(limitBytes: number): StorageStats {
+    let total = 0;
+    let live = 0;
+    let protectedBytes = 0;
+    let protectedCount = 0;
+    const kinds = new Map<string, KindUsage>();
+    const chats = new Map<string, ChatUsage>();
+
+    for (const message of this.messages.values()) {
+      if (!message.media_id) continue;
+      if (message.media_state !== "local" && message.media_state !== "pending") continue;
+      const size = message.media_size ?? 0;
+      total += size;
+      live += 1;
+      if (message.media_protected) {
+        protectedBytes += size;
+        protectedCount += 1;
+      }
+      const kind = message.media_kind ?? "file";
+      const kindRow = kinds.get(kind) ?? { kind, label: kindLabel(kind), bytes: 0, count: 0 };
+      kindRow.bytes += size;
+      kindRow.count += 1;
+      kinds.set(kind, kindRow);
+      const chat = this.chats.get(message.chat_id);
+      const chatRow = chats.get(message.chat_id) ?? {
+        chat_id: message.chat_id,
+        title: chat?.title ?? "",
+        bytes: 0,
+        protected_bytes: 0,
+        count: 0,
+      };
+      chatRow.bytes += size;
+      chatRow.count += 1;
+      if (message.media_protected) chatRow.protected_bytes += size;
+      chats.set(message.chat_id, chatRow);
+    }
+
+    const evicted = [...this.messages.values()].filter((m) => m.media_state === "evicted").length;
+    return {
+      total_bytes: total,
+      limit_bytes: limitBytes,
+      live_count: live,
+      evicted_count: evicted,
+      protected_bytes: protectedBytes,
+      protected_count: protectedCount,
+      by_kind: [...kinds.values()],
+      by_chat: [...chats.values()],
+      saved_bytes: 0,
+    };
+  }
+
+  // -- cleanup ------------------------------------------------------------
+
+  /** Drop the auth token and in-memory session, keep local history. */
+  async logout(): Promise<void> {
+    await this.setSetting("token", null);
+    await this.setSetting("user", null);
+  }
+
+  private put(storeName: string, value: unknown): Promise<void> {
+    const tx = this.db.transaction(storeName, "readwrite");
+    tx.objectStore(storeName).put(value);
+    return transaction(tx);
+  }
+}
+
+function kindLabel(kind: string): string {
+  switch (kind) {
+    case "photo":
+      return "Фото";
+    case "video":
+    case "video_note":
+      return "Видео";
+    case "voice":
+      return "Голосовые";
+    case "audio":
+      return "Аудио";
+    default:
+      return "Файлы";
+  }
+}

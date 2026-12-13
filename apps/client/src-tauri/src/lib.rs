@@ -1,0 +1,4177 @@
+// Thin Tauri shell: every business operation is delegated to `messeger-client-core`.
+// Shared by the desktop binary (`main.rs`) and the Android library entry point.
+
+use base64::Engine as _;
+use messeger_client_core::{
+    default_server_url, AudioDevices, AudioSettings, CallMode, ChatE2eInfo, ChatView,
+    ConnectionState, Engine, EngineConfig, EngineEvent, ErrorCallback, LevelCallback, LoginOutcome,
+    MediaCategoryCount, MediaPayload, MessageView, NativeCallEvent, NativeIceServerConfig,
+    NativeIceState, ProfileInfo, SdpKind, SearchHit, StorageStats, TransportMode,
+    TransportSettings,
+};
+#[cfg(desktop)]
+use messeger_shared::CallParticipantState;
+use messeger_shared::{
+    AdminRecoveryCodeResponse, AdminUserDto, AvatarUploadResponse, BackupCodesResponse,
+    BlockedUserDto, CallDto, CallKind, CallSignal, ChatMemberKey, ChatMemberRole, FeedbackCreated,
+    FeedbackReportDto, FeedbackRequest, GroupCallInfo, GroupInviteDto, GroupInviteInfo,
+    IceConfigResponse, InviteCodeInfo, InviteValidation, MediaKind, PresenceStatus, ReactionDto,
+    ReleaseInfo, SecurityStatus, ServerInfoResponse, SessionInfo, TotpEnableResponse,
+    TotpSetupResponse, UserDto, UserSearchResult, AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tauri::{Emitter, Manager};
+
+#[cfg(target_os = "android")]
+mod android_files;
+pub mod autostart;
+mod window_state;
+use window_state::PendingWakeup;
+#[cfg(desktop)]
+use window_state::{close_action, exit_action, CloseAction, ExitAction};
+
+#[cfg(desktop)]
+mod afk;
+#[cfg(desktop)]
+mod unread_indicator;
+#[cfg(desktop)]
+use unread_indicator::{BadgeRenderer, RgbaIcon};
+
+struct AppState {
+    engine: Arc<Engine>,
+}
+
+/// Last geometry of the main window, replayed when the WebView is recreated
+/// from the cold tray. Logical pixels, so a DPI change does not shrink it.
+#[cfg(desktop)]
+#[derive(Clone, Copy)]
+struct WindowGeometry {
+    width: f64,
+    height: f64,
+    x: Option<f64>,
+    y: Option<f64>,
+}
+
+/// Desktop-only shell state: where the WebView2 profile lives and the last
+/// window geometry, replayed when cold-tray mode rebuilds the WebView.
+#[cfg(desktop)]
+struct DesktopShell {
+    profile_dir: PathBuf,
+    geometry: std::sync::Mutex<Option<WindowGeometry>>,
+}
+
+#[cfg(desktop)]
+impl DesktopShell {
+    fn new(profile_dir: PathBuf) -> Self {
+        Self {
+            profile_dir,
+            geometry: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn remember_geometry(&self, geometry: WindowGeometry) {
+        *self
+            .geometry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(geometry);
+    }
+
+    fn geometry(&self) -> Option<WindowGeometry> {
+        *self
+            .geometry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Desktop-only unread + AFK state shared by the engine-event loop, the window
+/// event handlers and the tray. Separate locks keep a badge refresh from
+/// blocking the idle state machine.
+#[cfg(desktop)]
+struct DesktopUnread {
+    unread: std::sync::atomic::AtomicI64,
+    badges: std::sync::Mutex<BadgeRenderer>,
+    afk: std::sync::Mutex<afk::AfkTracker>,
+    /// A 2 s idle-check thread is alive; prevents one thread per message.
+    afk_running: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(desktop)]
+impl DesktopUnread {
+    fn new(base: RgbaIcon) -> Self {
+        Self {
+            unread: std::sync::atomic::AtomicI64::new(0),
+            badges: std::sync::Mutex::new(BadgeRenderer::new(base)),
+            afk: std::sync::Mutex::new(afk::AfkTracker::default()),
+            afk_running: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn badge(&self, unread: i64) -> RgbaIcon {
+        self.badges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .render(unread)
+            .clone()
+    }
+
+    fn afk_note(
+        &self,
+        idle_ms: u64,
+        message_id: &str,
+        chat_id: &str,
+        chat_title: &str,
+        direct: bool,
+    ) -> bool {
+        self.afk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note(idle_ms, message_id, chat_id, chat_title, direct)
+    }
+
+    fn afk_has_missed(&self) -> bool {
+        self.afk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .has_missed()
+    }
+
+    fn afk_take_summary(&self, idle_ms: u64, unread_total: i64) -> Option<afk::AfkSummary> {
+        self.afk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_summary(idle_ms, unread_total)
+    }
+
+    fn afk_reset(&self) {
+        self.afk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reset();
+    }
+}
+
+/// Copy a Tauri icon into a plain RGBA buffer the badge renderer understands.
+#[cfg(desktop)]
+fn rgba_from_tauri(image: &tauri::image::Image<'_>) -> RgbaIcon {
+    RgbaIcon::new(image.width(), image.height(), image.rgba().to_vec())
+}
+
+#[cfg(desktop)]
+fn tauri_icon(icon: &RgbaIcon) -> tauri::image::Image<'static> {
+    tauri::image::Image::new_owned(icon.rgba.clone(), icon.width, icon.height)
+}
+
+/// Bundled window icon, decoded once at startup as the badge background.
+#[cfg(desktop)]
+fn base_desktop_icon(app: &tauri::AppHandle) -> RgbaIcon {
+    if let Some(image) = app.default_window_icon() {
+        return rgba_from_tauri(image);
+    }
+    if let Ok(image) = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png")) {
+        return rgba_from_tauri(&image);
+    }
+    // Never leave the tray without an icon, even on an exotic bundle setup.
+    RgbaIcon::solid(32, 32, [0x2F, 0x66, 0xE6, 0xFF])
+}
+
+/// Tray badge + tooltip, taskbar overlay and taskbar attention, all driven by
+/// the one non-muted unread total.
+#[cfg(desktop)]
+fn set_desktop_unread(app: &tauri::AppHandle, unread: i64) {
+    use std::sync::atomic::Ordering;
+    let Some(state) = app.try_state::<DesktopUnread>() else {
+        return;
+    };
+    let unread = unread.max(0);
+    let previous = state.unread.swap(unread, Ordering::SeqCst);
+    let badge = state.badge(unread);
+
+    if let Some(tray) = app.tray_by_id("messeger-tray") {
+        let _ = tray.set_icon(Some(tauri_icon(&badge)));
+        let _ = tray.set_tooltip(Some(&unread_indicator::tray_tooltip(unread)));
+    }
+
+    if unread == 0 {
+        // Reading everything (here or on the phone) ends a pending AFK streak.
+        state.afk_reset();
+    }
+
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+
+    // The taskbar overlay is a Windows shell feature; other desktops only get
+    // the tray badge above.
+    #[cfg(windows)]
+    {
+        let overlay = if unread > 0 {
+            Some(tauri_icon(&badge))
+        } else {
+            None
+        };
+        let _ = window.set_overlay_icon(overlay);
+    }
+
+    if unread > previous {
+        let focused = main_window_state(app.clone()).focused;
+        let minimized = window.is_minimized().unwrap_or(false);
+        if !focused || minimized {
+            // Informational keeps the taskbar button highlighted until the user
+            // clicks it — exactly the “you missed something” affordance.
+            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        }
+    }
+}
+
+/// Recompute the badge from the local database (startup, login, window wake).
+#[cfg(desktop)]
+fn refresh_desktop_unread(app: &tauri::AppHandle) {
+    let unread = app.state::<AppState>().engine.unread_total();
+    set_desktop_unread(app, unread);
+}
+
+#[cfg(desktop)]
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Feed one incoming engine message to the AFK state machine. Only an
+/// unfocused/hidden window and a non-muted chat can contribute: a message the
+/// user can see is not “missed”.
+#[cfg(desktop)]
+fn note_afk_message(app: &tauri::AppHandle, engine: &Engine, message: &MessageView) {
+    if message.is_mine || matches!(message.kind.as_str(), "system" | "call") {
+        return;
+    }
+    if main_window_state(app.clone()).focused {
+        return;
+    }
+    if message.created_at > 0 && now_ms() - message.created_at > 5 * 60 * 1000 {
+        // A catch-up replay of an old row, not a message missed right now.
+        return;
+    }
+    let Ok(Some(chat)) = engine.db().chat(&message.chat_id) else {
+        return;
+    };
+    if chat.muted {
+        return;
+    }
+    let Some(idle) = afk::system_idle_ms() else {
+        return;
+    };
+    let state = app.state::<DesktopUnread>();
+    if state.afk_note(
+        idle,
+        &message.id,
+        &chat.id,
+        &chat.title,
+        chat.kind == "direct",
+    ) {
+        ensure_afk_watch(app);
+    }
+}
+
+/// Start the 2 s idle probe for the current streak. It exits as soon as the
+/// tracker is empty, so a desktop with nothing missed spins no timer at all.
+#[cfg(desktop)]
+fn ensure_afk_watch(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    // Polling is pointless where the OS does not expose idle time.
+    if afk::system_idle_ms().is_none() {
+        return;
+    }
+    let Some(state) = app.try_state::<DesktopUnread>() else {
+        return;
+    };
+    if !state.afk_has_missed() {
+        return;
+    }
+    if state.afk_running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let Some(state) = app.try_state::<DesktopUnread>() else {
+                break;
+            };
+            if !state.afk_has_missed() {
+                break;
+            }
+            let Some(idle) = afk::system_idle_ms() else {
+                break;
+            };
+            let unread = state.unread.load(Ordering::SeqCst);
+            match state.afk_take_summary(idle, unread) {
+                Some(summary) => {
+                    // A click on the app is handled by `Focused(true)`, which
+                    // already cleared the streak; stay quiet then.
+                    if !main_window_state(app.clone()).focused {
+                        notify_afk_summary(&app, &summary);
+                    }
+                    break;
+                }
+                None => {
+                    if !state.afk_has_missed() {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(state) = app.try_state::<DesktopUnread>() {
+            state.afk_running.store(false, Ordering::SeqCst);
+            // A message may have arrived between the last check and the return;
+            // start a fresh streak instead of leaving it unobserved.
+            if state.afk_has_missed() {
+                ensure_afk_watch(&app);
+            }
+        }
+    });
+}
+
+/// Single “while you were away” notification. The chat id rides in the payload,
+/// so a click on it reopens the right conversation from the cold tray too.
+#[cfg(desktop)]
+fn notify_afk_summary(app: &tauri::AppHandle, summary: &afk::AfkSummary) {
+    let engine = app.state::<AppState>().engine.clone();
+    let preview = notify_preview_enabled(&engine);
+    let phrase = unread_indicator::unread_message_phrase(summary.count as i64);
+    let text = format!("{} {}", summary.count, phrase);
+    let body = if preview && summary.chats == 1 {
+        match (&summary.chat_title, summary.direct) {
+            (Some(title), true) => format!("{text} от {title}"),
+            (Some(title), false) => format!("{text} в «{title}»"),
+            _ => text,
+        }
+    } else {
+        // Privacy mode never names the sender; the count alone is safe.
+        text
+    };
+
+    use tauri_plugin_notification::NotificationExt;
+    let mut builder = app
+        .notification()
+        .builder()
+        .title("Пока вас не было")
+        .body(&body);
+    if let Some(chat_id) = &summary.chat_id {
+        builder = builder.extra("chat_id", chat_id);
+    }
+    if let Err(error) = builder.show() {
+        tracing::debug!("afk summary notification failed: {error}");
+    }
+}
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+/// Run SQLite, file and decrypt work on the blocking pool. A synchronous Tauri
+/// command executes on the window event-loop thread, so a 500-message feed read
+/// or a media decrypt there freezes painting and input for its whole duration.
+/// The UI awaits the same promise it always did, so call sites do not change.
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    match tauri::async_runtime::spawn_blocking(f).await {
+        Ok(result) => result,
+        Err(e) => Err(format!("blocking task: {e}")),
+    }
+}
+
+fn decode_payload(data_b64: &str) -> Result<Vec<u8>, String> {
+    let raw = match data_b64.find("base64,") {
+        Some(idx) => &data_b64[idx + "base64,".len()..],
+        None => data_b64,
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| format!("base64: {e}"))
+}
+
+// -- queries ----------------------------------------------------------------
+
+#[tauri::command]
+fn engine_info(state: tauri::State<'_, AppState>) -> ProfileInfo {
+    state.engine.profile_info()
+}
+
+#[tauri::command]
+fn cache_limit_options() -> Vec<u64> {
+    CACHE_LIMIT_STEPS.to_vec()
+}
+
+#[tauri::command]
+fn auto_download_options() -> Vec<u64> {
+    AUTO_DOWNLOAD_STEPS.to_vec()
+}
+
+#[tauri::command]
+async fn restore_session(state: tauri::State<'_, AppState>) -> Result<Option<UserDto>, String> {
+    let engine = state.engine.clone();
+    engine.restore_session().await.map_err(err)
+}
+
+/// Live socket status for a UI that was rebuilt while the worker kept running
+/// (Windows cold tray). `restore_session` may have emitted `Connection` before
+/// the fresh window attached its listener.
+#[tauri::command]
+fn connection_state(state: tauri::State<'_, AppState>) -> ConnectionState {
+    state.engine.connection_state()
+}
+
+/// Transport selector state for «Сеть и транспорт».
+#[tauri::command]
+async fn get_transport_settings(
+    state: tauri::State<'_, AppState>,
+) -> Result<TransportSettings, String> {
+    let engine = state.engine.clone();
+    Ok(engine.get_transport_settings().await)
+}
+
+#[tauri::command]
+async fn set_transport_mode(
+    state: tauri::State<'_, AppState>,
+    mode: TransportMode,
+) -> Result<TransportSettings, String> {
+    let engine = state.engine.clone();
+    engine.set_transport_mode(mode).await.map_err(err)
+}
+
+#[tauri::command]
+async fn list_chats(state: tauri::State<'_, AppState>) -> Result<Vec<ChatView>, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.list_chats().map_err(err)).await
+}
+
+#[tauri::command]
+async fn open_chat(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+) -> Result<Vec<MessageView>, String> {
+    let engine = state.engine.clone();
+    // Cheap bookkeeping stays on the IPC thread so "which chat is visible" is
+    // never assigned out of order when the user switches chats quickly. A new
+    // generation also stops the relay refresh of the previous chat.
+    let generation = engine.begin_chat_switch();
+    engine.enter_chat(&chat_id).map_err(err)?;
+    // The relay pass (deletions + catch-up) runs *after* the local tail is on
+    // its way to the UI: a click must never wait for the network. It is
+    // cancelled at the next page boundary once another chat is opened.
+    let background = engine.clone();
+    let background_chat = chat_id.clone();
+    tauri::async_runtime::spawn(async move {
+        background
+            .refresh_chat_in_background(background_chat, generation)
+            .await;
+    });
+    blocking(move || engine.chat_window(&chat_id).map_err(err)).await
+}
+
+#[tauri::command]
+fn leave_chat(state: tauri::State<'_, AppState>) {
+    state.engine.leave_chat();
+}
+
+/// Resolve where a message lives so “jump to message” can route a channel
+/// comment to its `ChannelComments` thread and a feed post to the timeline.
+#[tauri::command]
+async fn message_location(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<Option<messeger_client_core::MessageLocation>, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.message_location(&message_id).map_err(err)).await
+}
+
+/// Open a chat at a specific message: the feed window is centred on the target
+/// so it is present even when it is older than the newest 500 rows.
+#[tauri::command]
+async fn open_chat_at(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    message_id: String,
+) -> Result<Vec<MessageView>, String> {
+    let engine = state.engine.clone();
+    let generation = engine.begin_chat_switch();
+    engine.enter_chat(&chat_id).map_err(err)?;
+    let background = engine.clone();
+    let background_chat = chat_id.clone();
+    tauri::async_runtime::spawn(async move {
+        background
+            .refresh_chat_in_background(background_chat, generation)
+            .await;
+    });
+    blocking(move || engine.messages_at(&chat_id, &message_id).map_err(err)).await
+}
+
+/// One page of local history above the first visible bubble. Reads SQLite only:
+/// the relay delivered it during catch-up, so scrolling up never hits the
+/// network and never re-decrypts the whole chat.
+#[tauri::command]
+async fn older_messages(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    before_id: String,
+    limit: Option<i64>,
+) -> Result<Vec<MessageView>, String> {
+    let engine = state.engine.clone();
+    let limit = limit.unwrap_or(messeger_client_core::CHAT_HISTORY_PAGE);
+    blocking(move || {
+        engine
+            .older_messages(&chat_id, &before_id, limit)
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+fn get_setting(state: tauri::State<'_, AppState>, key: String) -> Result<Option<String>, String> {
+    state.engine.db().get_setting(&key).map_err(err)
+}
+
+#[tauri::command]
+fn set_setting(
+    state: tauri::State<'_, AppState>,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    state.engine.db().set_setting(&key, &value).map_err(err)
+}
+
+/// Desktop window title shows the total unread counter: `(2) Связь — профиль alice`.
+#[tauri::command]
+fn update_window_title(app: tauri::AppHandle, unread: i64, profile: String) {
+    #[cfg(desktop)]
+    {
+        if let Some(window) = app.get_webview_window("main") {
+            let title = if unread > 0 {
+                format!("({unread}) Связь — профиль {profile}")
+            } else {
+                format!("Связь — профиль {profile}")
+            };
+            let _ = window.set_title(&title);
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, unread, profile);
+    }
+}
+
+#[tauri::command]
+async fn storage_stats(state: tauri::State<'_, AppState>) -> Result<StorageStats, String> {
+    // Walks the media cache on disk; off the window event loop.
+    let engine = state.engine.clone();
+    blocking(move || engine.storage_stats().map_err(err)).await
+}
+
+#[tauri::command]
+async fn chat_e2e_info(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+) -> Result<ChatE2eInfo, String> {
+    let engine = state.engine.clone();
+    engine.chat_e2e_info(&chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn media_payload(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<MediaPayload, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.media_payload(&message_id).map_err(err)).await
+}
+
+/// Status/mime/size only. The bytes travel through [`media_bytes`] as a raw
+/// response instead of a base64 string inside JSON.
+#[tauri::command]
+async fn media_payload_meta(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<MediaPayload, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.media_payload_meta(&message_id).map_err(err)).await
+}
+
+/// Raw decrypted media bytes. Tauri turns this into an `ArrayBuffer` on the JS
+/// side, so a 40 MiB video no longer costs a 54 MiB base64 string plus a UTF-8
+/// copy through the IPC bridge. An empty body means "not on disk"; the caller
+/// relies on `media_payload_meta.status` for the reason.
+#[tauri::command]
+async fn media_bytes(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let engine = state.engine.clone();
+    let bytes = blocking(move || engine.media_bytes(&message_id).map_err(err)).await?;
+    Ok(tauri::ipc::Response::new(bytes.unwrap_or_default()))
+}
+
+// -- mutations --------------------------------------------------------------
+
+#[tauri::command]
+async fn login(
+    state: tauri::State<'_, AppState>,
+    username: String,
+    password: String,
+) -> Result<LoginResult, String> {
+    let engine = state.engine.clone();
+    let outcome = engine.login(&username, &password).await.map_err(err)?;
+    Ok(match outcome {
+        LoginOutcome::Done(user) => LoginResult::Done { user },
+        LoginOutcome::TwoFactor { challenge_token } => LoginResult::TwoFactor { challenge_token },
+    })
+}
+
+/// Login reply for the UI: a finished session or a pending second factor.
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum LoginResult {
+    Done { user: UserDto },
+    TwoFactor { challenge_token: String },
+}
+
+/// Serialisable result of a password recovery.
+#[derive(serde::Serialize)]
+struct RecoveryResultUi {
+    user: UserDto,
+    strict: bool,
+    restored_identity: bool,
+    new_recovery_key: Option<String>,
+}
+
+#[tauri::command]
+async fn login_two_factor(
+    state: tauri::State<'_, AppState>,
+    challenge_token: String,
+    code: String,
+) -> Result<UserDto, String> {
+    let engine = state.engine.clone();
+    engine
+        .login_two_factor(&challenge_token, &code)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn recover_with_admin_code(
+    state: tauri::State<'_, AppState>,
+    username: String,
+    code: String,
+    new_password: String,
+) -> Result<RecoveryResultUi, String> {
+    let engine = state.engine.clone();
+    let outcome = engine
+        .recover_with_admin_code(&username, &code, &new_password)
+        .await
+        .map_err(err)?;
+    Ok(RecoveryResultUi {
+        user: outcome.user,
+        strict: outcome.strict,
+        restored_identity: outcome.restored_identity,
+        new_recovery_key: outcome.new_recovery_key,
+    })
+}
+
+#[tauri::command]
+async fn recover_with_key(
+    state: tauri::State<'_, AppState>,
+    username: String,
+    recovery_key: String,
+    new_password: String,
+) -> Result<RecoveryResultUi, String> {
+    let engine = state.engine.clone();
+    let outcome = engine
+        .recover_with_key(&username, &recovery_key, &new_password)
+        .await
+        .map_err(err)?;
+    Ok(RecoveryResultUi {
+        user: outcome.user,
+        strict: outcome.strict,
+        restored_identity: outcome.restored_identity,
+        new_recovery_key: outcome.new_recovery_key,
+    })
+}
+
+#[tauri::command]
+async fn security_status(state: tauri::State<'_, AppState>) -> Result<SecurityStatus, String> {
+    let engine = state.engine.clone();
+    engine.security_status().await.map_err(err)
+}
+
+#[tauri::command]
+async fn totp_setup(
+    state: tauri::State<'_, AppState>,
+    current_password: String,
+) -> Result<TotpSetupResponse, String> {
+    let engine = state.engine.clone();
+    engine.totp_setup(&current_password).await.map_err(err)
+}
+
+#[tauri::command]
+async fn totp_enable(
+    state: tauri::State<'_, AppState>,
+    code: String,
+) -> Result<TotpEnableResponse, String> {
+    let engine = state.engine.clone();
+    engine.totp_enable(&code).await.map_err(err)
+}
+
+#[tauri::command]
+async fn totp_disable(
+    state: tauri::State<'_, AppState>,
+    current_password: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine.totp_disable(&current_password).await.map_err(err)
+}
+
+#[tauri::command]
+async fn regenerate_backup_codes(
+    state: tauri::State<'_, AppState>,
+    current_password: String,
+) -> Result<BackupCodesResponse, String> {
+    let engine = state.engine.clone();
+    engine
+        .regenerate_backup_codes(&current_password)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn create_recovery_key(
+    state: tauri::State<'_, AppState>,
+    current_password: String,
+) -> Result<String, String> {
+    let engine = state.engine.clone();
+    engine
+        .create_recovery_key(&current_password)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn set_recovery_mode(
+    state: tauri::State<'_, AppState>,
+    strict: bool,
+    current_password: String,
+) -> Result<SecurityStatus, String> {
+    let engine = state.engine.clone();
+    engine
+        .set_recovery_mode(strict, &current_password)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn delete_recovery_key(
+    state: tauri::State<'_, AppState>,
+    current_password: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine
+        .delete_recovery_key(&current_password)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn admin_issue_recovery_code(
+    state: tauri::State<'_, AppState>,
+    user_id: String,
+) -> Result<AdminRecoveryCodeResponse, String> {
+    let engine = state.engine.clone();
+    engine
+        .admin_issue_recovery_code(&user_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn admin_revoke_recovery_codes(
+    state: tauri::State<'_, AppState>,
+    user_id: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine
+        .admin_revoke_recovery_codes(&user_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn admin_reset_totp(
+    state: tauri::State<'_, AppState>,
+    user_id: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine.admin_reset_totp(&user_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn restore_identity_from_escrow(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let engine = state.engine.clone();
+    engine.restore_identity_from_escrow().await.map_err(err)
+}
+
+#[tauri::command]
+async fn register(
+    state: tauri::State<'_, AppState>,
+    username: String,
+    password: String,
+    display_name: Option<String>,
+    invite_code: Option<String>,
+) -> Result<UserDto, String> {
+    let engine = state.engine.clone();
+    engine
+        .register(
+            &username,
+            &password,
+            display_name.as_deref(),
+            invite_code.as_deref(),
+        )
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn logout(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let engine = state.engine.clone();
+    let result = engine.logout_remote().await.map_err(err);
+    // A stale call flag would keep the next profile in “call” mode and pin the
+    // cold tray forever. Logout is the one place that owns the reset.
+    engine.stop_native_call();
+    set_native_call_active(false);
+    // The login screen must not inherit the previous profile's badge or an
+    // “пока вас не было” summary.
+    #[cfg(desktop)]
+    if result.is_ok() {
+        set_desktop_unread(&app, 0);
+        if let Some(state) = app.try_state::<DesktopUnread>() {
+            state.afk_reset();
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = app;
+    result
+}
+
+/// Password-protected identity backup (Stage 7.1). The returned JSON contains
+/// only ciphertext, so it can be copied to a new installation verbatim.
+#[tauri::command]
+async fn export_identity_backup(
+    state: tauri::State<'_, AppState>,
+    password: String,
+) -> Result<String, String> {
+    // Argon2id deliberately burns CPU for ~0.5 s: never on the UI thread.
+    let engine = state.engine.clone();
+    blocking(move || engine.export_identity_backup(&password).map_err(err)).await
+}
+
+#[tauri::command]
+async fn import_identity_backup(
+    state: tauri::State<'_, AppState>,
+    backup: String,
+    password: String,
+) -> Result<String, String> {
+    // Same Argon2id cost as the export path.
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine
+            .import_identity_backup(&backup, &password)
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn server_info(state: tauri::State<'_, AppState>) -> Result<ServerInfoResponse, String> {
+    let engine = state.engine.clone();
+    engine.server_info().await.map_err(err)
+}
+
+#[tauri::command]
+async fn validate_invite(
+    state: tauri::State<'_, AppState>,
+    code: String,
+) -> Result<InviteValidation, String> {
+    let engine = state.engine.clone();
+    engine.validate_invite(&code).await.map_err(err)
+}
+
+#[tauri::command]
+async fn revoke_invite(state: tauri::State<'_, AppState>, code: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine.revoke_invite(&code).await.map_err(err)
+}
+
+#[tauri::command]
+async fn admin_users(state: tauri::State<'_, AppState>) -> Result<Vec<AdminUserDto>, String> {
+    let engine = state.engine.clone();
+    engine.admin_users().await.map_err(err)
+}
+
+#[tauri::command]
+async fn submit_feedback(
+    state: tauri::State<'_, AppState>,
+    request: FeedbackRequest,
+) -> Result<FeedbackCreated, String> {
+    let engine = state.engine.clone();
+    engine.submit_feedback(request).await.map_err(err)
+}
+
+#[tauri::command]
+async fn admin_feedback(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<FeedbackReportDto>, String> {
+    let engine = state.engine.clone();
+    engine.admin_feedback().await.map_err(err)
+}
+
+#[tauri::command]
+async fn admin_set_feedback_status(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    status: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine
+        .admin_set_feedback_status(&id, &status)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn list_sessions(state: tauri::State<'_, AppState>) -> Result<Vec<SessionInfo>, String> {
+    let engine = state.engine.clone();
+    engine.list_sessions().await.map_err(err)
+}
+
+#[tauri::command]
+async fn revoke_session(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine.revoke_session(&session_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn change_password(
+    state: tauri::State<'_, AppState>,
+    current_password: String,
+    new_password: String,
+    revoke_other_sessions: bool,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine
+        .change_password(&current_password, &new_password, revoke_other_sessions)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn create_invite(
+    state: tauri::State<'_, AppState>,
+    max_uses: Option<i64>,
+    ttl_hours: Option<i64>,
+    label: Option<String>,
+) -> Result<InviteCodeInfo, String> {
+    let engine = state.engine.clone();
+    engine
+        .create_invite(max_uses, ttl_hours, label.as_deref())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn list_invites(state: tauri::State<'_, AppState>) -> Result<Vec<InviteCodeInfo>, String> {
+    let engine = state.engine.clone();
+    engine.list_invites().await.map_err(err)
+}
+
+#[tauri::command]
+async fn ice_config(state: tauri::State<'_, AppState>) -> Result<IceConfigResponse, String> {
+    let engine = state.engine.clone();
+    engine.ice_config().await.map_err(err)
+}
+
+/// Persist the relay address (kept for tooling; the consumer UI never shows it).
+#[tauri::command]
+fn set_server_url(state: tauri::State<'_, AppState>, url: String) -> Result<ProfileInfo, String> {
+    state.engine.set_server_url(&url).map_err(err)?;
+    Ok(state.engine.profile_info())
+}
+
+#[tauri::command]
+async fn create_chat(
+    state: tauri::State<'_, AppState>,
+    peer_username: String,
+) -> Result<ChatView, String> {
+    let engine = state.engine.clone();
+    engine.create_chat(&peer_username).await.map_err(err)
+}
+
+#[tauri::command]
+async fn create_group_chat(
+    state: tauri::State<'_, AppState>,
+    title: String,
+    description: Option<String>,
+    invitee_ids: Vec<String>,
+    is_channel: Option<bool>,
+    comments_enabled: Option<bool>,
+) -> Result<ChatView, String> {
+    let engine = state.engine.clone();
+    engine
+        .create_group_chat_with_flags(
+            &title,
+            description.as_deref(),
+            &invitee_ids,
+            is_channel.unwrap_or(false),
+            comments_enabled.unwrap_or(false),
+        )
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn update_channel_settings(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    is_channel: Option<bool>,
+    comments_enabled: Option<bool>,
+) -> Result<ChatView, String> {
+    let engine = state.engine.clone();
+    engine
+        .update_channel_settings(&chat_id, is_channel, comments_enabled)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn get_post_comments(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    post_id: String,
+    before_seq: Option<i64>,
+) -> Result<Vec<MessageView>, String> {
+    let engine = state.engine.clone();
+    engine
+        .get_post_comments(&chat_id, &post_id, before_seq)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn send_post_comment(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    post_id: String,
+    body: String,
+    reply_to_message_id: Option<String>,
+) -> Result<MessageView, String> {
+    let engine = state.engine.clone();
+    engine
+        .send_post_comment(&chat_id, &post_id, &body, reply_to_message_id.as_deref())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn send_post_comment_media(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    post_id: String,
+    kind: String,
+    filename: String,
+    mime: String,
+    data_b64: String,
+    duration_ms: Option<i64>,
+    caption: Option<String>,
+) -> Result<MessageView, String> {
+    let engine = state.engine.clone();
+    let media_kind: MediaKind = kind.parse().map_err(err)?;
+    let bytes = decode_payload(&data_b64)?;
+    engine
+        .send_post_comment_media(
+            &chat_id,
+            &post_id,
+            media_kind,
+            filename,
+            mime,
+            bytes,
+            duration_ms,
+            caption.as_deref(),
+        )
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn mark_channel_views(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    message_ids: Vec<String>,
+) -> Result<Vec<messeger_shared::ChannelViewCount>, String> {
+    let engine = state.engine.clone();
+    engine
+        .mark_channel_views(&chat_id, &message_ids)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn search_users(
+    state: tauri::State<'_, AppState>,
+    query: String,
+    limit: Option<i64>,
+) -> Result<Vec<UserSearchResult>, String> {
+    let engine = state.engine.clone();
+    engine.search_users(&query, limit).await.map_err(err)
+}
+
+#[tauri::command]
+async fn recent_contacts(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<UserSearchResult>, String> {
+    let engine = state.engine.clone();
+    engine.recent_contacts(None).await.map_err(err)
+}
+
+#[tauri::command]
+async fn list_group_invites(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<GroupInviteDto>, String> {
+    let engine = state.engine.clone();
+    engine.group_invites().await.map_err(err)
+}
+
+#[tauri::command]
+async fn accept_group_invite(
+    state: tauri::State<'_, AppState>,
+    invite_id: String,
+) -> Result<ChatView, String> {
+    let engine = state.engine.clone();
+    engine.accept_group_invite(&invite_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn decline_group_invite(
+    state: tauri::State<'_, AppState>,
+    invite_id: String,
+) -> Result<Vec<GroupInviteDto>, String> {
+    let engine = state.engine.clone();
+    engine.decline_group_invite(&invite_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn group_chat_invites(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+) -> Result<Vec<GroupInviteInfo>, String> {
+    let engine = state.engine.clone();
+    engine.group_chat_invites(&chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn invite_to_group(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    user_ids: Vec<String>,
+) -> Result<Vec<GroupInviteInfo>, String> {
+    let engine = state.engine.clone();
+    engine
+        .invite_to_group(&chat_id, &user_ids)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn cancel_group_invite(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    invite_id: String,
+) -> Result<Vec<GroupInviteInfo>, String> {
+    let engine = state.engine.clone();
+    engine
+        .cancel_group_invite(&chat_id, &invite_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn create_saved_chat(state: tauri::State<'_, AppState>) -> Result<ChatView, String> {
+    let engine = state.engine.clone();
+    engine.create_saved_chat().await.map_err(err)
+}
+
+#[tauri::command]
+async fn send_text(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    body: String,
+    reply_to_message_id: Option<String>,
+) -> Result<MessageView, String> {
+    let engine = state.engine.clone();
+    engine
+        .send_text(&chat_id, &body, reply_to_message_id.as_deref())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn edit_message(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+    body: String,
+) -> Result<MessageView, String> {
+    let engine = state.engine.clone();
+    engine.edit_message(&message_id, &body).await.map_err(err)
+}
+
+#[tauri::command]
+async fn delete_message(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+    for_everyone: bool,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine
+        .delete_message(&message_id, for_everyone)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn toggle_reaction(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+    emoji: String,
+) -> Result<Vec<ReactionDto>, String> {
+    let engine = state.engine.clone();
+    engine
+        .toggle_reaction(&message_id, &emoji)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn search_messages(
+    state: tauri::State<'_, AppState>,
+    chat_id: Option<String>,
+    query: String,
+    limit: Option<i64>,
+) -> Result<Vec<SearchHit>, String> {
+    let engine = state.engine.clone();
+    let limit = limit.unwrap_or(200);
+    blocking(move || {
+        engine
+            .search_messages(chat_id.as_deref(), &query, limit)
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+fn send_typing(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    is_typing: bool,
+) -> Result<(), String> {
+    state.engine.send_typing(&chat_id, is_typing).map_err(err)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn send_media(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    kind: String,
+    filename: String,
+    mime: String,
+    data_b64: String,
+    duration_ms: Option<i64>,
+    caption: Option<String>,
+) -> Result<MessageView, String> {
+    let engine = state.engine.clone();
+    let media_kind: MediaKind = kind.parse().map_err(err)?;
+    let bytes = decode_payload(&data_b64)?;
+    engine
+        .send_media(
+            &chat_id,
+            media_kind,
+            filename,
+            mime,
+            bytes,
+            duration_ms,
+            caption.as_deref(),
+        )
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+fn cancel_upload(state: tauri::State<'_, AppState>, message_id: String) -> bool {
+    state.engine.cancel_upload(&message_id)
+}
+
+#[tauri::command]
+async fn resume_upload(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<MessageView, String> {
+    let engine = state.engine.clone();
+    engine.resume_upload(&message_id).await.map_err(err)
+}
+
+#[tauri::command]
+fn pending_uploads(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<messeger_client_core::PendingUploadRow>, String> {
+    state.engine.pending_uploads().map_err(err)
+}
+
+#[tauri::command]
+async fn forward_message(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+    target_chat_id: String,
+) -> Result<MessageView, String> {
+    let engine = state.engine.clone();
+    engine
+        .forward_message(&message_id, &target_chat_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn send_call_history(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    payload: String,
+    call_id: Option<String>,
+) -> Result<MessageView, String> {
+    let engine = state.engine.clone();
+    engine
+        .send_call_history(&chat_id, &payload, call_id.as_deref())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn pin_message(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    message_id: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine.pin_message(&chat_id, &message_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn unpin_message(state: tauri::State<'_, AppState>, chat_id: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine.unpin_message(&chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+fn set_chat_muted(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    muted: bool,
+) -> Result<ChatView, String> {
+    state.engine.set_chat_muted(&chat_id, muted).map_err(err)
+}
+
+#[tauri::command]
+fn set_chat_pinned(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    pinned: bool,
+) -> Result<ChatView, String> {
+    state
+        .engine
+        .set_chat_pinned_chat(&chat_id, pinned)
+        .map_err(err)
+}
+
+#[tauri::command]
+fn set_chat_archived(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    archived: bool,
+) -> Result<ChatView, String> {
+    state
+        .engine
+        .set_chat_archived(&chat_id, archived)
+        .map_err(err)
+}
+
+#[tauri::command]
+fn mark_chat_read(state: tauri::State<'_, AppState>, chat_id: String) {
+    state.engine.mark_chat_read(&chat_id);
+}
+
+#[tauri::command]
+async fn set_chat_marked_unread(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    unread: bool,
+) -> Result<ChatView, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.set_chat_marked_unread(&chat_id, unread).map_err(err)).await
+}
+
+/// “Очистить историю”: local rows, cached media and search documents.
+#[tauri::command]
+async fn clear_chat_history(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.clear_chat_history(&chat_id).map_err(err)).await
+}
+
+/// “Удалить чат” in a direct chat: wipe locally and hide the row until a new
+/// message arrives. The relay copy is never touched.
+#[tauri::command]
+async fn delete_chat(state: tauri::State<'_, AppState>, chat_id: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.delete_chat_local(&chat_id).map_err(err)).await
+}
+
+#[tauri::command]
+fn set_disappear_ttl(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    ttl_secs: i64,
+) -> Result<ChatView, String> {
+    state
+        .engine
+        .set_disappear_ttl(&chat_id, ttl_secs)
+        .map_err(err)
+}
+
+#[tauri::command]
+fn pin_status(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    state.engine.pin_enabled().map_err(err)
+}
+
+#[tauri::command]
+fn set_pin(state: tauri::State<'_, AppState>, pin: String) -> Result<(), String> {
+    state.engine.set_pin(&pin).map_err(err)
+}
+
+#[tauri::command]
+fn verify_pin(state: tauri::State<'_, AppState>, pin: String) -> Result<bool, String> {
+    state.engine.verify_pin(&pin).map_err(err)
+}
+
+#[tauri::command]
+fn clear_pin(state: tauri::State<'_, AppState>, pin: String) -> Result<bool, String> {
+    state.engine.clear_pin(&pin).map_err(err)
+}
+
+#[tauri::command]
+async fn list_blocked_users(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<BlockedUserDto>, String> {
+    let engine = state.engine.clone();
+    engine.refresh_blocked_users().await.map_err(err)
+}
+
+#[tauri::command]
+async fn block_user(
+    state: tauri::State<'_, AppState>,
+    user_id: String,
+) -> Result<Vec<BlockedUserDto>, String> {
+    let engine = state.engine.clone();
+    engine.block_user(&user_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn unblock_user(
+    state: tauri::State<'_, AppState>,
+    user_id: String,
+) -> Result<Vec<BlockedUserDto>, String> {
+    let engine = state.engine.clone();
+    engine.unblock_user(&user_id).await.map_err(err)
+}
+
+#[tauri::command]
+fn current_platform() -> String {
+    std::env::consts::OS.to_string()
+}
+
+/// Presence reported by the mobile shell: `online` when the app is in front of
+/// the user, `offline` as soon as the WebView goes to the background. Desktop
+/// never calls this (its status comes from the Rust idle watchdog) and older
+/// UIs simply do not invoke it.
+#[tauri::command]
+fn set_presence(state: tauri::State<'_, AppState>, status: String) {
+    if let Some(status) = PresenceStatus::parse(&status) {
+        state.engine.set_presence(status);
+    }
+}
+
+/// Version of this build; the UI compares it with the newest published release.
+#[tauri::command]
+fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn check_update(
+    state: tauri::State<'_, AppState>,
+    platform: String,
+) -> Result<Option<ReleaseInfo>, String> {
+    let engine = state.engine.clone();
+    engine.check_update(&platform).await.map_err(err)
+}
+
+#[tauri::command]
+async fn download_update(
+    state: tauri::State<'_, AppState>,
+    release: ReleaseInfo,
+) -> Result<String, String> {
+    let engine = state.engine.clone();
+    let path = engine.download_update(&release).await.map_err(err)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Desktop: hand the downloaded installer to the OS. Android installs through
+/// the `MessegerApk` JavaScript bridge (FileProvider + ACTION_VIEW), so this
+/// command is a no-op there.
+#[tauri::command]
+fn install_update(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("пустой путь к обновлению".into());
+    }
+    if !std::path::Path::new(trimmed).exists() {
+        return Err("файл обновления не найден".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Desktop: seamless signed update through `tauri-plugin-updater`.
+///
+/// The frontend shows the progress bar from the `desktop-update-progress`
+/// events. Everything the NSIS installer has to replace is released before
+/// installation: the WebSocket worker, the tantivy writer (the Windows updater
+/// calls `std::process::exit`, which skips `Drop`) and the tray icon. User data
+/// stays in the profile directory and is never touched.
+#[tauri::command]
+async fn install_desktop_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        install_desktop_update_inner(app, state.engine.clone()).await
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state);
+        Err("автоматическое обновление доступно только в настольном приложении".into())
+    }
+}
+
+#[cfg(desktop)]
+async fn install_desktop_update_inner(
+    app: tauri::AppHandle,
+    engine: Arc<Engine>,
+) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let _ = app.emit(
+        "desktop-update-progress",
+        serde_json::json!({ "phase": "checking" }),
+    );
+
+    let updater = app.updater().map_err(|e| {
+        tracing::warn!("updater config: {e}");
+        "Автоматическое обновление недоступно. Скачайте установщик вручную.".to_string()
+    })?;
+    let update = updater.check().await.map_err(|e| {
+        tracing::warn!("updater check: {e}");
+        "Не удалось проверить обновление. Проверьте подключение к интернету.".to_string()
+    })?;
+    let Some(update) = update else {
+        return Err("Новых версий не найдено".into());
+    };
+
+    let version = update.version.clone();
+    tracing::info!("desktop update {version}: downloading");
+
+    let progress_app = app.clone();
+    let progress_version = version.clone();
+    let mut downloaded: u64 = 0;
+    let bytes = update
+        .download(
+            move |chunk, total| {
+                downloaded += chunk as u64;
+                let _ = progress_app.emit(
+                    "desktop-update-progress",
+                    serde_json::json!({
+                        "phase": "downloading",
+                        "downloaded": downloaded,
+                        "total": total.unwrap_or(0),
+                        "version": progress_version,
+                    }),
+                );
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!("updater download: {e}");
+            use tauri_plugin_updater::Error as UpdaterError;
+            match &e {
+                UpdaterError::Minisign(_)
+                | UpdaterError::Base64(_)
+                | UpdaterError::SignatureUtf8(_)
+                | UpdaterError::SignedVersionMismatch { .. }
+                | UpdaterError::MissingSignedVersion => {
+                    "Не удалось проверить подпись обновления. Скачайте установщик вручную."
+                        .to_string()
+                }
+                UpdaterError::ReleaseNotFound
+                | UpdaterError::TargetNotFound(_)
+                | UpdaterError::TargetsNotFound(_) => {
+                    "Сервер ещё не отдаёт обновление для этой версии. Скачайте установщик вручную."
+                        .to_string()
+                }
+                _ => {
+                    "Не удалось скачать обновление. Проверьте подключение к интернету.".to_string()
+                }
+            }
+        })?;
+
+    // Release every file handle the installer must replace before it runs.
+    engine.stop_ws();
+    engine.db().flush_search_index();
+    if let Some(tray) = app.remove_tray_by_id("messeger-tray") {
+        drop(tray);
+    }
+    if let Some(toast) = app.get_webview_window("toast") {
+        let _ = toast.destroy();
+    }
+    EXPLICIT_QUIT.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = app.emit(
+        "desktop-update-progress",
+        serde_json::json!({ "phase": "installing", "version": version }),
+    );
+
+    update.install(&bytes).map_err(|e| {
+        tracing::warn!("updater install: {e}");
+        "Не удалось установить обновление: подпись не совпала или файл повреждён.".to_string()
+    })?;
+
+    // Windows exits inside `install()` after launching the NSIS installer in
+    // passive mode. macOS/Linux keep running and are restarted here.
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app.emit(
+            "desktop-update-progress",
+            serde_json::json!({ "phase": "restarting", "version": version }),
+        );
+        app.restart();
+    }
+    #[cfg(target_os = "windows")]
+    Ok(())
+}
+
+#[tauri::command]
+async fn export_sync_bundle(
+    state: tauri::State<'_, AppState>,
+    passphrase: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine.export_sync_bundle(&passphrase).await.map_err(err)
+}
+
+#[tauri::command]
+async fn import_sync_bundle(
+    state: tauri::State<'_, AppState>,
+    passphrase: String,
+) -> Result<usize, String> {
+    let engine = state.engine.clone();
+    engine.import_sync_bundle(&passphrase).await.map_err(err)
+}
+
+#[tauri::command]
+fn save_chat_draft(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    draft: Option<String>,
+) -> Result<(), String> {
+    state
+        .engine
+        .set_chat_draft(&chat_id, draft.as_deref())
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn notify(app: tauri::AppHandle, title: String, body: String) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .map_err(|e| e.to_string())
+}
+
+/// Open a web link in the system browser. Only http(s) URLs are accepted so a
+/// crafted message body cannot launch arbitrary handlers on the host.
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("разрешены только http(s)-ссылки".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn upload_my_avatar(
+    state: tauri::State<'_, AppState>,
+    data_b64: String,
+) -> Result<AvatarUploadResponse, String> {
+    let engine = state.engine.clone();
+    let bytes = decode_payload(&data_b64)?;
+    engine.upload_my_avatar(bytes).await.map_err(err)
+}
+
+#[tauri::command]
+async fn delete_my_avatar(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine.delete_my_avatar().await.map_err(err)
+}
+
+#[tauri::command]
+async fn upload_chat_avatar(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    data_b64: String,
+) -> Result<AvatarUploadResponse, String> {
+    let engine = state.engine.clone();
+    let bytes = decode_payload(&data_b64)?;
+    engine
+        .upload_chat_avatar(&chat_id, bytes)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn delete_chat_avatar(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine.delete_chat_avatar(&chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn avatar_data(
+    state: tauri::State<'_, AppState>,
+    avatar_id: String,
+    hash: String,
+) -> Result<String, String> {
+    let engine = state.engine.clone();
+    let bytes = engine.avatar_bytes(&avatar_id, &hash).await.map_err(err)?;
+    Ok(format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+#[tauri::command]
+async fn set_cache_limit(
+    state: tauri::State<'_, AppState>,
+    bytes: u64,
+) -> Result<StorageStats, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.set_cache_limit(bytes).map_err(err)).await
+}
+
+#[tauri::command]
+async fn clear_cache(state: tauri::State<'_, AppState>) -> Result<StorageStats, String> {
+    // Deleting the cache touches thousands of files and rows.
+    let engine = state.engine.clone();
+    blocking(move || engine.clear_cache().map_err(err)).await
+}
+
+#[tauri::command]
+async fn clear_cache_filtered(
+    state: tauri::State<'_, AppState>,
+    chat_id: Option<String>,
+    types: Vec<String>,
+    include_protected: bool,
+) -> Result<StorageStats, String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine
+            .clear_cache_filtered(chat_id, types, include_protected)
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+fn set_media_protected(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+    protected: bool,
+) -> Result<StorageStats, String> {
+    state
+        .engine
+        .set_media_protected(&message_id, protected)
+        .map_err(err)
+}
+
+#[tauri::command]
+fn auto_download_max_bytes(state: tauri::State<'_, AppState>) -> u64 {
+    state.engine.auto_download_max_bytes()
+}
+
+#[tauri::command]
+fn set_auto_download_max_bytes(
+    state: tauri::State<'_, AppState>,
+    bytes: u64,
+) -> Result<u64, String> {
+    state.engine.set_auto_download_max_bytes(bytes).map_err(err)
+}
+
+#[tauri::command]
+async fn download_deferred_media(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<MediaPayload, String> {
+    let engine = state.engine.clone();
+    engine
+        .download_deferred_media(&message_id)
+        .await
+        .map_err(err)
+}
+
+/// Save one attachment into the user download folder with real byte progress.
+///
+/// The ciphertext is streamed to disk, decrypted frame by frame and written
+/// there; only progress events and the final path reach the UI, so a 200 MiB
+/// file never crosses the IPC bridge.
+#[tauri::command]
+async fn download_file_with_progress(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<messeger_client_core::DownloadedFile, String> {
+    let engine = state.engine.clone();
+    let dir = file_download_dir(&app)?;
+    engine
+        .download_file_to(&message_id, &dir)
+        .await
+        .map_err(err)
+}
+
+/// Stop an in-flight save. The `.download` part stays on disk, so pressing
+/// «Скачать» again resumes from the byte it reached.
+#[tauri::command]
+fn cancel_file_download(state: tauri::State<'_, AppState>, message_id: String) {
+    state.engine.cancel_file_download(&message_id);
+}
+
+/// Open a file that is already on this device. Never downloads: a missing file
+/// returns an error and the UI switches back to «Скачать».
+#[tauri::command]
+async fn open_downloaded_file(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    let file = blocking(move || engine.downloaded_file(&message_id).map_err(err)).await?;
+    let file = file.ok_or_else(|| "файл ещё не скачан".to_string())?;
+    open_saved_path(Path::new(&file.path), &file.mime)
+}
+
+/// Show the saved file in the OS file manager (Windows: Explorer with the file
+/// selected). A no-op on Android, where the share sheet is the useful action.
+#[tauri::command]
+async fn reveal_downloaded_file(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    let file = blocking(move || engine.downloaded_file(&message_id).map_err(err)).await?;
+    let file = file.ok_or_else(|| "файл ещё не скачан".to_string())?;
+    reveal_saved_path(Path::new(&file.path))
+}
+
+/// Android: offer the saved file through the share sheet (`ACTION_SEND`).
+#[tauri::command]
+async fn share_downloaded_file(
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    let file = blocking(move || engine.downloaded_file(&message_id).map_err(err)).await?;
+    let file = file.ok_or_else(|| "файл ещё не скачан".to_string())?;
+    #[cfg(target_os = "android")]
+    {
+        android_files::share_file(Path::new(&file.path), &file.mime)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        open_saved_path(Path::new(&file.path), &file.mime)
+    }
+}
+
+/// Downloads folder for attachments: `Downloads/Связь` on desktop and the
+/// app-specific external `Download/Связь` on Android (covered by the manifest
+/// `FileProvider` paths).
+fn file_download_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    #[cfg(desktop)]
+    {
+        let _ = app;
+        messeger_client_core::default_download_dir()
+            .ok_or_else(|| "не удалось определить папку загрузок".to_string())
+    }
+    #[cfg(mobile)]
+    {
+        if let Ok(dir) = app.path().download_dir() {
+            return Ok(dir.join("Связь"));
+        }
+        app.path()
+            .app_data_dir()
+            .map(|dir| dir.join("downloads"))
+            .map_err(|e| format!("папка загрузок: {e}"))
+    }
+}
+
+fn open_saved_path(path: &Path, mime: &str) -> Result<(), String> {
+    if !path.exists() {
+        return Err("файл не найден на устройстве".into());
+    }
+    #[cfg(target_os = "android")]
+    {
+        return android_files::open_file(path, mime);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = mime;
+        // Explorer on a file path opens it with the registered handler and
+        // quotes spaces itself, unlike `cmd /C start`. Its exit code is
+        // meaningless, so only a spawn failure is reported.
+        std::process::Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("не удалось открыть файл: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = mime;
+        return std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("не удалось открыть файл: {e}"));
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        let _ = mime;
+        return std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("не удалось открыть файл: {e}"));
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (path, mime);
+        Err("открытие файлов на этом устройстве недоступно".into())
+    }
+}
+
+fn reveal_saved_path(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("файл не найден на устройстве".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // `explorer /select,<path>` opens the folder with the file highlighted.
+        let arg = format!("/select,{}", path.display());
+        std::process::Command::new("explorer")
+            .arg(arg)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("не удалось открыть папку: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("не удалось открыть папку: {e}"));
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        let parent = path.parent().unwrap_or(path);
+        return std::process::Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("не удалось открыть папку: {e}"));
+    }
+    #[cfg(target_os = "android")]
+    {
+        // Android has no user-facing file manager path into app storage; the
+        // UI offers “Поделиться” instead, so this stays a harmless no-op.
+        let _ = path;
+        Ok(())
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = path;
+        Err("показать файл в папке на этом устройстве нельзя".into())
+    }
+}
+
+// -- group management -------------------------------------------------------
+
+#[tauri::command]
+async fn rename_chat(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    title: String,
+) -> Result<ChatView, String> {
+    let engine = state.engine.clone();
+    engine.rename_chat(&chat_id, &title).await.map_err(err)
+}
+
+#[tauri::command]
+async fn update_chat_description(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    description: String,
+) -> Result<ChatView, String> {
+    let engine = state.engine.clone();
+    engine
+        .update_chat_description(&chat_id, &description)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn set_profile(
+    state: tauri::State<'_, AppState>,
+    display_name: Option<String>,
+    bio: Option<String>,
+) -> Result<UserDto, String> {
+    let engine = state.engine.clone();
+    engine
+        .set_profile(display_name.as_deref(), bio.as_deref())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn set_read_receipts(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<UserDto, String> {
+    let engine = state.engine.clone();
+    engine.set_read_receipts(enabled).await.map_err(err)
+}
+
+#[tauri::command]
+async fn list_chat_media(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    category: String,
+) -> Result<Vec<MessageView>, String> {
+    // A media feed is a paginated SQLite query plus blob decryption.
+    let engine = state.engine.clone();
+    blocking(move || engine.chat_media(&chat_id, &category).map_err(err)).await
+}
+
+#[tauri::command]
+async fn chat_media_counts(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+) -> Result<Vec<MediaCategoryCount>, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.chat_media_counts(&chat_id).map_err(err)).await
+}
+
+#[tauri::command]
+async fn add_member(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    username: String,
+) -> Result<Vec<ChatMemberKey>, String> {
+    let engine = state.engine.clone();
+    engine.add_member(&chat_id, &username).await.map_err(err)
+}
+
+#[tauri::command]
+async fn kick_member(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    user_id: String,
+) -> Result<Vec<ChatMemberKey>, String> {
+    let engine = state.engine.clone();
+    engine.kick_member(&chat_id, &user_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn set_member_role(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    user_id: String,
+    role: String,
+) -> Result<Vec<ChatMemberKey>, String> {
+    let role =
+        ChatMemberRole::from_str_opt(&role).ok_or_else(|| format!("неизвестная роль: {role}"))?;
+    let engine = state.engine.clone();
+    engine
+        .set_member_role(&chat_id, &user_id, role)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn leave_group(state: tauri::State<'_, AppState>, chat_id: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine.leave_group(&chat_id).await.map_err(err)
+}
+
+// -- export -----------------------------------------------------------------
+
+/// Copy the decrypted cached file to the device (Downloads/Связь).
+/// Returns the absolute path that was written.
+#[tauri::command]
+async fn export_cached_media(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    message_id: String,
+    suggested_name: String,
+) -> Result<String, String> {
+    // Decrypting the cached blob and writing the target file are both disk-bound.
+    let base = export_dir(&app)?;
+    let engine = state.engine.clone();
+    blocking(move || {
+        let Some((bytes, row)) = engine.cached_media_bytes(&message_id).map_err(err)? else {
+            return Err("файл отсутствует в локальном кэше".into());
+        };
+        std::fs::create_dir_all(&base).map_err(|e| format!("создать папку: {e}"))?;
+        let name = if suggested_name.trim().is_empty() {
+            let ext = messeger_client_core::ext_for_mime(&row.mime);
+            format!("svyaz-{}.{}", short_id(&message_id), ext)
+        } else {
+            sanitize_file_name(&suggested_name)
+        };
+        let mut target = base.join(&name);
+        if target.exists() {
+            let stem = Path::new(&name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let ext = Path::new(&name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| format!(".{e}"))
+                .unwrap_or_default();
+            for n in 1..1000 {
+                let candidate = base.join(format!("{stem} ({n}){ext}"));
+                if !candidate.exists() {
+                    target = candidate;
+                    break;
+                }
+            }
+        }
+        std::fs::write(&target, &bytes).map_err(|e| format!("запись файла: {e}"))?;
+        Ok(target.to_string_lossy().to_string())
+    })
+    .await
+}
+
+fn short_id(id: &str) -> String {
+    id.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect()
+}
+
+fn sanitize_file_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').to_string();
+    if trimmed.is_empty() {
+        "svyaz-file".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+/// Downloads folder for this platform.
+fn export_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    #[cfg(desktop)]
+    {
+        let _ = app;
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        {
+            return Ok(home.join("Downloads").join("Связь"));
+        }
+    }
+    #[cfg(mobile)]
+    {
+        if let Ok(dir) = app.path().download_dir() {
+            return Ok(dir.join("Связь"));
+        }
+        if let Ok(dir) = app.path().app_data_dir() {
+            return Ok(dir.join("exports"));
+        }
+    }
+    Err("не удалось определить папку загрузок".into())
+}
+
+// -- calls ------------------------------------------------------------------
+
+#[tauri::command]
+fn start_call(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    kind: String,
+    invitee_ids: Vec<String>,
+) -> Result<(), String> {
+    let kind: CallKind = kind.parse().map_err(err)?;
+    state
+        .engine
+        .start_call(&chat_id, kind, &invitee_ids)
+        .map_err(err)
+}
+
+#[tauri::command]
+fn accept_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
+    state.engine.accept_call(&call_id).map_err(err)
+}
+
+#[tauri::command]
+fn decline_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
+    state.engine.decline_call(&call_id).map_err(err)
+}
+
+#[tauri::command]
+fn leave_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
+    state.engine.leave_call(&call_id).map_err(err)
+}
+
+#[tauri::command]
+fn end_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
+    state.engine.end_call(&call_id).map_err(err)
+}
+
+#[tauri::command]
+fn set_call_media_state(
+    state: tauri::State<'_, AppState>,
+    call_id: String,
+    muted: bool,
+    camera_on: bool,
+    screen_sharing: bool,
+) -> Result<(), String> {
+    state
+        .engine
+        .set_call_media_state(&call_id, muted, camera_on, screen_sharing)
+        .map_err(err)
+}
+
+#[tauri::command]
+fn send_call_signal(
+    state: tauri::State<'_, AppState>,
+    call_id: String,
+    to_user_id: String,
+    signal: CallSignal,
+) -> Result<(), String> {
+    state
+        .engine
+        .send_call_signal(&call_id, &to_user_id, signal)
+        .map_err(err)
+}
+
+#[tauri::command]
+fn get_active_call(state: tauri::State<'_, AppState>) -> Option<CallDto> {
+    state.engine.active_call()
+}
+
+// -- group calls (SFU) --------------------------------------------------------
+
+#[tauri::command]
+async fn get_group_call(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+) -> Result<GroupCallInfo, String> {
+    let engine = state.engine.clone();
+    engine.group_call_info(&chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+fn group_call_join(state: tauri::State<'_, AppState>, chat_id: String) -> Result<(), String> {
+    state.engine.group_call_join(&chat_id).map_err(err)
+}
+
+#[tauri::command]
+fn group_call_sdp(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    sdp: String,
+    kind: String,
+) -> Result<(), String> {
+    state
+        .engine
+        .group_call_sdp(&chat_id, &sdp, &kind)
+        .map_err(err)
+}
+
+#[tauri::command]
+fn group_call_ice(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    candidate: String,
+) -> Result<(), String> {
+    state
+        .engine
+        .group_call_ice(&chat_id, &candidate)
+        .map_err(err)
+}
+
+#[tauri::command]
+fn group_call_state(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    muted: Option<bool>,
+    video: Option<bool>,
+    screen: Option<bool>,
+    audio_level: Option<f32>,
+) -> Result<(), String> {
+    state
+        .engine
+        .group_call_state(&chat_id, muted, video, screen, audio_level)
+        .map_err(err)
+}
+
+#[tauri::command]
+fn group_call_leave(state: tauri::State<'_, AppState>, chat_id: String) -> Result<(), String> {
+    state.engine.group_call_leave(&chat_id).map_err(err)
+}
+
+// -- native voice engine (stage 3A) -----------------------------------------
+//
+// The audio threads own their state, so these commands are thin. Opening a
+// device can take a few hundred milliseconds (WASAPI exclusive mode, a USB
+// headset waking up), so the mutating ones go to the blocking pool instead of
+// stalling the window event loop.
+
+#[tauri::command]
+async fn audio_list_devices(state: tauri::State<'_, AppState>) -> Result<AudioDevices, String> {
+    // WASAPI/COM enumerates on the UI STA thread if left synchronous, which can
+    // deadlock when a device is being plugged in; use the blocking pool.
+    let engine = state.engine.clone();
+    blocking(move || engine.audio_devices().map_err(err)).await
+}
+
+#[tauri::command]
+fn audio_get_settings(state: tauri::State<'_, AppState>) -> AudioSettings {
+    state.engine.audio_settings()
+}
+
+#[tauri::command]
+async fn audio_set_settings(
+    state: tauri::State<'_, AppState>,
+    settings: AudioSettings,
+) -> Result<AudioSettings, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.set_audio_settings(settings).map_err(err)).await
+}
+
+/// Start the “проверить микрофон” test. Levels are pushed as an `audio_level`
+/// event at ~18 Hz; the callback runs on the capture thread, so it only emits.
+#[tauri::command]
+async fn audio_start_mic_test(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    loopback: bool,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    let level_app = app.clone();
+    let error_app = app.clone();
+    let on_level: LevelCallback = Arc::new(move |level: messeger_client_core::AudioLevel| {
+        let _ = level_app.emit("audio_level", level);
+    });
+    let on_error: ErrorCallback = Arc::new(move |message: String| {
+        let _ = error_app.emit("audio_error", message);
+    });
+    blocking(move || {
+        engine
+            .start_audio_mic_test(loopback, on_level, on_error)
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn audio_stop_mic_test(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine.stop_audio_mic_test();
+        Ok(())
+    })
+    .await
+}
+
+// -- native call session (stage 3Б-2) ----------------------------------------
+//
+// The UI keeps driving signalling through the same WebSocket as before; only
+// the media plane moves into `messeger-native-call`. Every command is a thin
+// wrapper over `Engine`, and events leave as `native_call_event` with a flat
+// tagged JSON shape (`{ "type": "local_sdp", ... }`).
+
+/// One `stun:`/`turn:` entry from `/api/calls/ice-config` as the UI passes it.
+///
+/// The browser `RTCIceServer` shape allows both `urls: "stun:..."` and
+/// `urls: ["stun:..."]`; the frontend forwards it untouched, so accept both.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct NativeIceServerDto {
+    urls: StringOrVec,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    credential: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrVec {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(url) => vec![url],
+            Self::Many(urls) => urls,
+        }
+    }
+}
+
+/// Flat, tagged payload of the `native_call_event` Tauri event.
+#[derive(Clone, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum NativeCallUiEvent {
+    LocalSdp {
+        kind: &'static str,
+        sdp: String,
+    },
+    LocalIce {
+        candidate: String,
+    },
+    IceState {
+        state: &'static str,
+    },
+    AudioLevel {
+        rms: f32,
+        peak: f32,
+        vad: f32,
+        denoised: bool,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl NativeCallUiEvent {
+    fn from_event(event: NativeCallEvent) -> Self {
+        match event {
+            NativeCallEvent::LocalSdp { kind, sdp } => Self::LocalSdp {
+                kind: match kind {
+                    SdpKind::Offer => "offer",
+                    SdpKind::Answer => "answer",
+                },
+                sdp,
+            },
+            NativeCallEvent::LocalIce { candidate } => Self::LocalIce { candidate },
+            NativeCallEvent::IceState(state) => Self::IceState {
+                state: match state {
+                    NativeIceState::New => "new",
+                    NativeIceState::Checking => "checking",
+                    NativeIceState::Connected => "connected",
+                    NativeIceState::Completed => "completed",
+                    NativeIceState::Disconnected => "disconnected",
+                    NativeIceState::Closed => "closed",
+                },
+            },
+            NativeCallEvent::AudioLevel(level) => Self::AudioLevel {
+                rms: level.rms,
+                peak: level.peak,
+                vad: level.vad,
+                denoised: level.denoised,
+            },
+            NativeCallEvent::Error(message) => Self::Error { message },
+        }
+    }
+}
+
+/// Envelope of every `native_call_event`: the monotonic `session_id` lets the
+/// UI drop late events from a call that has already been stopped and replaced.
+#[derive(Clone, serde::Serialize)]
+struct NativeCallEnvelope {
+    session_id: u64,
+    #[serde(flatten)]
+    event: NativeCallUiEvent,
+}
+
+/// Mirror the frontend call flag without duplicating the `set_call_active`
+/// command: the native session pins the cold tray exactly like a WebRTC call.
+fn set_native_call_active(active: bool) {
+    #[cfg(desktop)]
+    CALL_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(desktop))]
+    let _ = active;
+}
+
+#[tauri::command]
+async fn native_call_get_enabled(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let engine = state.engine.clone();
+    blocking(move || Ok(engine.native_calls_enabled())).await
+}
+
+#[tauri::command]
+async fn native_call_set_enabled(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.set_native_calls_enabled(enabled).map_err(err)).await
+}
+
+#[tauri::command]
+async fn native_call_start(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    mode: String,
+    ice_servers: Vec<NativeIceServerDto>,
+) -> Result<u64, String> {
+    let mode = match mode.as_str() {
+        "peer_offerer" => CallMode::PeerOfferer,
+        "peer_answerer" => CallMode::PeerAnswerer,
+        "sfu" => CallMode::SfuParticipant,
+        other => return Err(format!("неизвестный режим звонка: {other}")),
+    };
+    let ice_servers: Vec<NativeIceServerConfig> = ice_servers
+        .into_iter()
+        .map(|server| NativeIceServerConfig {
+            urls: server.urls.into_vec(),
+            username: server.username,
+            credential: server.credential,
+        })
+        .collect();
+    // Monotonic per process: the UI compares it strictly instead of relying on
+    // event arrival order.
+    let session_id = NATIVE_CALL_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let engine = state.engine.clone();
+    let event_app = app.clone();
+    let on_event: Arc<dyn Fn(NativeCallEvent) + Send + Sync + 'static> =
+        Arc::new(move |event: NativeCallEvent| {
+            let _ = event_app.emit(
+                "native_call_event",
+                NativeCallEnvelope {
+                    session_id,
+                    event: NativeCallUiEvent::from_event(event),
+                },
+            );
+        });
+    blocking(move || {
+        engine
+            .start_native_call(mode, ice_servers, on_event)
+            .map_err(err)
+    })
+    .await?;
+    // Never touch the shared `CALL_ACTIVE` here: the UI already keeps it set
+    // while a WebRTC room is on screen, and a native fallback must not pin the
+    // cold tray on its own (N1).
+    Ok(session_id)
+}
+
+#[tauri::command]
+async fn native_call_apply_sdp(
+    state: tauri::State<'_, AppState>,
+    kind: String,
+    sdp: String,
+) -> Result<(), String> {
+    let kind = match kind.as_str() {
+        "offer" => SdpKind::Offer,
+        "answer" => SdpKind::Answer,
+        other => return Err(format!("неизвестный тип SDP: {other}")),
+    };
+    let engine = state.engine.clone();
+    blocking(move || engine.native_call_apply_sdp(kind, sdp).map_err(err)).await
+}
+
+#[tauri::command]
+async fn native_call_add_ice(
+    state: tauri::State<'_, AppState>,
+    candidate: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.native_call_add_ice(candidate).map_err(err)).await
+}
+
+#[tauri::command]
+async fn native_call_set_muted(
+    state: tauri::State<'_, AppState>,
+    muted: bool,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine.native_call_set_muted(muted);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn native_call_stop(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine.stop_native_call();
+        Ok(())
+    })
+    .await?;
+    // A native stop is also the first half of a fallback to WebRTC. Clearing
+    // `CALL_ACTIVE` here would let the next close unload the WebView while the
+    // WebRTC call is still running (N1); the UI owns that flag.
+    Ok(())
+}
+
+/// The UI reports whether a call room is on screen (ringing or joined). The
+/// cold tray never unloads the WebView while this is true, otherwise a close
+/// during a call would tear down WebRTC.
+#[tauri::command]
+fn set_call_active(active: bool) {
+    #[cfg(desktop)]
+    CALL_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(desktop))]
+    let _ = active;
+}
+
+/// Drain events produced while the main WebView did not exist (cold tray).
+/// The UI calls this once after mounting its `engine-event` listener.
+#[tauri::command]
+fn take_pending_wakeup(state: tauri::State<'_, PendingWakeup>) -> Vec<serde_json::Value> {
+    let count = state.len();
+    let events = state.drain();
+    if count > 0 {
+        tracing::info!("cold tray: replaying {count} buffered UI events");
+    }
+    events
+}
+
+/// Desktop: profile comes from `--profile` / `MESSENGER_PROFILE`.
+/// Android: there is no CLI, so use the app's private data directory.
+fn profile_location(app: &tauri::App) -> Result<(String, PathBuf), String> {
+    #[cfg(desktop)]
+    {
+        let _ = app;
+        Ok(messeger_client_core::resolve_profile())
+    }
+    #[cfg(mobile)]
+    {
+        let raw = std::env::var("MESSENGER_PROFILE").unwrap_or_else(|_| "default".to_string());
+        let profile: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let profile = if profile.is_empty() {
+            "default".to_string()
+        } else {
+            profile
+        };
+        let base = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("app data dir: {e}"))?;
+        Ok((profile.clone(), base.join("profiles").join(profile)))
+    }
+}
+
+/// Monotonic id for the `native_call_event` stream. A new `native_call_start`
+/// always gets a larger value, so the UI can ignore events that arrive after
+/// its call has been stopped.
+static NATIVE_CALL_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Set by the tray “quit” item so the `ExitRequested` handler lets the process
+/// finish and the close handler stops swallowing window closes.
+#[cfg(desktop)]
+static EXPLICIT_QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Mirrors the UI: true from the moment a call room appears (ringing or joined)
+/// until it ends. Cold-tray destruction is disabled while this is set.
+#[cfg(desktop)]
+static CALL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `true` unless the setting is explicitly `"0"` (all shell flags default on).
+#[cfg(desktop)]
+fn setting_flag(engine: &Engine, key: &str, default: bool) -> bool {
+    engine
+        .db()
+        .get_setting(key)
+        .ok()
+        .flatten()
+        .map(|value| value != "0")
+        .unwrap_or(default)
+}
+
+/// Notification previews are off when privacy mode is off **or** a PIN lock is
+/// configured (the lock screen has not been unlocked, so the tray must not leak
+/// message text).
+#[cfg(desktop)]
+fn notify_preview_enabled(engine: &Engine) -> bool {
+    let setting = match engine
+        .db()
+        .get_setting("notify_show_preview")
+        .ok()
+        .flatten()
+    {
+        Some(value) => value,
+        None => engine
+            .db()
+            .get_setting("notify_show_text")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "1".to_string()),
+    };
+    let pin_configured = engine
+        .db()
+        .get_setting("pin_hash")
+        .ok()
+        .flatten()
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
+    setting == "1" && !pin_configured
+}
+
+#[cfg(desktop)]
+fn message_preview(message: &MessageView) -> String {
+    if let Some(body) = message
+        .body
+        .as_deref()
+        .map(|body| body.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|body| !body.is_empty())
+    {
+        return body.chars().take(140).collect();
+    }
+    match message.media_kind.as_deref() {
+        Some("photo") => "📷 Фото".to_string(),
+        Some("video") => "🎥 Видео".to_string(),
+        Some("video_note") => "⭕ Видеосообщение".to_string(),
+        Some("voice") => "🎤 Голосовое сообщение".to_string(),
+        Some("audio") => "🎵 Аудио".to_string(),
+        Some("file") => "📎 Файл".to_string(),
+        _ => "Новое сообщение".to_string(),
+    }
+}
+
+/// Native Windows notification used when the main WebView does not exist.
+/// The in-app corner cards are driven by React; with no WebView alive this is
+/// the only surface left, so it has to respect mute, privacy mode and the PIN.
+#[cfg(desktop)]
+fn notify_without_window(app: &tauri::AppHandle, engine: &Engine, message: &MessageView) {
+    if message.is_mine || matches!(message.kind.as_str(), "system" | "call") {
+        return;
+    }
+    let chats = match engine.list_chats() {
+        Ok(chats) => chats,
+        Err(error) => {
+            tracing::debug!("hidden notify: list_chats failed: {error}");
+            return;
+        }
+    };
+    let Some(chat) = chats.into_iter().find(|chat| chat.id == message.chat_id) else {
+        return;
+    };
+    if chat.muted {
+        return;
+    }
+
+    let (title, body) = if notify_preview_enabled(engine) {
+        (chat.title, message_preview(message))
+    } else {
+        ("Связь".to_string(), "Новое сообщение".to_string())
+    };
+    // The chat id travels inside the notification payload: Windows gives the
+    // click handler the notification data back, so a late click still opens
+    // the chat it belongs to even if newer messages arrived meanwhile.
+    use tauri_plugin_notification::NotificationExt;
+    if let Err(error) = app
+        .notification()
+        .builder()
+        .title(&title)
+        .body(&body)
+        .extra("chat_id", &message.chat_id)
+        .show()
+    {
+        tracing::debug!("hidden notify failed: {error}");
+    }
+}
+
+// -- desktop toast overlay --------------------------------------------------
+
+// Overlay geometry/helpers exist only where the overlay window does; on
+// Android they would be dead code (and `-D warnings` fails the mobile build).
+#[cfg(desktop)]
+const TOAST_WIDTH: f64 = 360.0;
+#[cfg(desktop)]
+const TOAST_MARGIN: f64 = 14.0;
+
+/// One card queued in the separate `toast` window. Contents are produced on the
+/// main window (avatar bytes included) and never leave the machine.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToastPayload {
+    id: String,
+    chat_id: String,
+    title: String,
+    body: String,
+    avatar_data_url: Option<String>,
+    kind: String,
+    call_id: Option<String>,
+    is_video: Option<bool>,
+}
+
+#[derive(Default)]
+struct ToastQueue {
+    items: std::sync::Mutex<Vec<ToastPayload>>,
+}
+
+fn toast_items(state: &ToastQueue) -> Vec<ToastPayload> {
+    state
+        .items
+        .lock()
+        .map(|items| items.clone())
+        .unwrap_or_default()
+}
+
+/// Rough native height until the toast WebView reports its measured stack.
+#[cfg(desktop)]
+fn toast_estimate(items: &[ToastPayload]) -> f64 {
+    if items.is_empty() {
+        return 0.0;
+    }
+    let cards: f64 = items
+        .iter()
+        .map(|item| if item.kind == "call" { 116.0 } else { 74.0 })
+        .sum();
+    16.0 + cards + 8.0 * (items.len().saturating_sub(1)) as f64
+}
+
+/// Rebuild the main WebView from scratch after cold-tray destruction. Called on
+/// the main thread only; `Engine`, WS and SQLite already live in `AppState`.
+#[cfg(desktop)]
+fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let shell = app.state::<DesktopShell>();
+    let profile = app.state::<AppState>().engine.profile_info().profile;
+    let webview_dir = shell.profile_dir.join("webview2");
+    std::fs::create_dir_all(&webview_dir)?;
+
+    let mut builder = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
+        .title(format!("Связь — профиль {profile}"))
+        .min_inner_size(940.0, 620.0)
+        .resizable(true)
+        // Custom minimal header (Telegram-style): the WebView paints the whole
+        // window, so the native frame is off. The shadow is kept for the drop
+        // shadow and rounded corners on Windows 11. This builder is the only
+        // place the main window is created, so a cold-tray wake gets the same
+        // chrome instead of the standard OS frame.
+        .decorations(false)
+        .shadow(true)
+        // Paint the native surface in the app's background colour: WebView2's
+        // default is white, which flashed for a frame on every cold-tray wake
+        // before the bundle and CSS were ready (very visible in dark mode).
+        .background_color(tauri::window::Color(11, 14, 20, 255))
+        .data_directory(webview_dir);
+
+    // A recreated window must keep the taskbar/Alt-Tab icon of the original.
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon)?;
+    }
+    builder = match shell.geometry() {
+        Some(geometry) => {
+            let builder = builder.inner_size(geometry.width, geometry.height);
+            match (geometry.x, geometry.y) {
+                (Some(x), Some(y)) => builder.position(x, y),
+                _ => builder.center(),
+            }
+        }
+        None => builder.inner_size(1200.0, 800.0).center(),
+    };
+
+    builder.build()
+}
+
+/// Save the current window rectangle before it is destroyed, so the recreated
+/// WebView appears exactly where the user left it.
+#[cfg(desktop)]
+fn remember_window_geometry(window: &tauri::WebviewWindow) {
+    let app = window.app_handle();
+    let Some(shell) = app.try_state::<DesktopShell>() else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let Ok(size) = window.inner_size() else {
+        return;
+    };
+    let position = window.outer_position().ok().and_then(|position| {
+        // A minimized window reports the classic -32000 sentinel; keep the
+        // previous position instead of restoring off screen.
+        if position.x <= -30_000 || position.y <= -30_000 {
+            None
+        } else {
+            Some((position.x as f64 / scale, position.y as f64 / scale))
+        }
+    });
+    shell.remember_geometry(WindowGeometry {
+        width: size.width as f64 / scale,
+        height: size.height as f64 / scale,
+        x: position.map(|(x, _)| x),
+        y: position.map(|(_, y)| y),
+    });
+}
+
+/// Close button / tray “Свернуть в трей”: unload the WebView in cold-tray mode
+/// outside a call, otherwise just hide it.
+#[cfg(desktop)]
+fn collapse_main_window(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let engine = app.state::<AppState>().engine.clone();
+    let cold_tray = setting_flag(&engine, "cold_tray", true);
+    // The WebRTC flag can be reset by a late event while the Rust media plane
+    // still owns the microphone; the session itself is the stronger signal.
+    let call_active =
+        CALL_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) || engine.has_native_call();
+    // A hidden window cannot show anything, so live messages for the open chat
+    // must count as unread and reach the tray badge.
+    engine.set_window_focused(false);
+    let action = close_action(cold_tray, call_active);
+    match action {
+        CloseAction::DestroyWindow => {
+            remember_window_geometry(&window);
+            // Hide first so a failed destroy still leaves the app in the tray
+            // instead of a zombie window. `destroy` only queues an event, so it
+            // is safe from inside the close handler.
+            let _ = window.hide();
+            if let Err(error) = window.destroy() {
+                tracing::warn!("destroy main window failed: {error}");
+            }
+        }
+        CloseAction::HideWindow => {
+            let _ = window.hide();
+        }
+    }
+    if action.unloads_overlay() {
+        unload_toast_window(app);
+    }
+    // Fold the write-ahead log back into `client.db` while the app is idle in
+    // the tray. Runs off the UI thread: a checkpoint fsyncs and must not stall
+    // the close handler.
+    let engine = app.state::<AppState>().engine.clone();
+    std::thread::spawn(move || engine.checkpoint_db());
+}
+
+/// Drop the corner-card overlay and its queued cards. One living WebView2
+/// window keeps the `msedgewebview2.exe` renderers resident in RAM, so cold
+/// tray unloads both; stale cards must not resurface minutes later when the
+/// overlay is rebuilt on demand.
+#[cfg(desktop)]
+fn unload_toast_window(app: &tauri::AppHandle) {
+    if let Some(toast) = app.get_webview_window("toast") {
+        // `hide_toast` also does the raw Win32 hide: the overlay was revealed
+        // with `ShowWindow(SW_SHOWNOACTIVATE)`, which tao does not track.
+        hide_toast(&toast);
+        if let Err(error) = toast.destroy() {
+            tracing::warn!("destroy toast window failed: {error}");
+        }
+    }
+    if let Some(queue) = app.try_state::<ToastQueue>() {
+        queue
+            .items
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
+/// Bring the main window back from the tray / taskbar, recreating the WebView
+/// when cold-tray mode destroyed it. Must run on the main thread.
+#[cfg(desktop)]
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        // The overlay icon does not survive a hidden window on every shell
+        // build; re-apply the current badge while the window is back.
+        refresh_desktop_unread(app);
+        return;
+    }
+    match create_main_window(app) {
+        Ok(window) => {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+            // A recreated taskbar button starts without the overlay badge.
+            refresh_desktop_unread(app);
+            tracing::info!("main WebView recreated from the cold tray");
+        }
+        Err(error) => tracing::warn!("recreate main window failed: {error}"),
+    }
+}
+
+/// Queue `show_main_window` onto the main thread (engine event loop and Tauri
+/// commands may run elsewhere).
+#[cfg(desktop)]
+fn wake_main_window(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || show_main_window(&handle));
+}
+
+/// Track the call state from the engine itself, independently of the UI. A
+/// close request while this user is ringing or joined must never unload the
+/// WebView (WebRTC would drop), even if the frontend flag arrived late.
+#[cfg(desktop)]
+fn track_call_event(engine: &Engine, event: &EngineEvent) {
+    use std::sync::atomic::Ordering;
+    match event {
+        EngineEvent::CallIncoming { call } | EngineEvent::CallUpdated { call } => {
+            let mine = engine.current_user().and_then(|me| call.state_of(&me.id));
+            let active = matches!(
+                mine,
+                Some(CallParticipantState::Ringing) | Some(CallParticipantState::Joined)
+            );
+            CALL_ACTIVE.store(active, Ordering::SeqCst);
+        }
+        EngineEvent::CallEnded { .. } => {
+            CALL_ACTIVE.store(false, Ordering::SeqCst);
+        }
+        _ => {}
+    }
+}
+
+/// Cold tray: the WebView is gone, so the event is stored for the recreated
+/// frontend before the window is brought back.
+#[cfg(desktop)]
+fn wake_main_window_with_event(app: &tauri::AppHandle, event: &EngineEvent) {
+    if let Ok(value) = serde_json::to_value(event) {
+        app.state::<PendingWakeup>().push(value);
+    }
+    wake_main_window(app);
+}
+
+/// Show the window and make it open `chat_id` once the UI is ready. An existing
+/// window gets the usual event; a recreated one receives it through the pending
+/// wakeup queue after login.
+#[cfg(desktop)]
+fn wake_main_window_for_chat(app: &tauri::AppHandle, chat_id: String) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let had_window = handle.get_webview_window("main").is_some();
+        show_main_window(&handle);
+        if had_window {
+            let _ = handle.emit_to(
+                "main",
+                "desktop_toast_open_chat",
+                serde_json::json!({ "chat_id": chat_id }),
+            );
+        } else {
+            handle.state::<PendingWakeup>().push_open_chat(&chat_id);
+        }
+    });
+}
+
+/// Position/resize the overlay in the primary monitor work area (above the
+/// Windows taskbar) and show it without stealing focus.
+#[cfg(desktop)]
+fn place_toast(app: &tauri::AppHandle, height: f64) {
+    let Some(window) = app.get_webview_window("toast") else {
+        return;
+    };
+    if height <= 1.0 {
+        hide_toast(&window);
+        return;
+    }
+    let monitor = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.current_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let work = monitor.work_area();
+    let width = (TOAST_WIDTH * scale).round() as i32;
+    let height_px = (height * scale).round() as i32;
+    let margin = (TOAST_MARGIN * scale).round() as i32;
+    let x = work.position.x + work.size.width as i32 - width - margin;
+    let y = work.position.y + work.size.height as i32 - height_px - margin;
+
+    #[cfg(windows)]
+    win32_show_toast(&window, x, y, width, height_px);
+
+    #[cfg(not(windows))]
+    {
+        let _ = window.set_size(tauri::LogicalSize::new(TOAST_WIDTH, height));
+        let _ = window.set_position(tauri::LogicalPosition::new(
+            x as f64 / scale,
+            y as f64 / scale,
+        ));
+        let _ = window.show();
+    }
+}
+
+/// Raw Win32 hide for symmetry with `win32_show_toast`: the window was revealed
+/// with `ShowWindow(SW_SHOWNOACTIVATE)`, which tao does not track, so
+/// `window.hide()` would early-return while tao still believes it is hidden.
+#[cfg(windows)]
+fn win32_hide_toast(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            ShowWindow(hwnd.0, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn hide_toast(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    win32_hide_toast(window);
+    let _ = window.hide();
+}
+
+/// `SW_SHOWNOACTIVATE` + topmost, so an active game or editor keeps the focus.
+#[cfg(windows)]
+fn win32_show_toast(window: &tauri::WebviewWindow, x: i32, y: i32, width: i32, height: i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW,
+        SW_SHOWNOACTIVATE,
+    };
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            SetWindowPos(
+                hwnd.0,
+                HWND_TOPMOST,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+            ShowWindow(hwnd.0, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+/// Recompute and emit the current stack height after a queue change.
+#[cfg(desktop)]
+fn refresh_toast_height(app: &tauri::AppHandle, items: &[ToastPayload]) {
+    place_toast(app, toast_estimate(items));
+}
+
+#[cfg(desktop)]
+fn emit_toast<T: serde::Serialize + Clone>(app: &tauri::AppHandle, event: &str, payload: T) {
+    if let Some(window) = app.get_webview_window("toast") {
+        let _ = window.emit(event, payload);
+    }
+}
+
+#[tauri::command]
+fn show_desktop_toast(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ToastQueue>,
+    payload: ToastPayload,
+) {
+    #[cfg(desktop)]
+    {
+        let mut items = match state.items.lock() {
+            Ok(items) => items,
+            Err(_) => return,
+        };
+        // Replace a card for the same entity, then keep at most three cards.
+        items.retain(|item| item.id != payload.id);
+        let mut dropped: Option<ToastPayload> = None;
+        if items.len() >= 3 {
+            dropped = Some(items.remove(0));
+        }
+        items.push(payload.clone());
+        let snapshot = items.clone();
+        drop(items);
+        // Cold tray unloaded the overlay with the main window; the first card
+        // after wake-up has to bring it back.
+        let _ = ensure_toast_window(&app);
+        if let Some(old) = dropped {
+            emit_toast(
+                &app,
+                "desktop-toast-dismiss",
+                serde_json::json!({ "id": old.id }),
+            );
+        }
+        emit_toast(&app, "desktop-toast", payload);
+        refresh_toast_height(&app, &snapshot);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state, payload);
+    }
+}
+
+#[tauri::command]
+fn dismiss_desktop_toast(app: tauri::AppHandle, state: tauri::State<'_, ToastQueue>, id: String) {
+    #[cfg(desktop)]
+    {
+        let snapshot = {
+            let mut items = match state.items.lock() {
+                Ok(items) => items,
+                Err(_) => return,
+            };
+            items.retain(|item| item.id != id);
+            items.clone()
+        };
+        emit_toast(
+            &app,
+            "desktop-toast-dismiss",
+            serde_json::json!({ "id": id }),
+        );
+        refresh_toast_height(&app, &snapshot);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state, id);
+    }
+}
+
+#[tauri::command]
+fn dismiss_desktop_toast_chat(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ToastQueue>,
+    chat_id: String,
+) {
+    #[cfg(desktop)]
+    {
+        let snapshot = {
+            let mut items = match state.items.lock() {
+                Ok(items) => items,
+                Err(_) => return,
+            };
+            items.retain(|item| item.chat_id != chat_id);
+            items.clone()
+        };
+        emit_toast(
+            &app,
+            "desktop-toast-dismiss-chat",
+            serde_json::json!({ "chatId": chat_id }),
+        );
+        refresh_toast_height(&app, &snapshot);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state, chat_id);
+    }
+}
+
+#[tauri::command]
+fn dismiss_desktop_toast_call(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ToastQueue>,
+    call_id: String,
+) {
+    #[cfg(desktop)]
+    {
+        let snapshot = {
+            let mut items = match state.items.lock() {
+                Ok(items) => items,
+                Err(_) => return,
+            };
+            items.retain(|item| item.call_id.as_deref() != Some(call_id.as_str()));
+            items.clone()
+        };
+        emit_toast(
+            &app,
+            "desktop-toast-dismiss-call",
+            serde_json::json!({ "callId": call_id }),
+        );
+        refresh_toast_height(&app, &snapshot);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state, call_id);
+    }
+}
+
+#[tauri::command]
+fn set_desktop_toast_height(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ToastQueue>,
+    height: f64,
+) {
+    #[cfg(desktop)]
+    {
+        // The overlay must never be visible without cards: a stale WebView height
+        // report can arrive after the queue has already been emptied (for example
+        // right after the card was clicked), so the queue is authoritative.
+        if height > 1.0 && !toast_items(&state).is_empty() {
+            place_toast(&app, height);
+        } else {
+            place_toast(&app, 0.0);
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state, height);
+    }
+}
+
+#[tauri::command]
+fn toast_sync_toasts(state: tauri::State<'_, ToastQueue>) -> Vec<ToastPayload> {
+    toast_items(&state)
+}
+
+#[tauri::command]
+fn toast_open_chat(app: tauri::AppHandle, state: tauri::State<'_, ToastQueue>, chat_id: String) {
+    #[cfg(desktop)]
+    {
+        let snapshot = {
+            let mut items = match state.items.lock() {
+                Ok(items) => items,
+                Err(_) => return,
+            };
+            items.retain(|item| item.chat_id != chat_id);
+            items.clone()
+        };
+        emit_toast(
+            &app,
+            "desktop-toast-dismiss-chat",
+            serde_json::json!({ "chatId": chat_id }),
+        );
+        refresh_toast_height(&app, &snapshot);
+        // Also works from the cold tray: the recreated window drains the queued
+        // chat after mounting instead of losing the emit.
+        wake_main_window_for_chat(&app, chat_id);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state, chat_id);
+    }
+}
+
+#[tauri::command]
+fn toast_call_action(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ToastQueue>,
+    call_id: String,
+    chat_id: String,
+    action: String,
+) {
+    #[cfg(desktop)]
+    {
+        let snapshot = {
+            let mut items = match state.items.lock() {
+                Ok(items) => items,
+                Err(_) => return,
+            };
+            items.retain(|item| {
+                item.call_id.as_deref() != Some(call_id.as_str()) && item.chat_id != chat_id
+            });
+            items.clone()
+        };
+        emit_toast(
+            &app,
+            "desktop-toast-dismiss-call",
+            serde_json::json!({ "callId": call_id }),
+        );
+        refresh_toast_height(&app, &snapshot);
+        if app.get_webview_window("main").is_some() {
+            // Accepting must surface the call UI; declining stays in the
+            // background.
+            if action == "accept" {
+                show_main_window(&app);
+            }
+            let _ = app.emit_to(
+                "main",
+                "desktop_toast_call_action",
+                serde_json::json!({ "call_id": call_id, "chat_id": chat_id, "action": action }),
+            );
+        } else {
+            // The UI is unloaded: queue the decision for the recreated frontend.
+            app.state::<PendingWakeup>()
+                .push_call_action(&call_id, &chat_id, &action);
+            wake_main_window(&app);
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state, call_id, chat_id, action);
+    }
+}
+
+/// Whether the main window is actually on screen and focused. WebView2 keeps
+/// reporting `document.visibilityState === "visible"` while the native window is
+/// hidden to the tray on Windows, so corner cards must ask the OS instead.
+#[derive(serde::Serialize)]
+struct MainWindowState {
+    visible: bool,
+    focused: bool,
+}
+
+#[tauri::command]
+fn main_window_state(app: tauri::AppHandle) -> MainWindowState {
+    let Some(window) = app.get_webview_window("main") else {
+        return MainWindowState {
+            visible: false,
+            focused: false,
+        };
+    };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible};
+        if let Ok(hwnd) = window.hwnd() {
+            let visible = unsafe { IsWindowVisible(hwnd.0) } != 0;
+            let focused = unsafe { GetForegroundWindow() == hwnd.0 };
+            return MainWindowState { visible, focused };
+        }
+    }
+    MainWindowState {
+        visible: window.is_visible().unwrap_or(false),
+        focused: window.is_focused().unwrap_or(false),
+    }
+}
+
+/// Hidden, transparent, always-on-top overlay window. Cold tray unloads it with
+/// the main window, so it is also rebuilt on demand (`ensure_toast_window`).
+#[cfg(desktop)]
+fn setup_toast_window(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let webview_dir = app.state::<DesktopShell>().profile_dir.join("webview2");
+    let _ = std::fs::create_dir_all(&webview_dir);
+    tauri::WebviewWindowBuilder::new(
+        app,
+        "toast",
+        tauri::WebviewUrl::App("index.html?window=toast".into()),
+    )
+    .title("Связь")
+    .inner_size(TOAST_WIDTH, 120.0)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focused(false)
+    .visible(false)
+    .data_directory(webview_dir)
+    .build()?;
+    Ok(())
+}
+
+/// Return the overlay, building it if cold tray unloaded it. The queue is the
+/// source of truth for the cards, so a fresh `ToastApp` picks up whatever was
+/// pushed here through `toast_sync_toasts`.
+#[cfg(desktop)]
+fn ensure_toast_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(window) = app.get_webview_window("toast") {
+        return Some(window);
+    }
+    match setup_toast_window(app) {
+        Ok(()) => app.get_webview_window("toast"),
+        Err(error) => {
+            tracing::warn!("rebuild toast window failed: {error}");
+            None
+        }
+    }
+}
+
+/// Windows/Linux/macOS tray icon with “open” and “quit”. Android has no tray.
+#[cfg(desktop)]
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let open = MenuItem::with_id(app, "tray_open", "Открыть Связь", true, None::<&str>)?;
+    let collapse = MenuItem::with_id(app, "tray_collapse", "Свернуть в трей", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray_quit", "Выйти", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &collapse, &quit])?;
+
+    let mut builder = TrayIconBuilder::with_id("messeger-tray")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .tooltip("Связь")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray_open" => show_main_window(app),
+            "tray_collapse" => collapse_main_window(app),
+            "tray_quit" => {
+                EXPLICIT_QUIT.store(true, std::sync::atomic::Ordering::SeqCst);
+                app.state::<AppState>().engine.stop_native_call();
+                if let Some(toast) = app.get_webview_window("toast") {
+                    let _ = toast.close();
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    } else {
+        let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
+        builder = builder.icon(icon);
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+/// Real registry state of the per-user autostart entry. Off Windows the shell
+/// has no `Run` key, so the answer is a plain `false`.
+#[tauri::command]
+fn get_autostart_enabled() -> Result<bool, String> {
+    autostart::is_enabled()
+}
+
+/// Add or remove the per-user autostart entry and return the resulting state,
+/// so the settings switch never displays an optimistic value.
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    autostart::set_enabled(enabled)
+}
+
+/// Desktop notification permission (`granted`/`denied`/`prompt`). Android
+/// answers through the Kotlin `MessegerNotify` bridge instead.
+#[tauri::command]
+fn notification_permission(app: tauri::AppHandle) -> String {
+    use tauri_plugin_notification::NotificationExt;
+    permission_label(app.notification().permission_state())
+}
+
+#[tauri::command]
+fn request_notification_permission(app: tauri::AppHandle) -> String {
+    use tauri_plugin_notification::NotificationExt;
+    permission_label(app.notification().request_permission())
+}
+
+fn permission_label(
+    state: Result<tauri_plugin_notification::PermissionState, tauri_plugin_notification::Error>,
+) -> String {
+    match state {
+        Ok(tauri_plugin_notification::PermissionState::Granted) => "granted",
+        Ok(tauri_plugin_notification::PermissionState::Denied) => "denied",
+        _ => "prompt",
+    }
+    .to_string()
+}
+
+#[tauri::command]
+async fn register_push_token(
+    state: tauri::State<'_, AppState>,
+    platform: String,
+    token: String,
+    sandbox: bool,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine
+        .register_push_token(&platform, &token, sandbox)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn unregister_push_token(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let engine = state.engine.clone();
+    engine.unregister_push_token().await.map_err(err)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    // WebView2 hides local ICE host candidates behind mDNS names by default. On a
+    // LAN / Android-emulator mesh that mDNS lookup does not resolve, so P2P never
+    // connects. Expose real host candidates instead; the relay still never sees
+    // any media, and this only changes what peers can reach locally.
+    #[cfg(windows)]
+    {
+        const MDNS_FLAG: &str = "--disable-features=WebRtcHideLocalIpsWithMdns";
+        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        if !existing.contains("WebRtcHideLocalIpsWithMdns") {
+            let combined = if existing.trim().is_empty() {
+                MDNS_FLAG.to_string()
+            } else {
+                format!("{} {}", existing.trim(), MDNS_FLAG)
+            };
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", combined);
+        }
+    }
+
+    tracing_subscriber::fmt()
+        .with_target(false)
+        .with_ansi(true)
+        .init();
+
+    let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
+    // Updater/process are desktop-only dependencies: Android updates through the
+    // APK bridge and iOS through TestFlight, so mobile never compiles them.
+    #[cfg(desktop)]
+    let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init());
+    let app_builder = builder
+        .on_window_event(|window, event| {
+            // `window` is only touched on desktop; mobile has no tray to hide into.
+            #[cfg(not(desktop))]
+            let _ = (window, event);
+            #[cfg(desktop)]
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if window.label() != "main"
+                        || EXPLICIT_QUIT.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    let app = window.app_handle();
+                    let engine = app.state::<AppState>().engine.clone();
+                    // A microphone test must never outlive the window: the
+                    // cold tray unloads the WebView but keeps the engine, so a
+                    // forgotten level meter would hold the device forever.
+                    engine.stop_audio_mic_test();
+                    // Closing the window with “close to tray” off is a real quit:
+                    // let the process finish instead of leaving it invisible in
+                    // the tray. The toast WebView must go too or it keeps the
+                    // event loop alive.
+                    if !setting_flag(&engine, "close_to_tray", true) {
+                        EXPLICIT_QUIT.store(true, std::sync::atomic::Ordering::SeqCst);
+                        // A native call must not keep the microphone alive into
+                        // an exiting process, even if the UI never called stop.
+                        engine.stop_native_call();
+                        if let Some(toast) = app.get_webview_window("toast") {
+                            let _ = toast.destroy();
+                        }
+                        return;
+                    }
+                    api.prevent_close();
+                    collapse_main_window(app);
+                }
+                tauri::WindowEvent::Focused(focused) => {
+                    if window.label() != "main" {
+                        return;
+                    }
+                    let app = window.app_handle();
+                    let engine = app.state::<AppState>().engine.clone();
+                    engine.set_window_focused(*focused);
+                    if *focused {
+                        // The user is back: the taskbar no longer needs
+                        // attention and nothing that arrived while the window
+                        // was hidden is still “missed”.
+                        let _ = window.request_user_attention(None);
+                        if let Some(state) = app.try_state::<DesktopUnread>() {
+                            state.afk_reset();
+                        }
+                        // The open chat was counted unread while it could not be
+                        // shown; now it is on screen.
+                        engine.mark_active_chat_read();
+                    }
+                }
+                _ => {}
+            }
+        })
+        .setup(move |app| {
+            let (profile, profile_dir) =
+                profile_location(app).map_err(|e| format!("profile: {e}"))?;
+            let config = EngineConfig {
+                profile: profile.clone(),
+                profile_dir: profile_dir.clone(),
+                server_url: default_server_url(),
+            };
+            tracing::info!(
+                "Svyaz client: profile={} dir={} server={}",
+                config.profile,
+                config.profile_dir.display(),
+                config.server_url
+            );
+
+            let engine = tauri::async_runtime::block_on(async move { Engine::new(config) })
+                .map_err(|e| format!("failed to initialise client engine: {e}"))?;
+            let engine = Arc::new(engine);
+            app.manage(AppState {
+                engine: engine.clone(),
+            });
+            app.manage(ToastQueue::default());
+            app.manage(PendingWakeup::default());
+
+            // Desktop: keep the WebView2 profile next to the client profile; Tauri
+            // otherwise defaults to %LOCALAPPDATA% on C:, which has almost no space.
+            // Android has a single system webview, configured by tauri.android.conf.json.
+            #[cfg(desktop)]
+            {
+                // Remember where the WebView2 profile lives so the window can be
+                // rebuilt after a cold-tray destroy without touching C:.
+                app.manage(DesktopShell::new(profile_dir.clone()));
+                // Badge/AFK state lives in Rust so a cold tray (no WebView) still
+                // keeps the tray icon and tooltip current.
+                app.manage(DesktopUnread::new(base_desktop_icon(app.handle())));
+
+                // Presence watchdog. The Win32 idle query must live in Rust:
+                // the cold tray destroys the WebView, and a PC that is merely
+                // minimized is still online, not offline. `away` after five
+                // idle minutes (or MESSEGER_IDLE_AWAY_SECS); the next tick with
+                // any mouse/keyboard input reports `online` again. A 5 s poll
+                // is a single GetLastInputInfo call — effectively free.
+                let idle_engine = engine.clone();
+                std::thread::Builder::new()
+                    .name("presence-idle".into())
+                    .spawn(move || {
+                        let away_after_ms = afk::away_after_secs(
+                            std::env::var("MESSEGER_IDLE_AWAY_SECS").ok().as_deref(),
+                        ) * 1_000;
+                        let mut last = PresenceStatus::Online;
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                            let idle = afk::system_idle_ms().unwrap_or(0);
+                            let next = afk::presence_for_idle(idle, away_after_ms);
+                            if next != last {
+                                idle_engine.set_presence(next);
+                                last = next;
+                            }
+                        }
+                    })
+                    .map_err(|e| format!("presence watchdog: {e}"))?;
+
+                // Login autostart (`HKCU\...\Run` → `--autostart`) must not flash
+                // a window: the process starts exactly like a cold tray — tray
+                // icon, engine, WebSocket and native notifications only. The
+                // WebView (main and the corner-card overlay) is built on demand
+                // by a tray click, a notification click or an incoming call.
+                if autostart::is_autostart_start(std::env::args().skip(1)) {
+                    tracing::info!("autostart: starting in the tray without a window");
+                    // No window exists, so nothing is on screen: incoming messages
+                    // for the active chat must count as unread.
+                    engine.set_window_focused(false);
+                } else {
+                    create_main_window(app.handle())?;
+
+                    // Hidden corner-card overlay; shares the same WebView2 profile
+                    // so nothing is written to C: and it never steals focus from
+                    // games.
+                    setup_toast_window(app.handle())?;
+                }
+
+                setup_tray(app.handle())?;
+                // The tray was just created, so the initial badge/tooltip from the
+                // saved profile can be applied now.
+                refresh_desktop_unread(app.handle());
+
+                // Clicking a system notification brings a hidden/tray window back;
+                // when the notification was about a chat, open it once the UI is
+                // ready (the chat id is kept by the Rust side).
+                use tauri_plugin_notification::NotificationExt;
+                let handle = app.handle().clone();
+                let _ = app.notification().on_action(move |action| {
+                    let target = handle.clone();
+                    let chat = action
+                        .notification()
+                        .and_then(|notification| notification.extra().get("chat_id"))
+                        .and_then(|value| value.as_str())
+                        .map(str::to_owned);
+                    match chat {
+                        Some(chat_id) => wake_main_window_for_chat(&target, chat_id),
+                        None => wake_main_window(&target),
+                    }
+                });
+            }
+
+            // Forward every engine event to the thin UI. In cold-tray mode the
+            // WebView is destroyed, so nobody listens: messages become native
+            // notifications and an incoming call resurrects the window with the
+            // event queued for the fresh frontend.
+            let handle = app.handle().clone();
+            // Only the desktop branch below needs a second handle to the engine.
+            #[cfg(desktop)]
+            let engine_events = engine.clone();
+            let mut rx = engine.subscribe();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(event) = rx.recv().await {
+                    #[cfg(desktop)]
+                    {
+                        track_call_event(&engine_events, &event);
+                        match &event {
+                            // The engine re-emits this list after every unread
+                            // mutation (new message, read here, read on the phone,
+                            // mute, logout), so it is the canonical badge source.
+                            EngineEvent::Chats(chats) => {
+                                let unread: i64 = chats
+                                    .iter()
+                                    .filter(|chat| !chat.muted)
+                                    .map(|chat| chat.unread.max(0))
+                                    .sum();
+                                set_desktop_unread(&handle, unread);
+                            }
+                            EngineEvent::Message(message) => {
+                                note_afk_message(&handle, &engine_events, message);
+                            }
+                            EngineEvent::SessionRevoked { .. } => {
+                                set_desktop_unread(&handle, 0);
+                            }
+                            EngineEvent::Auth { .. } => refresh_desktop_unread(&handle),
+                            _ => {}
+                        }
+                        if handle.get_webview_window("main").is_none() {
+                            match &event {
+                                EngineEvent::Message(message) => {
+                                    notify_without_window(&handle, &engine_events, message);
+                                }
+                                EngineEvent::CallIncoming { .. } => {
+                                    wake_main_window_with_event(&handle, &event);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Err(e) = handle.emit("engine-event", &event) {
+                        tracing::debug!("emit failed: {e}");
+                    }
+                }
+            });
+
+            // Silent re-login with the saved token.
+            let engine = engine.clone();
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                match engine.restore_session().await {
+                    Ok(Some(user)) => {
+                        tracing::info!("session restored for {}", user.username);
+                    }
+                    Ok(None) => {
+                        let _ = handle.emit(
+                            "engine-event",
+                            EngineEvent::Log {
+                                message: "нет сохранённой сессии — войдите по никнейму".into(),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        let _ = handle.emit(
+                            "engine-event",
+                            EngineEvent::Log {
+                                message: format!("сервер недоступен: {e}"),
+                            },
+                        );
+                    }
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            engine_info,
+            cache_limit_options,
+            auto_download_options,
+            restore_session,
+            connection_state,
+            get_transport_settings,
+            set_transport_mode,
+            audio_list_devices,
+            audio_get_settings,
+            audio_set_settings,
+            audio_start_mic_test,
+            audio_stop_mic_test,
+            native_call_get_enabled,
+            native_call_set_enabled,
+            native_call_start,
+            native_call_apply_sdp,
+            native_call_add_ice,
+            native_call_set_muted,
+            native_call_stop,
+            list_chats,
+            open_chat,
+            open_chat_at,
+            older_messages,
+            message_location,
+            storage_stats,
+            chat_e2e_info,
+            media_payload,
+            media_payload_meta,
+            media_bytes,
+            login,
+            login_two_factor,
+            recover_with_admin_code,
+            recover_with_key,
+            security_status,
+            totp_setup,
+            totp_enable,
+            totp_disable,
+            regenerate_backup_codes,
+            create_recovery_key,
+            set_recovery_mode,
+            delete_recovery_key,
+            restore_identity_from_escrow,
+            admin_issue_recovery_code,
+            admin_revoke_recovery_codes,
+            admin_reset_totp,
+            register,
+            logout,
+            export_identity_backup,
+            import_identity_backup,
+            server_info,
+            validate_invite,
+            revoke_invite,
+            admin_users,
+            submit_feedback,
+            admin_feedback,
+            admin_set_feedback_status,
+            list_sessions,
+            revoke_session,
+            change_password,
+            create_invite,
+            list_invites,
+            ice_config,
+            set_server_url,
+            create_chat,
+            create_saved_chat,
+            create_group_chat,
+            search_users,
+            recent_contacts,
+            list_group_invites,
+            accept_group_invite,
+            decline_group_invite,
+            group_chat_invites,
+            invite_to_group,
+            cancel_group_invite,
+            update_channel_settings,
+            get_post_comments,
+            send_post_comment,
+            send_post_comment_media,
+            mark_channel_views,
+            send_text,
+            send_media,
+            cancel_upload,
+            resume_upload,
+            pending_uploads,
+            forward_message,
+            send_call_history,
+            pin_message,
+            unpin_message,
+            set_chat_muted,
+            set_chat_pinned,
+            set_chat_archived,
+            mark_chat_read,
+            set_chat_marked_unread,
+            clear_chat_history,
+            delete_chat,
+            set_disappear_ttl,
+            pin_status,
+            set_pin,
+            verify_pin,
+            clear_pin,
+            list_blocked_users,
+            block_user,
+            unblock_user,
+            export_sync_bundle,
+            import_sync_bundle,
+            current_platform,
+            set_presence,
+            app_version,
+            check_update,
+            download_update,
+            install_update,
+            install_desktop_update,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            notification_permission,
+            request_notification_permission,
+            show_desktop_toast,
+            dismiss_desktop_toast,
+            dismiss_desktop_toast_chat,
+            dismiss_desktop_toast_call,
+            set_desktop_toast_height,
+            toast_sync_toasts,
+            toast_open_chat,
+            toast_call_action,
+            main_window_state,
+            register_push_token,
+            unregister_push_token,
+            set_read_receipts,
+            save_chat_draft,
+            upload_my_avatar,
+            delete_my_avatar,
+            upload_chat_avatar,
+            delete_chat_avatar,
+            avatar_data,
+            notify,
+            open_external,
+            edit_message,
+            delete_message,
+            toggle_reaction,
+            search_messages,
+            send_typing,
+            rename_chat,
+            update_chat_description,
+            set_profile,
+            list_chat_media,
+            chat_media_counts,
+            add_member,
+            kick_member,
+            set_member_role,
+            leave_group,
+            export_cached_media,
+            set_cache_limit,
+            clear_cache,
+            clear_cache_filtered,
+            set_media_protected,
+            auto_download_max_bytes,
+            set_auto_download_max_bytes,
+            download_deferred_media,
+            download_file_with_progress,
+            cancel_file_download,
+            open_downloaded_file,
+            reveal_downloaded_file,
+            share_downloaded_file,
+            leave_chat,
+            get_setting,
+            set_setting,
+            update_window_title,
+            start_call,
+            accept_call,
+            decline_call,
+            leave_call,
+            end_call,
+            set_call_media_state,
+            send_call_signal,
+            get_active_call,
+            get_group_call,
+            group_call_join,
+            group_call_sdp,
+            group_call_ice,
+            group_call_state,
+            group_call_leave,
+            set_call_active,
+            take_pending_wakeup,
+        ]);
+
+    // Destroying the last WebView must not end the process: the engine keeps the
+    // WebSocket and notifications alive in the tray. Only “Выйти” sets the flag.
+    #[cfg(desktop)]
+    {
+        let app = app_builder
+            .build(tauri::tauri_build_context!())
+            .expect("error while building Svyaz");
+        app.run(|app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                if exit_action(EXPLICIT_QUIT.load(std::sync::atomic::Ordering::SeqCst))
+                    == ExitAction::PreventExit
+                {
+                    api.prevent_exit();
+                }
+            }
+            tauri::RunEvent::Exit => {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.engine.stop_native_call();
+                    state.engine.checkpoint_db();
+                }
+            }
+            _ => {}
+        });
+    }
+    #[cfg(not(desktop))]
+    app_builder
+        .build(tauri::tauri_build_context!())
+        .expect("error while building Svyaz")
+        .run(|app_handle, event| {
+            // Android/iOS can kill the process without a clean window close, so
+            // release the microphone/speakers from the exit hook as well.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.engine.stop_native_call();
+                }
+            }
+        });
+}

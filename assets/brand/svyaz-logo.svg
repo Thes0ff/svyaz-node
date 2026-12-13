@@ -1,0 +1,19 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  «Связь» — master logo. 512×512, flat, two colours taken from the design
+  tokens (styles.css): --accent (light) #2f66e6 for the tile, white for the
+  glyph and --accent-2 #3ad29f for the signal dot.
+  Concept: an open “С” (the first letter of the name and a speech arc) with a
+  live signal dot in its opening — a message being delivered.
+  Scripts/generate-icons.mjs reads the <g id="glyph"> block between the
+  markers below to compose maskable / adaptive / apple-touch variants.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect id="tile" width="512" height="512" rx="116" fill="#2F66E6"/>
+  <!--GLYPH-->
+  <g id="glyph">
+    <path d="M366.3 169.8A140 140 0 1 0 366.3 342.2" fill="none" stroke="#FFFFFF" stroke-width="58" stroke-linecap="round"/>
+    <circle cx="384" cy="256" r="31" fill="#3AD29F"/>
+  </g>
+  <!--/GLYPH-->
+</svg>

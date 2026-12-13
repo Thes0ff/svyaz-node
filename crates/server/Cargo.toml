@@ -1,0 +1,66 @@
+[package]
+name = "messeger-server"
+description = "Svyaz node server: auth, chats, message routing, temporary media relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# The crate stays `messeger-server` (internal name, shared by tests and the
+# workspace), but the shipped binary is `svyaz-server` so it never collides
+# with the legacy 0.6.x relay of the same machine.
+[[bin]]
+name = "svyaz-server"
+path = "src/main.rs"
+
+[dependencies]
+messeger-shared = { workspace = true }
+messeger-media-sfu = { workspace = true }
+messeger-transport = { workspace = true }
+quinn = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+blake3 = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio = { workspace = true }
+rusqlite = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+# Serving the same axum router over QUIC bidirectional streams.
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+mime_guess = { workspace = true }
+base64 = { workspace = true }
+argon2 = { version = "0.5", features = ["std"] }
+hmac = "0.12"
+sha1 = "0.10"
+# TOTP secrets and the optional identity escrow are sealed with an AEAD under
+# the server master key (pure Rust, no OpenSSL).
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+rand = { workspace = true }
+# Streaming release downloads without buffering 200 MB in RAM.
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+# Blind APNs delivery: pure-Rust P-256 ECDSA + HTTP/2, no OpenSSL.
+p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+# RFC 8291 aes128gcm body of a Web Push message.
+aes-gcm = "0.10"
+reqwest = { workspace = true, features = ["http2"] }
+# RS256 signing of the Firebase service-account OAuth assertion (already in the
+# rustls dependency tree; no OpenSSL).
+ring = "0.17"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+http-body-util = { workspace = true }
+reqwest = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+base64 = { workspace = true }

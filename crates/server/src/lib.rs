@@ -1,0 +1,684 @@
+//! Svyaz node server: auth, chat routing and a temporary media relay.
+//!
+//! Media is never stored permanently: it lands in `tmp_relay/`, is downloaded by
+//! every recipient, and is unlinked the moment the last `MEDIA_DELIVERED` ack
+//! arrives (or after the TTL sweep).
+
+pub mod api;
+pub mod apns;
+pub mod auth;
+pub mod call;
+pub mod callpush;
+pub mod db;
+pub mod download_page;
+pub mod dpi;
+pub mod fcm;
+pub mod media;
+pub mod relay;
+pub mod security;
+pub mod webpush;
+pub mod ws;
+
+use anyhow::{Context, Result};
+use call::CallManager;
+use db::Db;
+use relay::RelayStore;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tracing::{info, warn};
+use ws::Hub;
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub data_dir: PathBuf,
+    pub bind: String,
+    pub port: u16,
+    /// How long an unclaimed relay blob lives, in seconds.
+    pub ttl_secs: i64,
+    pub gc_interval_secs: u64,
+    /// Unanswered calls are ended after this many seconds (`0` disables).
+    pub call_ring_timeout_secs: u64,
+    /// Whether registration requires an invite code. On by default: a
+    /// consumer deployment is invite-only, while the very first account of an
+    /// empty database still bootstraps without a link.
+    pub require_invite: bool,
+    /// Public base URL printed in invite links, e.g. `https://chat.example`.
+    pub public_url: String,
+    /// Dev escape hatch: allow registration without an invite even when the
+    /// server normally requires one (e.g. to create the first admin).
+    pub bootstrap_invite: bool,
+    /// Attempts allowed per key inside [`auth_rate_limit_window_secs`].
+    pub auth_rate_limit_max: u32,
+    pub auth_rate_limit_window_secs: u64,
+    /// Upper bound of concurrent Argon2 hashes. Each hash needs ~19 MiB, so a
+    /// login burst must never fan out over every request (this is what pushed
+    /// the 1 vCPU / 957 MiB relay into swap).
+    pub argon2_concurrency: usize,
+    /// Largest ordinary JSON request body. Media and release uploads set their
+    /// own (much larger) limits per route.
+    pub json_body_limit_bytes: usize,
+    /// STUN URLs handed to clients for calls.
+    pub stun_urls: Vec<String>,
+    /// TURN URLs handed to clients for calls.
+    pub turn_urls: Vec<String>,
+    /// Shared secret for coturn `use-auth-secret`.
+    pub turn_secret: Option<String>,
+    /// Optional static TURN credentials when no shared secret is configured.
+    pub turn_username: Option<String>,
+    pub turn_password: Option<String>,
+    /// Self-hosted update channel directory (`manifest.json` + installers).
+    /// Defaults to `<data_dir>/releases` when the env var is not set.
+    pub releases_dir: PathBuf,
+    /// Blind APNs delivery for iOS. `None` disables it completely.
+    pub apns: Option<apns::ApnsConfig>,
+    /// Firebase Cloud Messaging for Android (`SVYAZ_FCM_SERVICE_ACCOUNT_PATH`).
+    /// None disables it; the server still starts normally.
+    pub fcm: Option<fcm::FcmConfig>,
+    /// Web Push schedule of an incoming call, ms after the start (empty =
+    /// the default 0, 5000, 10000).
+    pub call_push_schedule_ms: Vec<u64>,
+    /// Built PWA directory (`MESSEGER_WEB_DIR`). `None` = the relay does not
+    /// serve a web client at all.
+    pub web_dir: Option<PathBuf>,
+    /// Anti-DPI QUIC listener (`DPI_UDP_LISTEN`, e.g. `0.0.0.0:8443`). `None`
+    /// leaves the adaptive UDP transport completely off.
+    pub dpi_udp_listen: Option<String>,
+    /// Static transport PSK (`DPI_TRANSPORT_KEY`, 64 hex chars). When unset a
+    /// key is generated once and persisted in `<data_dir>/dpi_transport.key`.
+    pub dpi_transport_key: Option<String>,
+    /// Port advertised in `/api/transport` (defaults to the bound UDP port; use
+    /// it when UDP is forwarded through a NAT).
+    pub dpi_public_port: Option<u16>,
+    /// Host advertised in `/api/transport` (defaults to the `public_url` host).
+    pub dpi_public_host: Option<String>,
+    /// Create/keep the official «Новости Связи» channel and enroll every
+    /// account automatically. On by default; tests that count chats turn it off.
+    pub official_channel: bool,
+    /// Usernames granted `admin` in the official channel (`OFFICIAL_CHANNEL_ADMINS`).
+    pub official_channel_admins: Vec<String>,
+    /// Super-admins (`SUPER_ADMIN_USERNAMES`): accounts that automatically get
+    /// `admin` in the official channel and are treated as administrators by
+    /// every future admin/moderator feature. Case-insensitive. Empty by
+    /// default: a self-hosted node must not ship with someone else's account
+    /// pre-promoted.
+    pub super_admin_usernames: Vec<String>,
+    /// Embedded STUN/TURN relay (`TURN_ENABLED`). Off by default; the embedded
+    /// relay is the supported production setup and external coturn is optional.
+    pub turn_enabled: bool,
+    /// UDP address the embedded relay binds (`TURN_BIND_ADDR`).
+    pub turn_bind_addr: String,
+    /// Public IP advertised in `XOR-RELAYED-ADDRESS` and the `turn:` URLs
+    /// (`TURN_PUBLIC_IP`). Defaults to the bound address.
+    pub turn_public_ip: Option<String>,
+    /// TURN realm (`TURN_REALM`). Defaults to the `public_url` host.
+    pub turn_realm: String,
+    /// Shared secret of the embedded relay (`TURN_SECRET`). When unset a secret
+    /// is generated once and persisted in `<data_dir>/turn_secret`.
+    pub turn_secret_embedded: Option<String>,
+    /// UDP relay port range (`TURN_RELAY_PORT_MIN`/`MAX`).
+    pub turn_relay_port_min: u16,
+    pub turn_relay_port_max: u16,
+    /// WebRTC SFU UDP address (`SFU_BIND_ADDR`). `None`/empty disables them.
+    pub sfu_bind_addr: Option<String>,
+    /// Public IP advertised by the SFU in ICE candidates (`SFU_PUBLIC_IP`).
+    pub sfu_public_ip: Option<String>,
+    /// Devices allowed in one group call (`SFU_MAX_PARTICIPANTS`).
+    pub sfu_max_participants: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::from("./svyaz-data"),
+            // Listen on every interface so a phone in the same Wi-Fi network (or an
+            // emulator, or `adb reverse`) can reach the relay. Override with
+            // `MESSENGER_BIND=127.0.0.1` for a loopback-only server.
+            bind: "0.0.0.0".to_string(),
+            port: messeger_shared::DEFAULT_PORT,
+            ttl_secs: messeger_shared::RELAY_TTL_SECS,
+            gc_interval_secs: messeger_shared::RELAY_GC_INTERVAL_SECS,
+            call_ring_timeout_secs: messeger_shared::CALL_RING_TIMEOUT_SECS,
+            require_invite: true,
+            bootstrap_invite: false,
+            public_url: format!("http://127.0.0.1:{}", messeger_shared::DEFAULT_PORT),
+            auth_rate_limit_max: 10,
+            auth_rate_limit_window_secs: 60,
+            argon2_concurrency: default_argon2_concurrency(),
+            json_body_limit_bytes: 512 * 1024,
+            stun_urls: Vec::new(),
+            turn_urls: Vec::new(),
+            turn_secret: None,
+            turn_username: None,
+            turn_password: None,
+            releases_dir: PathBuf::new(),
+            apns: None,
+            fcm: None,
+            call_push_schedule_ms: Vec::new(),
+            web_dir: None,
+            dpi_udp_listen: None,
+            dpi_transport_key: None,
+            dpi_public_port: None,
+            dpi_public_host: None,
+            official_channel: true,
+            official_channel_admins: Vec::new(),
+            super_admin_usernames: Vec::new(),
+            turn_enabled: false,
+            turn_bind_addr: format!("0.0.0.0:{}", messeger_shared::DEFAULT_TURN_PORT),
+            turn_public_ip: None,
+            turn_realm: "svyaz".to_string(),
+            turn_secret_embedded: None,
+            turn_relay_port_min: messeger_shared::DEFAULT_TURN_RELAY_PORT_MIN,
+            turn_relay_port_max: messeger_shared::DEFAULT_TURN_RELAY_PORT_MAX,
+            sfu_bind_addr: Some(format!("0.0.0.0:{}", messeger_shared::DEFAULT_SFU_PORT)),
+            sfu_public_ip: None,
+            sfu_max_participants: messeger_media_sfu::sfu::SFU_MAX_PARTICIPANTS,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Read overrides from the environment (used by `scripts/dev-server.ps1`).
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(dir) = std::env::var("MESSENGER_DATA_DIR") {
+            cfg.data_dir = PathBuf::from(dir);
+        }
+        if let Ok(bind) = std::env::var("MESSENGER_BIND") {
+            cfg.bind = bind;
+        }
+        if let Ok(port) = std::env::var("MESSENGER_PORT") {
+            if let Ok(port) = port.parse() {
+                cfg.port = port;
+            }
+        }
+        if let Ok(ttl) = std::env::var("MESSENGER_TTL_SECS") {
+            if let Ok(ttl) = ttl.parse() {
+                cfg.ttl_secs = ttl;
+            }
+        }
+        if let Ok(gc) = std::env::var("MESSENGER_GC_SECS") {
+            if let Ok(gc) = gc.parse() {
+                cfg.gc_interval_secs = gc;
+            }
+        }
+        if let Ok(timeout) = std::env::var("MESSENGER_CALL_RING_TIMEOUT_SECS") {
+            if let Ok(timeout) = timeout.parse() {
+                cfg.call_ring_timeout_secs = timeout;
+            }
+        }
+        // Invite-only is the default; an explicit `false` re-opens registration
+        // for tests and local development.
+        if let Ok(raw) = env_any(&["MESSEGER_REQUIRE_INVITE", "MESSENGER_REQUIRE_INVITE"]) {
+            cfg.require_invite = matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+        cfg.bootstrap_invite = env_flag("MESSEGER_BOOTSTRAP_INVITE")
+            || env_flag("MESSENGER_BOOTSTRAP_INVITE")
+            || cfg.bootstrap_invite;
+        if let Ok(raw) = env_any(&["MESSEGER_AUTH_RATE_LIMIT", "MESSENGER_AUTH_RATE_LIMIT"]) {
+            if let Ok(value) = raw.parse() {
+                cfg.auth_rate_limit_max = value;
+            }
+        }
+        if let Ok(raw) = env_any(&[
+            "MESSEGER_AUTH_RATE_WINDOW_SECS",
+            "MESSENGER_AUTH_RATE_WINDOW_SECS",
+        ]) {
+            if let Ok(value) = raw.parse() {
+                cfg.auth_rate_limit_window_secs = value;
+            }
+        }
+        if let Ok(raw) = env_any(&[
+            "MESSEGER_ARGON2_CONCURRENCY",
+            "MESSENGER_ARGON2_CONCURRENCY",
+        ]) {
+            if let Ok(value) = raw.trim().parse() {
+                cfg.argon2_concurrency = value;
+            }
+        }
+        if let Ok(raw) = env_any(&["MESSEGER_STUN_URLS", "MESSENGER_STUN_URLS"]) {
+            cfg.stun_urls = split_urls(&raw);
+        }
+        if let Ok(raw) = env_any(&["MESSEGER_TURN_URLS", "MESSENGER_TURN_URLS"]) {
+            cfg.turn_urls = split_urls(&raw);
+        }
+        if let Ok(secret) = env_any(&["MESSEGER_TURN_SECRET", "MESSENGER_TURN_SECRET"]) {
+            if !secret.trim().is_empty() {
+                cfg.turn_secret = Some(secret.trim().to_string());
+            }
+        }
+        if let Ok(user) = env_any(&["MESSEGER_TURN_USERNAME", "MESSENGER_TURN_USERNAME"]) {
+            if !user.trim().is_empty() {
+                cfg.turn_username = Some(user.trim().to_string());
+            }
+        }
+        if let Ok(pass) = env_any(&["MESSEGER_TURN_PASSWORD", "MESSENGER_TURN_PASSWORD"]) {
+            if !pass.trim().is_empty() {
+                cfg.turn_password = Some(pass.trim().to_string());
+            }
+        }
+        cfg.releases_dir = match env_any(&["MESSEGER_RELEASES_DIR", "MESSENGER_RELEASES_DIR"]) {
+            Ok(raw) if !raw.trim().is_empty() => PathBuf::from(raw.trim()),
+            _ => cfg.data_dir.join("releases"),
+        };
+        cfg.public_url = match env_any(&["MESSEGER_PUBLIC_URL", "MESSENGER_PUBLIC_URL"]) {
+            Ok(raw) if !raw.trim().is_empty() => raw.trim().trim_end_matches('/').to_string(),
+            _ => format!("http://127.0.0.1:{}", cfg.port),
+        };
+        cfg.apns = apns::ApnsConfig::from_env();
+        cfg.fcm = fcm::FcmConfig::from_env();
+        cfg.web_dir = env_any(&["MESSEGER_WEB_DIR", "MESSENGER_WEB_DIR"])
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty())
+            .map(PathBuf::from);
+        cfg.dpi_udp_listen = std::env::var("DPI_UDP_LISTEN")
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty());
+        cfg.dpi_transport_key = std::env::var("DPI_TRANSPORT_KEY")
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty());
+        cfg.dpi_public_port = std::env::var("DPI_PUBLIC_PORT")
+            .ok()
+            .and_then(|raw| raw.trim().parse().ok());
+        cfg.dpi_public_host = std::env::var("DPI_PUBLIC_HOST")
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty());
+        if let Ok(raw) = env_any(&["MESSEGER_OFFICIAL_CHANNEL", "MESSENGER_OFFICIAL_CHANNEL"]) {
+            cfg.official_channel = matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+        if let Ok(raw) = env_any(&[
+            "OFFICIAL_CHANNEL_ADMINS",
+            "MESSEGER_OFFICIAL_CHANNEL_ADMINS",
+        ]) {
+            cfg.official_channel_admins = raw
+                .split(',')
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
+        }
+        if let Ok(raw) = env_any(&["SUPER_ADMIN_USERNAMES", "MESSEGER_SUPER_ADMIN_USERNAMES"]) {
+            let parsed: Vec<String> = raw
+                .split(',')
+                .map(|name| name.trim().trim_start_matches('@').to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
+            // An explicit (possibly empty) list replaces the default entirely.
+            cfg.super_admin_usernames = parsed;
+        }
+        // Embedded STUN/TURN relay.
+        if let Ok(raw) = env_any(&["TURN_ENABLED", "MESSEGER_TURN_ENABLED"]) {
+            cfg.turn_enabled = matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+        if let Ok(raw) = std::env::var("TURN_BIND_ADDR") {
+            if !raw.trim().is_empty() {
+                cfg.turn_bind_addr = raw.trim().to_string();
+            }
+        }
+        cfg.turn_public_ip = env_nonempty("TURN_PUBLIC_IP").or(cfg.turn_public_ip);
+        if let Ok(raw) = std::env::var("TURN_REALM") {
+            if !raw.trim().is_empty() {
+                cfg.turn_realm = raw.trim().to_string();
+            }
+        }
+        cfg.turn_secret_embedded = env_nonempty("TURN_SECRET").or(cfg.turn_secret_embedded);
+        if let Some(port) = std::env::var("TURN_RELAY_PORT_MIN")
+            .ok()
+            .and_then(|raw| raw.trim().parse().ok())
+        {
+            cfg.turn_relay_port_min = port;
+        }
+        if let Some(port) = std::env::var("TURN_RELAY_PORT_MAX")
+            .ok()
+            .and_then(|raw| raw.trim().parse().ok())
+        {
+            cfg.turn_relay_port_max = port;
+        }
+        // WebRTC SFU: `SFU_BIND_ADDR` unset keeps the default; an explicit empty
+        // value (or `off`) disables group media.
+        if let Ok(raw) = std::env::var("SFU_BIND_ADDR") {
+            let raw = raw.trim();
+            cfg.sfu_bind_addr = if raw.is_empty() || raw.eq_ignore_ascii_case("off") {
+                None
+            } else {
+                Some(raw.to_string())
+            };
+        }
+        cfg.sfu_public_ip = env_nonempty("SFU_PUBLIC_IP").or(cfg.sfu_public_ip);
+        if let Some(value) = std::env::var("SFU_MAX_PARTICIPANTS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+        {
+            cfg.sfu_max_participants = value.clamp(2, 64);
+        }
+        cfg
+    }
+
+    /// True when `username` is configured as a super-admin (case-insensitive,
+    /// leading `@` tolerated). This is the single source of truth for the role.
+    pub fn is_super_admin_username(&self, username: &str) -> bool {
+        let needle = username.trim().trim_start_matches('@');
+        !needle.is_empty()
+            && self
+                .super_admin_usernames
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(needle))
+    }
+}
+
+/// Feedback reports allowed per IP (and per signed-in user) per window.
+pub const FEEDBACK_RATE_MAX: u32 = 5;
+pub const FEEDBACK_RATE_WINDOW_SECS: u64 = 600;
+
+pub struct AppState {
+    pub db: Arc<Db>,
+    pub relay: RelayStore,
+    pub hub: Hub,
+    pub calls: CallManager,
+    pub config: ServerConfig,
+    /// Generic fixed-window limiter for non-password endpoints (register,
+    /// invite validation, recovery lookups).
+    pub rate: auth::RateLimiter,
+    /// Progressive, failure-driven cooldown used by every password/TOTP check.
+    pub attempts: auth::AttemptLimiter,
+    /// «Жалобы и предложения»: a few reports per IP/user per window, so the
+    /// public endpoint cannot be used to flood the admin inbox or the disk.
+    pub feedback_rate: auth::RateLimiter,
+    /// Argon2 work, capped so a login burst cannot exhaust RAM/CPU.
+    pub argon: auth::Argon2Hasher,
+    /// Server master key: seals TOTP secrets and the normal-mode identity escrow.
+    pub secrets: Arc<security::SecretsKey>,
+    /// Blind APNs dispatcher; disabled when no credentials are configured.
+    pub apns: apns::Apns,
+    /// Blind Web Push dispatcher (VAPID). Always available: it generates its
+    /// own key on first start unless explicitly disabled.
+    pub webpush: webpush::WebPush,
+    /// Data-only FCM delivery for Android; disabled without a service account.
+    pub fcm: fcm::Fcm,
+    /// Receiver of call lifecycle notes, taken once by callpush::spawn.
+    pub call_notes_rx:
+        std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<call::CallNote>>>,
+    /// Anti-DPI QUIC endpoint settings; `None` when the transport is off.
+    pub dpi: Option<Arc<dpi::DpiServer>>,
+    /// Embedded STUN/TURN relay + WebRTC SFU; `None` when both are off or could
+    /// not bind a listener.
+    pub media: Option<Arc<media::MediaState>>,
+}
+
+impl AppState {
+    /// Resolve a user id to the super-admin role. Used where only the id is at
+    /// hand (grants, future moderator checks); everywhere that already has a
+    /// `UserDto` should call [`ServerConfig::is_super_admin_username`].
+    pub fn is_super_admin(&self, user_id: &str) -> bool {
+        match self.db.user_by_id(user_id) {
+            Ok(Some(user)) => self.config.is_super_admin_username(&user.username),
+            _ => false,
+        }
+    }
+}
+
+/// Keep Argon2 parallelism small: the reference VPS has one core and under
+/// 1 GiB of RAM, where each hash costs ~19 MiB.
+pub fn default_argon2_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
+pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
+    std::fs::create_dir_all(&config.data_dir)
+        .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
+    let mut config = config.clone();
+    if config.releases_dir.as_os_str().is_empty() {
+        config.releases_dir = config.data_dir.join("releases");
+    }
+    std::fs::create_dir_all(&config.releases_dir)
+        .with_context(|| format!("create releases dir {}", config.releases_dir.display()))?;
+    let config = config;
+    let db = Arc::new(
+        Db::open(config.data_dir.join("server.db"))
+            .with_context(|| "open server sqlite database")?,
+    );
+    // The official «Новости Связи» channel exists on every healthy start and
+    // enrolls every account, including accounts created before this release.
+    if config.official_channel {
+        db.ensure_official_channel()
+            .with_context(|| "ensure official news channel")?;
+        // Super-admins are always channel admins; merge them with the explicit
+        // admin list so one UPDATE covers both.
+        let mut admins = config.official_channel_admins.clone();
+        admins.extend(config.super_admin_usernames.iter().cloned());
+        admins.sort();
+        admins.dedup();
+        if !admins.is_empty() {
+            db.grant_official_channel_admins(&admins)
+                .with_context(|| "grant official channel admins")?;
+        }
+    }
+    let relay = RelayStore::new(
+        db.clone(),
+        config.data_dir.join("tmp_relay"),
+        config.ttl_secs,
+    )
+    .context("init relay store")?;
+    let secrets = Arc::new(
+        security::SecretsKey::load_or_create(&config.data_dir)
+            .with_context(|| "load server secrets key")?,
+    );
+
+    let calls = CallManager::new();
+    let (notes_tx, notes_rx) = tokio::sync::mpsc::unbounded_channel();
+    calls.attach_notes(notes_tx);
+    let dpi = dpi::prepare(&config).context("prepare anti-DPI transport")?;
+    let media = media::prepare(&config);
+
+    Ok(Arc::new(AppState {
+        db,
+        relay,
+        hub: Hub::new(),
+        calls,
+        rate: auth::RateLimiter::new(
+            config.auth_rate_limit_max,
+            config.auth_rate_limit_window_secs,
+        ),
+        attempts: auth::AttemptLimiter::new(),
+        feedback_rate: auth::RateLimiter::new(FEEDBACK_RATE_MAX, FEEDBACK_RATE_WINDOW_SECS),
+        argon: auth::Argon2Hasher::new(config.argon2_concurrency),
+        secrets,
+        apns: apns::Apns::from_config(config.apns.as_ref()),
+        webpush: webpush::WebPush::load_or_create(&config.data_dir)
+            .context("initialise web push (VAPID)")?,
+        fcm: fcm::Fcm::from_config(config.fcm.as_ref()),
+        call_notes_rx: std::sync::Mutex::new(Some(notes_rx)),
+        dpi,
+        media,
+        config: config.clone(),
+    }))
+}
+
+pub fn build_router(state: Arc<AppState>) -> axum::Router {
+    api::router(state)
+}
+
+/// Spawn the periodic TTL sweep. Returns the join handle.
+///
+/// The sweep touches the filesystem and SQLite, so it runs on the blocking pool:
+/// a slow disk must never stall the async runtime (and with it `/api/health`).
+pub fn spawn_gc(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    let interval_secs = state.config.gc_interval_secs.max(1);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+        ticker.tick().await; // first tick fires immediately
+        loop {
+            ticker.tick().await;
+            let relay = state.relay.clone();
+            match tokio::task::spawn_blocking(move || relay.gc()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!("[relay] GC failed: {e}"),
+                Err(e) => tracing::warn!("[relay] GC task failed: {e}"),
+            }
+        }
+    })
+}
+
+/// Bind and serve until cancelled.
+pub async fn run(config: ServerConfig) -> Result<()> {
+    let state = build_state(&config)?;
+    let app = build_router(state.clone());
+    let addr: SocketAddr = format!("{}:{}", config.bind, config.port).parse()?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("bind {addr}"))?;
+
+    info!("Svyaz node listening on http://{addr}");
+    if is_wildcard_bind(&config.bind) {
+        info!("  local    : http://127.0.0.1:{}", config.port);
+        let lan = lan_ipv4_addresses();
+        if lan.is_empty() {
+            warn!("  LAN      : no IPv4 LAN address detected (Wi-Fi/Ethernet down?)");
+        } else {
+            for ip in lan {
+                info!("  LAN      : http://{ip}:{}", config.port);
+            }
+        }
+        info!(
+            "  USB      : adb reverse tcp:{0} tcp:{0}  ->  http://127.0.0.1:{0}",
+            config.port
+        );
+    }
+    info!("  data dir : {}", config.data_dir.display());
+    info!("  relay dir: {}", state.relay.tmp_dir().display());
+    info!(
+        "  relay TTL: {} h, GC every {} s",
+        config.ttl_secs / 3600,
+        config.gc_interval_secs
+    );
+
+    spawn_gc(state.clone());
+    callpush::spawn(state.clone());
+    spawn_call_sweeper(state.clone());
+    dpi::spawn(&state, app.clone())?;
+    media::spawn(&state);
+    media::spawn_events(state.clone());
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
+    Ok(())
+}
+
+fn is_wildcard_bind(bind: &str) -> bool {
+    matches!(bind, "0.0.0.0" | "::" | "[::]")
+}
+
+fn env_any(keys: &[&str]) -> Result<String, std::env::VarError> {
+    let mut last = Err(std::env::VarError::NotPresent);
+    for key in keys {
+        match std::env::var(key) {
+            Ok(value) => return Ok(value),
+            Err(e) => last = Err(e),
+        }
+    }
+    last
+}
+
+fn env_nonempty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|raw| !raw.is_empty())
+}
+
+fn env_flag(key: &str) -> bool {
+    matches!(
+        std::env::var(key).as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("on")
+    )
+}
+
+fn split_urls(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .map(|item| item.to_string())
+        .collect()
+}
+
+/// Best-effort list of the PC's LAN IPv4 addresses.
+///
+/// A UDP socket "connect" does not send packets, it only asks the OS which local
+/// address would be used for that route. Several destinations are probed so that
+/// multi-homed machines (Wi-Fi + Ethernet) yield more than one address.
+fn lan_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
+    use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for target in ["8.8.8.8:80", "1.1.1.1:80", "192.168.1.1:80", "10.0.0.1:80"] {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(target).is_err() {
+            continue;
+        }
+        let Ok(local) = sock.local_addr() else {
+            continue;
+        };
+        if let IpAddr::V4(ip) = local.ip() {
+            if !ip.is_loopback() && !ip.is_unspecified() && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+/// Ring-timeout sweeper for call rooms (one second resolution).
+pub fn spawn_call_sweeper(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    let timeout = std::time::Duration::from_secs(state.config.call_ring_timeout_secs);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+        ticker.tick().await; // first tick fires immediately
+        loop {
+            ticker.tick().await;
+            state.calls.reap(&state.hub, timeout);
+        }
+    })
+}
+
+/// Start a server on an ephemeral port (integration tests).
+pub async fn spawn_test_server(
+    config: ServerConfig,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let state = build_state(&config)?;
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind((config.bind.as_str(), config.port)).await?;
+    let addr = listener.local_addr()?;
+    spawn_gc(state.clone());
+    callpush::spawn(state.clone());
+    spawn_call_sweeper(state.clone());
+    dpi::spawn(&state, app.clone())?;
+    media::spawn(&state);
+    media::spawn_events(state.clone());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    Ok((addr, handle))
+}

@@ -1,0 +1,36 @@
+[package]
+name = "messeger-native-call"
+description = "Native call media plane: jitter buffer and multi-track Opus mixer on top of the voice audio engine"
+version.workspace = true
+edition.workspace = true
+# `str0m` (the WebRTC stack) requires 1.89 / edition 2024; the rest of the
+# workspace is still on 1.80, so this crate pins its own floor.
+rust-version = "1.89"
+license.workspace = true
+
+[dependencies]
+# Opus encoder/decoder and the soft limiter shared with the capture path. The
+# crate deliberately does not depend on any transport or server code: the RTP
+# session is added in the next micro-step.
+messeger-audio-engine = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# STUN/TURN client: pure-Rust HMAC-SHA1 and MD5 for long-term credentials, so
+# the Windows, Android and musl builds stay free of OpenSSL/C dependencies.
+sha1 = "0.10"
+hmac = "0.12"
+md-5 = "0.10"
+# WebRTC (ICE/DTLS/SRTP) for the call session. `rust-crypto` keeps the stack
+# pure Rust, exactly like `messeger-media-sfu`.
+str0m = { workspace = true }
+# STUN transaction IDs must be unpredictable (RFC 8489), so they come from the
+# OS CSPRNG rather than a time-seeded counter.
+rand = { workspace = true }
+# The TURN long-term key and credential are wiped when the client is dropped.
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# The integration test drives a real `TurnServer` bound to `127.0.0.1:0`.
+messeger-media-sfu = { workspace = true }
+# The SFU test needs its command/event channels.
+tokio = { workspace = true }

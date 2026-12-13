@@ -1,0 +1,10 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  «Связь» — monochrome silhouette (status bar / notifications). White on
+  transparent: Android tints it itself. Same geometry as svyaz-logo.svg; the
+  signal dot is a ring so the two shapes stay distinct without colour.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <path d="M366.3 169.8A140 140 0 1 0 366.3 342.2" fill="none" stroke="#FFFFFF" stroke-width="58" stroke-linecap="round"/>
+  <circle cx="384" cy="256" r="31" fill="#FFFFFF"/>
+</svg>

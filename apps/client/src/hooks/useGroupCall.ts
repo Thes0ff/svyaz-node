@@ -1,0 +1,885 @@
+// Owns one group-call SFU session for the local user.
+//
+// Unlike a 1-on-1 call the browser never offers: the SFU always sends the
+// offer and the browser answers (it is ICE-Lite). The SFU also publishes three
+// fixed receive m-lines — `audio`, `camera`, `screen` — and the browser binds
+// its own microphone/camera tracks to those transceivers with `replaceTrack`,
+// so toggling the camera never renegotiates.
+//
+// Stage 3Б-2б: an audio-only group call may instead run on the native
+// `str0m` media plane. The Rust session speaks the same SFU signalling
+// (`group_call_sdp` / `group_call_ice`) through Tauri commands, so this hook
+// only forwards SDP/ICE and never touches `getUserMedia` in that mode.
+//
+// Remote tracks arrive in streams named `svyaz-<peer_id>`; that id is the key
+// back to the participant snapshot rendered in the overlay.
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke, isTauri, listen } from "../bridge";
+import {
+  createGroupCallRegistry,
+  createSdpQueue,
+  isGroupCallEligible,
+  mergeParticipants,
+  parseOfferSlots,
+  peerIdFromStreamId,
+  resolveIceServers,
+  slotTransceiverIndex,
+  type GroupCallState,
+  type SendSlot,
+} from "../groupCall";
+import {
+  selectCallTransport,
+  startNativeCall,
+  toNativeIceServers,
+  type CallTransport,
+  type NativeCallEvent,
+  type NativeCallSessionHandle,
+} from "../nativeCall";
+import type {
+  ChatE2eInfo,
+  ChatView,
+  EngineEvent,
+  GroupCallInfo,
+  GroupCallParticipant,
+  IceConfigResponse,
+} from "../types";
+
+export interface GroupCallController {
+  state: GroupCallState;
+  /** Chat whose overlay is on screen. */
+  chatId: string | null;
+  participants: GroupCallParticipant[];
+  /** Remote media per SFU peer id (audio + camera). */
+  streams: Record<number, MediaStream>;
+  /** Local microphone/camera preview. */
+  localStream: MediaStream | null;
+  micOn: boolean;
+  cameraOn: boolean;
+  minimized: boolean;
+  error: string | null;
+  /** Which media plane carries this call (stage 3Б-2б). */
+  transport: CallTransport;
+  /** Device id of this client, used to find our own SFU peer row. */
+  ownDeviceId: string | null;
+  /** Participant lists of rooms we are *not* in (banner state). */
+  activeCalls: Record<string, GroupCallParticipant[]>;
+  join: (chatId: string) => Promise<void>;
+  leave: () => Promise<void>;
+  toggleMic: () => void;
+  toggleCamera: () => Promise<void>;
+  toggleMinimize: () => void;
+  clearError: () => void;
+  /** Re-read the SFU room of a chat (called when it opens). */
+  refresh: (chatId: string) => Promise<void>;
+}
+
+const SEND_SLOTS: SendSlot[] = ["audio", "camera", "screen"];
+
+/** A muted, 0.05 s WAV used only to unlock playback inside a click gesture. */
+const SILENT_WAV =
+  "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+
+let audioUnlocked = false;
+
+/**
+ * iOS Safari (and the standalone PWA) only allows playback after a real user
+ * gesture. Called synchronously at the top of `join()`: resuming an
+ * `AudioContext` and playing a silent clip while the click is still on the
+ * stack unlocks the later SFU <audio> elements.
+ */
+function unlockAudioPlayback(): void {
+  if (audioUnlocked || typeof window === "undefined") return;
+  audioUnlocked = true;
+  try {
+    const legacy = window as unknown as { webkitAudioContext?: typeof AudioContext };
+    const Ctor = window.AudioContext ?? legacy.webkitAudioContext;
+    if (Ctor) {
+      const context = new Ctor();
+      void context
+        .resume()
+        .then(() => context.close())
+        .catch(() => undefined);
+    }
+  } catch {
+    /* no WebAudio: the silent element below still helps */
+  }
+  try {
+    const element = document.createElement("audio");
+    element.src = SILENT_WAV;
+    element.setAttribute("playsinline", "true");
+    void element
+      .play()
+      .then(() => element.pause())
+      .catch(() => undefined);
+  } catch {
+    /* playback policy will surface on the first remote audio element */
+  }
+}
+
+function parseManualIce(raw: string | null): RTCIceServer[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((url): url is string => typeof url === "string" && url.trim().length > 0)
+      .map((url) => ({ urls: url.trim() }));
+  } catch {
+    return [];
+  }
+}
+
+export function useGroupCall(meId: string | null): GroupCallController {
+  const [state, setState] = useState<GroupCallState>("idle");
+  const [chatId, setChatId] = useState<string | null>(null);
+  const [participants, setParticipants] = useState<GroupCallParticipant[]>([]);
+  const [streams, setStreams] = useState<Record<number, MediaStream>>({});
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const [micOn, setMicOn] = useState(true);
+  const [cameraOn, setCameraOn] = useState(false);
+  const [minimized, setMinimized] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [transport, setTransport] = useState<CallTransport>("webrtc");
+  const [ownDeviceId, setOwnDeviceId] = useState<string | null>(null);
+  const [activeCalls, setActiveCalls] = useState<Record<string, GroupCallParticipant[]>>({});
+
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const chatRef = useRef<string | null>(null);
+  const stateRef = useRef<GroupCallState>("idle");
+  const participantsRef = useRef<GroupCallParticipant[]>([]);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const cameraTrackRef = useRef<MediaStreamTrack | null>(null);
+  const audioTrackRef = useRef<MediaStreamTrack | null>(null);
+  const streamsRef = useRef<Record<number, MediaStream>>({});
+  const sdpQueueRef = useRef(createSdpQueue());
+  const slotsRef = useRef<ReturnType<typeof parseOfferSlots>>([]);
+  const registryRef = useRef(createGroupCallRegistry());
+  const offerTimerRef = useRef<number | null>(null);
+  const meRef = useRef<string | null>(meId);
+  const micOnRef = useRef(true);
+  const transportRef = useRef<CallTransport>("webrtc");
+  const cameraBusyRef = useRef(false);
+
+  // Native session state. `joined` gates outgoing ICE until the SFU has
+  // accepted us; offers/candidates that arrive earlier are buffered.
+  const nativeRef = useRef<NativeCallSessionHandle | null>(null);
+  const nativeIceTimerRef = useRef<number | null>(null);
+  const nativeConnectedRef = useRef(false);
+  const nativeFallbackRef = useRef(false);
+  const joinedRef = useRef(false);
+  const groupIceRef = useRef<RTCIceServer[]>([]);
+  const pendingNativeOfferRef = useRef<string | null>(null);
+  const pendingNativeIceRef = useRef<string[]>([]);
+  const pendingLocalIceRef = useRef<string[]>([]);
+  // Set by the native event handler, called from `joinNative`: the indirection
+  // keeps the callback captured by Rust from going stale across renders.
+  const fallbackRef = useRef<(reason: string) => void>(() => undefined);
+  const ownDeviceIdRef = useRef<string | null>(null);
+
+  meRef.current = meId;
+  stateRef.current = state;
+  chatRef.current = chatId;
+  participantsRef.current = participants;
+  micOnRef.current = micOn;
+
+  const clearOfferTimer = () => {
+    if (offerTimerRef.current !== null) {
+      window.clearTimeout(offerTimerRef.current);
+      offerTimerRef.current = null;
+    }
+  };
+
+  const clearNativeIceTimer = () => {
+    if (nativeIceTimerRef.current !== null) {
+      window.clearTimeout(nativeIceTimerRef.current);
+      nativeIceTimerRef.current = null;
+    }
+  };
+
+  const publishActiveCalls = () => {
+    setActiveCalls(Object.fromEntries(registryRef.current.entries()));
+  };
+
+  /**
+   * Rebuilds the local preview from the current microphone track plus an
+   * optional camera track. The SFU gets tracks through `replaceTrack`, but the
+   * own tile shows `localStream`, so the camera has to live inside it too.
+   */
+  const publishLocalStream = (videoTrack: MediaStreamTrack | null) => {
+    const audio = localStreamRef.current?.getAudioTracks() ?? [];
+    const tracks: MediaStreamTrack[] = [...audio];
+    if (videoTrack) tracks.push(videoTrack);
+    const stream = new MediaStream(tracks);
+    localStreamRef.current = stream;
+    setLocalStream(stream);
+  };
+
+  const teardown = useCallback(() => {
+    clearOfferTimer();
+    clearNativeIceTimer();
+    const native = nativeRef.current;
+    nativeRef.current = null;
+    if (native) void native.stop();
+    nativeFallbackRef.current = false;
+    nativeConnectedRef.current = false;
+    joinedRef.current = false;
+    pendingNativeOfferRef.current = null;
+    pendingNativeIceRef.current = [];
+    pendingLocalIceRef.current = [];
+    transportRef.current = "webrtc";
+    setTransport("webrtc");
+    ownDeviceIdRef.current = null;
+    setOwnDeviceId(null);
+    if (pcRef.current) {
+      pcRef.current.onicecandidate = null;
+      pcRef.current.ontrack = null;
+      pcRef.current.onconnectionstatechange = null;
+      try {
+        pcRef.current.close();
+      } catch {
+        /* already closed */
+      }
+      pcRef.current = null;
+    }
+    for (const track of localStreamRef.current?.getTracks() ?? []) {
+      track.stop();
+    }
+    cameraTrackRef.current?.stop();
+    audioTrackRef.current?.stop();
+    localStreamRef.current = null;
+    cameraTrackRef.current = null;
+    audioTrackRef.current = null;
+    streamsRef.current = {};
+    slotsRef.current = [];
+    sdpQueueRef.current = createSdpQueue();
+    setLocalStream(null);
+    setStreams({});
+    setCameraOn(false);
+    setParticipants([]);
+  }, []);
+
+  const finish = useCallback(
+    (notifyServer: boolean) => {
+      const current = chatRef.current;
+      if (notifyServer && current) {
+        void invoke("group_call_leave", { chatId: current }).catch(() => undefined);
+      }
+      if (current) {
+        if (notifyServer) {
+          // We are leaving a room that may still be running: keep the banner
+          // for the others instead of clearing the whole call registry. Only
+          // our own device row goes away — our other devices, and everyone
+          // else, must stay visible.
+          const own = ownDeviceIdRef.current;
+          const remaining = (registryRef.current.get(current) ?? []).filter(
+            (participant) =>
+              participant.user_id !== meRef.current ||
+              (own !== null && participant.device_id !== own),
+          );
+          if (remaining.length > 0) registryRef.current.set(current, remaining);
+          else registryRef.current.clear(current);
+        } else {
+          registryRef.current.clear(current);
+        }
+      }
+      teardown();
+      chatRef.current = null;
+      setChatId(null);
+      setState("idle");
+      setMinimized(false);
+      publishActiveCalls();
+      void invoke("set_call_active", { active: false }).catch(() => undefined);
+    },
+    [teardown],
+  );
+
+  const handleOffer = useCallback(
+    async (chat: string, sdp: string) => {
+      const pc = pcRef.current;
+      if (!pc || chatRef.current !== chat) return;
+      clearOfferTimer();
+      await sdpQueueRef.current.run(async () => {
+        if (pcRef.current !== pc) return;
+        await pc.setRemoteDescription({ type: "offer", sdp });
+        const slots = parseOfferSlots(sdp);
+        slotsRef.current = slots;
+        const transceivers = pc.getTransceivers();
+        // The SFU offers `recvonly` slots. An answer without an explicit
+        // `sendonly` may be rendered as `inactive` by Safari/WebView, which
+        // silently stops our RTP — set the direction before createAnswer().
+        for (const slot of SEND_SLOTS) {
+          const transceiver = transceivers[slotTransceiverIndex(slots, slot)];
+          if (transceiver) transceiver.direction = "sendonly";
+        }
+        // Bind the microphone to the `audio` m-line.
+        const audioTrack = audioTrackRef.current;
+        if (audioTrack) {
+          const transceiver = transceivers[slotTransceiverIndex(slots, "audio")];
+          if (transceiver) await transceiver.sender.replaceTrack(audioTrack).catch(() => undefined);
+        }
+        const cameraTrack = cameraTrackRef.current;
+        if (cameraTrack) {
+          const transceiver = transceivers[slotTransceiverIndex(slots, "camera")];
+          if (transceiver) await transceiver.sender.replaceTrack(cameraTrack).catch(() => undefined);
+        }
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        await invoke("group_call_sdp", {
+          chatId: chat,
+          sdp: answer.sdp ?? "",
+          kind: "answer",
+        });
+      });
+    },
+    [],
+  );
+
+  /** WebRTC path for the SFU room (also used after a native fallback). */
+  const joinWebRtc = useCallback(
+    async (target: string, iceServers: RTCIceServer[], rejoin: boolean) => {
+      transportRef.current = "webrtc";
+      setTransport("webrtc");
+      if (rejoin) {
+        // The SFU only offers after a join; leave first so it treats this as a
+        // fresh peer instead of a duplicate m-line set.
+        await invoke("group_call_leave", { chatId: target }).catch(() => undefined);
+      }
+      pcRef.current?.close();
+      pcRef.current = null;
+      joinedRef.current = false;
+
+      const local = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const audioTrack = local.getAudioTracks()[0] ?? null;
+      localStreamRef.current = local;
+      audioTrackRef.current = audioTrack;
+      setLocalStream(local);
+      setMicOn(audioTrack?.enabled ?? true);
+      micOnRef.current = audioTrack?.enabled ?? true;
+      publishLocalStream(null);
+
+      const pc = new RTCPeerConnection({ iceServers });
+      pcRef.current = pc;
+      chatRef.current = target;
+      setChatId(target);
+      slotsRef.current = [];
+      sdpQueueRef.current = createSdpQueue();
+
+      pc.onicecandidate = (event) => {
+        const candidate = event.candidate?.candidate;
+        if (!candidate) return;
+        void invoke("group_call_ice", { chatId: target, candidate }).catch(() => undefined);
+      };
+      pc.ontrack = (event) => {
+        const stream = event.streams[0];
+        const peerId = peerIdFromStreamId(stream?.id);
+        if (peerId === null) return;
+        const target2 = streamsRef.current[peerId] ?? stream ?? new MediaStream();
+        const tracks = stream ? stream.getTracks() : [event.track];
+        for (const track of tracks) {
+          if (!target2.getTracks().includes(track)) target2.addTrack(track);
+        }
+        streamsRef.current = { ...streamsRef.current, [peerId]: target2 };
+        setStreams(streamsRef.current);
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "connected") {
+          clearOfferTimer();
+          setState("active");
+        } else if (pc.connectionState === "failed") {
+          setError("Не удалось подключиться к групповому звонку");
+          finish(true);
+        }
+      };
+
+      await invoke("group_call_join", { chatId: target });
+      joinedRef.current = true;
+      void invoke("set_call_active", { active: true }).catch(() => undefined);
+      clearOfferTimer();
+      offerTimerRef.current = window.setTimeout(() => {
+        if (stateRef.current !== "active") {
+          setError("Сервер не ответил на запрос группового звонка");
+          finish(true);
+        }
+      }, 15_000);
+    },
+    [finish],
+  );
+
+  const handleNativeEvent = useCallback((target: string, event: NativeCallEvent) => {
+    switch (event.type) {
+      case "local_sdp":
+        void invoke("group_call_sdp", {
+          chatId: target,
+          sdp: event.sdp,
+          kind: event.kind,
+        }).catch(() => undefined);
+        break;
+      case "local_ice":
+        if (joinedRef.current) {
+          void invoke("group_call_ice", { chatId: target, candidate: event.candidate }).catch(
+            () => undefined,
+          );
+        } else {
+          pendingLocalIceRef.current.push(event.candidate);
+        }
+        break;
+      case "ice_state":
+        if (event.state === "connected" || event.state === "completed") {
+          nativeConnectedRef.current = true;
+          clearNativeIceTimer();
+          if (stateRef.current !== "active") setState("active");
+        } else if (
+          event.state === "failed" ||
+          ((event.state === "disconnected" || event.state === "closed") &&
+            !nativeConnectedRef.current)
+        ) {
+          fallbackRef.current("соединение не установлено");
+        }
+        break;
+      case "error":
+        fallbackRef.current(event.message || "ошибка нативного движка");
+        break;
+      case "audio_level":
+        break;
+    }
+  }, []);
+
+  const fallbackFromNative = useCallback(
+    async (reason: string) => {
+      if (nativeFallbackRef.current) return;
+      nativeFallbackRef.current = true;
+      clearNativeIceTimer();
+      const native = nativeRef.current;
+      nativeRef.current = null;
+      if (native) await native.stop();
+      // Stopping the native plane must not look like the end of the call: the
+      // WebRTC SFU room below continues, so keep the cold-tray guard set (N1).
+      void invoke("set_call_active", { active: true }).catch(() => undefined);
+      joinedRef.current = false;
+      pendingNativeOfferRef.current = null;
+      pendingNativeIceRef.current = [];
+      pendingLocalIceRef.current = [];
+      transportRef.current = "webrtc";
+      setTransport("webrtc");
+      setError(
+        `Нативный аудиодвижок не подключился (${reason}). Переключаемся на WebRTC.`,
+      );
+      const target = chatRef.current;
+      if (!target) return;
+      try {
+        await joinWebRtc(target, groupIceRef.current, true);
+      } catch {
+        finish(true);
+      }
+    },
+    [finish, joinWebRtc],
+  );
+
+  fallbackRef.current = (reason: string) => {
+    void fallbackFromNative(reason);
+  };
+
+  /** Native plane for the SFU room: Rust owns mic/speakers and str0m. */
+  const joinNative = useCallback(
+    async (target: string, iceServers: RTCIceServer[]) => {
+      transportRef.current = "native";
+      setTransport("native");
+      nativeFallbackRef.current = false;
+      nativeConnectedRef.current = false;
+      joinedRef.current = false;
+      pendingNativeOfferRef.current = null;
+      pendingNativeIceRef.current = [];
+      pendingLocalIceRef.current = [];
+
+      const handle = await startNativeCall({
+        mode: "sfu",
+        iceServers: toNativeIceServers(iceServers),
+        onEvent: (event) => handleNativeEvent(target, event),
+      }).catch(() => null);
+      if (!handle) {
+        // The Rust plane did not start at all: the room can still run on
+        // WebRTC, so nobody loses the call over a broken beta switch.
+        nativeFallbackRef.current = true;
+        transportRef.current = "webrtc";
+        setTransport("webrtc");
+        setError("Нативный аудиодвижок не запустился. Переключаемся на WebRTC.");
+        await joinWebRtc(target, iceServers, false);
+        return;
+      }
+      // The user left (or the room switched) while Rust was starting; a stale
+      // stop would kill the session that replaced this one.
+      if (chatRef.current !== target || stateRef.current === "idle") {
+        if (nativeRef.current === null) await handle.stop();
+        return;
+      }
+      nativeRef.current = handle;
+      nativeIceTimerRef.current = window.setTimeout(() => {
+        if (!nativeConnectedRef.current) {
+          void fallbackFromNative("не удалось установить ICE за 7 секунд");
+        }
+      }, 7_000);
+
+      await invoke("group_call_join", { chatId: target });
+      joinedRef.current = true;
+
+      // The SFU offer can arrive while `group_call_join` is still in flight.
+      const offer = pendingNativeOfferRef.current;
+      pendingNativeOfferRef.current = null;
+      if (offer) await handle.applySdp("offer", offer).catch(() => undefined);
+      for (const candidate of pendingNativeIceRef.current) {
+        void handle.addIce(candidate).catch(() => undefined);
+      }
+      pendingNativeIceRef.current = [];
+      for (const candidate of pendingLocalIceRef.current) {
+        void invoke("group_call_ice", { chatId: target, candidate }).catch(() => undefined);
+      }
+      pendingLocalIceRef.current = [];
+
+      void invoke("set_call_active", { active: true }).catch(() => undefined);
+      clearOfferTimer();
+      offerTimerRef.current = window.setTimeout(() => {
+        if (stateRef.current !== "active") {
+          setError("Сервер не ответил на запрос группового звонка");
+          finish(true);
+        }
+      }, 15_000);
+    },
+    [fallbackFromNative, finish, handleNativeEvent, joinWebRtc],
+  );
+
+  const join = useCallback(
+    async (target: string) => {
+      if (stateRef.current !== "idle") return;
+      // Must run synchronously in the click handler for iOS Safari PWA.
+      unlockAudioPlayback();
+      setState("joining");
+      setError(null);
+      setMinimized(false);
+      nativeFallbackRef.current = false;
+      nativeConnectedRef.current = false;
+      joinedRef.current = false;
+      transportRef.current = "webrtc";
+      setTransport("webrtc");
+      ownDeviceIdRef.current = null;
+      setOwnDeviceId(null);
+      try {
+        let fromServer = [] as IceConfigResponse["ice_servers"];
+        try {
+          const config = await invoke<IceConfigResponse>("ice_config");
+          fromServer = config.ice_servers ?? [];
+        } catch {
+          /* fall back to the manual list */
+        }
+        const manual = parseManualIce(
+          await invoke<string | null>("get_setting", { key: "ice_servers" }).catch(() => null),
+        );
+        const iceServers = resolveIceServers(fromServer, manual);
+        groupIceRef.current = iceServers;
+
+        chatRef.current = target;
+        setChatId(target);
+
+        // Own SFU row is matched by device id (one user may have several
+        // devices in the room); the best-effort lookup never blocks the join.
+        void invoke<ChatE2eInfo>("chat_e2e_info", { chatId: target })
+          .then((info) => {
+            if (chatRef.current !== target) return;
+            const own = info.members
+              .find((member) => member.is_me)
+              ?.devices.find((device) => device.is_me)?.device_id;
+            ownDeviceIdRef.current = own ?? null;
+            setOwnDeviceId(own ?? null);
+          })
+          .catch(() => undefined);
+
+        const nativeEnabled =
+          isTauri() && (await invoke<boolean>("native_call_get_enabled").catch(() => false));
+        const choice = selectCallTransport({
+          isTauri: isTauri(),
+          nativeEnabled,
+          isVideo: false,
+          isScreenShare: false,
+          isGroupSfu: true,
+          isLegacyMesh: false,
+        });
+
+        if (choice === "native") {
+          await joinNative(target, iceServers);
+        } else {
+          await joinWebRtc(target, iceServers, false);
+        }
+      } catch (reason) {
+        teardown();
+        chatRef.current = null;
+        setChatId(null);
+        setState("idle");
+        const message =
+          reason instanceof Error ? reason.message : "Не удалось начать групповой звонок";
+        setError(
+          /Permission|NotAllowed|Security/i.test(message)
+            ? "Нет доступа к микрофону. Разрешите его в настройках"
+            : message,
+        );
+      }
+    },
+    [joinNative, joinWebRtc, teardown],
+  );
+
+  const leave = useCallback(async () => {
+    if (stateRef.current === "idle") return;
+    finish(true);
+  }, [finish]);
+
+  const toggleMic = useCallback(() => {
+    const current = chatRef.current;
+    if (transportRef.current === "native") {
+      const next = !micOnRef.current;
+      micOnRef.current = next;
+      setMicOn(next);
+      const native = nativeRef.current;
+      if (native) void native.setMuted(!next);
+      if (current) {
+        void invoke("group_call_state", {
+          chatId: current,
+          muted: !next,
+          video: null,
+          screen: null,
+          audioLevel: null,
+        }).catch(() => undefined);
+      }
+      return;
+    }
+    const track = audioTrackRef.current;
+    if (!track) return;
+    track.enabled = !track.enabled;
+    micOnRef.current = track.enabled;
+    setMicOn(track.enabled);
+    if (current) {
+      void invoke("group_call_state", {
+        chatId: current,
+        muted: !track.enabled,
+        video: null,
+        screen: null,
+        audioLevel: null,
+      }).catch(() => undefined);
+    }
+  }, []);
+
+  const toggleCamera = useCallback(async () => {
+    if (transportRef.current === "native") {
+      setError("Видео доступно в режиме WebRTC");
+      return;
+    }
+    // Double-tapping the camera button used to open two getUserMedia streams
+    // and leak one of them; one toggle at a time is enough.
+    if (cameraBusyRef.current) return;
+    const pc = pcRef.current;
+    const current = chatRef.current;
+    if (!pc || !current) return;
+    cameraBusyRef.current = true;
+    try {
+      if (cameraTrackRef.current) {
+        const cameraTrack = cameraTrackRef.current;
+        const transceiver = pc.getTransceivers()[slotTransceiverIndex(slotsRef.current, "camera")];
+        if (transceiver) transceiver.direction = "sendonly";
+        await transceiver?.sender.replaceTrack(null).catch(() => undefined);
+        cameraTrack.stop();
+        cameraTrackRef.current = null;
+        publishLocalStream(null);
+        setCameraOn(false);
+        void invoke("group_call_state", {
+          chatId: current,
+          muted: null,
+          video: false,
+          screen: null,
+          audioLevel: null,
+        }).catch(() => undefined);
+        return;
+      }
+      const media = await navigator.mediaDevices.getUserMedia({ video: true });
+      const track = media.getVideoTracks()[0];
+      if (!track) throw new Error("Камера недоступна");
+      cameraTrackRef.current = track;
+      const transceiver = pc.getTransceivers()[slotTransceiverIndex(slotsRef.current, "camera")];
+      if (transceiver) {
+        // Keep the negotiated m-line sending; only the track changes.
+        transceiver.direction = "sendonly";
+        await transceiver.sender.replaceTrack(track);
+      } else {
+        pc.addTrack(track, media);
+      }
+      publishLocalStream(track);
+      setCameraOn(true);
+      void invoke("group_call_state", {
+        chatId: current,
+        muted: null,
+        video: true,
+        screen: null,
+        audioLevel: null,
+      }).catch(() => undefined);
+    } catch {
+      cameraTrackRef.current?.stop();
+      cameraTrackRef.current = null;
+      publishLocalStream(null);
+      setCameraOn(false);
+      setError("Не удалось включить камеру");
+    } finally {
+      cameraBusyRef.current = false;
+    }
+  }, []);
+
+  const toggleMinimize = useCallback(() => setMinimized((value) => !value), []);
+  const clearError = useCallback(() => setError(null), []);
+
+  const refresh = useCallback(async (target: string) => {
+    try {
+      const info = await invoke<GroupCallInfo>("get_group_call", { chatId: target });
+      if (info.active && info.participants.length > 0) {
+        registryRef.current.set(target, info.participants);
+        if (chatRef.current === target) {
+          setParticipants((prev) => mergeParticipants(prev, info.participants));
+        }
+      } else {
+        registryRef.current.clear(target);
+      }
+      publishActiveCalls();
+    } catch {
+      /* offline or a direct chat — no banner */
+    }
+  }, []);
+
+  // Engine events: SFU signalling for our room, participant snapshots for every
+  // chat we are watching.
+  useEffect(() => {
+    const unlisten = listen<EngineEvent>("engine-event", (event) => {
+      const e = event.payload;
+      switch (e.type) {
+        case "group_call_participants": {
+          const target = e.data.chat_id;
+          const list = e.data.participants;
+          registryRef.current.set(target, list);
+          if (chatRef.current === target) {
+            setParticipants((prev) => mergeParticipants(prev, list));
+          }
+          // A participant that left must not keep its MediaStream (and its
+          // decoders) alive in the overlay map.
+          const alive = new Set(list.map((participant) => participant.peer_id));
+          let removed = false;
+          for (const key of Object.keys(streamsRef.current)) {
+            const peerId = Number(key);
+            if (alive.has(peerId)) continue;
+            for (const track of streamsRef.current[peerId]?.getTracks() ?? []) {
+              try {
+                track.stop();
+              } catch {
+                /* already ended */
+              }
+            }
+            delete streamsRef.current[peerId];
+            removed = true;
+          }
+          if (removed) setStreams({ ...streamsRef.current });
+          publishActiveCalls();
+          break;
+        }
+        case "group_call_sdp": {
+          if (e.data.chat_id !== chatRef.current) return;
+          if (e.data.kind !== "offer") return;
+          if (transportRef.current === "native") {
+            const handle = nativeRef.current;
+            if (handle) {
+              void handle
+                .applySdp("offer", e.data.sdp)
+                .catch(() => setError("Не удалось обработать предложение сервера"));
+            } else {
+              pendingNativeOfferRef.current = e.data.sdp;
+            }
+            return;
+          }
+          void handleOffer(e.data.chat_id, e.data.sdp).catch(() => {
+            setError("Не удалось обработать предложение сервера");
+          });
+          break;
+        }
+        case "group_call_ice": {
+          if (e.data.chat_id !== chatRef.current) return;
+          if (transportRef.current === "native") {
+            const handle = nativeRef.current;
+            if (handle) void handle.addIce(e.data.candidate).catch(() => undefined);
+            else pendingNativeIceRef.current.push(e.data.candidate);
+            return;
+          }
+          const pc = pcRef.current;
+          if (!pc) return;
+          // The relay forwards only the candidate line. With BUNDLE every
+          // candidate belongs to m-line 0, and passing both `sdpMid` and
+          // `sdpMLineIndex` as null makes Chrome throw a TypeError.
+          void pc
+            .addIceCandidate({ candidate: e.data.candidate, sdpMLineIndex: 0 })
+            .catch(() => undefined);
+          break;
+        }
+        case "group_call_ended": {
+          const target = e.data.chat_id;
+          registryRef.current.clear(target);
+          publishActiveCalls();
+          if (chatRef.current === target) {
+            finish(false);
+            setError("Групповой звонок завершён");
+          }
+          break;
+        }
+        case "group_call_error": {
+          // The server refused the room (a channel, a direct chat, a disabled
+          // SFU). Stop waiting immediately instead of letting the 15 s join
+          // timeout report «Сервер не ответил» for a clear server refusal.
+          if (stateRef.current === "idle") break;
+          const message = e.data.message || "Групповые звонки недоступны в этом чате";
+          setError(message);
+          finish(false);
+          break;
+        }
+        default:
+          break;
+      }
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, [finish, handleOffer]);
+
+  // Leaving the account always drops the session.
+  useEffect(() => {
+    if (!meId && stateRef.current !== "idle") finish(false);
+  }, [meId, finish]);
+
+  useEffect(() => () => teardown(), [teardown]);
+
+  return {
+    state,
+    chatId,
+    participants,
+    streams,
+    localStream,
+    micOn,
+    cameraOn,
+    minimized,
+    error,
+    transport,
+    ownDeviceId,
+    activeCalls,
+    join,
+    leave,
+    toggleMic,
+    toggleCamera,
+    toggleMinimize,
+    clearError,
+    refresh,
+  };
+}
+
+/** Convenience for the banner: only groups may show a call at all. */
+export function chatSupportsGroupCall(chat: Pick<ChatView, "kind" | "is_official"> | null): boolean {
+  return !!chat && isGroupCallEligible(chat);
+}

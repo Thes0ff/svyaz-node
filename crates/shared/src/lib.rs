@@ -1,0 +1,2280 @@
+//! Shared protocol for the Messeger zero-server media messenger.
+//!
+//! Both the relay server and the desktop/mobile client compile this crate, so the
+//! wire format cannot drift between them.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Bumped whenever the wire format changes in a breaking way.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Version of the end-to-end encryption envelope carried by a message.
+///
+/// v2 wraps the message key for every *device* of every participant. v1
+/// envelopes (one key per user) are still accepted when reading.
+pub const E2E_VERSION: u32 = 2;
+
+/// `e2e_version` of the legacy per-user envelope, kept for backwards reads.
+pub const E2E_VERSION_LEGACY: u32 = 1;
+
+/// Version reported by `/api/server-info` and `/api/health`.
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Sliding lifetime of a login session (30 days).
+pub const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Lifetime of a coturn `use-auth-secret` credential.
+pub const TURN_TTL_SECS: i64 = 3600;
+
+pub const MIN_PASSWORD_LEN: usize = 8;
+pub const MIN_USERNAME_LEN: usize = 3;
+pub const MAX_USERNAME_LEN: usize = 32;
+
+/// HKDF context for wrapping the per-message key. The chat id is appended so a
+/// wrapped key cannot be replayed into another chat.
+pub const E2E_HKDF_INFO_PREFIX: &str = "messeger-e2e-v1";
+
+/// Default local relay port. Deliberately offset from the legacy 0.6.x
+/// build's port so both nodes can run side by side on one machine.
+pub const DEFAULT_PORT: u16 = 8088;
+
+/// Custom URL scheme registered by the desktop and Android builds. Invite
+/// links shared by this node use it; `svyaz://` and `messeger://` stay accepted
+/// on input for compatibility with older installs.
+pub const DEEP_LINK_SCHEME: &str = "svyaz-node";
+
+/// Default UDP port of the built-in TURN/STUN relay.
+pub const DEFAULT_TURN_PORT: u16 = 3578;
+
+/// Default UDP port of the built-in WebRTC SFU.
+pub const DEFAULT_SFU_PORT: u16 = 3579;
+
+/// First UDP port of the built-in TURN relay range.
+pub const DEFAULT_TURN_RELAY_PORT_MIN: u16 = 49_352;
+
+/// Last UDP port of the built-in TURN relay range.
+pub const DEFAULT_TURN_RELAY_PORT_MAX: u16 = 49_452;
+
+/// Unclaimed relay blobs are reaped after this TTL (24 h for local testing).
+pub const RELAY_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// How long an unanswered call keeps ringing before the server ends it. `0`
+/// disables the sweep (used by tests that want deterministic state).
+pub const CALL_RING_TIMEOUT_SECS: u64 = 45;
+
+/// How often the relay garbage collector sweeps.
+pub const RELAY_GC_INTERVAL_SECS: u64 = 60;
+
+/// Hard cap for a single relayed blob (protects the relay disk).
+pub const MAX_MEDIA_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Photo files are downscaled to this longest edge before upload (must match
+/// `messeger-media-sanitize::DEFAULT_MAX_DIMENSION`).
+pub const PHOTO_MAX_DIM: u32 = 2048;
+
+/// JPEG quality used for photo re-encoding (must match
+/// `messeger-media-sanitize::DEFAULT_JPEG_QUALITY`).
+pub const PHOTO_JPEG_QUALITY: u8 = 82;
+
+/// Voice notes are recorded as Opus at this bitrate (bits per second).
+pub const VOICE_BITRATE: u32 = 40_000;
+
+/// Video notes are square (1:1); this is their rendered edge in px.
+pub const VIDEO_NOTE_EDGE: u32 = 480;
+
+/// Longest edge for regular video.
+pub const VIDEO_MAX_DIM: u32 = 1280;
+
+/// Allowed cache limits, in bytes. These are the exact slider stops.
+pub const CACHE_LIMIT_STEPS: [u64; 10] = [
+    5 * 1024 * 1024,
+    10 * 1024 * 1024,
+    25 * 1024 * 1024,
+    50 * 1024 * 1024,
+    100 * 1024 * 1024,
+    500 * 1024 * 1024,
+    1024 * 1024 * 1024,
+    2 * 1024 * 1024 * 1024,
+    5 * 1024 * 1024 * 1024,
+    10 * 1024 * 1024 * 1024,
+];
+
+/// Default cache limit (50 MB) — small enough to exercise eviction locally.
+pub const DEFAULT_CACHE_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Auto-download thresholds. `0` means “manual only” (every incoming file is
+/// deferred until the user explicitly downloads it).
+pub const AUTO_DOWNLOAD_STEPS: [u64; 5] = [
+    0,
+    2 * 1024 * 1024,
+    5 * 1024 * 1024,
+    10 * 1024 * 1024,
+    25 * 1024 * 1024,
+];
+
+/// Default auto-download limit (5 MB).
+pub const DEFAULT_AUTO_DOWNLOAD_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Serde default for flags that are enabled unless explicitly disabled.
+fn default_true() -> bool {
+    true
+}
+
+/// Current Unix time in milliseconds.
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Human readable binary size, e.g. `14.2 МБ`.
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        return format!("{bytes} Б");
+    }
+    if b < KB * KB {
+        return format!("{:.1} КБ", b / KB);
+    }
+    if b < KB * KB * KB {
+        return format!("{:.1} МБ", b / (KB * KB));
+    }
+    format!("{:.2} ГБ", b / (KB * KB * KB))
+}
+
+// ---------------------------------------------------------------------------
+// Calls (signalling only — the server never sees or stores media)
+// ---------------------------------------------------------------------------
+
+/// Audio or video call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallKind {
+    Audio,
+    Video,
+}
+
+impl CallKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CallKind::Audio => "audio",
+            CallKind::Video => "video",
+        }
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            CallKind::Audio => "аудиозвонок",
+            CallKind::Video => "видеозвонок",
+        }
+    }
+}
+
+impl fmt::Display for CallKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CallKind {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "audio" => Ok(CallKind::Audio),
+            "video" => Ok(CallKind::Video),
+            other => Err(ProtocolError::UnknownCallKind(other.to_string())),
+        }
+    }
+}
+
+/// Lifecycle of one participant inside a call room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallParticipantState {
+    /// Invited, the phone is ringing / the invite is on screen.
+    Ringing,
+    /// Accepted and attached to the mesh.
+    Joined,
+    /// Explicitly rejected the invite.
+    Declined,
+    /// Hung up, dropped its socket or never picked up.
+    Left,
+}
+
+/// Lifecycle of a group invitation. Only `pending` invites grant no access
+/// at all: the invitee is not a member until they accept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupInviteStatus {
+    #[default]
+    Pending,
+    Accepted,
+    Declined,
+    Cancelled,
+}
+
+impl GroupInviteStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GroupInviteStatus::Pending => "pending",
+            GroupInviteStatus::Accepted => "accepted",
+            GroupInviteStatus::Declined => "declined",
+            GroupInviteStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(GroupInviteStatus::Pending),
+            "accepted" => Some(GroupInviteStatus::Accepted),
+            "declined" => Some(GroupInviteStatus::Declined),
+            "cancelled" => Some(GroupInviteStatus::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for GroupInviteStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Role of a member inside a chat. The creator of a group is its admin.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMemberRole {
+    Admin,
+    #[default]
+    Member,
+}
+
+impl ChatMemberRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChatMemberRole::Admin => "admin",
+            ChatMemberRole::Member => "member",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "admin" => Some(ChatMemberRole::Admin),
+            "member" => Some(ChatMemberRole::Member),
+            _ => None,
+        }
+    }
+
+    pub fn is_admin(self) -> bool {
+        self == ChatMemberRole::Admin
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            ChatMemberRole::Admin => "Админ",
+            ChatMemberRole::Member => "Участник",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallParticipantDto {
+    pub user_id: String,
+    pub username: String,
+    pub state: CallParticipantState,
+    /// Role of this user in the underlying chat (admin controls group calls).
+    #[serde(default)]
+    pub role: ChatMemberRole,
+    /// Live media flags, kept in the DTO so a reconnecting client sees them.
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default = "default_true")]
+    pub camera_on: bool,
+    #[serde(default)]
+    pub screen_sharing: bool,
+}
+
+/// A call room. Only participants listed here may signal or accept.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallDto {
+    pub call_id: String,
+    pub chat_id: String,
+    pub kind: CallKind,
+    pub initiator_id: String,
+    pub participants: Vec<CallParticipantDto>,
+    pub started_at: i64,
+}
+
+impl CallDto {
+    pub fn participant(&self, user_id: &str) -> Option<&CallParticipantDto> {
+        self.participants.iter().find(|p| p.user_id == user_id)
+    }
+
+    pub fn state_of(&self, user_id: &str) -> Option<CallParticipantState> {
+        self.participant(user_id).map(|p| p.state)
+    }
+
+    pub fn count(&self, state: CallParticipantState) -> usize {
+        self.participants
+            .iter()
+            .filter(|p| p.state == state)
+            .count()
+    }
+}
+
+/// WebRTC signalling payload. SDP and ICE candidates are opaque to the relay;
+/// it only routes them between two participants of the same call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum CallSignal {
+    Offer {
+        sdp: String,
+    },
+    Answer {
+        sdp: String,
+    },
+    IceCandidate {
+        candidate: String,
+        #[serde(default)]
+        sdp_mid: Option<String>,
+        #[serde(default)]
+        sdp_mline_index: Option<i32>,
+    },
+    /// UI hint so peers can show a muted-mic / camera-off badge. No media.
+    MediaState {
+        audio_enabled: bool,
+        video_enabled: bool,
+    },
+}
+
+/// Coarse media categories used by the storage screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Photo,
+    Video,
+    VideoNote,
+    Voice,
+    /// A regular audio file (music, podcasts) — distinct from a recorded voice
+    /// note because the UI renders it with a full player instead of a wave bar.
+    Audio,
+    #[default]
+    File,
+}
+
+impl MediaKind {
+    pub const ALL: [MediaKind; 6] = [
+        MediaKind::Photo,
+        MediaKind::Video,
+        MediaKind::VideoNote,
+        MediaKind::Voice,
+        MediaKind::Audio,
+        MediaKind::File,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MediaKind::Photo => "photo",
+            MediaKind::Video => "video",
+            MediaKind::VideoNote => "video_note",
+            MediaKind::Voice => "voice",
+            MediaKind::Audio => "audio",
+            MediaKind::File => "file",
+        }
+    }
+
+    /// Russian label used by the UI and the settings breakdown.
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            MediaKind::Photo => "фото",
+            MediaKind::Video => "видео",
+            MediaKind::VideoNote => "кружки",
+            MediaKind::Voice => "голосовые",
+            MediaKind::Audio => "аудио",
+            MediaKind::File => "Файлы",
+        }
+    }
+
+    /// Whether the client should run the photo compressor.
+    pub fn is_photo(self) -> bool {
+        matches!(self, MediaKind::Photo)
+    }
+
+    /// Whether the client should run the video transcoder.
+    pub fn is_video(self) -> bool {
+        matches!(self, MediaKind::Video | MediaKind::VideoNote)
+    }
+
+    /// Default file extension for stored blobs.
+    pub fn default_ext(self) -> &'static str {
+        match self {
+            MediaKind::Photo => "jpg",
+            MediaKind::Video | MediaKind::VideoNote => "mp4",
+            MediaKind::Voice => "ogg",
+            MediaKind::Audio => "mp3",
+            MediaKind::File => "bin",
+        }
+    }
+
+    /// Default MIME type for the produced blob.
+    pub fn default_mime(self) -> &'static str {
+        match self {
+            MediaKind::Photo => "image/jpeg",
+            MediaKind::Video | MediaKind::VideoNote => "video/mp4",
+            MediaKind::Voice => "audio/ogg",
+            MediaKind::Audio => "audio/mpeg",
+            MediaKind::File => "application/octet-stream",
+        }
+    }
+}
+
+impl fmt::Display for MediaKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for MediaKind {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "photo" => Ok(MediaKind::Photo),
+            "video" => Ok(MediaKind::Video),
+            "video_note" => Ok(MediaKind::VideoNote),
+            "voice" => Ok(MediaKind::Voice),
+            "audio" => Ok(MediaKind::Audio),
+            "file" => Ok(MediaKind::File),
+            other => Err(ProtocolError::UnknownMediaKind(other.to_string())),
+        }
+    }
+}
+
+/// Kind of a chat message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Text,
+    Media,
+    /// Server-generated event line (group renamed, member added/removed…).
+    /// Never carries private message text, so plaintext storage is safe.
+    System,
+    /// End-to-end encrypted call history card (E2E body is opaque JSON).
+    Call,
+    /// A kind introduced by a newer peer. Kept as an opaque row so an older
+    /// client never fails to parse (or drop) the whole message.
+    Unknown,
+}
+
+impl<'de> Deserialize<'de> for MessageKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(MessageKind::from_str_opt(&raw).unwrap_or(MessageKind::Unknown))
+    }
+}
+
+impl MessageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MessageKind::Text => "text",
+            MessageKind::Media => "media",
+            MessageKind::System => "system",
+            MessageKind::Call => "call",
+            MessageKind::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "text" => Some(MessageKind::Text),
+            "media" => Some(MessageKind::Media),
+            "system" => Some(MessageKind::System),
+            "call" => Some(MessageKind::Call),
+            _ => None,
+        }
+    }
+}
+
+/// Emoji allowed by the quick-reaction bar.
+pub const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "🔥", "😂", "😮", "😢"];
+
+/// Aggregated reaction pill: every user who picked this emoji. The client
+/// derives the count and its own highlight from `user_ids`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReactionDto {
+    pub emoji: String,
+    #[serde(default)]
+    pub user_ids: Vec<String>,
+}
+
+/// Chat type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatKind {
+    Direct,
+    Group,
+    /// Personal “Saved messages” chat: every user has exactly one, and its only
+    /// member is the owner (messages are E2E-wrapped to all of the owner's
+    /// devices).
+    Saved,
+}
+
+impl ChatKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChatKind::Direct => "direct",
+            ChatKind::Group => "group",
+            ChatKind::Saved => "saved",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "direct" => Some(ChatKind::Direct),
+            "group" => Some(ChatKind::Group),
+            "saved" => Some(ChatKind::Saved),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle of a relayed blob on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayStatus {
+    Relay,
+    Delivered,
+    Deleted,
+}
+
+impl RelayStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RelayStatus::Relay => "relay",
+            RelayStatus::Delivered => "delivered",
+            RelayStatus::Deleted => "deleted",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "relay" => Some(RelayStatus::Relay),
+            "delivered" => Some(RelayStatus::Delivered),
+            "deleted" => Some(RelayStatus::Deleted),
+            _ => None,
+        }
+    }
+}
+
+/// Aggregated presence of one account.
+///
+/// Wire compatibility: every DTO that already carried `online: bool` keeps it
+/// (`true` for `online` and `away`, `false` for `offline`), so a 0.6.0 client
+/// still renders the right green dot / “был(а) в сети”. The tri-state value
+/// travels in an additive `presence_status` field that old peers simply ignore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceStatus {
+    /// At least one live session reported activity.
+    #[default]
+    Online,
+    /// The desktop app is running but the user has not touched the machine for
+    /// the configured idle window (the mobile/PWA clients never send this).
+    Away,
+    /// No live session is active (all sockets gone or explicitly hidden).
+    Offline,
+}
+
+impl PresenceStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Away => "away",
+            Self::Offline => "offline",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "online" => Some(Self::Online),
+            "away" => Some(Self::Away),
+            "offline" => Some(Self::Offline),
+            _ => None,
+        }
+    }
+
+    /// `away` still counts as reachable: an awake machine holds the session.
+    pub fn is_online(self) -> bool {
+        !matches!(self, Self::Offline)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserDto {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub created_at: i64,
+    /// Base64 X25519 identity public key. `None` for legacy users that have not
+    /// logged in with an E2E-capable client yet.
+    #[serde(default)]
+    pub public_key: Option<String>,
+    /// Server-wide administrator (invite management). Not the same thing as a
+    /// group admin role inside one chat.
+    #[serde(default)]
+    pub is_server_admin: bool,
+    #[serde(default)]
+    pub avatar_id: Option<String>,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+    /// Free-form “about me” line (max 300 chars), editable by the owner.
+    #[serde(default)]
+    pub bio: Option<String>,
+    /// Whether this user shares read receipts (`✓✓`). Off means the client does
+    /// not send `MarkChatRead` and peers never learn the read position.
+    #[serde(default = "default_true")]
+    pub read_receipts_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatDto {
+    pub id: String,
+    pub kind: ChatKind,
+    pub title: String,
+    pub peer_id: Option<String>,
+    pub created_at: i64,
+    pub last_message_at: i64,
+    pub last_message: Option<String>,
+    /// Sender of `last_message` when the relay can see it (plaintext previews);
+    /// E2E chats leave it empty and the client uses its own decrypted tail.
+    #[serde(default)]
+    pub last_message_sender_id: Option<String>,
+    pub unread: i64,
+    /// Role of the requesting user in this chat (`admin` only for a group owner).
+    #[serde(default)]
+    pub role: ChatMemberRole,
+    /// Direct chats: whether the peer currently holds a live WebSocket.
+    /// `true` for both `online` and `away` so 0.6.0 clients render a dot.
+    #[serde(default)]
+    pub peer_online: bool,
+    /// Direct chats: tri-state presence. Absent from relays older than 0.6.1;
+    /// the client then falls back to `peer_online`.
+    #[serde(default)]
+    pub peer_presence_status: Option<PresenceStatus>,
+    /// Direct chats: last time the peer was seen online (Unix ms).
+    #[serde(default)]
+    pub peer_last_seen_at: Option<i64>,
+    /// Pinned message (shown as a bar above the history).
+    #[serde(default)]
+    pub pinned_message_id: Option<String>,
+    #[serde(default)]
+    pub avatar_id: Option<String>,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+    /// Group/direct chat description (max 500 chars), editable by an admin.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Requesting user's own read position (highest `seq` marked read).
+    #[serde(default)]
+    pub last_read_seq: i64,
+    /// Requesting user's own “Очистить историю” boundary: every message with
+    /// `seq <= cleared_before_seq` was cleared on one of this account's
+    /// devices and must stay hidden everywhere. Only the integer crosses the
+    /// wire, so the relay remains blind to message contents.
+    #[serde(default)]
+    pub cleared_before_seq: i64,
+    /// Highest `seq` read by any *other* member — drives `✓✓` for own messages.
+    #[serde(default)]
+    pub peer_read_seq: i64,
+    /// News channel: only the owner/admin publishes feed posts, everyone else
+    /// can read and (optionally) comment in a thread.
+    #[serde(default)]
+    pub is_channel: bool,
+    /// News channel: comments under feed posts are allowed.
+    #[serde(default)]
+    pub comments_enabled: bool,
+    /// The single official «Новости Связи» channel. Every account is enrolled
+    /// automatically and it accepts server-admin publications.
+    #[serde(default)]
+    pub is_official: bool,
+}
+
+/// One account shown in the server administrator's access list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminUserDto {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub invited_by_code: Option<String>,
+    pub is_server_admin: bool,
+    /// Whether the account has TOTP enabled (admin panel shows it).
+    #[serde(default)]
+    pub totp_enabled: bool,
+    #[serde(default)]
+    pub backup_mode: RecoveryMode,
+}
+
+/// Max characters of a feedback report text / contact / attached logs.
+pub const FEEDBACK_MAX_TEXT: usize = 4000;
+pub const FEEDBACK_MAX_CONTACT: usize = 200;
+pub const FEEDBACK_MAX_LOGS: usize = 64 * 1024;
+pub const FEEDBACK_MAX_META: usize = 500;
+
+/// «Жалобы и предложения»: what the user is reporting.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackKind {
+    Bug,
+    Suggestion,
+    Complaint,
+}
+
+impl FeedbackKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bug => "bug",
+            Self::Suggestion => "suggestion",
+            Self::Complaint => "complaint",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "bug" => Some(Self::Bug),
+            "suggestion" => Some(Self::Suggestion),
+            "complaint" => Some(Self::Complaint),
+            _ => None,
+        }
+    }
+}
+
+/// `POST /api/feedback` — works signed in or anonymously (login screen).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeedbackRequest {
+    pub kind: FeedbackKind,
+    pub text: String,
+    #[serde(default)]
+    pub contact: Option<String>,
+    /// Sanitized diagnostic log (no messages, passwords or tokens).
+    #[serde(default)]
+    pub logs: Option<String>,
+    /// `Windows 0.1.2`, `PWA iOS`… — free text from the client.
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub app_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeedbackCreated {
+    pub id: String,
+}
+
+/// One report in the administrator's inbox.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeedbackReportDto {
+    pub id: String,
+    pub kind: FeedbackKind,
+    pub text: String,
+    #[serde(default)]
+    pub contact: Option<String>,
+    #[serde(default)]
+    pub logs: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    /// `new` | `resolved`.
+    pub status: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub resolved_at: Option<i64>,
+}
+
+/// `PATCH /api/admin/feedback/:id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeedbackStatusRequest {
+    pub status: String,
+}
+
+/// Result of `GET /api/invites/validate/:code` — deliberately carries no
+/// private data, only whether a link can still be used.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InviteValidation {
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One row of `GET /api/users/search` — a registered user the caller may
+/// invite. Never carries secrets: no password hash, no sessions, no email.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserSearchResult {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_id: Option<String>,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+}
+
+/// One incoming group invitation as seen by the invitee.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupInviteDto {
+    pub id: String,
+    pub chat_id: String,
+    pub chat_title: String,
+    #[serde(default)]
+    pub chat_description: Option<String>,
+    #[serde(default)]
+    pub chat_avatar_hash: Option<String>,
+    pub member_count: i64,
+    pub inviter_id: String,
+    pub inviter_username: String,
+    pub inviter_display_name: String,
+    pub created_at: i64,
+}
+
+/// One `pending` invitation as seen by a group admin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupInviteInfo {
+    pub id: String,
+    pub chat_id: String,
+    pub invitee_id: String,
+    pub invitee_username: String,
+    pub invitee_display_name: String,
+    #[serde(default)]
+    pub avatar_id: Option<String>,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+    pub inviter_id: String,
+    pub created_at: i64,
+}
+
+/// One entry of the caller's personal blacklist.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlockedUserDto {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub created_at: i64,
+}
+
+/// Opaque, already-encrypted history bundle for the user's other devices.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncBundleRequest {
+    pub bundle: String,
+    /// When set, the bundle is sealed for this device and only that device is
+    /// notified. `None` keeps the old passphrase workflow.
+    #[serde(default)]
+    pub target_device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncBundleDto {
+    #[serde(default)]
+    pub id: String,
+    pub bundle: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Lifetime of a device-to-device sync bundle (15 minutes).
+pub const SYNC_BUNDLE_TTL_MS: i64 = 15 * 60 * 1000;
+
+/// Metadata of a blob travelling through the relay.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct MediaInfo {
+    pub media_id: String,
+    pub kind: MediaKind,
+    pub mime: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    #[serde(default)]
+    pub width: Option<i64>,
+    #[serde(default)]
+    pub height: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+/// Files above this size are sent as `SVYZCH01` chunks with resumable uploads.
+pub const MEDIA_CHUNKED_THRESHOLD_BYTES: u64 = 1024 * 1024;
+/// FastCDC upper bound (an encrypted frame adds the 16-byte AEAD tag).
+pub const MEDIA_CHUNK_MAX_BYTES: u32 = 1024 * 1024;
+/// An unfinished upload session is dropped after this long.
+pub const MEDIA_UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Open a resumable media upload. Metadata is fixed at init so every chunk PUT
+/// is a tiny opaque body the relay can hash without parsing anything else.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaUploadInitRequest {
+    pub message_id: String,
+    pub chat_id: String,
+    pub kind: MediaKind,
+    pub mime: String,
+    #[serde(default)]
+    pub width: Option<i64>,
+    #[serde(default)]
+    pub height: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+    pub size_bytes: i64,
+    pub chunk_count: u32,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// BLAKE3 of the whole ciphertext container (not the plaintext).
+    #[serde(default)]
+    pub blake3: Option<String>,
+    #[serde(default)]
+    pub e2e: Option<String>,
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    /// Set when this upload is a comment of a channel feed post.
+    #[serde(default)]
+    pub thread_root_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaUploadInitResponse {
+    pub upload_id: String,
+    pub chunk_count: u32,
+}
+
+/// Resumable-upload status: which chunk indices are already stored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaUploadStatus {
+    pub upload_id: String,
+    pub message_id: String,
+    pub chat_id: String,
+    pub chunk_count: u32,
+    pub size_bytes: i64,
+    pub chunks: Vec<u32>,
+    pub received_bytes: i64,
+    pub completed: bool,
+    #[serde(default)]
+    pub media_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageDto {
+    pub id: String,
+    pub chat_id: String,
+    pub sender_id: String,
+    pub seq: i64,
+    pub kind: MessageKind,
+    /// Plaintext body. Always `None` for E2E messages — the server never sees
+    /// the text, it only stores the opaque [`E2eEnvelope`].
+    #[serde(default)]
+    pub body: Option<String>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub media: Option<MediaInfo>,
+    /// End-to-end envelope with the ciphertext and per-recipient wrapped keys.
+    #[serde(default)]
+    pub e2e: Option<E2eEnvelope>,
+    /// Message this one quotes, if any.
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    /// When the author last re-encrypted the body (Unix ms).
+    #[serde(default)]
+    pub edited_at: Option<i64>,
+    /// Deleted for everyone: body/envelope/media are gone.
+    #[serde(default)]
+    pub deleted: bool,
+    /// Aggregated reactions, newest last.
+    #[serde(default)]
+    pub reactions: Vec<ReactionDto>,
+    /// Feed post this row is a comment of. `None` for every normal message and
+    /// for the channel feed posts themselves; comments never appear in the feed.
+    #[serde(default)]
+    pub thread_root_id: Option<String>,
+    /// Feed posts only: number of non-deleted comments under this post.
+    #[serde(default)]
+    pub comments_count: i64,
+    /// Feed posts only: number of unique accounts that opened the post.
+    #[serde(default)]
+    pub views_count: i64,
+}
+
+/// One tombstone produced by “delete for everyone”.
+///
+/// The relay keeps the deleted row (body/envelope/media are already wiped) and
+/// stamps it with a value that strictly increases per chat. A device that was
+/// offline asks for everything newer than its cursor, so deletions of old
+/// messages are still delivered after a reconnect — `messages?after_seq=`
+/// cannot do that, because it only returns live rows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageDeletionDto {
+    pub message_id: String,
+    pub chat_id: String,
+    /// Monotonic per-chat tombstone stamp (Unix ms, bumped on collision).
+    pub deleted_at: i64,
+    /// Set when the deleted row was a comment of a channel feed post, so the
+    /// client can refresh that post's counter without re-downloading it.
+    #[serde(default)]
+    pub thread_root_id: Option<String>,
+}
+
+/// One recipient's copy of the message key, encrypted with a key derived from
+/// `ECDH(ephemeral_secret, recipient_public)` + HKDF-SHA256.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WrappedKey {
+    pub user_id: String,
+    /// Device this copy is addressed to. Empty for legacy (v1) envelopes that
+    /// only had one key per user.
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// Base64 XChaCha20Poly1305(msg_key).
+    pub wrapped_key: String,
+    /// Base64 24-byte nonce used for `wrapped_key`.
+    pub key_nonce: String,
+}
+
+/// Opaque E2E container stored by the server and forwarded to recipients.
+/// The relay never has any of the keys needed to read it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct E2eEnvelope {
+    pub e2e_version: u32,
+    /// Base64 32-byte X25519 ephemeral public key.
+    pub ephemeral_public: String,
+    /// Base64 XChaCha20Poly1305(payload).
+    pub ciphertext: String,
+    /// Base64 24-byte nonce used for `ciphertext`.
+    pub nonce: String,
+    pub wrapped_keys: Vec<WrappedKey>,
+}
+
+/// One active device of a chat member. Each device has its own X25519 key so a
+/// second login never overwrites (and never needs) the first device's key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMemberDevice {
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub public_key: Option<String>,
+}
+
+/// A chat member's published identity key (used by the sender to wrap keys).
+/// `devices` carries every active device; `public_key` stays as the legacy
+/// account-level key for clients that predate multi-device support.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMemberKey {
+    pub user_id: String,
+    pub username: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub role: ChatMemberRole,
+    #[serde(default)]
+    pub devices: Vec<ChatMemberDevice>,
+    #[serde(default)]
+    pub avatar_id: Option<String>,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// HTTP payloads
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+    /// Base64 X25519 identity public key generated on the first run of a profile.
+    #[serde(default)]
+    pub public_key: Option<String>,
+    /// Human readable device label shown in the session list.
+    #[serde(default)]
+    pub device_name: Option<String>,
+    /// Stable per-installation UUID. The relay keeps one key per device, so a
+    /// second login never overwrites the first device's key.
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// Service/CLI login (release uploads, scripts). The session is created but
+    /// no chat device row is published, so it can never block E2E sends for
+    /// people whose chats include the owner.
+    #[serde(default)]
+    pub no_device: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub invite_code: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginResponse {
+    pub token: String,
+    pub user: UserDto,
+    /// Device the session is bound to. The relay echoes the client value, or
+    /// generates one for legacy clients that did not send it.
+    #[serde(default)]
+    pub device_id: String,
+}
+
+/// `POST /api/auth/login` reply when the account has TOTP enabled. No session
+/// exists yet: the client must post the six-digit (or backup) code to
+/// `POST /api/auth/login/2fa` together with this challenge token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginChallenge {
+    pub requires_2fa: bool,
+    pub challenge_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginTwoFactorRequest {
+    pub challenge_token: String,
+    /// Six-digit TOTP code or one of the `XXXX-XXXX` backup codes.
+    pub code: String,
+    #[serde(default)]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// Carry the CLI/service flag from the first step (`POST /api/auth/login`).
+    #[serde(default)]
+    pub no_device: bool,
+}
+
+/// How the server keeps the account's chat-key backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryMode {
+    /// Default: the server holds an encrypted copy of the device identity, so an
+    /// administrator-issued reset restores the history even on a clean device.
+    #[default]
+    Server,
+    /// “Maximum privacy”: no server-side copy exists. Old history is readable
+    /// only with the personal recovery key or an already signed-in device.
+    Strict,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityStatus {
+    pub totp_enabled: bool,
+    #[serde(default)]
+    pub backup_mode: RecoveryMode,
+    #[serde(default)]
+    pub has_recovery_key: bool,
+    #[serde(default)]
+    pub recovery_key_created_at: Option<i64>,
+    /// Remaining one-time backup codes (never their values).
+    #[serde(default)]
+    pub backup_codes_left: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpSetupResponse {
+    /// Base32 secret for manual entry. Shown once, never logged.
+    pub secret_base32: String,
+    /// `otpauth://` URL the client renders as a local QR code.
+    pub otpauth_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpEnableRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpEnableResponse {
+    pub backup_codes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupCodesResponse {
+    pub backup_codes: Vec<String>,
+}
+
+/// Current password confirmation for sensitive account changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasswordConfirmRequest {
+    pub current_password: String,
+}
+
+/// The escrowed device identity returned to the account owner (normal mode).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityBackupDto {
+    pub device_id: String,
+    /// Base64 X25519 secret. Escrow exists only in normal (default) mode.
+    pub identity_secret: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityBackupRequest {
+    pub device_id: String,
+    pub identity_secret: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryModeRequest {
+    pub current_password: String,
+    pub strict: bool,
+}
+
+/// Registers (or replaces) the personal recovery key. The server only ever sees
+/// `auth_verifier` (derived by the client with a different HKDF label) and the
+/// opaque `wrapped_backup`, so it cannot open the backup itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetRecoveryKeyRequest {
+    pub current_password: String,
+    pub auth_verifier: String,
+    pub wrapped_backup: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryKeyInfo {
+    pub created_at: i64,
+}
+
+/// “I lost my password but still have this device identity” path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverWithKeyRequest {
+    pub username: String,
+    /// Client-derived verifier of the personal recovery key.
+    pub recovery_key_verifier: String,
+    pub new_password: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub public_key: Option<String>,
+}
+
+/// “An administrator issued me a one-time reset code” path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverWithAdminCodeRequest {
+    pub username: String,
+    pub code: String,
+    pub new_password: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub public_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryResult {
+    pub session: LoginResponse,
+    /// Opaque personal-recovery-key ciphertext (client decrypts locally).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_backup: Option<String>,
+    /// Server-side escrow handed back in normal mode so a clean device can adopt
+    /// the original device identity and read the whole history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_backup: Option<IdentityBackupDto>,
+    /// `true` in normal mode: `GET /api/account/identity-backup` can hand the
+    /// escrowed identity back to this fresh session.
+    #[serde(default)]
+    pub server_backup_available: bool,
+    /// `true` when the account is in strict mode and old history will only open
+    /// with the recovery key (or an already authorized device).
+    #[serde(default)]
+    pub strict: bool,
+}
+
+/// Adopt a restored device identity on the freshly recovered session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebindDeviceRequest {
+    pub device_id: String,
+    pub device_name: String,
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminRecoveryCodeResponse {
+    /// One-time `XXXX-XXXX-XXXX-XXXX` code, shown to the administrator once.
+    pub code: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerInfoResponse {
+    pub invite_required: bool,
+    /// `true` while the server has no accounts: the first registration creates
+    /// the administrator and needs no invite link.
+    #[serde(default)]
+    pub bootstrap_open: bool,
+    pub turn_configured: bool,
+    pub version: String,
+    /// Protocol version this server speaks (`PROTOCOL_VERSION`).
+    #[serde(default)]
+    pub protocol_version: u32,
+    /// Oldest client protocol this server still accepts. A client with a lower
+    /// version keeps working in read-only mode; the UI shows a notice.
+    #[serde(default)]
+    pub min_protocol_version: u32,
+}
+
+impl ServerInfoResponse {
+    /// `false` means the server already dropped this client's protocol: the UI
+    /// must show “function unavailable” instead of calling newer endpoints.
+    pub fn client_is_supported(&self, client_protocol: u32) -> bool {
+        self.min_protocol_version <= client_protocol
+    }
+}
+
+/// Result of `GET /api/transport`.
+///
+/// When the relay has an obfuscated UDP listener it publishes everything the
+/// client needs to dial it directly: the public host/port, the 32-byte
+/// transport PSK (`key_hex`) and the BLAKE3 fingerprint of the self-signed
+/// QUIC certificate (`cert_blake3`). With no listener only `enabled: false`
+/// is present, so old clients and the PWA stay on HTTPS/WSS 443.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransportInfo {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_blake3: Option<String>,
+}
+
+impl TransportInfo {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            protocol: None,
+            host: None,
+            udp_port: None,
+            key_hex: None,
+            cert_blake3: None,
+        }
+    }
+}
+
+/// One published client build in the self-hosted update channel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub platform: String,
+    pub version: String,
+    #[serde(default)]
+    pub notes: String,
+    pub filename: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub uploaded_at: i64,
+    /// Optional iOS TestFlight invite link for builds that are distributed
+    /// outside the relay channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testflight_url: Option<String>,
+}
+
+/// Highest release protocol this build understands. Bump when a frame or DTO
+/// stops being backward compatible; older clients then show “function
+/// unavailable” instead of failing to parse.
+pub const MIN_PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionInfo {
+    /// Stable session id (safe to show in the UI, unlike the secret token).
+    pub id: String,
+    pub device_name: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
+    /// Whether this is the session that made the request.
+    #[serde(default)]
+    pub is_current: bool,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    /// Whether the device behind this session published an E2E public key.
+    /// Old/service sessions without one are listed in Settings but cannot
+    /// receive encrypted messages.
+    #[serde(default)]
+    pub has_e2e_key: bool,
+}
+
+/// Publish (or repair) the E2E public key of the device bound to the current
+/// session. Sent by a client on start when its earlier publication failed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishDeviceKeyRequest {
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+    #[serde(default)]
+    pub revoke_other_sessions: bool,
+}
+
+/// Opaque platform push token (APNs today, FCM-compatible shape for later).
+/// The relay stores it as-is and never learns what a notification says.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushTokenRequest {
+    /// `"ios"` or `"android"`.
+    pub platform: String,
+    pub token: String,
+    /// APNs sandbox endpoint (`api.sandbox.push.apple.com`).
+    #[serde(default)]
+    pub sandbox: bool,
+}
+
+/// Browser push subscription (`PushSubscription.toJSON()` of a Service Worker).
+/// The server keeps only the opaque endpoint and key material; the payload it
+/// later sends is never anything but an event kind.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebPushSubscribeRequest {
+    pub endpoint: String,
+    /// base64url P-256 public key (`getKey("p256dh")`).
+    pub p256dh: String,
+    /// base64url 16-byte auth secret (`getKey("auth")`).
+    pub auth: String,
+}
+
+/// `GET /api/push/vapid-public-key`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VapidPublicKeyResponse {
+    /// Uncompressed P-256 point, base64url: `applicationServerKey`.
+    pub public_key: String,
+    /// `false` when the operator disabled Web Push on this server.
+    pub enabled: bool,
+}
+
+/// `POST /api/push/web-subscribe`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebPushSubscribeResponse {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateInviteRequest {
+    #[serde(default)]
+    pub max_uses: Option<i64>,
+    /// `null` means the link never expires.
+    #[serde(default)]
+    pub ttl_hours: Option<i64>,
+    /// Human note for the administrator, e.g. “Для Димы”.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InviteCodeInfo {
+    pub code: String,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    pub max_uses: i64,
+    pub uses: i64,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub revoked: bool,
+    /// Shareable browser link, e.g. `https://chat.example/invite/ABCD1234`.
+    #[serde(default)]
+    pub invite_url: String,
+    /// App deep link, e.g. `svyaz-node://invite/ABCD1234`.
+    #[serde(default)]
+    pub deep_link: String,
+}
+
+/// One `RTCIceServer`-shaped entry returned by the relay.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IceServerConfig {
+    /// `stun:`/`turn:`/`turns:` URLs (a single server entry may hold several).
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub credential: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IceConfigResponse {
+    pub ice_servers: Vec<IceServerConfig>,
+    /// How long the temporary TURN credential is valid for.
+    pub ttl_seconds: i64,
+    pub turn_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateChatRequest {
+    pub peer_username: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateGroupChatRequest {
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Users to invite. The creator is added as the group admin immediately;
+    /// everyone here receives a `pending` invite and joins only after accepting.
+    #[serde(default)]
+    pub invitee_ids: Vec<String>,
+    /// Legacy nickname list (pre-invite clients). Treated as invitees.
+    #[serde(default)]
+    pub members: Vec<String>,
+    /// Alias some older clients used for `members`.
+    #[serde(default)]
+    pub member_usernames: Vec<String>,
+    /// Create a news channel: only the owner/admin publishes feed posts.
+    #[serde(default)]
+    pub is_channel: bool,
+    /// Start with comments under feed posts enabled (ignored outside channels).
+    #[serde(default)]
+    pub comments_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendTextRequest {
+    #[serde(default)]
+    pub client_id: Option<String>,
+    pub chat_id: String,
+    /// Plaintext body for legacy (non-E2E) messages. Empty when `envelope` is set.
+    #[serde(default)]
+    pub body: String,
+    /// E2E container. When present the server stores only this opaque blob.
+    #[serde(default)]
+    pub envelope: Option<E2eEnvelope>,
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    /// `text` (default) or `call` for an encrypted call-history card.
+    #[serde(default)]
+    pub kind: Option<MessageKind>,
+    /// Comment of a channel feed post. `None` posts top-level into the chat.
+    #[serde(default)]
+    pub thread_root_id: Option<String>,
+}
+
+/// `PATCH /api/chats/:id/channel` — toggle the news-channel flags. Only the
+/// owner/admin of a non-official channel may call this.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateChannelSettingsRequest {
+    #[serde(default)]
+    pub is_channel: Option<bool>,
+    #[serde(default)]
+    pub comments_enabled: Option<bool>,
+}
+
+/// `POST /api/chats/:id/views` — mark feed posts as viewed (idempotent).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelViewsRequest {
+    pub message_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelViewsResponse {
+    /// Fresh unique-viewer count for every post that was found in this chat.
+    pub views: Vec<ChannelViewCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelViewCount {
+    pub message_id: String,
+    pub views_count: i64,
+}
+
+/// `POST /api/admin/official-news` — server admin publishes into the official
+/// «Новости Связи» channel as a plaintext post visible to every account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfficialNewsRequest {
+    pub text: String,
+    /// Optional bold headline rendered above the body.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Pin the new post in the channel.
+    #[serde(default)]
+    pub pin: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfficialNewsResponse {
+    pub chat_id: String,
+    pub message_id: String,
+    pub seq: i64,
+}
+
+/// `PATCH /api/admin/official-news/:message_id` — edit an official post.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditOfficialNewsRequest {
+    pub text: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EditMessageRequest {
+    /// Fresh E2E envelope: required for every encrypted chat, absent for a
+    /// plaintext official-channel post.
+    #[serde(default)]
+    pub envelope: Option<E2eEnvelope>,
+    /// New plaintext body: used only by the official channel, where posts are
+    /// public and any admin may edit them (even a post by another author).
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendReactionRequest {
+    pub emoji: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameChatRequest {
+    pub title: String,
+}
+
+/// Body of `POST /api/chats/:id/clear`: the local “clear history” boundary.
+/// Only an integer is sent — the relay still never sees message contents.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClearChatHistoryRequest {
+    #[serde(default)]
+    pub cleared_before_seq: i64,
+}
+
+/// Partial update of a chat's editable metadata. Both fields are optional so the
+/// same endpoint serves rename, description edit and a combined change.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateChatRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Partial update of the owner's profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateProfileRequest {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub bio: Option<String>,
+    #[serde(default)]
+    pub read_receipts_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddMemberRequest {
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateInvitesRequest {
+    /// Registered users to invite into an existing group (ids, not nicknames).
+    #[serde(default)]
+    pub user_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetRoleRequest {
+    pub role: ChatMemberRole,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeliveredResponse {
+    pub media_id: String,
+    pub remaining: i64,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinMessageRequest {
+    pub message_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AvatarUploadResponse {
+    pub avatar_id: String,
+    pub avatar_hash: String,
+}
+
+/// Raw avatar bytes served by `GET /api/avatars/:id`.
+pub struct AvatarData {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiErrorBody {
+    pub code: String,
+    pub message: String,
+}
+
+// ---------------------------------------------------------------------------
+// Group calls (SFU)
+// ---------------------------------------------------------------------------
+
+/// One participant of a group call. `device_id` is included because a user may
+/// join from more than one device; each device is its own SFU peer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroupCallParticipant {
+    /// Stable SFU peer id of this device. It is the suffix of the msid
+    /// (`svyaz-<peer_id>`) the SFU uses for its forwarded tracks, so the
+    /// browser can map an incoming WebRTC track back to this participant.
+    /// `0` on servers that predate the field.
+    #[serde(default)]
+    pub peer_id: u64,
+    pub user_id: String,
+    pub device_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub camera_on: bool,
+    #[serde(default)]
+    pub screen_sharing: bool,
+    /// Normalised 0..1 microphone level reported by the participant.
+    #[serde(default)]
+    pub audio_level: f32,
+}
+
+/// `GET /api/chats/:id/call` — current SFU room state for a group chat.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroupCallInfo {
+    pub chat_id: String,
+    pub active: bool,
+    pub max_participants: usize,
+    #[serde(default)]
+    pub participants: Vec<GroupCallParticipant>,
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket envelopes
+// ---------------------------------------------------------------------------
+
+/// Client -> server frames.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ClientEvent {
+    Ping,
+    /// Recipient confirms it stored the blob locally.
+    MediaDelivered {
+        media_id: String,
+    },
+    /// Recipient asks for everything newer than `after_seq` in a chat.
+    HistoryRequest {
+        chat_id: String,
+        after_seq: i64,
+    },
+    /// Start a call. In a direct chat `invitee_ids` holds the peer; in a group
+    /// chat it holds exactly the members the initiator ticked.
+    StartCall {
+        chat_id: String,
+        kind: CallKind,
+        invitee_ids: Vec<String>,
+    },
+    AcceptCall {
+        call_id: String,
+    },
+    DeclineCall {
+        call_id: String,
+    },
+    LeaveCall {
+        call_id: String,
+    },
+    /// Group admin only: end the call immediately for every participant.
+    EndCall {
+        call_id: String,
+    },
+    /// Report own mic/camera/screen-sharing flags to the relay room.
+    SetCallMediaState {
+        call_id: String,
+        muted: bool,
+        camera_on: bool,
+        screen_sharing: bool,
+    },
+    CallSignal {
+        call_id: String,
+        to_user_id: String,
+        signal: CallSignal,
+    },
+    /// Ephemeral typing indicator; never persisted.
+    Typing {
+        chat_id: String,
+        is_typing: bool,
+    },
+    /// Report how far the user has read a chat. Only applied when the account
+    /// keeps `read_receipts_enabled`; never carries message text.
+    MarkChatRead {
+        chat_id: String,
+        last_read_seq: i64,
+    },
+    /// “Очистить историю” moved the account's clear boundary forward. The relay
+    /// stores only the integer and mirrors it to this account's other sessions;
+    /// the peer's history is never touched.
+    ClearChatHistory {
+        chat_id: String,
+        cleared_before_seq: i64,
+    },
+    /// Join the SFU room of a group chat. The session/device is the participant
+    /// identity, so one account can join from several devices.
+    GroupCallJoin {
+        chat_id: String,
+    },
+    /// SDP offer/answer for the SFU peer connection (`kind` = `offer`/`answer`).
+    GroupCallSdp {
+        chat_id: String,
+        sdp: String,
+        kind: String,
+    },
+    /// Optional trickle ICE candidate (the SFU normally uses non-trickle SDP).
+    GroupCallIce {
+        chat_id: String,
+        candidate: String,
+    },
+    /// Report own mic/camera/screen flags and measured microphone level.
+    GroupCallState {
+        chat_id: String,
+        #[serde(default)]
+        muted: Option<bool>,
+        #[serde(default)]
+        camera_on: Option<bool>,
+        #[serde(default)]
+        screen_sharing: Option<bool>,
+        #[serde(default)]
+        audio_level: Option<f32>,
+    },
+    GroupCallLeave {
+        chat_id: String,
+    },
+    /// Report own presence change (`online` / `away` / `offline`). Desktop
+    /// sends `away` after the idle timeout; mobile/PWA send `offline` when the
+    /// app leaves the foreground. Old clients never send this and keep the
+    /// default `online` status of their live socket.
+    SetPresence {
+        status: PresenceStatus,
+    },
+}
+
+/// Server -> client frames.
+// Wire DTOs are serialized as-is; boxing a variant would change the JSON shape
+// and force `Box` handling in every producer, so accept the size difference.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ServerEvent {
+    Ready {
+        protocol: u32,
+        user: UserDto,
+    },
+    NewMessage {
+        message: MessageDto,
+        /// Chat snapshot for recipients that don't have this chat yet.
+        #[serde(default)]
+        chat: Option<ChatDto>,
+    },
+    /// A new group chat was created and this user is a member.
+    ChatCreated {
+        chat: ChatDto,
+    },
+    /// Chat metadata changed (title or own role). Sent per recipient.
+    ChatUpdated {
+        chat: ChatDto,
+    },
+    /// The pinned message of a chat changed (`None` = unpinned).
+    ChatPinUpdated {
+        chat_id: String,
+        pinned_message_id: Option<String>,
+    },
+    /// Membership or roles changed: fresh member + public-key snapshot.
+    ChatMembersUpdated {
+        chat_id: String,
+        members: Vec<ChatMemberKey>,
+    },
+    /// A device was added or revoked: every peer should refresh its device keys
+    /// before wrapping the next message.
+    DeviceKeysUpdated {
+        chat_id: String,
+        members: Vec<ChatMemberKey>,
+    },
+    /// Another device of the same user answered the invite; stop ringing here.
+    CallHandledElsewhere {
+        call_id: String,
+        by_user_id: String,
+    },
+    /// This user was kicked or left: drop the chat locally.
+    ChatRemoved {
+        chat_id: String,
+    },
+    /// Someone invited this user into a group. Until they accept, the chat is
+    /// not in `chats_for_user` and grants no read/send/E2E-key access.
+    GroupInviteReceived {
+        invite: GroupInviteDto,
+    },
+    /// An invitation changed state: cancelled by an admin, declined or accepted
+    /// by the invitee (so banners disappear on the other devices).
+    GroupInviteUpdated {
+        invite_id: String,
+        chat_id: String,
+        status: GroupInviteStatus,
+    },
+    /// Author re-encrypted the body; `message.body` stays `None`.
+    MessageEdited {
+        message: MessageDto,
+    },
+    /// Deleted for everyone; recipients must drop the body and cached media.
+    MessageDeleted {
+        message_id: String,
+        chat_id: String,
+        deleted_by: String,
+        /// See [`MessageDeletionDto::deleted_at`]. Older relays omit it.
+        #[serde(default)]
+        deleted_at: i64,
+        /// Set when the deleted row was a channel comment.
+        #[serde(default)]
+        thread_root_id: Option<String>,
+    },
+    /// Aggregated reactions for one message after a toggle.
+    ReactionUpdated {
+        chat_id: String,
+        message_id: String,
+        reactions: Vec<ReactionDto>,
+    },
+    /// A shared-chat peer changed presence.
+    PresenceUpdated {
+        user_id: String,
+        /// `true` for `online` and `away` (0.6.0 compatibility).
+        online: bool,
+        /// Aggregated tri-state value; absent from 0.6.0 relays.
+        #[serde(default)]
+        presence_status: Option<PresenceStatus>,
+        last_seen_at: i64,
+    },
+    /// Comment count of a channel feed post changed (create or delete).
+    ThreadUpdated {
+        chat_id: String,
+        root_message_id: String,
+        comments_count: i64,
+    },
+    /// Another member is typing in a chat this user belongs to.
+    Typing {
+        chat_id: String,
+        user_id: String,
+        is_typing: bool,
+    },
+    /// A member advanced their read position (`✓✓` for the sender).
+    ReadReceiptUpdated {
+        chat_id: String,
+        user_id: String,
+        last_read_seq: i64,
+    },
+    /// Another device of this account cleared the history up to this sequence.
+    /// Sent only to the same user's other sessions, never to the peer.
+    ChatHistoryCleared {
+        chat_id: String,
+        cleared_before_seq: i64,
+    },
+    /// Blob is sitting in the relay and is ready to be downloaded.
+    MediaAvailable {
+        media: MediaInfo,
+        message_id: String,
+        chat_id: String,
+        sender_id: String,
+        /// How many recipients still have to confirm delivery.
+        pending: i64,
+        /// E2E envelope needed to decrypt the message key and the blob.
+        #[serde(default)]
+        e2e: Option<E2eEnvelope>,
+    },
+    HistoryBatch {
+        chat_id: String,
+        messages: Vec<MessageDto>,
+    },
+    /// Everything the relay currently holds that this user still owes an ack for.
+    PendingMedia {
+        items: Vec<PendingMediaItem>,
+    },
+    /// A peer regenerated their identity key (fresh profile, same nickname).
+    /// Older messages encrypted to the previous key can no longer be read.
+    PeerKeyChanged {
+        user_id: String,
+        username: String,
+        public_key: String,
+    },
+    /// Delivered only to explicitly invited participants.
+    CallIncoming {
+        call: CallDto,
+    },
+    /// Participant state changed (joined/declined/left) or the list changed.
+    CallUpdated {
+        call: CallDto,
+    },
+    CallEnded {
+        call_id: String,
+        chat_id: String,
+        reason: String,
+    },
+    /// One participant changed mic/camera/screen state. Only active (joined)
+    /// participants of the room receive it.
+    CallMediaState {
+        call_id: String,
+        user_id: String,
+        muted: bool,
+        camera_on: bool,
+        screen_sharing: bool,
+    },
+    /// WebRTC offer/answer/ICE routed inside one call room.
+    CallSignal {
+        call_id: String,
+        from_user_id: String,
+        signal: CallSignal,
+    },
+    /// Current participants of a group-call SFU room.
+    GroupCallParticipants {
+        chat_id: String,
+        participants: Vec<GroupCallParticipant>,
+    },
+    /// SFU offer/answer for one participant device (`kind` = `offer`/`answer`).
+    GroupCallSdp {
+        chat_id: String,
+        sdp: String,
+        kind: String,
+    },
+    /// Trickle ICE candidate from the SFU (usually candidates are in the SDP).
+    GroupCallIce {
+        chat_id: String,
+        candidate: String,
+    },
+    /// The group-call room is gone (everyone left or the SFU restarted).
+    GroupCallEnded {
+        chat_id: String,
+    },
+    Pong,
+    /// The session backing this socket was revoked (or the password changed):
+    /// the client must drop its saved token and return to the login screen.
+    SessionRevoked {
+        reason: String,
+    },
+    /// Another device of this user parked an encrypted history bundle for the
+    /// device named in `target_device_id`. Only that device should fetch it.
+    AutoHistorySyncReady {
+        bundle_id: String,
+        target_device_id: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+    /// A frame from a newer server that this client does not know. Ignored
+    /// instead of tearing down the socket. Use [`ServerEvent::from_json`] to
+    /// get it, because the derived deserializer needs a matching `type` tag.
+    Unknown,
+}
+
+impl ServerEvent {
+    /// Parse an inbound frame, mapping anything this build does not understand
+    /// (a newer server's event, or malformed JSON) to [`ServerEvent::Unknown`].
+    /// The socket loop then just skips it instead of closing the connection.
+    pub fn from_json(text: &str) -> Self {
+        serde_json::from_str(text).unwrap_or(ServerEvent::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingMediaItem {
+    pub media: MediaInfo,
+    pub message_id: String,
+    pub chat_id: String,
+    pub sender_id: String,
+    #[serde(default)]
+    pub e2e: Option<E2eEnvelope>,
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ProtocolError {
+    #[error("unknown media kind: {0}")]
+    UnknownMediaKind(String),
+    #[error("unknown message kind: {0}")]
+    UnknownMessageKind(String),
+    #[error("unknown chat kind: {0}")]
+    UnknownChatKind(String),
+    #[error("unknown relay status: {0}")]
+    UnknownRelayStatus(String),
+    #[error("unknown call kind: {0}")]
+    UnknownCallKind(String),
+    #[error("invalid json: {0}")]
+    Json(String),
+}
+
+/// Nearest allowed slider stop for a requested limit.
+pub fn clamp_cache_limit(requested: u64) -> u64 {
+    let mut best = CACHE_LIMIT_STEPS[0];
+    let mut best_delta = requested.abs_diff(best);
+    for step in CACHE_LIMIT_STEPS {
+        let delta = requested.abs_diff(step);
+        if delta < best_delta {
+            best = step;
+            best_delta = delta;
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_kind_roundtrip() {
+        for kind in MediaKind::ALL {
+            assert_eq!(kind.as_str().parse::<MediaKind>().unwrap(), kind);
+            assert!(!kind.label_ru().is_empty());
+        }
+    }
+
+    #[test]
+    fn cache_limit_has_ten_steps_and_real_mb() {
+        assert_eq!(CACHE_LIMIT_STEPS.len(), 10);
+        assert_eq!(CACHE_LIMIT_STEPS[0], 5 * 1024 * 1024);
+        assert_eq!(CACHE_LIMIT_STEPS[9], 10 * 1024 * 1024 * 1024);
+        assert!(CACHE_LIMIT_STEPS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn clamp_snaps_to_nearest_step() {
+        assert_eq!(clamp_cache_limit(0), CACHE_LIMIT_STEPS[0]);
+        assert_eq!(clamp_cache_limit(6 * 1024 * 1024), CACHE_LIMIT_STEPS[0]);
+        assert_eq!(clamp_cache_limit(9 * 1024 * 1024), CACHE_LIMIT_STEPS[1]);
+        assert_eq!(clamp_cache_limit(u64::MAX), CACHE_LIMIT_STEPS[9]);
+    }
+
+    #[test]
+    fn format_bytes_is_human_readable() {
+        assert_eq!(format_bytes(512), "512 Б");
+        assert_eq!(format_bytes(1536), "1.5 КБ");
+        assert_eq!(format_bytes(14_941_184), "14.2 МБ");
+    }
+
+    #[test]
+    fn server_events_use_tagged_json() {
+        let ev = ServerEvent::MediaAvailable {
+            media: MediaInfo {
+                media_id: "m1".into(),
+                kind: MediaKind::Photo,
+                mime: "image/jpeg".into(),
+                size_bytes: 10,
+                sha256: "ab".into(),
+                ..Default::default()
+            },
+            message_id: "msg".into(),
+            chat_id: "c1".into(),
+            sender_id: "u1".into(),
+            pending: 1,
+            e2e: None,
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("\"type\":\"media_available\""));
+        let back: ServerEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, ServerEvent::MediaAvailable { .. }));
+    }
+
+    #[test]
+    fn call_kind_roundtrip() {
+        for kind in [CallKind::Audio, CallKind::Video] {
+            assert_eq!(kind.as_str().parse::<CallKind>().unwrap(), kind);
+            assert!(!kind.label_ru().is_empty());
+        }
+    }
+
+    #[test]
+    fn call_signal_is_tagged_json() {
+        let signal = CallSignal::IceCandidate {
+            candidate: "candidate:1".into(),
+            sdp_mid: Some("0".into()),
+            sdp_mline_index: Some(0),
+        };
+        let json = serde_json::to_string(&signal).unwrap();
+        assert!(json.contains("\"type\":\"ice_candidate\""));
+        assert!(json.contains("\"data\""));
+        let back: CallSignal = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, signal);
+    }
+
+    #[test]
+    fn call_events_use_tagged_json() {
+        let call = CallDto {
+            call_id: "call-1".into(),
+            chat_id: "chat-1".into(),
+            kind: CallKind::Video,
+            initiator_id: "alice".into(),
+            participants: vec![CallParticipantDto {
+                user_id: "alice".into(),
+                username: "alice".into(),
+                state: CallParticipantState::Joined,
+                role: ChatMemberRole::Admin,
+                muted: false,
+                camera_on: true,
+                screen_sharing: false,
+            }],
+            started_at: 1,
+        };
+        let json = serde_json::to_string(&ServerEvent::CallIncoming { call }).unwrap();
+        assert!(json.contains("\"type\":\"call_incoming\""));
+        let back: ServerEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, ServerEvent::CallIncoming { .. }));
+
+        let start = ClientEvent::StartCall {
+            chat_id: "c".into(),
+            kind: CallKind::Audio,
+            invitee_ids: vec!["bob".into()],
+        };
+        let json = serde_json::to_string(&start).unwrap();
+        assert!(json.contains("\"type\":\"start_call\""));
+        let back: ClientEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, ClientEvent::StartCall { .. }));
+    }
+
+    #[test]
+    fn client_events_roundtrip() {
+        let ev = ClientEvent::HistoryRequest {
+            chat_id: "c".into(),
+            after_seq: 7,
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("history_request"));
+        let back: ClientEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            ClientEvent::HistoryRequest { after_seq: 7, .. }
+        ));
+    }
+}

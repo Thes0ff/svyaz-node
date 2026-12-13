@@ -1,0 +1,3461 @@
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke, isTauri, listen } from "./bridge";
+import { playNotificationChime } from "./audio";
+import BrandLogo from "./components/BrandLogo";
+import Icon from "./components/Icon";
+import CallOverlay from "./components/CallOverlay";
+import CallStartModal from "./components/CallStartModal";
+import { fetchMedia } from "./mediaIpc";
+import { MediaLru } from "./mediaLru";
+import { commentBeforeSeq, HIGHLIGHT_MS } from "./messageJump";
+import {
+  isDetachedFromTail,
+  jumpDetachedFromTail,
+  shouldHoldLiveMessage,
+} from "./feedTail";
+import { stopOrphanedNativeCall } from "./nativeCall";
+import ChatView from "./components/ChatView";
+import ChannelComments from "./components/ChannelComments";
+import { isCommentOf, isFeedMessage, mergeComment } from "./channels";
+import type { PendingMedia } from "./components/Composer";
+
+import EditMessageModal from "./components/EditMessageModal";
+
+import ForwardModal from "./components/ForwardModal";
+import GroupInfoModal from "./components/GroupInfoModal";
+import GroupCallOverlay from "./components/GroupCallOverlay";
+import IncomingCallModal from "./components/IncomingCallModal";
+import Lightbox, { type LightboxItem } from "./components/Lightbox";
+import LoginScreen, { type AuthMode, type InviteCheck } from "./components/LoginScreen";
+import AndroidPermissionsWizard from "./components/AndroidPermissionsWizard";
+import NotificationOnboardingModal from "./components/NotificationOnboardingModal";
+import {
+  readPermsDone,
+  shouldShowPermissionsWizard,
+  writePermsDone,
+  type AndroidPermissionsStatus,
+} from "./androidPermissions";
+
+import PinLockOverlay from "./components/PinLockOverlay";
+import Sidebar from "./components/Sidebar";
+import WindowTitleBar from "./components/WindowTitleBar";
+import UpdateModal, { isNewerVersion } from "./components/UpdateModal";
+import { ErrorBanner } from "./components/ErrorBanner";
+import { diag } from "./diagnostics";
+import { createEventQueue, type EventQueue } from "./eventQueue";
+import {
+  CHAT_SWITCH_DEBOUNCE_MS,
+  createDebouncer,
+  createSwitchGuard,
+  createSwitchQueue,
+  type Debouncer,
+  type SwitchGuard,
+  type SwitchQueue,
+} from "./chatSwitch";
+import {
+  detectFilePlatform,
+  platformSecondAction,
+  resolveFileTransfer,
+  type FileAction,
+  type FileTransferView,
+} from "./fileTransferState";
+import { mergePeerPresenceState } from "./presence";
+import type { ChatMenuActionId } from "./chatMenu";
+import { fileToBase64 } from "./format";
+
+import { prepareAvatar } from "./avatar";
+import { callBlockedReason } from "./groupCall";
+import { shouldRecordCallHistory } from "./callHistory";
+import { chatSupportsGroupCall, useGroupCall } from "./hooks/useGroupCall";
+import { useCall } from "./hooks/useCall";
+import {
+  dismissDesktopToastsForChat,
+  getAndroidPermissionsStatus,
+  getNotificationStatus,
+  isDesktopWindowActive,
+  clearFcmToken,
+  isNativeAndroid,
+  syncFcmToken,
+  openSystemNotificationSettings,
+  requestBatteryUnrestricted,
+  requestNotificationPermission,
+  setBackgroundServiceEnabled,
+  showDesktopToast,
+  showMessageNotification,
+} from "./native";
+import type {
+  AvatarUploadResponse,
+  BlockedUserDto,
+  CallDto,
+  CallHistory,
+  CallKind,
+  ChatE2eInfo,
+  ChatMemberRole,
+  ChatView as Chat,
+  ConnectionState,
+  EngineEvent,
+  FileDownloadState,
+  GroupInviteDto,
+  LoadedMedia,
+  LoginResult,
+  MessageLocation,
+  MessageView,
+  ProfileInfo,
+  ReactionDto,
+  RecoveryResultUi,
+  ReleaseInfo,
+  SearchHit,
+  ServerInfoResponse,
+  StorageStats,
+  Theme,
+  UploadState,
+  UserDto,
+} from "./types";
+
+// Screens that are opened rarely are split into their own chunks: the startup
+// bundle stays small and the WebView parses less code on a cold-tray wake.
+// Lightbox/CallOverlay stay eager — they must open on the same frame as a tap.
+const SettingsScreen = lazy(() => import("./components/SettingsScreen"));
+const ChatInfoModal = lazy(() => import("./components/ChatInfoModal"));
+const CreateGroupModal = lazy(() => import("./components/CreateGroupModal"));
+const ForgotPasswordModal = lazy(() => import("./components/ForgotPasswordModal"));
+
+type Screen = "chats" | "settings";
+
+/** Avatar bytes for corner cards; content-addressed so no invalidation needed. */
+const toastAvatarCache = new Map<string, string | null>();
+
+async function chatAvatarDataUrl(chat: Chat | undefined): Promise<string | null> {
+  const avatarId = chat?.avatar_id;
+  const hash = chat?.avatar_hash;
+  if (!avatarId || !hash) return null;
+  const key = `${avatarId}:${hash}`;
+  if (toastAvatarCache.has(key)) return toastAvatarCache.get(key) ?? null;
+  try {
+    const url = await invoke<string>("avatar_data", { avatarId, hash });
+    toastAvatarCache.set(key, url || null);
+    return url || null;
+  } catch {
+    toastAvatarCache.set(key, null);
+    return null;
+  }
+}
+
+/** Text for a card preview, including compact labels for media. */
+function toastPreviewText(message: MessageView): string {
+  if (message.kind === "call") return "Звонок";
+  const text = (message.body ?? "").trim();
+  if (text) return text;
+  switch (message.media_kind) {
+    case "photo":
+      return "Фото";
+    case "video":
+      return "Видео";
+    case "video_note":
+      return "Видеосообщение";
+    case "voice":
+      return "Голосовое сообщение";
+    case "audio":
+      return "Аудио";
+    case "file":
+      return "Файл";
+    default:
+      return "Новое сообщение";
+  }
+}
+
+function upsert(list: MessageView[], message: MessageView): MessageView[] {
+  const index = list.findIndex((item) => item.id === message.id);
+  const next =
+    index >= 0 ? list.map((item) => (item.id === message.id ? message : item)) : [...list, message];
+  next.sort((a, b) => a.created_at - b.created_at || a.seq - b.seq);
+  return next;
+}
+
+export default function App() {
+  const [info, setInfo] = useState<ProfileInfo | null>(null);
+  const [me, setMe] = useState<UserDto | null>(null);
+  const [chats, setChats] = useState<Chat[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<MessageView[]>([]);
+  const [media, setMedia] = useState<Record<string, LoadedMedia>>({});
+  const [stats, setStats] = useState<StorageStats | null>(null);
+  const [limits, setLimits] = useState<number[]>([]);
+  const [screen, setScreen] = useState<Screen>("chats");
+  const [online, setOnline] = useState(false);
+  const [error, setErrorState] = useState<string | null>(null);
+  const [errorRevision, setErrorRevision] = useState(0);
+  const [uploads, setUploads] = useState<Record<string, UploadState>>({});
+  // Live saves of attachments into the device download folder. Progress
+  // events replace this record; the `ready` row lands in the message itself.
+  const [fileDownloads, setFileDownloads] = useState<Record<string, FileDownloadState>>({});
+  const downloadingRef = useRef(new Set<string>());
+  const cancelledDownloadsRef = useRef(new Set<string>());
+  const fileViewsRef = useRef(new Map<string, FileTransferView>());
+  // Every new error restarts the banner's auto-hide countdown, even when the
+  // text repeats.
+  const setError = useCallback((value: string | null) => {
+    setErrorState(value);
+    if (value) {
+      setErrorRevision((n) => n + 1);
+      diag.warn("ui", "error shown", { message: value });
+    }
+  }, []);
+  const [warning, setWarning] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [loginName, setLoginName] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
+  const [inviteCheck, setInviteCheck] = useState<InviteCheck>({ state: "idle" });
+  const [authMode, setAuthMode] = useState<AuthMode>("login");
+  const [twoFactorChallenge, setTwoFactorChallenge] = useState<string | null>(null);
+  const [twoFactorCode, setTwoFactorCode] = useState("");
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [serverInfo, setServerInfo] = useState<ServerInfoResponse | null>(null);
+  const [e2eInfo, setE2eInfo] = useState<ChatE2eInfo | null>(null);
+  const [groupOpen, setGroupOpen] = useState(false);
+  const [composeSignal, setComposeSignal] = useState(0);
+  const [invites, setInvites] = useState<GroupInviteDto[]>([]);
+  const [inviteRevision, setInviteRevision] = useState(0);
+  const [groupInfoOpen, setGroupInfoOpen] = useState(false);
+  const [chatInfoOpen, setChatInfoOpen] = useState(false);
+  const [lightbox, setLightbox] = useState<LightboxItem | null>(null);
+  const [theme, setTheme] = useState<Theme>("dark");
+  const [notifySound, setNotifySound] = useState(true);
+  // Desktop previews the message text by default; Android stays blind unless
+  // the user explicitly opts in.
+  const [notifyShowText, setNotifyShowText] = useState(() => !isNativeAndroid());
+  const [desktopToastEnabled, setDesktopToastEnabled] = useState(() => !isNativeAndroid());
+  const [callStartOpen, setCallStartOpen] = useState(false);
+  const [callStartKind, setCallStartKind] = useState<CallKind>("audio");
+  const [forwardTarget, setForwardTarget] = useState<MessageView | null>(null);
+  const [blockedIds, setBlockedIds] = useState<string[]>([]);
+  const [pinLocked, setPinLocked] = useState(false);
+  const [updateRelease, setUpdateRelease] = useState<ReleaseInfo | null>(null);
+  const [permsWizard, setPermsWizard] = useState<AndroidPermissionsStatus | null>(null);
+  const [notifyOnboarding, setNotifyOnboarding] = useState(false);
+  const [notifyOnboardingDone, setNotifyOnboardingDone] = useState(true);
+  const inviteRequired = Boolean(serverInfo?.invite_required);
+
+  const [replyTo, setReplyTo] = useState<MessageView | null>(null);
+  const [editTarget, setEditTarget] = useState<MessageView | null>(null);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  // A channel comment opened from a search hit: the thread has to scroll to it.
+  const [commentsHighlightId, setCommentsHighlightId] = useState<string | null>(null);
+  const [typingByChat, setTypingByChat] = useState<Record<string, string>>({});
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchAllChats, setSearchAllChats] = useState(false);
+  const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
+  const [searchBusy, setSearchBusy] = useState(false);
+
+  // Channel comment thread opened from a feed post. Comments are fetched per
+  // post and never mixed into the channel timeline.
+  const [commentsTarget, setCommentsTarget] = useState<MessageView | null>(null);
+  const [comments, setComments] = useState<MessageView[]>([]);
+  const [commentsLoading, setCommentsLoading] = useState(false);
+  const [commentsLoadingMore, setCommentsLoadingMore] = useState(false);
+  const [commentsHasMore, setCommentsHasMore] = useState(false);
+
+  const callCtl = useCall(
+    me,
+    notifySound,
+    (message) => setWarning(message),
+    (ended, initiatedHere) => endedHandlerRef.current(ended, initiatedHere),
+  );
+
+  // Group calls are a separate SFU session; the header and the banner drive it.
+  const groupCallCtl = useGroupCall(me?.id ?? null);
+  const groupCallRef = useRef(groupCallCtl);
+  groupCallRef.current = groupCallCtl;
+
+  const activeRef = useRef<string | null>(null);
+  const meRef = useRef<UserDto | null>(null);
+  const notifyRef = useRef(true);
+  const notifyTextRef = useRef(false);
+  const desktopToastRef = useRef(true);
+  const screenRef = useRef<Screen>("chats");
+  const callHistorySentRef = useRef<Set<string>>(new Set());
+  const endedHandlerRef = useRef<(call: CallDto, initiatedHere: boolean) => void>(() => {});
+  const handleEventRef = useRef<(event: EngineEvent) => void>(() => {});
+  // One frame per burst: catch-up can push hundreds of engine events, and each
+  // IPC callback used to be its own React commit.
+  const eventQueueRef = useRef<EventQueue<EngineEvent> | null>(null);
+  if (!eventQueueRef.current) {
+    eventQueueRef.current = createEventQueue<EngineEvent>(
+      (event) => handleEventRef.current(event),
+      { coalesce: ["chats", "storage"] },
+    );
+  }
+  const callCtlRef = useRef(callCtl);
+  const openChatRef = useRef<(chatId: string) => void>(() => {});
+  const pendingNotificationChatRef = useRef<string | null>(null);
+  const pendingCallActionRef = useRef<{ action: string; callId: string } | null>(null);
+  const mediaRef = useRef<Record<string, LoadedMedia>>({});
+  // Latest-wins token: a slow `open_chat` reply may only touch the feed while
+  // its generation is still the newest one.
+  const switchGuardRef = useRef<SwitchGuard | null>(null);
+  if (!switchGuardRef.current) switchGuardRef.current = createSwitchGuard();
+  // Coalesces heavy secondary reloads (catch-up, deferred media, file states)
+  // so five quick clicks cost one `open_chat`, not five.
+  const chatReloadDebouncerRef = useRef<Debouncer<{ chatId: string; token: number }> | null>(
+    null,
+  );
+  if (!chatReloadDebouncerRef.current) {
+    chatReloadDebouncerRef.current = createDebouncer<{ chatId: string; token: number }>(
+      CHAT_SWITCH_DEBOUNCE_MS,
+    );
+  }
+  // Bounded media loader. A chat switch cancels the previous chat's queue, so
+  // intermediate chats never start a decryption storm.
+  const mediaQueueItemsRef = useRef(new Map<string, MessageView>());
+  const mediaQueueRef = useRef<SwitchQueue | null>(null);
+  if (!mediaQueueRef.current) {
+    mediaQueueRef.current = createSwitchQueue<LoadedMedia>({
+      limit: 4,
+      load: async (id) => {
+        const message = mediaQueueItemsRef.current.get(id);
+        if (!message) return { status: "missing" };
+        try {
+          return await fetchMedia(message);
+        } catch {
+          return { status: "missing" };
+        } finally {
+          mediaQueueItemsRef.current.delete(id);
+        }
+      },
+      onBatch: (loaded) => {
+        const lru = mediaLruRef.current;
+        if (!lru) return;
+        let added = false;
+        for (const [id, entry] of Object.entries(loaded)) {
+          lru.set(id, entry);
+          added = true;
+        }
+        if (!added) return;
+        mediaRef.current = lru.snapshot();
+        setMedia(mediaRef.current);
+      },
+    });
+  }
+  // Bounded cache of decrypted blobs, so returning to a chat does not re-read
+  // and re-decode every photo. Entries visible right now are pinned.
+  const mediaLruRef = useRef<MediaLru | null>(null);
+  if (!mediaLruRef.current) {
+    mediaLruRef.current = new MediaLru({
+      dispose: (entry) => {
+        if (entry.url) URL.revokeObjectURL(entry.url);
+      },
+    });
+  }
+  const chatsRef = useRef<Chat[]>([]);
+  const messagesRef = useRef<MessageView[]>([]);
+  // The feed on screen holds a jump/history slice rather than the chat tail.
+  // While true the “down” button reloads the newest page (scrolling inside the
+  // slice would only reach its own bottom) and live rows are held back so the
+  // unfetched gap never becomes an invisible splice. The ref mirrors the state
+  // so the engine-event callback always reads the current value.
+  const [feedDetached, setFeedDetached] = useState(false);
+  const feedDetachedRef = useRef(false);
+  const markFeedDetached = useCallback((value: boolean) => {
+    feedDetachedRef.current = value;
+    setFeedDetached(value);
+  }, []);
+  const e2eInfoRef = useRef<ChatE2eInfo | null>(null);
+  const commentsTargetRef = useRef<MessageView | null>(null);
+  // Monotonic token so a slow “jump to message” cannot steal the view from a
+  // newer jump or from a chat the user opened by hand.
+  const jumpTokenRef = useRef(0);
+  const typingTimersRef = useRef<Record<string, number>>({});
+  const typingSentRef = useRef(0);
+  const typingResetRef = useRef<number | null>(null);
+
+  activeRef.current = activeId;
+  meRef.current = me;
+  notifyRef.current = notifySound;
+  notifyTextRef.current = notifyShowText;
+  desktopToastRef.current = desktopToastEnabled;
+  screenRef.current = screen;
+  chatsRef.current = chats;
+  messagesRef.current = messages;
+  e2eInfoRef.current = e2eInfo;
+  commentsTargetRef.current = commentsTarget;
+  callCtlRef.current = callCtl;
+
+  const markChannelViews = useCallback((chatId: string, messageIds: string[]) => {
+    void invoke("mark_channel_views", { chatId, messageIds }).catch(() => undefined);
+  }, []);
+
+  const refreshChats = useCallback(async () => {
+    try {
+      setChats(await invoke<Chat[]>("list_chats"));
+    } catch {
+      /* server may be offline; keep the cached list */
+    }
+  }, []);
+
+  const refreshInvites = useCallback(async () => {
+    try {
+      setInvites(await invoke<GroupInviteDto[]>("list_group_invites"));
+    } catch {
+      /* offline: keep the cached banners */
+    }
+  }, []);
+
+  const cancelMediaQueue = useCallback(() => {
+    mediaQueueRef.current?.cancel();
+    mediaQueueItemsRef.current.clear();
+  }, []);
+
+  const loadMediaFor = useCallback(
+    (list: MessageView[]) => {
+      const lru = mediaLruRef.current;
+      const queue = mediaQueueRef.current;
+      if (!lru || !queue) return;
+      const pending: MessageView[] = [];
+      for (const message of list) {
+        if (message.kind !== "media" || message.media_kind === "file") continue;
+        if (message.media_state !== "local" || lru.has(message.id)) continue;
+        if (mediaQueueItemsRef.current.has(message.id)) continue;
+        pending.push(message);
+      }
+      if (pending.length === 0) return;
+      for (const message of pending) mediaQueueItemsRef.current.set(message.id, message);
+      // The feed is pinned to the bottom, so the newest rows are the ones on
+      // screen: decrypt those first and let the older context follow.
+      const ids = pending.map((message) => message.id);
+      queue.enqueue(ids, [...ids].reverse());
+    },
+    [],
+  );
+
+  const refreshStorage = useCallback(async () => {
+    try {
+      setStats(await invoke<StorageStats>("storage_stats"));
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const reloadChat = useCallback(
+    async (chatId: string, token?: number) => {
+      const list = await invoke<MessageView[]>("open_chat", { chatId });
+      // A reply from an older generation (or for a chat the user already left)
+      // must never replace the feed that is on screen now.
+      if (token !== undefined && !switchGuardRef.current?.isCurrent(token)) return list;
+      if (activeRef.current !== null && activeRef.current !== chatId) return list;
+      setMessages(list);
+      // This read always starts at the newest page, so the feed now ends at the
+      // chat tail. Dropping the flag here keeps a background refresh that
+      // replaced a jump slice (catch-up, media stored) from looking detached.
+      markFeedDetached(false);
+      loadMediaFor(list);
+      return list;
+    },
+    [loadMediaFor, markFeedDetached],
+  );
+
+  /** Explicit “back to the tail”: drop the stale slice, then read the newest
+   * page. Unlike a normal reload this also clears the jump highlight, because
+   * the user has already decided to leave the target. */
+  const reloadTail = useCallback(
+    async (chatId: string): Promise<MessageView[]> => {
+      // A newer jump/switch while this read is in flight must keep its window;
+      // the guard makes the reply (and the flag reset) a no-op in that case.
+      const token = switchGuardRef.current?.current() ?? 0;
+      const list = await reloadChat(chatId, token);
+      if (!switchGuardRef.current?.isCurrent(token)) return list;
+      if (activeRef.current !== chatId) return list;
+      setHighlightId(null);
+      return list;
+    },
+    [reloadChat],
+  );
+
+  /**
+   * Re-read the open chat after catch-up/deferred media, but only once the burst
+   * has settled. `chat_history_updated` arrives for every touched chat during a
+   * sync, and each used to trigger its own decrypt of the whole window.
+   */
+  const reloadActiveChatSoon = useCallback(() => {
+    const chatId = activeRef.current;
+    if (!chatId) return;
+    const token = switchGuardRef.current?.current() ?? 0;
+    chatReloadDebouncerRef.current?.schedule("active", { chatId, token }, ({ chatId: id, token: gen }) => {
+      if (!switchGuardRef.current?.isCurrent(gen)) return;
+      if (activeRef.current !== id) return;
+      void reloadChat(id, gen).catch(() => undefined);
+    });
+  }, [reloadChat]);
+
+  // Attachments are saved by Rust; the card only needs to know which platform
+  // it is on so the second button says “Открыть папку”, “Поделиться” or
+  // “Сохранить”. The answer never changes during a session.
+  const filePlatform = useMemo(
+    () =>
+      detectFilePlatform({
+        isTauri: isTauri(),
+        userAgent: typeof navigator === "undefined" ? "" : navigator.userAgent,
+      }),
+    [],
+  );
+
+  // One view per file message, reused while nothing about it changed so the
+  // memoised feed does not redraw every attachment on each progress tick.
+  const fileTransfers = useMemo(() => {
+    const views: Record<string, FileTransferView> = {};
+    const cache = fileViewsRef.current;
+    const seen = new Set<string>();
+    const feed = commentsTarget ? [...messages, ...comments] : messages;
+    for (const message of feed) {
+      if (message.kind !== "media" || message.media_kind !== "file") continue;
+      if (seen.has(message.id)) continue;
+      seen.add(message.id);
+      const view = resolveFileTransfer(
+        {
+          mediaState: message.media_state,
+          fileDownloaded: message.file_downloaded,
+          fileSavedName: message.file_saved_name,
+          mediaSize: message.media_size,
+          upload: uploads[message.id] ?? null,
+          download: fileDownloads[message.id] ?? null,
+        },
+        filePlatform,
+      );
+      const previous = cache.get(message.id);
+      const same =
+        previous !== undefined &&
+        previous.phase === view.phase &&
+        previous.percent === view.percent &&
+        previous.received === view.received &&
+        previous.total === view.total &&
+        previous.status === view.status &&
+        previous.savedName === view.savedName &&
+        (previous.error ?? null) === (view.error ?? null);
+      views[message.id] = same ? previous : view;
+      cache.set(message.id, views[message.id]);
+    }
+    for (const id of Array.from(cache.keys())) {
+      if (!seen.has(id)) cache.delete(id);
+    }
+    return views;
+  }, [messages, comments, commentsTarget, fileDownloads, uploads, filePlatform]);
+
+  // Persist a finished call as an E2E `kind = "call"` message. Only metadata is
+  // recorded; the server never sees the call JSON. Both accounts and every tab
+  // of each account see the room end, so the gate keeps it to one card: only
+  // the initiator's originating window writes it (N1 QA follow-up).
+  const recordCallHistory = useCallback(
+    async (ended: CallDto, initiatedHere: boolean) => {
+      const meId = meRef.current?.id;
+      if (!meId) return;
+      const gate = { startedCallId: initiatedHere ? ended.call_id : null, sent: callHistorySentRef.current };
+      if (!shouldRecordCallHistory(ended, meId, gate)) return;
+      callHistorySentRef.current.add(ended.call_id);
+      const mine = ended.participants.find((p) => p.user_id === meId);
+      const joined = ended.participants.filter(
+        (p) => p.state === "joined" || p.state === "left",
+      ).length;
+      const durationSecs =
+        joined > 0 ? Math.max(0, Math.round((Date.now() - ended.started_at) / 1000)) : 0;
+      let outcome: string;
+      if (joined === 0) {
+        outcome = ended.initiator_id === meId ? "cancelled" : "missed";
+      } else if (mine?.state === "declined") {
+        outcome = "declined";
+      } else {
+        outcome = "completed";
+      }
+      const history: CallHistory = {
+        call_kind: ended.kind,
+        outcome,
+        duration_secs: durationSecs,
+        initiator_id: ended.initiator_id,
+        participant_count: ended.participants.length,
+      };
+      try {
+        await invoke("send_call_history", {
+          chatId: ended.chat_id,
+          payload: JSON.stringify(history),
+          callId: ended.call_id,
+        });
+        if (ended.chat_id === activeRef.current) await reloadChat(ended.chat_id);
+        await refreshChats();
+      } catch {
+        /* call history is best-effort */
+      }
+    },
+    [reloadChat, refreshChats],
+  );
+  endedHandlerRef.current = recordCallHistory;
+
+  const closeChat = useCallback(() => {
+    // Any in-flight jump belongs to the chat being closed, and a pending reload
+    // of the closed chat must not resurrect its feed.
+    jumpTokenRef.current += 1;
+    switchGuardRef.current?.begin();
+    chatReloadDebouncerRef.current?.cancelAll();
+    cancelMediaQueue();
+    setActiveId(null);
+    setMessages([]);
+    markFeedDetached(false);
+    setE2eInfo(null);
+    setGroupInfoOpen(false);
+    setChatInfoOpen(false);
+    setLightbox(null);
+    setReplyTo(null);
+    setEditTarget(null);
+    setSearchOpen(false);
+    setSearchQuery("");
+    setSearchHits([]);
+    setHighlightId(null);
+    commentsTargetRef.current = null;
+    setCommentsTarget(null);
+    setComments([]);
+    void invoke("leave_chat");
+    void refreshChats();
+  }, [markFeedDetached, refreshChats]);
+
+  const openChat = useCallback(
+    async (chatId: string) => {
+      // A pending “jump to message” must not steal the view after the user
+      // opened another chat by hand; a new generation stops the background
+      // relay pass of the previous chat and invalidates its late replies.
+      jumpTokenRef.current += 1;
+      const token = switchGuardRef.current?.begin() ?? 0;
+      activeRef.current = chatId;
+      chatReloadDebouncerRef.current?.cancel("active");
+      cancelMediaQueue();
+      setActiveId(chatId);
+      // The user is looking at this chat now; its corner card is obsolete.
+      dismissDesktopToastsForChat(chatId);
+      setScreen("chats");
+      setGroupInfoOpen(false);
+      setChatInfoOpen(false);
+      setLightbox(null);
+      setReplyTo(null);
+      setEditTarget(null);
+      setSearchOpen(false);
+      setSearchQuery("");
+      setSearchHits([]);
+      setHighlightId(null);
+      markFeedDetached(false);
+      setCommentsHighlightId(null);
+      commentsTargetRef.current = null;
+      setCommentsTarget(null);
+      setComments([]);
+      // A room may already be running: the banner above the feed needs its
+      // participant count before the first `group_call_participants` frame.
+      void groupCallRef.current.refresh(chatId);
+      try {
+        await reloadChat(chatId, token);
+        if (!switchGuardRef.current?.isCurrent(token)) return;
+        try {
+          const info = await invoke<ChatE2eInfo>("chat_e2e_info", { chatId });
+          if (!switchGuardRef.current?.isCurrent(token)) return;
+          setE2eInfo(info);
+        } catch {
+          if (switchGuardRef.current?.isCurrent(token)) setE2eInfo(null);
+        }
+        if (switchGuardRef.current?.isCurrent(token)) await refreshChats();
+      } catch (err) {
+        if (switchGuardRef.current?.isCurrent(token)) setError(String(err));
+      }
+    },
+    [cancelMediaQueue, markFeedDetached, refreshChats, reloadChat],
+  );
+  /**
+   * Prepend one page of local history above the first visible bubble. Reads
+   * SQLite only: catch-up already stored those rows, so scrolling up never
+   * waits for the network and never re-decrypts the whole chat.
+   *
+   * Returns the number of rows that were added; `0` means the local history is
+   * exhausted, `-1` means this page became stale (chat switch or jump) and the
+   * caller may retry later instead of latching “no more history”.
+   */
+  const loadOlderMessages = useCallback(
+    async (chatId: string, beforeId: string): Promise<number> => {
+      const token = switchGuardRef.current?.current() ?? 0;
+      const older = await invoke<MessageView[]>("older_messages", {
+        chatId,
+        beforeId,
+      });
+      if (!switchGuardRef.current?.isCurrent(token)) return -1;
+      if (activeRef.current !== chatId) return -1;
+      if (older.length === 0) return 0;
+      const current = messagesRef.current;
+      if (current.length === 0 || current[0].chat_id !== chatId) return -1;
+      // The anchor moved while the page was loading: the feed already changed,
+      // so prepending would create a gap.
+      if (current[0].id !== beforeId) return -1;
+      const known = new Set(current.map((message) => message.id));
+      const page = older.filter((message) => !known.has(message.id));
+      if (page.length === 0) return 0;
+      setMessages([...page, ...current]);
+      loadMediaFor(older);
+      return page.length;
+    },
+    [loadMediaFor],
+  );
+  openChatRef.current = (chatId: string) => void openChat(chatId);
+
+  // Corner cards on desktop, system notifications elsewhere. Kept in a ref-free
+  // callback so `handleEvent` can stay stable.
+  const showIncomingToast = useCallback((chat: Chat | undefined, message: MessageView) => {
+    const previewOn = notifyTextRef.current;
+    const title = chat?.title ?? "Связь";
+    if (!isNativeAndroid() && desktopToastRef.current) {
+      const body = previewOn ? toastPreviewText(message) : "Новое сообщение";
+      void chatAvatarDataUrl(chat).then((avatarDataUrl) => {
+        showDesktopToast({
+          id: `msg-${message.id}`,
+          chatId: message.chat_id,
+          title,
+          body,
+          avatarDataUrl,
+          kind: "message",
+        });
+      });
+      return;
+    }
+    const bodyText = message.body ?? "";
+    const showText = previewOn && bodyText.length > 0;
+    const notifyTitle = showText || message.kind === "call" ? title : "Связь";
+    const preview =
+      message.kind === "call"
+        ? "Звонок"
+        : showText
+          ? bodyText.slice(0, 140)
+          : `Новое сообщение от ${title}`;
+    showMessageNotification(message.chat_id, notifyTitle, preview);
+  }, []);
+
+  const handleEvent = useCallback(
+    (event: EngineEvent) => {
+      switch (event.type) {
+        case "auth":
+          setMe(event.data.user);
+          void refreshBlocked();
+          void refreshInvites();
+          break;
+        case "session_revoked": {
+          const passwordChanged = event.data.reason === "password_changed";
+          void invoke("logout").catch(() => undefined);
+          setMe(null);
+          setActiveId(null);
+          activeRef.current = null;
+          switchGuardRef.current?.begin();
+          chatReloadDebouncerRef.current?.cancelAll();
+          cancelMediaQueue();
+          setChats([]);
+          setMessages([]);
+          markFeedDetached(false);
+          mediaLruRef.current?.clear();
+          mediaRef.current = {};
+          setMedia({});
+          setE2eInfo(null);
+          setInvites([]);
+          setGroupInfoOpen(false);
+          setLightbox(null);
+          setReplyTo(null);
+          setSearchOpen(false);
+          setScreen("chats");
+          setLoginPassword("");
+          setConfirmPassword("");
+          setError(
+            passwordChanged
+              ? "Пароль изменён на другом устройстве. Войдите снова с новым паролем."
+              : "Сессия завершена на другом устройстве. Войдите снова.",
+          );
+          break;
+        }
+        case "chats":
+          setChats(event.data);
+          break;
+        case "storage":
+          setStats(event.data);
+          break;
+        case "connection":
+          setOnline(event.data.online);
+          diag.info("ws", event.data.online ? "online" : "offline");
+          break;
+        case "log":
+          diag.info("engine", event.data.message);
+          break;
+        case "warning":
+          setWarning(event.data.message);
+          break;
+        case "integrity_error":
+          setError(`Проверка целостности не пройдена: ${event.data.message}`);
+          break;
+        case "peer_key_changed":
+          setWarning(
+            `${event.data.username}: новое устройство. Часть старых сообщений может быть недоступна.`,
+          );
+          break;
+        case "message": {
+          const message = event.data;
+          // Comments live in their own thread: they never enter the channel
+          // feed, raise unread, ring or show a notification card.
+          if (!isFeedMessage(message)) {
+            const target = commentsTargetRef.current;
+            if (target && message.chat_id === target.chat_id && isCommentOf(message, target.id)) {
+              setComments((current) => mergeComment(current, message));
+              if (message.media_state === "local") void loadMediaFor([message]);
+            }
+            return;
+          }
+          const isActive = message.chat_id === activeRef.current;
+          const chat = chatsRef.current.find((item) => item.id === message.chat_id);
+          const muted = chat?.muted ?? false;
+          const fromOther = message.sender_id !== meRef.current?.id;
+          const focusedVisible =
+            typeof document === "undefined" ||
+            (document.visibilityState === "visible" && document.hasFocus());
+          const toastEnabled = !isNativeAndroid() && desktopToastRef.current;
+          // A card appears when the window is hidden to the tray / minimized or
+          // the user is looking at another chat/settings. On Windows the native
+          // visibility is authoritative, so ask Rust instead of `document`.
+          if (!muted && fromOther) {
+            if (toastEnabled) {
+              void isDesktopWindowActive().then((active) => {
+                const viewingThisChat =
+                  active && isActive && screenRef.current === "chats";
+                if (!viewingThisChat) showIncomingToast(chat, message);
+              });
+            } else if (!focusedVisible) {
+              showIncomingToast(chat, message);
+            }
+          }
+          if (!isActive) {
+            if (!muted && notifyRef.current && fromOther) {
+              playNotificationChime();
+            }
+            // The engine always follows `Message` with a fresh `Chats`
+            // snapshot, so a second `list_chats` round-trip here only doubled
+            // the work for every incoming message in an inactive chat.
+            return;
+          }
+          if (shouldHoldLiveMessage(messagesRef.current, message.seq, feedDetachedRef.current)) {
+            // The feed is a jump slice, not the tail: appending this row would
+            // hide the unread history between the slice and the newest message.
+            // Keep the slice intact and let the chat snapshot move the badge;
+            // an own message means the user is done reading history, so it is
+            // the one case that loads the real tail immediately.
+            if (!fromOther) void reloadTail(message.chat_id).catch(() => undefined);
+            break;
+          }
+          setMessages((current) => upsert(current, message));
+          if (message.media_state === "local") void loadMediaFor([message]);
+          if (message.sender_id !== meRef.current?.id) {
+            // The chat is on screen: advance the shared read position.
+            void invoke("mark_chat_read", { chatId: message.chat_id }).catch(() => undefined);
+          }
+          break;
+        }
+        case "message_deleted": {
+          const { chat_id, message_id } = event.data;
+          if (chat_id === activeRef.current) {
+            setMessages((current) => current.filter((item) => item.id !== message_id));
+          }
+          if (commentsTargetRef.current?.chat_id === chat_id) {
+            setComments((current) => current.filter((item) => item.id !== message_id));
+          }
+          void refreshChats();
+          void refreshStorage();
+          break;
+        }
+        case "presence": {
+          // Presence is one of the hottest frames in an active chat. The event
+          // carries everything the chat row needs, so merge it in place instead
+          // of re-reading the whole chat list on every keystroke a peer types.
+          const { user_id, online: presenceOnline, last_seen_at, presence_status } = event.data;
+          setChats((current) => {
+            let changed = false;
+            const next = current.map((chat) => {
+              if (!chat.peer_id || chat.peer_id !== user_id) return chat;
+              const merged = mergePeerPresenceState(
+                {
+                  online: chat.peer_online,
+                  status: chat.peer_presence_status,
+                  lastSeenAt: chat.peer_last_seen_at,
+                },
+                presenceOnline,
+                last_seen_at,
+                presence_status,
+              );
+              if (
+                merged.online === chat.peer_online &&
+                merged.status === chat.peer_presence_status &&
+                merged.lastSeenAt === chat.peer_last_seen_at
+              ) {
+                return chat;
+              }
+              changed = true;
+              return {
+                ...chat,
+                peer_online: merged.online,
+                peer_presence_status: merged.status,
+                peer_last_seen_at: merged.lastSeenAt,
+              };
+            });
+            return changed ? next : current;
+          });
+          break;
+        }
+        case "typing": {
+          const { chat_id, user_id, is_typing } = event.data;
+          const existing = typingTimersRef.current[chat_id];
+          if (existing) {
+            window.clearTimeout(existing);
+            delete typingTimersRef.current[chat_id];
+          }
+          if (!is_typing) {
+            setTypingByChat((current) => {
+              if (!(chat_id in current)) return current;
+              const next = { ...current };
+              delete next[chat_id];
+              return next;
+            });
+            break;
+          }
+          let label = "печатает…";
+          const chat = chatsRef.current.find((item) => item.id === chat_id);
+          if (chat?.kind === "group") {
+            const name =
+              (e2eInfoRef.current?.members ?? []).find((m) => m.user_id === user_id)?.username ??
+              "участник";
+            label = `${name} печатает…`;
+          }
+          setTypingByChat((current) => ({ ...current, [chat_id]: label }));
+          typingTimersRef.current[chat_id] = window.setTimeout(() => {
+            delete typingTimersRef.current[chat_id];
+            setTypingByChat((current) => {
+              const next = { ...current };
+              delete next[chat_id];
+              return next;
+            });
+          }, 4500);
+          break;
+        }
+        case "chat_removed": {
+          const { chat_id } = event.data;
+          if (chat_id === activeRef.current) {
+            setActiveId(null);
+            activeRef.current = null;
+            switchGuardRef.current?.begin();
+            chatReloadDebouncerRef.current?.cancelAll();
+            cancelMediaQueue();
+            setMessages([]);
+            markFeedDetached(false);
+            setE2eInfo(null);
+            setGroupInfoOpen(false);
+            setReplyTo(null);
+          }
+          void refreshChats();
+          void refreshStorage();
+          break;
+        }
+        case "group_invite_received": {
+          const { invite } = event.data;
+          setInvites((current) =>
+            current.some((item) => item.id === invite.id) ? current : [invite, ...current],
+          );
+          const focusedVisible =
+            typeof document === "undefined" ||
+            (document.visibilityState === "visible" && document.hasFocus());
+          const toastEnabled = !isNativeAndroid() && desktopToastRef.current;
+          if (notifyRef.current) playNotificationChime();
+          const inviteToast = () => {
+            const who = invite.inviter_display_name || invite.inviter_username;
+            showDesktopToast({
+              id: `invite-${invite.id}`,
+              chatId: invite.chat_id,
+              title: "Приглашение в группу",
+              body: `${who} приглашает в «${invite.chat_title}»`,
+              kind: "invite",
+            });
+          };
+          if (toastEnabled) {
+            void isDesktopWindowActive().then((active) => {
+              if (!active || screenRef.current === "settings") inviteToast();
+            });
+          } else if (!focusedVisible) {
+            const who = invite.inviter_display_name || invite.inviter_username;
+            showMessageNotification(
+              invite.chat_id,
+              "Приглашение в группу",
+              `${who} приглашает в «${invite.chat_title}»`,
+            );
+          }
+          break;
+        }
+        case "group_invite_updated": {
+          const { invite_id, status } = event.data;
+          setInviteRevision((value) => value + 1);
+          if (status !== "pending") {
+            setInvites((current) => current.filter((item) => item.id !== invite_id));
+          }
+          if (status === "accepted") {
+            void refreshChats();
+            void refreshInvites();
+          }
+          break;
+        }
+        case "media_deferred": {
+          void refreshStorage();
+          reloadActiveChatSoon();
+          break;
+        }
+        case "chat_history_updated": {
+          // Catch-up/re-decrypt changed stored rows: reload the open chat once
+          // the burst settles instead of decrypting on every touched chat.
+          if (event.data.chat_id === activeRef.current) reloadActiveChatSoon();
+          break;
+        }
+        case "transport_changed":
+          // The settings card subscribes to this event on its own.
+          break;
+        case "upload_progress": {
+          const {
+            message_id,
+            stage,
+            sent,
+            total,
+            state,
+            chunks_done,
+            chunks_total,
+          } = event.data;
+          setUploads((current) => {
+            const next = { ...current };
+            if (stage === "done" || stage === "cancelled") {
+              delete next[message_id];
+            } else if (stage === "failed") {
+              // Keep the row so the bubble can offer a resumable retry.
+              next[message_id] = {
+                stage,
+                sent,
+                total,
+                state: "failed",
+                chunksDone: chunks_done,
+                chunksTotal: chunks_total,
+              };
+            } else {
+              next[message_id] = {
+                stage,
+                sent,
+                total,
+                state: state as "uploading" | "paused" | "failed" | "done" | undefined,
+                chunksDone: chunks_done,
+                chunksTotal: chunks_total,
+              };
+            }
+            return next;
+          });
+          if (stage === "failed") diag.warn("media", "upload failed", { message_id, total });
+          break;
+        }
+        case "file_download_progress": {
+          const { message_id, stage, received, total, saved_name, error } = event.data;
+          if (stage === "ready") {
+            setFileDownloads((current) => {
+              if (!(message_id in current)) return current;
+              const next = { ...current };
+              delete next[message_id];
+              return next;
+            });
+            // The row now exists in SQLite; patching the open list avoids
+            // re-reading (and re-decrypting) the whole chat on every finish.
+            const markReady = (list: MessageView[]) =>
+              list.map((item) =>
+                item.id === message_id
+                  ? {
+                      ...item,
+                      file_downloaded: true,
+                      file_saved_name: saved_name ?? item.file_saved_name,
+                    }
+                  : item,
+              );
+            setMessages(markReady);
+            setComments(markReady);
+            break;
+          }
+          if (stage === "cancelled") {
+            setFileDownloads((current) => {
+              if (!(message_id in current)) return current;
+              const next = { ...current };
+              delete next[message_id];
+              return next;
+            });
+            break;
+          }
+          setFileDownloads((current) => ({
+            ...current,
+            [message_id]: {
+              stage,
+              received,
+              total,
+              error: error ?? null,
+              savedName: saved_name ?? null,
+            },
+          }));
+          if (stage === "failed") diag.warn("media", "file download failed", { message_id });
+          break;
+        }
+        case "media_stored": {
+          reloadActiveChatSoon();
+          break;
+        }
+      }
+    },
+    [
+      cancelMediaQueue,
+      markFeedDetached,
+      refreshChats,
+      refreshInvites,
+      refreshStorage,
+      reloadActiveChatSoon,
+      reloadTail,
+      showIncomingToast,
+    ],
+  );
+  handleEventRef.current = handleEvent;
+
+  // Cold tray unloaded the WebView while the engine kept running: an incoming
+  // call or a notification click was buffered in Rust. Replay it exactly once
+  // now that the chat list and the engine listener are alive.
+  useEffect(() => {
+    if (!me) return;
+    let cancelled = false;
+    void invoke<Array<{ type: string; data?: unknown }>>("take_pending_wakeup")
+      .then((events) => {
+        if (cancelled) return;
+        for (const item of events) {
+          if (item.type === "open_chat") {
+            const chatId = (item.data as { chat_id?: string } | undefined)?.chat_id;
+            if (chatId) openChatRef.current(chatId);
+          } else if (item.type === "desktop_toast_call_action") {
+            const data = item.data as
+              | { call_id?: string; action?: string }
+              | undefined;
+            if (!data?.call_id || !data.action) continue;
+            const ctl = callCtlRef.current;
+            if (ctl.call && ctl.call.call_id === data.call_id) {
+              if (data.action === "accept") void ctl.accept();
+              else if (data.action === "decline") void ctl.decline();
+            } else {
+              pendingCallActionRef.current = {
+                action: data.action,
+                callId: data.call_id,
+              };
+            }
+          } else {
+            handleEventRef.current(item as unknown as EngineEvent);
+          }
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [me?.id]);
+
+  // A cold-tray reload or a crash can leave a native audio session running in
+  // Rust with no UI attached. One idempotent stop restores the speakers.
+  useEffect(() => {
+    if (!isTauri()) return;
+    void stopOrphanedNativeCall();
+  }, []);
+
+  // Android presence: the phone has no “away”. Leaving the foreground pauses
+  // the WebSocket and can freeze the JS runtime, so the relay is told `offline`
+  // immediately; returning sends `online`. Desktop is excluded on purpose: its
+  // status comes from the Rust idle watchdog and the cold-tray WebView being
+  // hidden must keep the PC online.
+  useEffect(() => {
+    if (!isTauri() || !isNativeAndroid()) return;
+    const report = (status: "online" | "offline") => {
+      void invoke("set_presence", { status }).catch(() => undefined);
+    };
+    const onVisibility = () => {
+      report(document.visibilityState === "hidden" ? "offline" : "online");
+    };
+    const onPageHide = () => report("offline");
+    const onPageShow = () => report("online");
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, []);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const engineInfo = await invoke<ProfileInfo>("engine_info");
+        setInfo(engineInfo);
+        // One round-trip instead of a dozen serial awaits: each `invoke` is a
+        // full IPC hop, and the cold-tray wake used to pay for them one by one
+        // before anything appeared on screen.
+        const [
+          server,
+          limitOptions,
+          pinned,
+          savedTheme,
+          savedSound,
+          savedPreview,
+          legacyPreview,
+          savedToast,
+          onboardingDone,
+        ] = await Promise.all([
+          invoke<ServerInfoResponse>("server_info").catch(() => null),
+          invoke<number[]>("cache_limit_options").catch(() => [] as number[]),
+          invoke<boolean>("pin_status").catch(() => false),
+          invoke<string | null>("get_setting", { key: "theme" }),
+          invoke<string | null>("get_setting", { key: "notify_sound" }),
+          invoke<string | null>("get_setting", { key: "notify_show_preview" }),
+          invoke<string | null>("get_setting", { key: "notify_show_text" }),
+          invoke<string | null>("get_setting", { key: "desktop_toast_enabled" }),
+          invoke<string | null>("get_setting", { key: "notification_onboarding_done" }),
+        ]);
+        setServerInfo(server);
+        setLimits(limitOptions);
+        if (pinned) setPinLocked(true);
+        if (savedTheme === "light" || savedTheme === "dark") setTheme(savedTheme);
+        if (savedSound === "0") setNotifySound(false);
+        if (savedPreview === "1" || savedPreview === "0") {
+          setNotifyShowText(savedPreview === "1");
+        } else if (legacyPreview === "1" || legacyPreview === "0") {
+          setNotifyShowText(legacyPreview === "1");
+        }
+        if (savedToast === "0") setDesktopToastEnabled(false);
+        setNotifyOnboardingDone(onboardingDone === "1");
+        // Keep the silent Android service alive on every start once the
+        // permission exists, not only right after the onboarding tap.
+        if (isNativeAndroid()) {
+          const status = await getNotificationStatus();
+          if (status.permission === "granted") {
+            const background = await invoke<string | null>("get_setting", {
+              key: "background_service_enabled",
+            });
+            if (background !== "0") setBackgroundServiceEnabled(true);
+          }
+        }
+        await Promise.all([refreshStorage(), refreshChats()]);
+        const user = await invoke<UserDto | null>("restore_session");
+        if (user) {
+          setMe(user);
+          await Promise.all([refreshBlocked(), refreshInvites(), rehydrateUploads()]);
+        }
+        // A window rebuilt from the Windows cold tray starts with a blank
+        // “connecting” indicator while the socket may still be live in Rust.
+        // The `connection` event can also fire before this listener is attached,
+        // so read the authoritative snapshot once the session is restored.
+        // Runs next to the update check: neither blocks the first paint.
+        void (async () => {
+          try {
+            const connection = await invoke<ConnectionState>("connection_state");
+            setOnline(connection === "connected");
+          } catch {
+            /* older builds without the command keep the event-driven state */
+          }
+        })();
+        // Auto-check the self-hosted channel once per start. A skipped version
+        // stays quiet until an even newer build is published.
+        try {
+          const platform = await invoke<string>("current_platform");
+          const currentVersion = await invoke<string>("app_version");
+          const [latest, skipped] = await Promise.all([
+            invoke<ReleaseInfo | null>("check_update", { platform }),
+            invoke<string | null>("get_setting", { key: "skipped_update_version" }),
+          ]);
+          if (
+            latest &&
+            isNewerVersion(latest.version, currentVersion) &&
+            latest.version !== (skipped ?? "")
+          ) {
+            setUpdateRelease(latest);
+          }
+        } catch {
+          /* an older server without a release channel is fine */
+        }
+      } catch (err) {
+        setError(String(err));
+      }
+    })();
+
+    const unlisten = listen<EngineEvent>("engine-event", (event) => {
+      const queue = eventQueueRef.current;
+      if (queue) queue.push(event.payload);
+      else handleEvent(event.payload);
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+      eventQueueRef.current?.dispose();
+    };
+  }, [handleEvent, refreshChats, refreshInvites, refreshStorage]);
+
+  useEffect(() => {
+    if (me) return;
+    setServerInfo((current) => current ?? null);
+  }, [me]);
+
+  // Android first run: one wizard for every permission, straight at startup
+  // (before login). It replaces the older notification-only prompt below.
+  useEffect(() => {
+    if (!isNativeAndroid() || pinLocked || updateRelease || permsWizard) return;
+    const status = getAndroidPermissionsStatus();
+    if (
+      status &&
+      shouldShowPermissionsWizard({
+        isAndroid: true,
+        doneFlag: readPermsDone(window.localStorage),
+        status,
+      })
+    ) {
+      setPermsWizard(status);
+    }
+  }, [pinLocked, updateRelease, permsWizard]);
+
+  const closePermsWizard = useCallback((completed: boolean) => {
+    writePermsDone(window.localStorage);
+    setPermsWizard(null);
+    setNotifyOnboardingDone(true);
+    void invoke("set_setting", { key: "notification_onboarding_done", value: "1" }).catch(
+      () => undefined,
+    );
+    const status = getAndroidPermissionsStatus();
+    diag.info("push", "android permissions wizard closed", {
+      completed,
+      notifications: status?.notifications ?? false,
+    });
+    if (status?.notifications) {
+      void invoke<string | null>("get_setting", { key: "background_service_enabled" })
+        .then((value) => {
+          if (value !== "0") setBackgroundServiceEnabled(true);
+        })
+        .catch(() => undefined);
+    }
+  }, []);
+
+  // First-login notification prompt: only once, once the PIN is unlocked and no
+  // update window is on top of it. Android uses the permissions wizard instead.
+  useEffect(() => {
+    if (isNativeAndroid()) return;
+    if (!me || pinLocked || updateRelease || notifyOnboardingDone) return;
+    let cancelled = false;
+    void (async () => {
+      const status = await getNotificationStatus();
+      if (cancelled) return;
+      // Desktop always has permission, but the explainer is still useful once;
+      // Android only asks when the system permission is genuinely missing.
+      if (!isNativeAndroid() || status.permission !== "granted") {
+        setNotifyOnboarding(true);
+      } else {
+        setNotifyOnboardingDone(true);
+        void invoke("set_setting", {
+          key: "notification_onboarding_done",
+          value: "1",
+        }).catch(() => undefined);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [me, pinLocked, updateRelease, notifyOnboardingDone]);
+
+  const finishNotificationOnboarding = useCallback(
+    async (request: boolean) => {
+      setNotifyOnboarding(false);
+      setNotifyOnboardingDone(true);
+      void invoke("set_setting", {
+        key: "notification_onboarding_done",
+        value: "1",
+      }).catch(() => undefined);
+      if (!request) return;
+      const status = await requestNotificationPermission();
+      if (!isNativeAndroid() && status === "granted") {
+        // Web/PWA: permission alone delivers nothing; the push subscription must
+        // also be created and registered with the relay.
+        void invoke("enable_web_push").catch((e) =>
+          diag.warn("push", "enable web push failed", { error: String(e) }),
+        );
+      }
+      if (isNativeAndroid()) {
+        if (status === "granted") {
+          setBackgroundServiceEnabled(true);
+          requestBatteryUnrestricted();
+        } else if (status === "denied") {
+          openSystemNotificationSettings();
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  // Deep link / landing page hand-off: `svyaz-node://invite/CODE`.
+  useEffect(() => {
+    const applyInvite = (raw: unknown) => {
+      if (typeof raw !== "string" || !raw.trim()) return;
+      const match = raw.match(/invite\/([^/?#]+)/i);
+      const code = (match ? match[1] : raw.trim()).toUpperCase();
+      // The native bridge retries the deep link until the handler exists. Only the
+      // first delivery may switch the form to “Регистрация”; otherwise a late retry
+      // would undo the user's switch to “Вход”.
+      const bridge = window as unknown as {
+        __messegerInvite?: (code: string) => void;
+        __messegerInviteApplied?: string;
+      };
+      if (bridge.__messegerInviteApplied === code) return;
+      bridge.__messegerInviteApplied = code;
+      setInviteCode(code);
+      setAuthMode("register");
+      setError(null);
+    };
+    (window as unknown as { __messegerInvite?: (code: string) => void }).__messegerInvite =
+      applyInvite;
+    const pending = (window as unknown as { __messegerPendingInvite?: string })
+      .__messegerPendingInvite;
+    if (pending) {
+      applyInvite(pending);
+      delete (window as unknown as { __messegerPendingInvite?: string }).__messegerPendingInvite;
+    }
+    // Web/PWA landing page hand-off: `/invite/<CODE>` links and the invite page
+    // button open the app with `?invite=<CODE>`.
+    const urlInvite = new URLSearchParams(window.location.search).get("invite");
+    if (urlInvite) applyInvite(urlInvite);
+    return () => {
+      delete (window as unknown as { __messegerInvite?: (code: string) => void })
+        .__messegerInvite;
+    };
+  }, []);
+
+  // Notification tap / call action hand-off from `MainActivity`. The Kotlin side
+  // retries until these handlers exist, so the one-shot guards live here.
+  useEffect(() => {
+    const bridge = window as unknown as {
+      __messegerOpenChat?: (chatId: string) => void;
+      __messegerPendingOpenChat?: string;
+      __messegerOpenChatApplied?: string;
+      __messegerCallAction?: (action: string, callId: string, extra?: unknown) => void;
+      __messegerCallActionApplied?: string;
+    };
+    const openFromNotification = (raw: unknown) => {
+      if (typeof raw !== "string" || !raw.trim()) return;
+      // Before login the chat cannot be opened yet; remember it and retry as
+      // soon as the session is restored.
+      if (!meRef.current) {
+        pendingNotificationChatRef.current = raw;
+        return;
+      }
+      if (bridge.__messegerOpenChatApplied === raw) return;
+      bridge.__messegerOpenChatApplied = raw;
+      openChatRef.current(raw);
+    };
+    bridge.__messegerOpenChat = openFromNotification;
+    // Web Push notification clicks land here as `?chat=<id>` (the service
+    // worker focuses an existing tab and rewrites the query string).
+    const urlChat = new URLSearchParams(window.location.search).get("chat");
+    if (urlChat) openFromNotification(urlChat);
+    // `?call=<id>` (urgent call push tap): the chat opens and the server's call
+    // snapshot shows the answer screen. No auto-accept: media permissions need a
+    // real user gesture.
+    if (new URLSearchParams(window.location.search).has("call")) {
+      const clean = new URL(window.location.href);
+      clean.searchParams.delete("call");
+      window.history.replaceState(null, "", clean.pathname + clean.search + clean.hash);
+    }
+
+    const applyCallAction = (action: unknown, callId: unknown, extra?: unknown) => {
+      if (typeof action !== "string" || typeof callId !== "string") return;
+      const key = `${action}:${callId}`;
+      if (bridge.__messegerCallActionApplied === key) return;
+      // The FCM path knows the chat even before the call room is restored.
+      const extraChat =
+        extra && typeof extra === "object" ? (extra as { chat_id?: unknown }).chat_id : undefined;
+      if (typeof extraChat === "string" && extraChat && meRef.current) {
+        openChatRef.current(extraChat);
+      }
+      const ctl = callCtlRef.current;
+      // The room may still be restoring after a cold start; keep the action
+      // until the matching call shows up.
+      if (!ctl.call || ctl.call.call_id !== callId) {
+        pendingCallActionRef.current = { action, callId };
+        return;
+      }
+      bridge.__messegerCallActionApplied = key;
+      if (action === "accept") void ctl.accept();
+      else if (action === "decline") void ctl.decline();
+    };
+    bridge.__messegerCallAction = applyCallAction;
+
+    const pendingChat = bridge.__messegerPendingOpenChat;
+    if (pendingChat) {
+      openFromNotification(pendingChat);
+      delete bridge.__messegerPendingOpenChat;
+    }
+    return () => {
+      delete bridge.__messegerOpenChat;
+      delete bridge.__messegerCallAction;
+    };
+  }, []);
+
+  // Desktop toast clicks come from the separate `toast` window through Rust.
+  useEffect(() => {
+    const unlistenOpen = listen<{ chat_id: string }>("desktop_toast_open_chat", (event) => {
+      const chatId = event.payload.chat_id;
+      if (!meRef.current) {
+        pendingNotificationChatRef.current = chatId;
+        return;
+      }
+      openChatRef.current(chatId);
+    });
+    const unlistenCall = listen<{ call_id: string; chat_id: string; action: string }>(
+      "desktop_toast_call_action",
+      (event) => {
+        const { call_id, action } = event.payload;
+        const ctl = callCtlRef.current;
+        if (!ctl.call || ctl.call.call_id !== call_id) {
+          pendingCallActionRef.current = { action, callId: call_id };
+          return;
+        }
+        if (action === "accept") void ctl.accept();
+        else if (action === "decline") void ctl.decline();
+      },
+    );
+    return () => {
+      void unlistenOpen.then((fn) => fn());
+      void unlistenCall.then((fn) => fn());
+    };
+  }, []);
+
+  // Returning to a chat that is already open makes its corner card redundant.
+  useEffect(() => {
+    const onFocus = () => {
+      if (screenRef.current === "chats" && activeRef.current) {
+        dismissDesktopToastsForChat(activeRef.current);
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
+
+  // Flush a notification tap that arrived before the session was restored.
+  useEffect(() => {
+    if (!me) return;
+    const pending = pendingNotificationChatRef.current;
+    if (pending) {
+      pendingNotificationChatRef.current = null;
+      void openChat(pending);
+    }
+  }, [me, openChat]);
+
+  // Android: register this installation's Firebase token once signed in.
+  const signedInUserId = me?.id ?? null;
+  useEffect(() => {
+    if (!signedInUserId) return;
+    void syncFcmToken();
+  }, [signedInUserId]);
+
+  // Flush an «accept»/«decline» pressed before the call room was restored.
+  useEffect(() => {
+    const pending = pendingCallActionRef.current;
+    if (!pending || !callCtl.call || callCtl.call.call_id !== pending.callId) return;
+    pendingCallActionRef.current = null;
+    if (pending.action === "accept") void callCtl.accept();
+    else if (pending.action === "decline") void callCtl.decline();
+  }, [callCtl.call?.call_id, callCtl]);
+
+  // Check an invite link before the registration form can be submitted.
+  useEffect(() => {
+    if (me || authMode !== "register" || !inviteRequired) {
+      setInviteCheck({ state: "idle" });
+      return;
+    }
+    const code = inviteCode.trim();
+    if (!code) {
+      setInviteCheck({ state: "idle" });
+      return;
+    }
+    setInviteCheck({ state: "checking" });
+    const handle = window.setTimeout(() => {
+      void invoke<{ valid: boolean; reason?: string | null }>("validate_invite", { code })
+        .then((result) =>
+          setInviteCheck(
+            result.valid
+              ? { state: "valid" }
+              : { state: "invalid", message: result.reason ?? null },
+          ),
+        )
+        .catch(() => setInviteCheck({ state: "invalid", message: "Не удалось проверить ссылку" }));
+    }, 500);
+    return () => window.clearTimeout(handle);
+  }, [inviteCode, authMode, inviteRequired, me]);
+
+  useEffect(() => {
+    if (!warning) return;
+    const timer = window.setTimeout(() => setWarning(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [warning]);
+
+  // Clear the jump highlight after a short pulse.
+  useEffect(() => {
+    if (!highlightId) return;
+    const timer = window.setTimeout(() => setHighlightId(null), HIGHLIGHT_MS);
+    return () => window.clearTimeout(timer);
+  }, [highlightId]);
+
+  useEffect(() => {
+    if (!commentsHighlightId) return;
+    const timer = window.setTimeout(() => setCommentsHighlightId(null), HIGHLIGHT_MS);
+    return () => window.clearTimeout(timer);
+  }, [commentsHighlightId]);
+
+  // Local plaintext search (debounced, on-device only).
+  useEffect(() => {
+    if (!searchOpen) return;
+    const query = searchQuery.trim();
+    if (!query) {
+      setSearchHits([]);
+      return;
+    }
+    const handle = window.setTimeout(() => {
+      setSearchBusy(true);
+      void invoke<SearchHit[]>("search_messages", {
+        chatId: searchAllChats ? null : activeId,
+        query,
+        limit: 200,
+      })
+        .then(setSearchHits)
+        .catch((err) => setError(String(err)))
+        .finally(() => setSearchBusy(false));
+    }, 220);
+    return () => window.clearTimeout(handle);
+  }, [searchOpen, searchQuery, searchAllChats, activeId]);
+
+  const unreadTotal = useMemo(
+    () => chats.reduce((total, chat) => total + Math.max(0, chat.unread), 0),
+    [chats],
+  );
+
+  useEffect(() => {
+    if (!me) return;
+    void invoke("update_window_title", {
+      unread: unreadTotal,
+      profile: info?.profile ?? "",
+    }).catch(() => undefined);
+  }, [unreadTotal, me, info]);
+
+  // Android system Back: close overlays, leave the chat, otherwise let Kotlin
+  // send the app to the background (moveTaskToBack).
+  useEffect(() => {
+    (window as unknown as { __messegerBack?: () => boolean }).__messegerBack = () => {
+      if (callStartOpen) {
+        setCallStartOpen(false);
+        return true;
+      }
+      if (callCtl.call && callCtl.role === "active" && !callCtl.minimized) {
+        callCtl.minimize();
+        return true;
+      }
+      if (editTarget) {
+        setEditTarget(null);
+        return true;
+      }
+      if (lightbox) {
+        setLightbox(null);
+        return true;
+      }
+      if (searchOpen) {
+        setSearchOpen(false);
+        return true;
+      }
+      if (groupInfoOpen) {
+        setGroupInfoOpen(false);
+        return true;
+      }
+      if (groupOpen) {
+        setGroupOpen(false);
+        return true;
+      }
+      if (replyTo) {
+        setReplyTo(null);
+        return true;
+      }
+      if (screen === "settings") {
+        setScreen("chats");
+        return true;
+      }
+      if (activeId) {
+        closeChat();
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete (window as unknown as { __messegerBack?: () => boolean }).__messegerBack;
+    };
+  }, [
+    lightbox,
+    groupOpen,
+    groupInfoOpen,
+    searchOpen,
+    replyTo,
+    editTarget,
+    screen,
+    activeId,
+    closeChat,
+    callStartOpen,
+    callCtl.call,
+    callCtl.role,
+    callCtl.minimized,
+    callCtl.minimize,
+  ]);
+
+  // Pin everything that is on screen right now: the open chat, the comment
+  // thread and the lightbox. Entries are no longer thrown away on a chat
+  // switch (that re-read every photo on the way back); the LRU evicts by
+  // budget instead, and pinned URLs are never revoked under a live player.
+  useEffect(() => {
+    const lru = mediaLruRef.current;
+    if (!lru) return;
+    const keep: string[] = [];
+    for (const message of messages) {
+      if (message.media_state === "local") keep.push(message.id);
+      else lru.delete(message.id);
+    }
+    for (const comment of comments) {
+      if (comment.media_state === "local") keep.push(comment.id);
+    }
+    if (lightbox?.message?.id) keep.push(lightbox.message.id);
+    lru.pin(keep);
+    const snapshot = lru.snapshot();
+    const previous = mediaRef.current;
+    const unchanged =
+      Object.keys(snapshot).length === Object.keys(previous).length &&
+      Object.entries(snapshot).every(([id, entry]) => previous[id] === entry);
+    mediaRef.current = snapshot;
+    if (!unchanged) setMedia(snapshot);
+  }, [messages, comments, lightbox]);
+
+  useEffect(() => {
+    return () => {
+      mediaLruRef.current?.clear();
+      mediaLruRef.current = null;
+      mediaRef.current = {};
+    };
+  }, []);
+
+  const activeChat = useMemo(
+    () => chats.find((chat) => chat.id === activeId) ?? null,
+    [chats, activeId],
+  );
+
+  const callChat = useMemo(
+    () => (callCtl.call ? chats.find((chat) => chat.id === callCtl.call?.chat_id) ?? null : null),
+    [chats, callCtl.call],
+  );
+  const callIsGroup = callChat?.kind === "group";
+  const callTitle = callCtl.call
+    ? callIsGroup
+      ? callChat?.title ?? "Групповой звонок"
+      : callCtl.call.participants.find((p) => p.user_id !== me?.id)?.username ?? "Звонок"
+    : "";
+  const groupCallMembers = useMemo(
+    () => (e2eInfo?.members ?? []).filter((m) => m.user_id !== me?.id),
+    [e2eInfo, me?.id],
+  );
+
+  const typingLabel = activeId ? typingByChat[activeId] ?? null : null;
+
+  // Root post of the open comment thread, kept in sync with fresh counts.
+  const commentsPost = useMemo(() => {
+    if (!commentsTarget) return null;
+    return messages.find((item) => item.id === commentsTarget.id) ?? commentsTarget;
+  }, [commentsTarget, messages]);
+
+  const commentAuthors = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const member of e2eInfo?.members ?? []) map.set(member.user_id, member.username);
+    if (me) map.set(me.id, "Вы");
+    return map;
+  }, [e2eInfo, me]);
+
+  async function doLogin(event: React.FormEvent) {
+    event.preventDefault();
+    const name = loginName.trim();
+    if (!name) {
+      setError("Введите никнейм");
+      return;
+    }
+    if (!loginPassword) {
+      setError("Введите пароль");
+      return;
+    }
+    if (authMode === "register") {
+      if (loginPassword.length < 8) {
+        setError("Пароль должен содержать минимум 8 символов");
+        return;
+      }
+      if (loginPassword !== confirmPassword) {
+        setError("Пароли не совпадают");
+        return;
+      }
+      if (inviteRequired && !inviteCode.trim()) {
+        setError("Введите пригласительную ссылку");
+        return;
+      }
+      if (inviteRequired && inviteCheck.state === "invalid") {
+        setError(inviteCheck.message || "Ссылка-приглашение недействительна");
+        return;
+      }
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      if (authMode === "register") {
+        const user = await invoke<UserDto>("register", {
+          username: name,
+          password: loginPassword,
+          displayName: displayName.trim() || null,
+          inviteCode: inviteCode.trim() || null,
+        });
+        await finishLogin(user);
+        return;
+      }
+      const outcome = await invoke<LoginResult>("login", {
+        username: name,
+        password: loginPassword,
+      });
+      if (outcome.status === "two_factor") {
+        setTwoFactorChallenge(outcome.challenge_token);
+        setTwoFactorCode("");
+        setBusy(false);
+        return;
+      }
+      await finishLogin(outcome.user);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Re-arm resume affordances for uploads interrupted by a relaunch/reload. */
+  async function rehydrateUploads() {
+    try {
+      const rows = await invoke<Array<Record<string, unknown>>>("pending_uploads");
+      if (!rows.length) return;
+      setUploads((current) => {
+        const next = { ...current };
+        for (const row of rows) {
+          const id = String(row.message_id ?? "");
+          if (!id || next[id]) continue;
+          const total = Number(row.ciphertext_size ?? row.plaintext_size ?? 0);
+          const backendState = String(row.state ?? "failed");
+          next[id] = {
+            stage: backendState === "uploading" ? "uploading" : "failed",
+            sent: 0,
+            total,
+            state: backendState === "uploading" ? "paused" : "failed",
+            chunksDone: 0,
+            chunksTotal: Number(row.chunk_count ?? row.chunks_total ?? 0),
+          };
+        }
+        return next;
+      });
+    } catch {
+      /* older build without pending_uploads keeps event-driven progress */
+    }
+  }
+
+  /** Shared tail of every successful authentication path. */
+  async function finishLogin(user: UserDto) {
+    setMe(user);
+    setTwoFactorChallenge(null);
+    setTwoFactorCode("");
+    setLoginPassword("");
+    setConfirmPassword("");
+    setInviteCode("");
+    setInviteCheck({ state: "idle" });
+    await refreshChats();
+    await refreshStorage();
+    await refreshInvites();
+    await rehydrateUploads();
+  }
+
+  async function doTwoFactor(event: React.FormEvent) {
+    event.preventDefault();
+    if (!twoFactorChallenge) return;
+    const code = twoFactorCode.trim();
+    if (!code) {
+      setError("Введите код подтверждения");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const user = await invoke<UserDto>("login_two_factor", {
+        challengeToken: twoFactorChallenge,
+        code,
+      });
+      await finishLogin(user);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doLogout() {
+    await clearFcmToken().catch(() => undefined);
+    await invoke("logout").catch(() => undefined);
+    setMe(null);
+    setActiveId(null);
+    activeRef.current = null;
+    switchGuardRef.current?.begin();
+    chatReloadDebouncerRef.current?.cancelAll();
+    cancelMediaQueue();
+    setChats([]);
+    setMessages([]);
+    mediaLruRef.current?.clear();
+    mediaRef.current = {};
+    setMedia({});
+    setE2eInfo(null);
+    setInvites([]);
+    setGroupInfoOpen(false);
+    setLightbox(null);
+    setReplyTo(null);
+    setSearchOpen(false);
+    setScreen("chats");
+    setLoginPassword("");
+    setConfirmPassword("");
+    setError(null);
+  }
+
+  async function skipUpdateVersion() {
+    const release = updateRelease;
+    setUpdateRelease(null);
+    if (!release) return;
+    try {
+      await invoke("set_setting", {
+        key: "skipped_update_version",
+        value: release.version,
+      });
+    } catch {
+      /* still closed for this session */
+    }
+  }
+
+  function openUpdates() {
+    setUpdateRelease(null);
+    setScreen("settings");
+    window.setTimeout(() => {
+      document
+        .getElementById("settings-updates")
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 80);
+  }
+
+  async function doCreateChat(peer: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      const chat = await invoke<Chat>("create_chat", { peerUsername: peer });
+      await refreshChats();
+      await openChat(chat.id);
+    } catch (err) {
+      setError(String(err));
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doCreateGroup(
+    title: string,
+    description: string | null,
+    inviteeIds: string[],
+    isChannel: boolean,
+    commentsEnabled: boolean,
+  ) {
+    setBusy(true);
+    try {
+      const chat = await invoke<Chat>("create_group_chat", {
+        title,
+        description,
+        inviteeIds,
+        isChannel,
+        commentsEnabled,
+      });
+      await refreshChats();
+      await openChat(chat.id);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function acceptInvite(inviteId: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      const chat = await invoke<Chat>("accept_group_invite", { inviteId });
+      setInvites((current) => current.filter((item) => item.id !== inviteId));
+      await refreshChats();
+      await openChat(chat.id);
+    } catch (err) {
+      setError(String(err));
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function declineInvite(inviteId: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      setInvites(await invoke<GroupInviteDto[]>("decline_group_invite", { inviteId }));
+    } catch (err) {
+      setError(String(err));
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doCreateSaved() {
+    setBusy(true);
+    setError(null);
+    try {
+      const chat = await invoke<Chat>("create_saved_chat");
+      await refreshChats();
+      await openChat(chat.id);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /**
+   * One entry point for every row of the sidebar chat context menu.
+   *
+   * Everything that already had a command is reused (pin/archive/mute/block/
+   * leave/mark read); only three rows are new: a local “mark unread” dot, a
+   * local “clear history” with a cursor boundary, and a DM “delete chat” that
+   * clears locally and hides the row until the next incoming message.
+   */
+  async function runChatAction(id: ChatMenuActionId, chat: Chat) {
+    try {
+      switch (id) {
+        case "archive":
+        case "unarchive":
+          await invoke("set_chat_archived", { chatId: chat.id, archived: id === "archive" });
+          break;
+        case "pin":
+        case "unpin":
+          await invoke("set_chat_pinned", { chatId: chat.id, pinned: id === "pin" });
+          break;
+        case "mute":
+        case "unmute":
+          await invoke("set_chat_muted", { chatId: chat.id, muted: id === "mute" });
+          break;
+        case "mark-read":
+          // Local badge first, then the read receipt for the peer.
+          await invoke("set_chat_marked_unread", { chatId: chat.id, unread: false });
+          await invoke("mark_chat_read", { chatId: chat.id });
+          break;
+        case "mark-unread":
+          await invoke("set_chat_marked_unread", { chatId: chat.id, unread: true });
+          break;
+        case "block":
+        case "unblock":
+          if (chat.peer_id) await toggleBlockUser(chat.peer_id);
+          break;
+        case "clear-history":
+          await invoke("clear_chat_history", { chatId: chat.id });
+          break;
+        case "delete-chat":
+          await invoke("delete_chat", { chatId: chat.id });
+          break;
+        case "leave-group":
+          await invoke("leave_group", { chatId: chat.id });
+          if (activeRef.current === chat.id) {
+            setActiveId(null);
+            activeRef.current = null;
+            setMessages([]);
+            setE2eInfo(null);
+          }
+          break;
+      }
+      await refreshChats();
+      await refreshStorage();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function changeReadReceipts(enabled: boolean) {
+    try {
+      const updated = await invoke<UserDto>("set_read_receipts", { enabled });
+      setMe(updated);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function refreshBlocked() {
+    try {
+      const users = await invoke<BlockedUserDto[]>("list_blocked_users");
+      setBlockedIds(users.map((user) => user.user_id));
+    } catch {
+      /* offline: keep the current list */
+    }
+  }
+
+  async function toggleBlockUser(userId: string) {
+    try {
+      if (blockedIds.includes(userId)) {
+        await invoke("unblock_user", { userId });
+      } else {
+        await invoke("block_user", { userId });
+      }
+      await refreshBlocked();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function changeDisappearTtl(ttlSecs: number) {
+    const chatId = activeRef.current;
+    if (!chatId) return;
+    try {
+      await invoke("set_disappear_ttl", { chatId, ttlSecs });
+      await refreshChats();
+      await reloadChat(chatId);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  function noteTyping() {
+    const chatId = activeRef.current;
+    if (!chatId) return;
+    const now = Date.now();
+    if (now - typingSentRef.current > 2500) {
+      typingSentRef.current = now;
+      void invoke("send_typing", { chatId, isTyping: true }).catch(() => undefined);
+    }
+    if (typingResetRef.current) window.clearTimeout(typingResetRef.current);
+    typingResetRef.current = window.setTimeout(() => {
+      typingSentRef.current = 0;
+      const current = activeRef.current;
+      if (current) {
+        void invoke("send_typing", { chatId: current, isTyping: false }).catch(() => undefined);
+      }
+    }, 4000);
+  }
+
+  function stopTyping() {
+    if (typingResetRef.current) {
+      window.clearTimeout(typingResetRef.current);
+      typingResetRef.current = null;
+    }
+    typingSentRef.current = 0;
+    const chatId = activeRef.current;
+    if (chatId) {
+      void invoke("send_typing", { chatId, isTyping: false }).catch(() => undefined);
+    }
+  }
+
+  async function sendText(body: string): Promise<boolean> {
+    const chatId = activeRef.current;
+    if (!chatId) return false;
+    const replyId = replyTo?.id ?? null;
+    try {
+      await invoke<MessageView>("send_text", {
+        chatId,
+        body,
+        replyToMessageId: replyId,
+      });
+      setReplyTo(null);
+      stopTyping();
+      await reloadChat(chatId);
+      await refreshChats();
+      return true;
+    } catch (err) {
+      setError(String(err));
+      return false;
+    }
+  }
+
+  async function sendMedia(items: PendingMedia[], caption: string): Promise<boolean> {
+    const chatId = activeRef.current;
+    if (!chatId || items.length === 0) return false;
+    setBusy(true);
+    setError(null);
+    try {
+      let first = true;
+      for (const item of items) {
+        const data = await fileToBase64(item.file);
+        await invoke<MessageView>("send_media", {
+          chatId,
+          kind: item.kind,
+          filename: item.file.name || "media",
+          mime: item.file.type || "application/octet-stream",
+          dataB64: data,
+          durationMs: item.durationMs ?? null,
+          caption: first && caption ? caption : null,
+        });
+        first = false;
+      }
+      setReplyTo(null);
+      stopTyping();
+      await reloadChat(chatId);
+      await refreshChats();
+      await refreshStorage();
+      return true;
+    } catch (err) {
+      // A user-cancelled upload is not an error worth a banner.
+      if (!String(err).includes("загрузка отменена")) setError(String(err));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function reactTo(message: MessageView, emoji: string) {
+    try {
+      const reactions = await invoke<ReactionDto[]>("toggle_reaction", {
+        messageId: message.id,
+        emoji,
+      });
+      setMessages((current) =>
+        current.map((item) => (item.id === message.id ? { ...item, reactions } : item)),
+      );
+      setComments((current) =>
+        current.map((item) => (item.id === message.id ? { ...item, reactions } : item)),
+      );
+      setCommentsTarget((current) =>
+        current && current.id === message.id ? { ...current, reactions } : current,
+      );
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function deleteMessage(message: MessageView, forEveryone: boolean) {
+    try {
+      await invoke("delete_message", { messageId: message.id, forEveryone });
+      setMessages((current) => current.filter((item) => item.id !== message.id));
+      setComments((current) => current.filter((item) => item.id !== message.id));
+      if (replyTo?.id === message.id) setReplyTo(null);
+      await refreshChats();
+      await refreshStorage();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function saveEdit(body: string) {
+    if (!editTarget) return;
+    setBusy(true);
+    try {
+      await invoke<MessageView>("edit_message", { messageId: editTarget.id, body });
+      setEditTarget(null);
+      await reloadChat(editTarget.chat_id).catch(() => undefined);
+      await refreshChats();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function exportMedia(message: MessageView) {
+    // An attachment already follows the card's state machine. “Сохранить” must
+    // not run the old cache export (a deferred file has no cache copy) and must
+    // never pull the blob twice: reuse the saved copy, or download it once.
+    if (message.media_kind === "file") {
+      if (message.file_downloaded) {
+        handleFileAction(message, platformSecondAction(filePlatform).action);
+      } else {
+        void downloadFile(message);
+      }
+      return;
+    }
+    try {
+      const path = await invoke<string>("export_cached_media", {
+        messageId: message.id,
+        suggestedName: message.media_name ?? "",
+      });
+      setWarning(`Сохранено в ${path}`);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function toggleProtect(message: MessageView, next: boolean) {
+    try {
+      setStats(
+        await invoke<StorageStats>("set_media_protected", {
+          messageId: message.id,
+          protected: next,
+        }),
+      );
+      await reloadChat(message.chat_id);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function downloadDeferred(message: MessageView) {
+    try {
+      await invoke("download_deferred_media", { messageId: message.id });
+      const list = await invoke<MessageView[]>("open_chat", { chatId: message.chat_id });
+      setMessages(list);
+      void loadMediaFor(list);
+      await refreshStorage();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  /** Stream one attachment to disk. Repeated taps are ignored, not queued. */
+  async function downloadFile(message: MessageView) {
+    const messageId = message.id;
+    if (downloadingRef.current.has(messageId)) return;
+    downloadingRef.current.add(messageId);
+    cancelledDownloadsRef.current.delete(messageId);
+    // Start the bar immediately; the first engine frame arrives a moment later.
+    setFileDownloads((current) => ({
+      ...current,
+      [messageId]: {
+        stage: "downloading",
+        received: 0,
+        total: message.media_size ?? 0,
+      },
+    }));
+    try {
+      await invoke("download_file_with_progress", { messageId });
+    } catch (err) {
+      if (cancelledDownloadsRef.current.delete(messageId)) return;
+      // The engine already emitted the honest `failed` frame; keep it so the
+      // card can show the reason and offer «Повторить».
+      setFileDownloads((current) => ({
+        ...current,
+        [messageId]: {
+          stage: "failed",
+          received: current[messageId]?.received ?? 0,
+          total: current[messageId]?.total ?? message.media_size ?? 0,
+          error: String(err),
+        },
+      }));
+    } finally {
+      downloadingRef.current.delete(messageId);
+      cancelledDownloadsRef.current.delete(messageId);
+    }
+  }
+
+  function cancelFileDownload(message: MessageView) {
+    cancelledDownloadsRef.current.add(message.id);
+    void invoke("cancel_file_download", { messageId: message.id }).catch(() => undefined);
+    setFileDownloads((current) => {
+      if (!(message.id in current)) return current;
+      const next = { ...current };
+      delete next[message.id];
+      return next;
+    });
+  }
+
+  /** Opens the local copy only. A missing file flips the card back to «Скачать». */
+  async function openDownloadedFile(message: MessageView) {
+    try {
+      await invoke("open_downloaded_file", { messageId: message.id });
+    } catch (err) {
+      setError(String(err));
+      await reloadChat(message.chat_id).catch(() => undefined);
+    }
+  }
+
+  async function revealDownloadedFile(message: MessageView) {
+    try {
+      await invoke("reveal_downloaded_file", { messageId: message.id });
+    } catch (err) {
+      setError(String(err));
+      await reloadChat(message.chat_id).catch(() => undefined);
+    }
+  }
+
+  async function shareDownloadedFile(message: MessageView) {
+    try {
+      await invoke("share_downloaded_file", { messageId: message.id });
+    } catch (err) {
+      setError(String(err));
+      await reloadChat(message.chat_id).catch(() => undefined);
+    }
+  }
+
+  /** Browser «Сохранить»: the cached blob goes straight to the Downloads folder. */
+  async function saveDownloadedFile(message: MessageView) {
+    try {
+      await invoke("save_downloaded_file", { messageId: message.id });
+    } catch (err) {
+      setError(String(err));
+      await reloadChat(message.chat_id).catch(() => undefined);
+    }
+  }
+
+  function handleFileAction(message: MessageView, action: FileAction) {
+    switch (action) {
+      case "download":
+        void downloadFile(message);
+        break;
+      case "cancel_download":
+        cancelFileDownload(message);
+        break;
+      case "cancel_upload":
+        void invoke<boolean>("cancel_upload", { messageId: message.id }).catch(() => false);
+        break;
+      case "resume_upload":
+        setUploads((current) => ({
+          ...current,
+          [message.id]: {
+            ...(current[message.id] ?? { sent: 0, total: 0 }),
+            stage: "uploading",
+          } as UploadState,
+        }));
+        void invoke<MessageView>("resume_upload", { messageId: message.id }).catch((err) =>
+          setError(String(err)),
+        );
+        break;
+      case "open":
+        void openDownloadedFile(message);
+        break;
+      case "reveal":
+        void revealDownloadedFile(message);
+        break;
+      case "share":
+        void shareDownloadedFile(message);
+        break;
+      case "save":
+        void saveDownloadedFile(message);
+        break;
+    }
+  }
+
+  async function forwardMessage(message: MessageView, targetChatId: string) {
+    try {
+      await invoke("forward_message", {
+        messageId: message.id,
+        targetChatId,
+      });
+      setForwardTarget(null);
+      await refreshChats();
+      setWarning("Сообщение переслано");
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function pinMessage(message: MessageView) {
+    try {
+      await invoke("pin_message", { chatId: message.chat_id, messageId: message.id });
+      await refreshChats();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function unpinMessage() {
+    const chatId = activeRef.current;
+    if (!chatId) return;
+    try {
+      await invoke("unpin_message", { chatId });
+      await refreshChats();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function toggleMuteChat() {
+    if (!activeChat) return;
+    try {
+      await invoke("set_chat_muted", { chatId: activeChat.id, muted: !activeChat.muted });
+      await refreshChats();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  function saveDraft(value: string) {
+    const chatId = activeRef.current;
+    if (!chatId) return;
+    const draft = value.trim() ? value : null;
+    // Typing does not change the chat list until the debounce lands, and the
+    // common case is “same draft again”. Keeping the previous array identity
+    // stops a full App render on every keystroke burst.
+    setChats((current) => {
+      const target = current.find((chat) => chat.id === chatId);
+      if (!target || target.draft === draft) return current;
+      return current.map((chat) => (chat.id === chatId ? { ...chat, draft } : chat));
+    });
+    void invoke("save_chat_draft", { chatId, draft }).catch(() => undefined);
+  }
+
+  async function uploadMyAvatar(file: File) {
+    try {
+      const dataB64 = await prepareAvatar(file);
+      await invoke<AvatarUploadResponse>("upload_my_avatar", { dataB64 });
+      setWarning("Аватар обновлён");
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function removeMyAvatar() {
+    try {
+      await invoke("delete_my_avatar");
+      setWarning("Аватар удалён");
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function uploadChatAvatar(file: File, chatIdArg?: string): Promise<boolean> {
+    const chatId = chatIdArg ?? activeRef.current;
+    if (!chatId) return false;
+    try {
+      const dataB64 = await prepareAvatar(file);
+      await invoke<AvatarUploadResponse>("upload_chat_avatar", { chatId, dataB64 });
+      await refreshChats();
+      setWarning("Фото чата обновлено");
+      return true;
+    } catch (err) {
+      setError(String(err));
+      return false;
+    }
+  }
+
+  async function removeChatAvatar(chatIdArg?: string): Promise<boolean> {
+    const chatId = chatIdArg ?? activeRef.current;
+    if (!chatId) return false;
+    try {
+      await invoke("delete_chat_avatar", { chatId });
+      await refreshChats();
+      setWarning("Фото чата удалено");
+      return true;
+    } catch (err) {
+      setError(String(err));
+      return false;
+    }
+  }
+
+  async function refreshE2e() {
+    try {
+      setE2eInfo(await invoke<ChatE2eInfo>("chat_e2e_info", { chatId: activeRef.current }));
+    } catch {
+      /* keep the previous snapshot */
+    }
+  }
+
+  async function renameChat(title: string) {
+    if (!activeRef.current) return;
+    setBusy(true);
+    try {
+      await invoke<Chat>("rename_chat", { chatId: activeRef.current, title });
+      await refreshChats();
+      await refreshE2e();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function kickMember(userId: string) {
+    if (!activeRef.current) return;
+    setBusy(true);
+    try {
+      await invoke("kick_member", { chatId: activeRef.current, userId });
+      await refreshE2e();
+      await refreshChats();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function setMemberRole(userId: string, role: ChatMemberRole) {
+    if (!activeRef.current) return;
+    setBusy(true);
+    try {
+      await invoke("set_member_role", { chatId: activeRef.current, userId, role });
+      await refreshE2e();
+      await refreshChats();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function leaveGroup() {
+    if (!activeRef.current) return;
+    setBusy(true);
+    try {
+      await invoke("leave_group", { chatId: activeRef.current });
+      setGroupInfoOpen(false);
+      setActiveId(null);
+      setMessages([]);
+      setE2eInfo(null);
+      await refreshChats();
+      await refreshStorage();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Monotonic token so a slow jump cannot steal the view from a newer one. */
+
+  /**
+   * One “jump to message” for every entry point: a search hit (in-chat or
+   * global), the pinned bar, a reply quote and the chat-info media tabs.
+   *
+   * The target may be far older than the newest 500 rows the feed normally
+   * shows, so `open_chat_at` reads a window centred on it instead of reusing
+   * the current slice. A channel comment never appears in the feed at all, so
+   * it is routed to `ChannelComments` for its root post and the thread is
+   * scrolled to the comment itself.
+   */
+  async function jumpToMessage(chatId: string, messageId: string) {
+    const token = ++jumpTokenRef.current;
+    // A jump is a switch of its own: it must invalidate a debounced reload of
+    // the chat that was open before, or that reload would replace the window
+    // centred on the target with the compact tail.
+    switchGuardRef.current?.begin();
+    chatReloadDebouncerRef.current?.cancel("active");
+    cancelMediaQueue();
+    setScreen("chats");
+    setGroupInfoOpen(false);
+    setChatInfoOpen(false);
+    setLightbox(null);
+    setReplyTo(null);
+    setEditTarget(null);
+    setSearchOpen(false);
+    setSearchQuery("");
+    setSearchHits([]);
+    setHighlightId(null);
+    setCommentsHighlightId(null);
+    commentsTargetRef.current = null;
+    setCommentsTarget(null);
+    setComments([]);
+    dismissDesktopToastsForChat(chatId);
+    markFeedDetached(false);
+
+    let location: MessageLocation | null = null;
+    try {
+      location = await invoke<MessageLocation | null>("message_location", { messageId });
+    } catch {
+      location = null;
+    }
+    if (jumpTokenRef.current !== token) return;
+    const targetChatId = location?.chat_id ?? chatId;
+    const threadId = location?.thread_root_id ?? null;
+    activeRef.current = targetChatId;
+    setActiveId(targetChatId);
+
+    /** Remember whether this jump window ends before the chat's tail.
+     * `open_chat_at` keeps `JUMP_AFTER` rows below the target, so a window cut
+     * at that budget leaves newer messages out; the chat cursor confirms it for
+     * chats the list already knows. */
+    const markJumpTail = (slice: MessageView[], targetId: string) => {
+      const lastSeq =
+        chatsRef.current.find((item) => item.id === targetChatId)?.last_seq ?? 0;
+      markFeedDetached(
+        jumpDetachedFromTail(slice, targetId) &&
+          (lastSeq <= 0 || isDetachedFromTail(slice, lastSeq)),
+      );
+    };
+
+    try {
+      if (threadId) {
+        // A comment: open the channel at its post, then the thread page that
+        // ends with the comment (`before_seq = seq + 1` keeps it inside).
+        const feed = await invoke<MessageView[]>("open_chat_at", {
+          chatId: targetChatId,
+          messageId: threadId,
+        });
+        if (jumpTokenRef.current !== token) return;
+        setMessages(feed);
+        markJumpTail(feed, threadId);
+        await loadMediaFor(feed);
+        if (jumpTokenRef.current !== token) return;
+        const post = feed.find((message) => message.id === threadId);
+        if (!post || !location) {
+          setError("Сообщение не найдено");
+          return;
+        }
+        setCommentsHighlightId(messageId);
+        openComments(post, commentBeforeSeq(location.seq));
+        await refreshChats();
+        return;
+      }
+
+      // Set the highlight *before* the list lands: the layout effect then
+      // unpins the feed at once, so the “newest 500” render cannot snap to the
+      // bottom and flash before the target appears.
+      setHighlightId(messageId);
+      const list = await invoke<MessageView[]>("open_chat_at", {
+        chatId: targetChatId,
+        messageId,
+      });
+      if (jumpTokenRef.current !== token) return;
+      setMessages(list);
+      markJumpTail(list, messageId);
+      await loadMediaFor(list);
+      if (jumpTokenRef.current !== token) return;
+      if (!list.some((message) => message.id === messageId)) {
+        setHighlightId(null);
+        setError("Сообщение не найдено");
+      }
+      try {
+        setE2eInfo(await invoke<ChatE2eInfo>("chat_e2e_info", { chatId: targetChatId }));
+      } catch {
+        setE2eInfo(null);
+      }
+      await refreshChats();
+    } catch (err) {
+      setHighlightId(null);
+      setError(String(err));
+    }
+  }
+
+  function jumpToSearchHit(hit: SearchHit) {
+    void jumpToMessage(hit.chat_id, hit.message_id);
+  }
+
+  const globalSearch = useCallback(
+    async (query: string) =>
+      invoke<SearchHit[]>("search_messages", { chatId: null, query, limit: 200 }),
+    [],
+  );
+
+  function changeTheme(next: Theme) {
+    setTheme(next);
+    void invoke("set_setting", { key: "theme", value: next }).catch(() => undefined);
+  }
+
+  function changeNotifySound(enabled: boolean) {
+    setNotifySound(enabled);
+    void invoke("set_setting", { key: "notify_sound", value: enabled ? "1" : "0" }).catch(
+      () => undefined,
+    );
+  }
+
+  function changeNotifyShowText(enabled: boolean) {
+    setNotifyShowText(enabled);
+    // Keep the legacy key in sync so an older build still respects the choice.
+    void invoke("set_setting", { key: "notify_show_preview", value: enabled ? "1" : "0" }).catch(
+      () => undefined,
+    );
+    void invoke("set_setting", { key: "notify_show_text", value: enabled ? "1" : "0" }).catch(
+      () => undefined,
+    );
+  }
+
+  function changeDesktopToast(enabled: boolean) {
+    setDesktopToastEnabled(enabled);
+    void invoke("set_setting", {
+      key: "desktop_toast_enabled",
+      value: enabled ? "1" : "0",
+    }).catch(() => undefined);
+  }
+
+  async function openGroupInfo() {
+    setGroupInfoOpen(true);
+    await refreshE2e();
+  }
+
+  async function openChatInfo() {
+    setChatInfoOpen(true);
+    await refreshE2e();
+  }
+
+  // -- channel comments ------------------------------------------------------
+
+  /**
+   * Open the comment thread of one post. `beforeSeq` pages the window further
+   * back: a jump passes the target comment's `seq + 1`, so a comment older than
+   * the newest page still arrives (the relay keeps `seq < before_seq`).
+   */
+  function openComments(post: MessageView, beforeSeq: number | null = null) {
+    commentsTargetRef.current = post;
+    setCommentsTarget(post);
+    setComments([]);
+    setCommentsHasMore(false);
+    setCommentsLoading(true);
+    if (beforeSeq === null) setCommentsHighlightId(null);
+    void (async () => {
+      try {
+        const list = await invoke<MessageView[]>("get_post_comments", {
+          chatId: post.chat_id,
+          postId: post.id,
+          beforeSeq,
+        });
+        if (commentsTargetRef.current?.id !== post.id) return;
+        setComments(list);
+        setCommentsHasMore(list.length >= 200);
+        await loadMediaFor([post, ...list]);
+      } catch (err) {
+        setError(String(err));
+      } finally {
+        setCommentsLoading(false);
+      }
+    })();
+  }
+
+  function closeComments() {
+    commentsTargetRef.current = null;
+    setCommentsTarget(null);
+    setComments([]);
+    setCommentsHasMore(false);
+    setCommentsLoading(false);
+    setCommentsLoadingMore(false);
+    setCommentsHighlightId(null);
+  }
+
+  function loadOlderComments() {
+    const post = commentsTargetRef.current;
+    if (!post || commentsLoadingMore) return;
+    const oldestSeq = comments[0]?.seq;
+    if (!oldestSeq) {
+      setCommentsHasMore(false);
+      return;
+    }
+    setCommentsLoadingMore(true);
+    void (async () => {
+      try {
+        const list = await invoke<MessageView[]>("get_post_comments", {
+          chatId: post.chat_id,
+          postId: post.id,
+          beforeSeq: oldestSeq,
+        });
+        if (commentsTargetRef.current?.id !== post.id) return;
+        if (list.length === 0) {
+          setCommentsHasMore(false);
+          return;
+        }
+        setComments((current) => {
+          const seen = new Set(current.map((item) => item.id));
+          return [...list.filter((item) => !seen.has(item.id)), ...current];
+        });
+        setCommentsHasMore(list.length >= 200);
+        await loadMediaFor(list);
+      } catch (err) {
+        setError(String(err));
+      } finally {
+        setCommentsLoadingMore(false);
+      }
+    })();
+  }
+
+  async function sendCommentText(body: string): Promise<boolean> {
+    const post = commentsTargetRef.current;
+    if (!post) return false;
+    try {
+      const created = await invoke<MessageView>("send_post_comment", {
+        chatId: post.chat_id,
+        postId: post.id,
+        body,
+      });
+      setComments((current) => mergeComment(current, created));
+      if (created.media_state === "local") void loadMediaFor([created]);
+      return true;
+    } catch (err) {
+      setError(String(err));
+      return false;
+    }
+  }
+
+  async function sendCommentMedia(files: File[], caption: string): Promise<boolean> {
+    const post = commentsTargetRef.current;
+    if (!post || files.length === 0) return false;
+    try {
+      let first = true;
+      for (const file of files) {
+        const type = file.type || "application/octet-stream";
+        const kind = type.startsWith("image/")
+          ? "photo"
+          : type.startsWith("video/")
+            ? "video"
+            : type.startsWith("audio/")
+              ? "audio"
+              : "file";
+        const data = await fileToBase64(file);
+        const created = await invoke<MessageView>("send_post_comment_media", {
+          chatId: post.chat_id,
+          postId: post.id,
+          kind,
+          filename: file.name || "media",
+          mime: type,
+          dataB64: data,
+          caption: first && caption ? caption : null,
+        });
+        first = false;
+        setComments((current) => mergeComment(current, created));
+      }
+      return true;
+    } catch (err) {
+      if (!String(err).includes("загрузка отменена")) setError(String(err));
+      return false;
+    }
+  }
+
+  async function updateChannelComments(enabled: boolean) {
+    const chatId = activeRef.current;
+    if (!chatId) return;
+    try {
+      await invoke<Chat>("update_channel_settings", { chatId, commentsEnabled: enabled });
+      await refreshChats();
+    } catch (err) {
+      setError(String(err));
+      throw err;
+    }
+  }
+
+  async function saveChatDescription(description: string) {
+    const chatId = activeRef.current;
+    if (!chatId) return;
+    try {
+      await invoke<Chat>("update_chat_description", { chatId, description });
+      await refreshChats();
+      if (chatId === activeRef.current) await reloadChat(chatId);
+    } catch (err) {
+      setError(String(err));
+      throw err;
+    }
+  }
+
+  async function saveProfile(displayName: string, bio: string) {
+    try {
+      const updated = await invoke<UserDto>("set_profile", {
+        displayName,
+        bio,
+      });
+      setMe(updated);
+      await refreshChats();
+    } catch (err) {
+      setError(String(err));
+      throw err;
+    }
+  }
+
+  function startCall(kind: CallKind) {
+    if (!activeChat || callCtl.call) return;
+    const blocked = callBlockedReason(false, groupCallCtl.state !== "idle");
+    if (blocked) {
+      setWarning(blocked);
+      return;
+    }
+    if (activeChat.kind === "direct" && activeChat.peer_id) {
+      void callCtl.start(activeChat.id, kind, [activeChat.peer_id]);
+    } else {
+      setCallStartKind(kind);
+      setCallStartOpen(true);
+    }
+  }
+
+  /** Start a group call, or join the room that is already running in it. */
+  async function startGroupCall() {
+    const chat = activeChat;
+    if (!chat || !chatSupportsGroupCall(chat)) return;
+    const blocked = callBlockedReason(Boolean(callCtl.call), groupCallCtl.state !== "idle");
+    if (blocked) {
+      setWarning(blocked);
+      return;
+    }
+    await groupCallCtl.join(chat.id);
+  }
+
+  if (!me) {
+    return (
+      <div className="app-frame">
+        <WindowTitleBar />
+        <LoginScreen
+        mode={authMode}
+        loginName={loginName}
+        password={loginPassword}
+        confirmPassword={confirmPassword}
+        displayName={displayName}
+        inviteCode={inviteCode}
+        inviteRequired={inviteRequired}
+        inviteCheck={inviteCheck}
+        busy={busy}
+        error={error}
+        twoFactor={twoFactorChallenge !== null}
+        twoFactorCode={twoFactorCode}
+        onMode={(next) => {
+          setAuthMode(next);
+          setError(null);
+        }}
+        onLoginName={setLoginName}
+        onPassword={setLoginPassword}
+        onConfirmPassword={setConfirmPassword}
+        onDisplayName={setDisplayName}
+        onInviteCode={setInviteCode}
+        onSubmit={doLogin}
+        onTwoFactorCode={setTwoFactorCode}
+        onTwoFactorSubmit={doTwoFactor}
+        onTwoFactorCancel={() => {
+          setTwoFactorChallenge(null);
+          setTwoFactorCode("");
+          setError(null);
+        }}
+        onForgotPassword={() => {
+          setError(null);
+          setForgotOpen(true);
+        }}
+        />
+        <Suspense fallback={null}>
+          <ForgotPasswordModal
+            open={forgotOpen}
+            initialUsername={loginName}
+            onClose={() => setForgotOpen(false)}
+            onRecovered={async (result: RecoveryResultUi) => {
+              await finishLogin(result.user);
+            }}
+          />
+        </Suspense>
+        {updateRelease && (
+          <UpdateModal release={updateRelease} onSkip={() => void skipUpdateVersion()} />
+        )}
+        {permsWizard && !updateRelease && (
+          <AndroidPermissionsWizard initial={permsWizard} onClose={closePermsWizard} />
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`app-frame ${activeId || screen === "settings" ? "show-main" : ""}`}
+    >
+      <WindowTitleBar />
+      <div className={`app ${activeId || screen === "settings" ? "show-main" : ""}`}>
+        <Sidebar
+          me={me}
+          online={online}
+          chats={chats}
+          activeId={activeId}
+          busy={busy}
+          typingByChat={typingByChat}
+          invites={invites}
+          composeSignal={composeSignal}
+          onSelect={(chatId) => void openChat(chatId)}
+          onCreateChat={doCreateChat}
+          onCreateGroup={() => setGroupOpen(true)}
+          onCreateSaved={doCreateSaved}
+          onAcceptInvite={acceptInvite}
+          onDeclineInvite={declineInvite}
+          blockedIds={blockedIds}
+          onChatAction={(id, chat) => void runChatAction(id, chat)}
+          onSettings={() => setScreen(screen === "settings" ? "chats" : "settings")}
+          onSearch={globalSearch}
+          onJumpToHit={(hit) => void jumpToSearchHit(hit)}
+        />
+
+        <main className="main">
+          {screen === "settings" ? (
+            <Suspense fallback={<div className="screen-fallback" />}>
+              <SettingsScreen
+              stats={stats}
+              limits={limits}
+              me={me}
+              theme={theme}
+              notifySound={notifySound}
+              notifyShowText={notifyShowText}
+              desktopToastEnabled={desktopToastEnabled}
+              onTheme={changeTheme}
+              onNotify={changeNotifySound}
+              onNotifyShowText={changeNotifyShowText}
+              onDesktopToast={changeDesktopToast}
+              onAvatarUpload={(file) => void uploadMyAvatar(file)}
+              onAvatarDelete={() => void removeMyAvatar()}
+              onSaveProfile={saveProfile}
+              onReadReceipts={(enabled) => void changeReadReceipts(enabled)}
+              onLogout={doLogout}
+              onBlockedChanged={() => void refreshBlocked()}
+              onBack={() => setScreen("chats")}
+              onLimit={async (bytes) => {
+                try {
+                  setStats(await invoke<StorageStats>("set_cache_limit", { bytes }));
+                  if (activeId) await reloadChat(activeId);
+                  await refreshChats();
+                } catch (err) {
+                  setError(String(err));
+                }
+              }}
+              onClear={async () => {
+                try {
+                  setStats(await invoke<StorageStats>("clear_cache"));
+                  if (activeId) await reloadChat(activeId);
+                } catch (err) {
+                  setError(String(err));
+                }
+              }}
+              onClearFiltered={async (chatId, types, includeProtected) => {
+                try {
+                  setStats(
+                    await invoke<StorageStats>("clear_cache_filtered", {
+                      chatId,
+                      types,
+                      includeProtected,
+                    }),
+                  );
+                  if (activeId) await reloadChat(activeId);
+                  await refreshChats();
+                } catch (err) {
+                  setError(String(err));
+                }
+              }}
+            />
+            </Suspense>
+          ) : activeChat ? (
+            <>
+              <ChatView
+              chat={activeChat}
+              detachedFromTail={feedDetached}
+              onReloadTail={reloadTail}
+              meId={me.id}
+              messages={messages}
+              media={media}
+              e2eInfo={e2eInfo}
+              online={online}
+              busy={busy}
+              typingLabel={typingLabel}
+              highlightId={highlightId}
+              search={{
+                open: searchOpen,
+                query: searchQuery,
+                hits: searchHits,
+                allChats: searchAllChats,
+                busy: searchBusy,
+                onOpen: () => {
+                  setSearchOpen(true);
+                  setSearchHits([]);
+                },
+                onClose: () => {
+                  setSearchOpen(false);
+                  setSearchQuery("");
+                  setSearchHits([]);
+                },
+                onQuery: setSearchQuery,
+                onToggleAll: () => setSearchAllChats((value) => !value),
+                onJump: (hit) => void jumpToSearchHit(hit),
+              }}
+              replyTo={replyTo}
+              onBack={closeChat}
+              onOpenGroupInfo={() => void openGroupInfo()}
+              onOpenInfo={() => void openChatInfo()}
+              onSendText={sendText}
+              onSendMedia={sendMedia}
+              onTyping={noteTyping}
+              onOpenPhoto={(item) => {
+                if (item.url) setLightbox(item);
+              }}
+              onError={(message) => setError(message)}
+              onCallAudio={() => startCall("audio")}
+              onCallVideo={() => startCall("video")}
+              inCall={Boolean(callCtl.call) || groupCallCtl.state !== "idle"}
+              groupCallCount={groupCallCtl.activeCalls[activeChat.id]?.length ?? 0}
+              groupCallJoined={
+                groupCallCtl.state !== "idle" && groupCallCtl.chatId === activeChat.id
+              }
+              groupCallState={groupCallCtl.state}
+              onStartGroupCall={() => void startGroupCall()}
+              onJoinGroupCall={() => void startGroupCall()}
+              onReply={(message) => setReplyTo(message)}
+              onCancelReply={() => setReplyTo(null)}
+              onEdit={(message) => setEditTarget(message)}
+              onDelete={(message, forEveryone) => void deleteMessage(message, forEveryone)}
+              onReact={(message, emoji) => void reactTo(message, emoji)}
+              onExport={(message) => void exportMedia(message)}
+              onToggleProtect={(message, next) => void toggleProtect(message, next)}
+              onDownloadDeferred={(message) => void downloadDeferred(message)}
+              onRequestUpdate={openUpdates}
+              onPin={(message) => void pinMessage(message)}
+              onUnpin={() => void unpinMessage()}
+              onForward={(message) => setForwardTarget(message)}
+              onToggleMute={() => void toggleMuteChat()}
+              onSaveDraft={saveDraft}
+              draft={activeChat.draft ?? ""}
+              onOpenComments={openComments}
+              onLoadOlder={loadOlderMessages}
+              onMarkViews={markChannelViews}
+              onUploadChatAvatar={(file) => void uploadChatAvatar(file)}
+              onDeleteChatAvatar={() => void removeChatAvatar()}
+              onJumpTo={(id) => void jumpToMessage(activeChat.id, id)}
+              uploads={uploads}
+              fileTransfers={fileTransfers}
+              filePlatform={filePlatform}
+              onFileAction={handleFileAction}
+              onCancelUpload={(message) =>
+                void invoke<boolean>("cancel_upload", { messageId: message.id }).catch(() => false)
+              }
+              onResumeUpload={(message) => {
+                setUploads((current) => ({
+                  ...current,
+                  [message.id]: {
+                    ...(current[message.id] ?? { sent: 0, total: 0 }),
+                    stage: "uploading",
+                  } as UploadState,
+                }));
+                void invoke<MessageView>("resume_upload", { messageId: message.id }).catch((err) =>
+                  setError(String(err)),
+                );
+              }}
+            />
+            {commentsPost && (
+              <ChannelComments
+                chat={activeChat}
+                post={commentsPost}
+                media={media[commentsPost.id]}
+                comments={comments}
+                highlightId={commentsHighlightId}
+                meId={me.id}
+                names={commentAuthors}
+                loading={commentsLoading}
+                loadingMore={commentsLoadingMore}
+                hasMore={commentsHasMore}
+                fileTransfers={fileTransfers}
+                onClose={closeComments}
+                onLoadOlder={loadOlderComments}
+                onSendText={sendCommentText}
+                onSendMedia={sendCommentMedia}
+                onReact={(message, emoji) => void reactTo(message, emoji)}
+                onDelete={(message, forEveryone) => void deleteMessage(message, forEveryone)}
+                onOpenPhoto={(item) => {
+                  if (item.url) setLightbox(item);
+                }}
+                onFileAction={(message, action) => void handleFileAction(message, action)}
+              />
+            )}
+            </>
+          ) : (
+            <div className="placeholder">
+              <div className="placeholder-card">
+                <BrandLogo size={56} className="placeholder-logo" />
+                <h2 className="placeholder-title">Выберите чат или начните новый</h2>
+                <p className="placeholder-sub">
+                  Сообщения, файлы и звонки — в одном защищённом пространстве.
+                </p>
+                <span className="placeholder-secure">
+                  <Icon name="lock" size={13} /> Сквозное шифрование активно
+                </span>
+                <button
+                  type="button"
+                  className="placeholder-action"
+                  onClick={() => setComposeSignal((value) => value + 1)}
+                >
+                  Начать чат
+                </button>
+              </div>
+            </div>
+          )}
+
+          {warning && (
+            <div className="toast notice" onClick={() => setWarning(null)}>
+              {warning}
+            </div>
+          )}
+
+          <ErrorBanner message={error} revision={errorRevision} onClose={() => setError(null)} />
+        </main>
+      </div>
+
+      <Suspense fallback={null}>
+        <CreateGroupModal
+          open={groupOpen}
+          busy={busy}
+          onClose={() => setGroupOpen(false)}
+          onCreate={doCreateGroup}
+        />
+        <ChatInfoModal
+          open={chatInfoOpen}
+        chat={activeChat}
+        info={e2eInfo}
+        canEditDescription={
+          Boolean(activeChat) &&
+          (activeChat?.kind === "direct" || activeChat?.role === "admin")
+        }
+        inviteRevision={inviteRevision}
+        busy={busy}
+        onClose={() => setChatInfoOpen(false)}
+        onSaveDescription={saveChatDescription}
+        onJump={(id) => {
+          if (!activeId) return;
+          void jumpToMessage(activeId, id);
+        }}
+        blockedIds={blockedIds}
+          onDisappearTtl={(ttl) => void changeDisappearTtl(ttl)}
+          onToggleBlock={(userId) => void toggleBlockUser(userId)}
+          onUploadChatAvatar={uploadChatAvatar}
+          onDeleteChatAvatar={removeChatAvatar}
+        />
+      </Suspense>
+      <GroupInfoModal
+        open={groupInfoOpen}
+        chat={activeChat}
+        info={e2eInfo}
+        meId={me.id}
+        inviteRevision={inviteRevision}
+        busy={busy}
+        onClose={() => setGroupInfoOpen(false)}
+        onRename={renameChat}
+        onKick={kickMember}
+        onSetRole={setMemberRole}
+        onLeave={leaveGroup}
+        onUpdateChannelSettings={updateChannelComments}
+      />
+      <EditMessageModal
+        target={editTarget}
+        busy={busy}
+        onClose={() => setEditTarget(null)}
+        onSave={saveEdit}
+      />
+      <Lightbox
+        item={lightbox}
+        onClose={() => setLightbox(null)}
+        onExport={(message) => void exportMedia(message)}
+        onToggleProtect={(message, next) => void toggleProtect(message, next)}
+      />
+
+      <ForwardModal
+        message={forwardTarget}
+        chats={chats}
+        onClose={() => setForwardTarget(null)}
+        onPick={(chatId) => {
+          if (forwardTarget) void forwardMessage(forwardTarget, chatId);
+        }}
+      />
+
+      <CallStartModal
+        open={callStartOpen}
+        busy={busy}
+        chatTitle={activeChat?.title ?? "группа"}
+        members={groupCallMembers}
+        initialKind={callStartKind}
+        onClose={() => setCallStartOpen(false)}
+        onStart={async (kind, inviteeIds) => {
+          setCallStartOpen(false);
+          if (activeChat) await callCtl.start(activeChat.id, kind, inviteeIds);
+        }}
+      />
+
+      {callCtl.call && callCtl.role === "incoming" && me && (
+        <IncomingCallModal
+          call={callCtl.call}
+          meId={me.id}
+          groupTitle={callIsGroup ? callChat?.title ?? null : null}
+          onAccept={() => void callCtl.accept()}
+          onDecline={() => void callCtl.decline()}
+        />
+      )}
+
+      {callCtl.call && callCtl.role === "active" && me && (
+        <CallOverlay
+          call={callCtl.call}
+          meId={me.id}
+          title={callTitle}
+          isGroup={Boolean(callIsGroup)}
+          snapshot={callCtl.snapshot}
+          minimized={callCtl.minimized}
+          transport={callCtl.transport}
+          onExpand={callCtl.expand}
+          onMinimize={callCtl.minimize}
+          onHangup={() => void callCtl.hangup()}
+          onEndCall={() => void callCtl.endCall()}
+          onToggleMic={callCtl.toggleMic}
+          onToggleCamera={callCtl.toggleCamera}
+          onSwitchCamera={() => void callCtl.switchCamera()}
+          onToggleScreen={() => void callCtl.toggleScreenShare()}
+          audioDeviceId={callCtl.audioDeviceId}
+          videoDeviceId={callCtl.videoDeviceId}
+          speakerDeviceId={callCtl.speakerDeviceId}
+          onSelectAudioDevice={(id) => void callCtl.setAudioDevice(id)}
+          onSelectVideoDevice={(id) => void callCtl.setVideoDevice(id)}
+          onSelectSpeakerDevice={callCtl.setSpeakerDevice}
+          onGetStats={callCtl.getStats}
+          onRestartIce={() => void callCtl.restartIce()}
+        />
+      )}
+
+      {groupCallCtl.state !== "idle" && (
+        <GroupCallOverlay
+          title={
+            (groupCallCtl.chatId && chats.find((c) => c.id === groupCallCtl.chatId)?.title) ||
+            activeChat?.title ||
+            "Групповой звонок"
+          }
+          meId={me.id}
+          participants={groupCallCtl.participants}
+          streams={groupCallCtl.streams}
+          localStream={groupCallCtl.localStream}
+          micOn={groupCallCtl.micOn}
+          cameraOn={groupCallCtl.cameraOn}
+          minimized={groupCallCtl.minimized}
+          joining={groupCallCtl.state === "joining"}
+          transport={groupCallCtl.transport}
+          ownDeviceId={groupCallCtl.ownDeviceId}
+          onToggleMic={groupCallCtl.toggleMic}
+          onToggleCamera={() => void groupCallCtl.toggleCamera()}
+          onToggleMinimize={groupCallCtl.toggleMinimize}
+          onLeave={() => void groupCallCtl.leave()}
+        />
+      )}
+
+      {groupCallCtl.error && (
+        <div className="toast notice" onClick={groupCallCtl.clearError}>
+          {groupCallCtl.error}
+        </div>
+      )}
+
+      {callCtl.error && (
+        <div className="toast notice" onClick={callCtl.clearError}>
+          {callCtl.error}
+        </div>
+      )}
+
+      {updateRelease && (
+        <UpdateModal release={updateRelease} onSkip={() => void skipUpdateVersion()} />
+      )}
+
+      {permsWizard && !updateRelease && !pinLocked && (
+        <AndroidPermissionsWizard initial={permsWizard} onClose={closePermsWizard} />
+      )}
+      {notifyOnboarding && !permsWizard && !updateRelease && !pinLocked && (
+        <NotificationOnboardingModal
+          onEnable={() => void finishNotificationOnboarding(true)}
+          onLater={() => void finishNotificationOnboarding(false)}
+        />
+      )}
+
+      {pinLocked && <PinLockOverlay onUnlock={() => setPinLocked(false)} />}
+    </div>
+  );
+}

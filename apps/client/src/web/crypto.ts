@@ -1,0 +1,339 @@
+// Browser crypto facade.
+//
+// Everything here is a thin wrapper around the Rust module compiled to
+// `wasm32-unknown-unknown` from the *same* `messeger-crypto` crate the native
+// Windows/Android clients use. Envelopes, media blobs, backups and recovery
+// packages therefore stay byte-for-byte compatible across all clients.
+
+import init, {
+  blake3_hex,
+  chunk_frame_ranges_json,
+  decrypt_media_bytes,
+  decrypt_message_json,
+  encrypt_media_bytes,
+  encrypt_media_chunked_bytes,
+  encrypt_message_json,
+  export_backup_json,
+  export_sync_bundle_json,
+  hash_pin_json,
+  identity_generate,
+  identity_public,
+  import_backup_json,
+  import_sync_bundle_json,
+  is_chunked_media,
+  new_recovery_key,
+  open_sealed_history,
+  public_fingerprint,
+  recovery_verifier,
+  sanitize_avatar,
+  sanitize_image,
+  seal_history_for_device,
+  sha256_hex,
+  unwrap_identity_with_recovery_json,
+  verify_pin_json,
+  wrap_identity_for_recovery_json,
+} from "./wasm/messeger_crypto.js";
+import type { E2eEnvelope } from "./envelope";
+import type { SanitizedImageJs } from "./wasm/messeger_crypto.js";
+import { diag } from "../diagnostics";
+
+export interface Recipient {
+  user_id: string;
+  device_id: string;
+  public_key: string;
+}
+
+export interface EncryptedMedia {
+  ciphertext: Uint8Array;
+  key_b64: string;
+  nonce_b64: string;
+}
+
+let ready: Promise<void> | null = null;
+
+/** Load and instantiate the WASM module once per tab. */
+export function initCrypto(): Promise<void> {
+  if (!ready) {
+    const url = new URL("./wasm/messeger_crypto_bg.wasm", import.meta.url);
+    ready = init({ module_or_path: url }).then(() => undefined);
+  }
+  return ready;
+}
+
+export async function generateIdentity(): Promise<{ secret_b64: string; public_b64: string }> {
+  await initCrypto();
+  return JSON.parse(identity_generate()) as { secret_b64: string; public_b64: string };
+}
+
+export async function derivePublic(secretB64: string): Promise<string> {
+  await initCrypto();
+  return identity_public(secretB64);
+}
+
+export async function encryptMessage(
+  chatId: string,
+  payload: Record<string, unknown>,
+  recipients: Recipient[],
+): Promise<E2eEnvelope> {
+  await initCrypto();
+  return JSON.parse(
+    encrypt_message_json(chatId, JSON.stringify(payload), JSON.stringify(recipients)),
+  ) as E2eEnvelope;
+}
+
+/** Return the decrypted payload object, or throw with a readable message. */
+export async function decryptMessage(
+  secretB64: string,
+  chatId: string,
+  meId: string,
+  deviceId: string,
+  envelope: E2eEnvelope,
+): Promise<Record<string, unknown>> {
+  await initCrypto();
+  return JSON.parse(
+    decrypt_message_json(
+      secretB64,
+      chatId,
+      meId,
+      deviceId,
+      JSON.stringify(envelope),
+    ),
+  ) as Record<string, unknown>;
+}
+
+export async function encryptMedia(bytes: Uint8Array): Promise<EncryptedMedia> {
+  await initCrypto();
+  const media = encrypt_media_bytes(bytes);
+  try {
+    return {
+      ciphertext: media.ciphertext,
+      key_b64: media.key_b64,
+      nonce_b64: media.nonce_b64,
+    };
+  } finally {
+    media.free();
+  }
+}
+
+export async function decryptMedia(
+  ciphertext: Uint8Array,
+  keyB64: string,
+  nonceB64: string,
+): Promise<Uint8Array> {
+  await initCrypto();
+  return decrypt_media_bytes(ciphertext, keyB64, nonceB64);
+}
+
+/** Same as `encryptMedia`, but produces a `SVYZCH01` content-defined container. */
+export async function encryptMediaChunked(bytes: Uint8Array): Promise<EncryptedMedia> {
+  await initCrypto();
+  const media = encrypt_media_chunked_bytes(bytes);
+  try {
+    return {
+      ciphertext: media.ciphertext,
+      key_b64: media.key_b64,
+      nonce_b64: media.nonce_b64,
+    };
+  } finally {
+    media.free();
+  }
+}
+
+export interface ChunkRange {
+  start: number;
+  end: number;
+}
+
+/** Uploadable frame ranges; the first one includes the container header. */
+export async function chunkFrameRanges(container: Uint8Array): Promise<ChunkRange[]> {
+  await initCrypto();
+  return JSON.parse(chunk_frame_ranges_json(container)) as ChunkRange[];
+}
+
+export async function blake3Hex(bytes: Uint8Array): Promise<string> {
+  await initCrypto();
+  return blake3_hex(bytes);
+}
+
+/** True when a stored blob uses the resumable chunked container. */
+export async function isChunkedMedia(bytes: Uint8Array): Promise<boolean> {
+  await initCrypto();
+  return is_chunked_media(bytes);
+}
+
+export async function sha256(bytes: Uint8Array): Promise<string> {
+  await initCrypto();
+  return sha256_hex(bytes);
+}
+
+export async function fingerprint(publicB64: string): Promise<string> {
+  await initCrypto();
+  return public_fingerprint(publicB64);
+}
+
+export async function exportBackup(
+  password: string,
+  deviceId: string,
+  secretB64: string,
+): Promise<string> {
+  await initCrypto();
+  return export_backup_json(password, deviceId, secretB64);
+}
+
+export async function importBackup(
+  backup: string,
+  password: string,
+): Promise<{ device_id: string; secret_b64: string }> {
+  await initCrypto();
+  return JSON.parse(import_backup_json(backup, password)) as {
+    device_id: string;
+    secret_b64: string;
+  };
+}
+
+export async function createRecoveryKey(): Promise<string> {
+  await initCrypto();
+  return new_recovery_key();
+}
+
+export async function recoveryVerifier(key: string): Promise<string> {
+  await initCrypto();
+  return recovery_verifier(key);
+}
+
+export async function wrapIdentityForRecovery(
+  key: string,
+  deviceId: string,
+  secretB64: string,
+): Promise<string> {
+  await initCrypto();
+  return wrap_identity_for_recovery_json(key, deviceId, secretB64);
+}
+
+export async function unwrapIdentityWithRecovery(
+  key: string,
+  wrapped: string,
+): Promise<{ device_id: string; secret_b64: string }> {
+  await initCrypto();
+  return JSON.parse(unwrap_identity_with_recovery_json(key, wrapped)) as {
+    device_id: string;
+    secret_b64: string;
+  };
+}
+
+export async function sealHistory(publicKey: string, payload: string): Promise<string> {
+  await initCrypto();
+  return seal_history_for_device(publicKey, payload);
+}
+
+export async function openSealedHistory(secretB64: string, sealed: string): Promise<string> {
+  await initCrypto();
+  return open_sealed_history(secretB64, sealed);
+}
+
+export async function exportSyncBundle(passphrase: string, payload: string): Promise<string> {
+  await initCrypto();
+  return export_sync_bundle_json(passphrase, payload);
+}
+
+export async function importSyncBundle(bundle: string, passphrase: string): Promise<string> {
+  await initCrypto();
+  return import_sync_bundle_json(bundle, passphrase);
+}
+
+export async function hashPin(pin: string): Promise<{ salt_b64: string; hash_b64: string }> {
+  await initCrypto();
+  return JSON.parse(hash_pin_json(pin)) as { salt_b64: string; hash_b64: string };
+}
+
+export async function verifyPin(pin: string, saltB64: string, hashB64: string): Promise<boolean> {
+  await initCrypto();
+  return verify_pin_json(pin, saltB64, hashB64);
+}
+
+// -- small base64 helpers ---------------------------------------------------
+
+export function bytesToB64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+export function b64ToBytes(value: string): Uint8Array {
+  const binary = atob(value);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+export function bytesToDataUrl(bytes: Uint8Array, mime: string): string {
+  return `data:${mime};base64,${bytesToB64(bytes)}`;
+}
+
+// -- local photo sanitizing -------------------------------------------------
+
+/** Longest edge of an outgoing photo, matching the native client. */
+export const PHOTO_MAX_DIMENSION = 2048;
+/** JPEG quality for opaque photos. */
+export const PHOTO_JPEG_QUALITY = 82;
+
+export interface SanitizedImageResult {
+  bytes: Uint8Array;
+  mime: string;
+  width: number;
+  height: number;
+  originalSize: number;
+  sanitizedSize: number;
+  strippedMetadata: boolean;
+  animated: boolean;
+}
+
+function readSanitized(value: SanitizedImageJs): SanitizedImageResult {
+  try {
+    return {
+      bytes: value.bytes,
+      mime: value.mime,
+      width: value.width,
+      height: value.height,
+      originalSize: value.originalSize,
+      sanitizedSize: value.sanitizedSize,
+      strippedMetadata: value.strippedMetadata,
+      animated: value.animated,
+    };
+  } finally {
+    value.free();
+  }
+}
+
+/**
+ * Strip EXIF/GPS/XMP/IPTC and re-encode a photo before it is encrypted.
+ * Returns `null` for anything the sanitizer cannot decode, so the caller can
+ * safely fall back to relaying the original bytes (documents, HEIC, …).
+ */
+export async function sanitizePhoto(bytes: Uint8Array): Promise<SanitizedImageResult | null> {
+  await initCrypto();
+  try {
+    return readSanitized(sanitize_image(bytes, PHOTO_MAX_DIMENSION, PHOTO_JPEG_QUALITY, false));
+  } catch (error) {
+    diag.warn("media", "photo sanitize skipped", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+/** Sanitize an avatar into a JPEG no larger than 512 px / 120 KiB. */
+export async function sanitizeAvatarPhoto(bytes: Uint8Array): Promise<SanitizedImageResult | null> {
+  await initCrypto();
+  try {
+    return readSanitized(sanitize_avatar(bytes));
+  } catch (error) {
+    diag.warn("media", "avatar sanitize skipped", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}

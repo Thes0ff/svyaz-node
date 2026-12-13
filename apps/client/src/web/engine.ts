@@ -1,0 +1,3919 @@
+// Browser implementation of the messenger engine.
+//
+// This mirrors `crates/client-core/src/engine.rs`: the same HTTP endpoints, the
+// same WebSocket frames and the same E2E crypto (compiled from the shared
+// `messeger-crypto` crate to WASM). The only differences are storage (IndexedDB
+// instead of SQLite) and transport plumbing (fetch/WebSocket instead of reqwest).
+
+import type {
+  AdminRecoveryCodeResponse,
+  AdminUserDto,
+  FeedbackReportDto,
+  FeedbackRequest,
+  AvatarUploadResponse,
+  BackupCodesResponse,
+  BlockedUserDto,
+  CallDto,
+  CallSignal,
+  ChatE2eInfo,
+  ChatView,
+  ConnectionState,
+  E2eDeviceInfo,
+  E2eMemberInfo,
+  FileDownloadStage,
+  GroupCallInfo,
+  GroupCallParticipant,
+  GroupInviteDto,
+  GroupInviteInfo,
+  GroupInviteStatus,
+  IceConfigResponse,
+  InviteCodeInfo,
+  MediaCategoryCount,
+  MediaPayload,
+  MediaState,
+  MessageLocation,
+  MessageView,
+  DownloadedFile,
+  PresenceStatus,
+  ProfileInfo,
+  ReactionDto,
+  RecoveryResultUi,
+  ReleaseInfo,
+  SearchHit,
+  SecurityStatus,
+  ServerInfoResponse,
+  SessionInfo,
+  StorageStats,
+  TotpEnableResponse,
+  TotpSetupResponse,
+  UploadStage,
+  UserDto,
+  UserSearchResult,
+} from "../types";
+import type { E2eEnvelope } from "./envelope";
+import { resolveMediaMime } from "../media";
+import type {
+  ChannelViewCount,
+  ChatDto,
+  ChatMemberDeviceDto,
+  ChatMemberKeyDto,
+  LoginResponseDto,
+  MessageDto,
+  RecoveryResponseDto,
+} from "./api";
+import { Api, ApiFailure, isApiFailure } from "./api";
+import { WebStore, type StoredMessage, type StoredUpload } from "./db";
+import * as crypto from "./crypto";
+import { WsClient, type RawServerEvent } from "./ws";
+import { emitEvent } from "./events";
+import { diag } from "../diagnostics";
+import { sliceAround } from "../messageJump";
+
+const PROTOCOL_VERSION = 2;
+const APP_VERSION = "0.6.2";
+/** Catch-up page size for `GET /api/messages` (the relay caps at 1000). */
+const SYNC_PAGE = 500;
+const SYNC_MAX_PAGES = 100;
+/** Rows returned when a chat is opened; older pages load on scroll. */
+const CHAT_INITIAL_WINDOW = 60;
+/** Page size for “load older messages” (mirrors the Rust engine). */
+const CHAT_HISTORY_PAGE = 80;
+const DEFAULT_AUTO_DOWNLOAD = 5 * 1024 * 1024;
+/** Matches `MEDIA_CHUNKED_THRESHOLD_BYTES` in `messeger-shared`. */
+const CHUNKED_THRESHOLD = 1024 * 1024;
+const UPLOAD_CONCURRENCY = 3;
+const DEFAULT_CACHE_LIMIT = 50 * 1024 * 1024;
+export const CACHE_LIMIT_STEPS = [
+  5 * 1024 * 1024,
+  10 * 1024 * 1024,
+  25 * 1024 * 1024,
+  50 * 1024 * 1024,
+  100 * 1024 * 1024,
+  500 * 1024 * 1024,
+  1024 * 1024 * 1024,
+  2 * 1024 * 1024 * 1024,
+  5 * 1024 * 1024 * 1024,
+  10 * 1024 * 1024 * 1024,
+];
+export const AUTO_DOWNLOAD_STEPS = [0, 2 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024, 25 * 1024 * 1024];
+
+interface MessagePayload {
+  body?: string;
+  media_key_b64?: string;
+  media_nonce_b64?: string;
+  media_mime?: string;
+  media_plaintext_sha256?: string;
+  media_duration_ms?: number;
+  media_file_name?: string;
+  forwarded_from?: string;
+  min_protocol_version?: number;
+}
+
+interface Identity {
+  secret_b64: string;
+  public_b64: string;
+}
+
+function nowMs(): number {
+  return Date.now();
+}
+
+function newId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in window.crypto) {
+    return window.crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function bytesPart(bytes: Uint8Array): BlobPart {
+  return bytes as unknown as BlobPart;
+}
+
+function errorText(error: unknown): string {
+  if (error instanceof ApiFailure) return error.message;
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+function isNoKeyError(message: string): boolean {
+  return message.includes("нет ключа");
+}
+
+function detectDeviceName(): string {
+  const ua = navigator.userAgent;
+  if (/iPhone/i.test(ua)) return "iPhone";
+  if (/iPad/i.test(ua)) return "iPad";
+  if (/Android/i.test(ua)) return "Android";
+  if (/Macintosh|Mac OS X/i.test(ua)) return "Mac (браузер)";
+  if (/Windows/i.test(ua)) return "Windows (браузер)";
+  return "Веб-браузер";
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return (value ?? {}) as Record<string, unknown>;
+}
+
+export class WebEngine {
+  readonly api = new Api();
+  readonly store = new WebStore();
+
+  private identity: Identity | null = null;
+  private deviceId = "";
+  private deviceName = detectDeviceName();
+  private me: UserDto | null = null;
+  private ws: WsClient | null = null;
+  /** Mirrors the last `connection` event so a late-mounting UI can read it. */
+  private wsOnline = false;
+  private activeChatId: string | null = null;
+  /** Latest-wins generation: a stalled catch-up may not touch the open feed. */
+  private switchGeneration = 0;
+  private currentCall: CallDto | null = null;
+  private initPromise: Promise<void> | null = null;
+  private readonly autoSynced = new Set<string>();
+  private catchUpRunning = false;
+  private catchUpAgain = false;
+  private wakeInstalled = false;
+  private lastWakeAt = 0;
+  private lastEscrowCheckAt = 0;
+  private readonly uploads = new Map<string, () => void>();
+  private readonly fileDownloadAborts = new Map<string, AbortController>();
+
+  // -- lifecycle ----------------------------------------------------------
+
+  init(): Promise<void> {
+    if (!this.initPromise) this.initPromise = this.doInit();
+    return this.initPromise;
+  }
+
+  private async doInit(): Promise<void> {
+    await this.store.init();
+    await crypto.initCrypto();
+
+    let secret = this.store.getSetting("identity_secret");
+    if (!secret) {
+      const fresh = await crypto.generateIdentity();
+      secret = fresh.secret_b64;
+      await this.store.setSetting("identity_secret", secret);
+    }
+    this.identity = { secret_b64: secret, public_b64: await crypto.derivePublic(secret) };
+
+    let deviceId = this.store.getSetting("device_id");
+    if (!deviceId) {
+      deviceId = newId();
+      await this.store.setSetting("device_id", deviceId);
+      await this.store.setSetting("device_name", this.deviceName);
+    }
+    this.deviceId = deviceId;
+    this.deviceName = this.store.getSetting("device_name") || this.deviceName;
+
+    const token = this.store.getSetting("token");
+    if (token) this.api.token = token;
+    const savedUser = this.store.getSetting("user");
+    if (savedUser) {
+      try {
+        this.me = JSON.parse(savedUser) as UserDto;
+      } catch {
+        this.me = null;
+      }
+    }
+  }
+
+  // -- event helpers ------------------------------------------------------
+
+  private emit(event: unknown): void {
+    emitEvent("engine-event", event);
+  }
+
+  private emitChats(): void {
+    this.emit({ type: "chats", data: this.store.listChats() });
+  }
+
+  private emitMessage(message: StoredMessage): void {
+    this.emit({ type: "message", data: message });
+  }
+
+  private emitStorage(): void {
+    this.emit({ type: "storage", data: this.storageStats() });
+  }
+
+  private emitWarning(message: string): void {
+    this.emit({ type: "warning", data: { message } });
+  }
+
+  private emitIntegrity(messageId: string, message: string): void {
+    this.emit({ type: "integrity_error", data: { message_id: messageId, message } });
+  }
+
+  // -- auth ---------------------------------------------------------------
+
+  currentUser(): UserDto | null {
+    return this.me;
+  }
+
+  private requireMe(): UserDto {
+    if (!this.me) throw new Error("нужно войти в аккаунт");
+    return this.me;
+  }
+
+  private requireIdentity(): Identity {
+    if (!this.identity) throw new Error("криптография ещё не готова");
+    return this.identity;
+  }
+
+  async serverInfo(): Promise<ServerInfoResponse> {
+    return this.api.get<ServerInfoResponse>("/api/server-info");
+  }
+
+  async validateInvite(code: string): Promise<{ valid: boolean; reason?: string | null }> {
+    const trimmed = extractInviteCode(code);
+    return this.api.get(`/api/invites/validate/${encodeURIComponent(trimmed)}`);
+  }
+
+  async login(username: string, password: string): Promise<{ status: "done"; user: UserDto } | { status: "two_factor"; challenge_token: string }> {
+    await this.init();
+    const identity = this.requireIdentity();
+    const body = {
+      username: username.trim(),
+      password,
+      public_key: identity.public_b64,
+      device_name: this.deviceName,
+      device_id: this.deviceId,
+    };
+    const response = await this.api.post<LoginResponseDto | { requires_2fa: boolean; challenge_token: string }>(
+      "/api/auth/login",
+      body,
+    );
+    if ("requires_2fa" in response && response.requires_2fa) {
+      return { status: "two_factor", challenge_token: response.challenge_token };
+    }
+    const data = response as LoginResponseDto;
+    const user = await this.finishAuth(data);
+    return { status: "done", user };
+  }
+
+  async loginTwoFactor(challengeToken: string, code: string): Promise<UserDto> {
+    const identity = this.requireIdentity();
+    const data = await this.api.post<LoginResponseDto>("/api/auth/login/2fa", {
+      challenge_token: challengeToken,
+      code: code.trim(),
+      public_key: identity.public_b64,
+      device_name: this.deviceName,
+      device_id: this.deviceId,
+    });
+    return this.finishAuth(data);
+  }
+
+  async register(
+    username: string,
+    password: string,
+    displayName: string | null,
+    inviteCode: string | null,
+  ): Promise<UserDto> {
+    await this.init();
+    const identity = this.requireIdentity();
+    const data = await this.api.post<LoginResponseDto>("/api/auth/register", {
+      username: username.trim(),
+      password,
+      display_name: displayName?.trim() || null,
+      public_key: identity.public_b64,
+      invite_code: inviteCode?.trim() || null,
+      device_name: this.deviceName,
+      device_id: this.deviceId,
+    });
+    return this.finishAuth(data);
+  }
+
+  private async finishAuth(data: LoginResponseDto): Promise<UserDto> {
+    await this.store.setSetting("token", data.token);
+    await this.store.setSetting("user", JSON.stringify(data.user));
+    this.api.token = data.token;
+    if (data.device_id && !this.store.getSetting("device_id")) {
+      this.deviceId = data.device_id;
+      await this.store.setSetting("device_id", data.device_id);
+    }
+    this.me = data.user;
+    this.emit({ type: "auth", data: { user: data.user } });
+    // Repair a lost device-key publication before peers ask for it.
+    await this.ensureDeviceKeyPublished();
+    // Before the first sync, so pre-login history decrypts on the way in.
+    const adopted = await this.adoptEscrowForHistory().catch(() => false);
+    try {
+      await this.syncAll();
+    } catch (error) {
+      this.emit({ type: "log", data: { message: `sync: ${errorText(error)}` } });
+    }
+    if (adopted) await this.redecryptHistory();
+    await this.refreshBlockedUsers().catch(() => undefined);
+    this.startWs();
+    await this.uploadIdentityEscrow().catch(() => undefined);
+    this.resyncPush();
+    return data.user;
+  }
+
+  /** Re-register the browser's push subscription (it dies with each session). */
+  private resyncPush(): void {
+    void import("./push")
+      .then((mod) => mod.resyncWebPush())
+      .catch(() => undefined);
+  }
+
+  async restoreSession(): Promise<UserDto | null> {
+    await this.init();
+    const token = this.store.getSetting("token");
+    if (!token) return null;
+    this.api.token = token;
+    try {
+      const user = await this.api.get<UserDto>("/api/me");
+      this.me = user;
+      await this.store.setSetting("user", JSON.stringify(user));
+      this.emit({ type: "auth", data: { user } });
+      // Restore is where a missed key publication gets noticed.
+      await this.ensureDeviceKeyPublished();
+      await this.refreshBlockedUsers().catch(() => undefined);
+      this.startWs();
+      // Restoring used to skip sync entirely: everything that arrived while
+      // the PWA was closed stayed invisible until the next manual login.
+      void (async () => {
+        const adopted = await this.adoptEscrowForHistory().catch(() => false);
+        if (adopted) await this.redecryptHistory();
+      })();
+      this.catchUp("restore");
+      this.resyncPush();
+      return user;
+    } catch (error) {
+      if (isApiFailure(error) && (error.status === 401 || error.status === 403)) {
+        await this.clearSession();
+      }
+      return null;
+    }
+  }
+
+  async logout(): Promise<void> {
+    try {
+      await this.api.post("/api/auth/logout");
+    } catch {
+      /* the relay may be offline; local logout still wins */
+    }
+    this.stopWs();
+    await this.clearSession();
+    await this.forgetEscrow();
+  }
+
+  private async clearSession(): Promise<void> {
+    this.currentCall = null;
+    await this.store.setSetting("token", null);
+    await this.store.setSetting("user", null);
+    this.api.token = null;
+    this.me = null;
+  }
+
+  // -- websocket ----------------------------------------------------------
+
+  private startWs(): void {
+    this.stopWs();
+    if (!this.api.token || !this.me) return;
+    this.ws = new WsClient(this.api.base, this.api.token, {
+      onEvent: (event) => void this.handleServerEvent(event),
+      onOpen: (reconnect) => {
+        this.wsOnline = true;
+        this.emit({ type: "connection", data: { online: true } });
+        // The page may have been hidden before a reconnect (background tab
+        // throttled, radio woke up): claim `online` again explicitly.
+        this.setPresence("online");
+        // The relay does not replay frames sent while we were away.
+        if (reconnect) this.catchUp("reconnect");
+      },
+      onClose: () => {
+        this.wsOnline = false;
+        this.emit({ type: "connection", data: { online: false } });
+      },
+      onDiag: (event, detail) => diag.info("ws", event, detail ? { detail } : undefined),
+    });
+    this.ws.connect();
+    this.installWakeListeners();
+  }
+
+  private stopWs(): void {
+    this.wsOnline = false;
+    this.ws?.close();
+    this.ws = null;
+  }
+
+  /**
+   * Snapshot of the live socket for a UI that mounts after `restore_session`
+   * (the `connection` event may already have fired).
+   */
+  connectionState(): ConnectionState {
+    if (!this.ws || !this.api.token || !this.me) return "disconnected";
+    return this.wsOnline ? "connected" : "connecting";
+  }
+
+  private sendClientEvent(type: string, data?: Record<string, unknown>): void {
+    this.ws?.send(data ? { type, data } : { type });
+  }
+
+  /**
+   * Tell the relay whether this tab is in front of the user. The PWA has no
+   * “away”: a hidden tab reports `offline` immediately, and becoming visible
+   * again reports `online`. A running desktop app keeps the account reachable
+   * on its own, so hiding a phone tab never drags the PC down.
+   */
+  setPresence(status: PresenceStatus): void {
+    this.sendClientEvent("set_presence", { status });
+  }
+
+  private async handleServerEvent(raw: RawServerEvent): Promise<void> {
+    const type = raw.type;
+    const data = asRecord(raw.data);
+    try {
+      switch (type) {
+        case "ready": {
+          const user = data.user as UserDto | undefined;
+          if (user) {
+            this.me = user;
+            await this.store.setSetting("user", JSON.stringify(user));
+          }
+          break;
+        }
+        case "pong":
+          break;
+        case "error": {
+          const code = String(data.code ?? "");
+          const message = String(data.message ?? "");
+          this.emit({ type: "log", data: { message: `${code}: ${message}` } });
+          // A refused SFU join (a channel, a direct chat, a disabled server)
+          // has to reach the call overlay immediately; the log alone would
+          // leave it on «Подключение…» until the 15 s join timeout.
+          if (code.startsWith("group_call")) {
+            this.emit({ type: "group_call_error", data: { code, message } });
+          }
+          break;
+        }
+        case "session_revoked": {
+          const reason = String(data.reason ?? "");
+          this.stopWs();
+          await this.clearSession();
+          this.emit({ type: "session_revoked", data: { reason } });
+          break;
+        }
+        case "new_message": {
+          const message = data.message as MessageDto;
+          const chat = data.chat as ChatDto | null;
+          if (chat) await this.store.upsertChat(chat);
+          const view = await this.ingestMessage(message);
+          // A live message from a peer is proof of activity even when the
+          // attached chat snapshot is missing.
+          if (message.sender_id !== this.me?.id && (message.created_at ?? 0) > 0) {
+            await this.store.touchChatPresence(message.sender_id, message.created_at);
+          }
+          const isActive = this.activeChatId === message.chat_id;
+          if (!isActive && message.sender_id !== this.me?.id && !message.thread_root_id) {
+            await this.store.bumpUnread(message.chat_id);
+          }
+          this.emitMessage(view);
+          this.emitChats();
+          break;
+        }
+        case "message_edited": {
+          const view = await this.ingestMessage(data.message as MessageDto);
+          this.emitMessage(view);
+          this.emitChats();
+          break;
+        }
+        case "message_deleted": {
+          const messageId = String(data.message_id ?? "");
+          const chatId = String(data.chat_id ?? "");
+          const deletedAt = Number(data.deleted_at ?? 0) || 0;
+          const root = (data.thread_root_id as string | null | undefined) ?? null;
+          await this.applyTombstone(messageId, chatId, root);
+          if (deletedAt > 0) await this.store.setDeletedCursor(chatId, deletedAt);
+          await this.store.recomputeChatTail(chatId);
+          this.emit({ type: "message_deleted", data: { chat_id: chatId, message_id: messageId } });
+          this.emitChats();
+          this.emitStorage();
+          break;
+        }
+        case "reaction_updated": {
+          const messageId = String(data.message_id ?? "");
+          const existing = this.store.message(messageId);
+          if (existing) {
+            const updated: StoredMessage = {
+              ...existing,
+              reactions: (data.reactions as ReactionDto[]) ?? [],
+            };
+            await this.store.upsertMessage(updated);
+            this.emitMessage(updated);
+          }
+          break;
+        }
+        case "presence_updated": {
+          const userId = String(data.user_id ?? "");
+          const online = Boolean(data.online);
+          const status = data.presence_status as PresenceStatus | null | undefined;
+          const lastSeen = Number(data.last_seen_at ?? 0);
+          await this.store.setChatPresence(userId, online, lastSeen, status ?? null);
+          this.emit({
+            type: "presence",
+            data: { user_id: userId, online, presence_status: status ?? null, last_seen_at: lastSeen },
+          });
+          this.emitChats();
+          break;
+        }
+        case "typing": {
+          const chatId = String(data.chat_id ?? "");
+          const userId = String(data.user_id ?? "");
+          const isTyping = Boolean(data.is_typing);
+          // Typing arrives from a live peer socket: mark them active so the
+          // header does not claim they were last seen long ago.
+          if (isTyping && userId !== this.me?.id) {
+            await this.store.markPeerOnline(userId);
+            this.emitChats();
+          }
+          this.emit({
+            type: "typing",
+            data: { chat_id: chatId, user_id: userId, is_typing: isTyping },
+          });
+          break;
+        }
+        case "read_receipt_updated": {
+          const userId = String(data.user_id ?? "");
+          if (userId === this.me?.id) break;
+          const chatId = String(data.chat_id ?? "");
+          const seq = Number(data.last_read_seq ?? 0);
+          const chat = this.store.chat(chatId);
+          if (chat) {
+            await this.store.saveChat({ ...chat, peer_read_seq: Math.max(chat.peer_read_seq, seq) });
+            this.emitChats();
+          }
+          break;
+        }
+        case "chat_history_cleared": {
+          const chatId = String(data.chat_id ?? "");
+          const seq = Number(data.cleared_before_seq ?? 0);
+          if (await this.store.applyClearedBoundary(chatId, seq)) {
+            this.emit({ type: "chat_history_updated", data: { chat_id: chatId } });
+            this.emitChats();
+            this.emitStorage();
+          }
+          break;
+        }
+        case "chat_created":
+        case "chat_updated": {
+          await this.store.upsertChat(data.chat as ChatDto);
+          this.emitChats();
+          break;
+        }
+        case "chat_pin_updated": {
+          const chatId = String(data.chat_id ?? "");
+          const chat = this.store.chat(chatId);
+          if (chat) {
+            await this.store.saveChat({
+              ...chat,
+              pinned_message_id: (data.pinned_message_id as string | null) ?? null,
+            });
+            this.emitChats();
+          }
+          break;
+        }
+        case "thread_updated": {
+          const messageId = String(data.root_message_id ?? "");
+          const count = Number(data.comments_count ?? 0);
+          const existing = this.store.message(messageId);
+          if (existing) {
+            const updated = { ...existing, comments_count: count };
+            await this.store.upsertMessage(updated);
+            this.emitMessage(updated);
+          }
+          break;
+        }
+        case "chat_removed": {
+          const chatId = String(data.chat_id ?? "");
+          await this.store.removeChat(chatId);
+          if (this.activeChatId === chatId) this.activeChatId = null;
+          this.emit({ type: "chat_removed", data: { chat_id: chatId } });
+          this.emitChats();
+          break;
+        }
+        case "group_invite_received":
+          this.emit({ type: "group_invite_received", data: { invite: data.invite as GroupInviteDto } });
+          break;
+        case "group_invite_updated":
+          this.emit({
+            type: "group_invite_updated",
+            data: {
+              invite_id: String(data.invite_id ?? ""),
+              chat_id: String(data.chat_id ?? ""),
+              status: data.status as GroupInviteStatus,
+            },
+          });
+          break;
+        case "history_batch": {
+          const messages = (data.messages as MessageDto[]) ?? [];
+          for (const message of messages) await this.ingestMessage(message);
+          this.emitChats();
+          break;
+        }
+        case "media_available": {
+          await this.handleMediaAvailable(data);
+          break;
+        }
+        case "pending_media": {
+          const items = (data.items as Array<Record<string, unknown>>) ?? [];
+          for (const item of items) {
+            await this.deliverMedia(item.e2e != null, item);
+          }
+          break;
+        }
+        case "peer_key_changed": {
+          const userId = String(data.user_id ?? "");
+          const username = String(data.username ?? "");
+          const publicKey = String(data.public_key ?? "");
+          const fingerprint = await crypto.fingerprint(publicKey).catch(() => "");
+          this.emit({ type: "peer_key_changed", data: { user_id: userId, username, fingerprint } });
+          this.emitWarning(`${username} сменил ключ E2E — старые сообщения больше не читаются`);
+          break;
+        }
+        case "call_incoming": {
+          this.currentCall = data.call as CallDto;
+          this.emit({ type: "call_incoming", data: { call: this.currentCall } });
+          break;
+        }
+        case "call_updated": {
+          this.currentCall = data.call as CallDto;
+          this.emit({ type: "call_updated", data: { call: this.currentCall } });
+          break;
+        }
+        case "call_handled_elsewhere":
+          this.emit({
+            type: "call_handled_elsewhere",
+            data: { call_id: String(data.call_id ?? ""), by_user_id: String(data.by_user_id ?? "") },
+          });
+          break;
+        case "call_ended": {
+          const callId = String(data.call_id ?? "");
+          if (this.currentCall?.call_id === callId) this.currentCall = null;
+          this.emit({
+            type: "call_ended",
+            data: {
+              call_id: callId,
+              chat_id: String(data.chat_id ?? ""),
+              reason: String(data.reason ?? ""),
+            },
+          });
+          break;
+        }
+        case "call_signal":
+          this.emit({
+            type: "call_signal",
+            data: {
+              call_id: String(data.call_id ?? ""),
+              from_user_id: String(data.from_user_id ?? ""),
+              signal: data.signal as CallSignal,
+            },
+          });
+          break;
+        case "call_media_state":
+          this.emit({
+            type: "call_media_state",
+            data: {
+              call_id: String(data.call_id ?? ""),
+              user_id: String(data.user_id ?? ""),
+              muted: Boolean(data.muted),
+              camera_on: Boolean(data.camera_on),
+              screen_sharing: Boolean(data.screen_sharing),
+            },
+          });
+          break;
+        case "group_call_participants":
+          this.emit({
+            type: "group_call_participants",
+            data: {
+              chat_id: String(data.chat_id ?? ""),
+              participants: (data.participants as GroupCallParticipant[]) ?? [],
+            },
+          });
+          break;
+        case "group_call_sdp":
+          this.emit({
+            type: "group_call_sdp",
+            data: {
+              chat_id: String(data.chat_id ?? ""),
+              sdp: String(data.sdp ?? ""),
+              kind: String(data.kind ?? "offer"),
+            },
+          });
+          break;
+        case "group_call_ice":
+          this.emit({
+            type: "group_call_ice",
+            data: {
+              chat_id: String(data.chat_id ?? ""),
+              candidate: String(data.candidate ?? ""),
+            },
+          });
+          break;
+        case "group_call_ended":
+          this.emit({
+            type: "group_call_ended",
+            data: { chat_id: String(data.chat_id ?? "") },
+          });
+          break;
+        case "device_keys_updated": {
+          // Recipients are fetched per send, so no key cache to drop; a new
+          // device of ours may also mean a fresh escrow to read history with.
+          diag.info("e2e", "device keys updated", { chat_id: String(data.chat_id ?? "") });
+          const now = Date.now();
+          if (now - this.lastEscrowCheckAt > 60_000) {
+            this.lastEscrowCheckAt = now;
+            if (await this.adoptEscrowForHistory().catch(() => false)) await this.redecryptHistory();
+          }
+          break;
+        }
+        case "auto_history_sync_ready": {
+          const bundleId = String(data.bundle_id ?? "");
+          const target = String(data.target_device_id ?? "");
+          if (bundleId && target === this.deviceId) await this.pullAutoHistory(bundleId);
+          break;
+        }
+        default:
+          break;
+      }
+    } catch (error) {
+      this.emit({ type: "log", data: { message: `ws ${type}: ${errorText(error)}` } });
+    }
+  }
+
+  // -- history sync -------------------------------------------------------
+
+  /** Returns the number of messages fetched from the relay. */
+  async syncAll(): Promise<number> {
+    this.requireMe();
+    const chats = await this.api.get<ChatDto[]>("/api/chats");
+    for (const chat of chats) {
+      const before = this.store.chat(chat.id)?.cleared_before_seq ?? 0;
+      await this.store.upsertChat(chat);
+      // Another device cleared this chat while we were away: the open feed and
+      // the preview must drop the wiped rows even when nothing newer arrived.
+      if ((this.store.chat(chat.id)?.cleared_before_seq ?? 0) > before) {
+        this.emit({ type: "chat_history_updated", data: { chat_id: chat.id } });
+        this.emitStorage();
+      }
+    }
+    this.emitChats();
+    let total = 0;
+    for (const chat of chats) {
+      try {
+        const fetched = await this.syncChat(chat.id);
+        total += fetched;
+        if (fetched > 0) this.emit({ type: "chat_history_updated", data: { chat_id: chat.id } });
+      } catch (error) {
+        /* one broken chat must not block the rest */
+        diag.warn("sync", "chat sync failed", { chat_id: chat.id, error: errorText(error) });
+      }
+    }
+    this.emitChats();
+    this.autoSynced.add("*");
+    return total;
+  }
+
+  /**
+   * Page through `GET /api/messages` from `after` (default: the last seq the
+   * relay confirmed locally). A single page used to cap catch-up at 500.
+   */
+  private async syncChat(chatId: string, after: number = this.serverSeq(chatId)): Promise<number> {
+    try {
+      await this.syncDeletions(chatId);
+    } catch (error) {
+      /* an older relay has no /deletions route: the live frames still work */
+      diag.warn("sync", "deletion sync failed", { chat_id: chatId, error: errorText(error) });
+    }
+    let cursor = after;
+    let total = 0;
+    for (let page = 0; page < SYNC_MAX_PAGES; page += 1) {
+      const messages = await this.api.get<MessageDto[]>(
+        `/api/messages?chat_id=${encodeURIComponent(chatId)}&after_seq=${cursor}&limit=${SYNC_PAGE}`,
+      );
+      for (const message of messages) {
+        await this.ingestMessage(message, { isHistory: true });
+        cursor = Math.max(cursor, message.seq);
+      }
+      total += messages.length;
+      if (messages.length < SYNC_PAGE) break;
+    }
+    return total;
+  }
+
+  /**
+   * Apply delete-for-everyone tombstones newer than the per-chat cursor. Live
+   * `message_deleted` frames are fire-and-forget, and `/api/messages` never
+   * returns a removed row, so a frozen PWA or an offline phone needs this
+   * independent cursor to learn about deletions of history it already had.
+   */
+  private async syncDeletions(chatId: string): Promise<number> {
+    let cursor = this.store.deletedCursor(chatId);
+    let applied = 0;
+    for (let page = 0; page < SYNC_MAX_PAGES; page += 1) {
+      const tombstones = await this.api.get<
+        Array<{
+          message_id: string;
+          chat_id: string;
+          deleted_at: number;
+          thread_root_id?: string | null;
+        }>
+      >(
+        `/api/chats/${encodeURIComponent(chatId)}/deletions?after=${cursor}&limit=${SYNC_PAGE}`,
+      );
+      for (const tombstone of tombstones) {
+        cursor = Math.max(cursor, tombstone.deleted_at ?? 0);
+        if (await this.applyTombstone(tombstone.message_id, chatId, tombstone.thread_root_id ?? null)) {
+          applied += 1;
+        }
+      }
+      await this.store.setDeletedCursor(chatId, cursor);
+      if (tombstones.length < SYNC_PAGE) break;
+    }
+    if (applied > 0) {
+      await this.store.recomputeChatTail(chatId);
+      this.emitChats();
+      this.emitStorage();
+      this.emit({ type: "chat_history_updated", data: { chat_id: chatId } });
+    }
+    return applied;
+  }
+
+  /** Remove one local row for a tombstone; returns `true` when it existed. */
+  private async applyTombstone(
+    messageId: string,
+    chatId: string,
+    threadRootId: string | null,
+  ): Promise<boolean> {
+    const existing = this.store.message(messageId);
+    if (!existing) return false;
+    const isComment = Boolean(threadRootId ?? existing.thread_root_id);
+    // Only an unread incoming feed message lowers the badge; comments never
+    // raised it, and a repeated frame must not count twice.
+    if (!isComment && existing.sender_id !== this.me?.id) {
+      await this.store.decrementUnread(chatId);
+    }
+    await this.store.deleteMessage(messageId);
+    return true;
+  }
+
+  /**
+   * Fetch whatever the relay stored while the socket was down or the PWA was
+   * frozen. Coalesces bursts (wake + reconnect fire together on iOS).
+   */
+  private catchUp(reason: string): void {
+    if (!this.me || !this.api.token) return;
+    if (this.catchUpRunning) {
+      this.catchUpAgain = true;
+      return;
+    }
+    this.catchUpRunning = true;
+    void (async () => {
+      try {
+        do {
+          this.catchUpAgain = false;
+          const fetched = await this.syncAll();
+          if (fetched > 0) diag.info("sync", "catch-up", { reason, fetched });
+        } while (this.catchUpAgain && this.me);
+      } catch (error) {
+        diag.warn("sync", "catch-up failed", { reason, error: errorText(error) });
+      } finally {
+        this.catchUpRunning = false;
+      }
+    })();
+  }
+
+  /** Foreground/network listeners, installed once per page lifetime. */
+  private installWakeListeners(): void {
+    if (this.wakeInstalled || typeof window === "undefined") return;
+    this.wakeInstalled = true;
+    const wake = (reason: string) => {
+      if (!this.me || !this.ws) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - this.lastWakeAt < 1500) return;
+      this.lastWakeAt = now;
+      diag.info("ws", "wake", { reason, online: navigator.onLine });
+      this.ws.wake();
+      this.catchUp(reason);
+    };
+    document.addEventListener("visibilitychange", () => {
+      // Background tabs are throttled and may be frozen by the OS, so the relay
+      // must not keep announcing them as active. The reverse is immediate too.
+      this.setPresence(document.visibilityState === "hidden" ? "offline" : "online");
+      wake("visible");
+    });
+    window.addEventListener("pageshow", () => {
+      this.setPresence("online");
+      wake("pageshow");
+    });
+    window.addEventListener("pagehide", () => this.setPresence("offline"));
+    window.addEventListener("focus", () => wake("focus"));
+    window.addEventListener("online", () => wake("online"));
+    window.addEventListener("offline", () => diag.info("net", "offline"));
+  }
+
+  private async pullAutoHistory(bundleId: string): Promise<void> {
+    try {
+      const bundle = await this.api.get<{ id: string; bundle: string } | null>(
+        `/api/sync/history-bundle/${encodeURIComponent(bundleId)}`,
+      );
+      if (!bundle) return;
+      const identity = this.requireIdentity();
+      const json = await crypto.openSealedHistory(identity.secret_b64, bundle.bundle);
+      const payload = JSON.parse(json) as {
+        chats?: ChatView[];
+        messages?: StoredMessage[];
+      };
+      for (const chat of payload.chats ?? []) await this.store.saveChat(chat);
+      let merged = 0;
+      for (const message of payload.messages ?? []) {
+        const existing = this.store.message(message.id);
+        if (existing?.body && !message.body) continue;
+        await this.store.upsertMessage(message);
+        merged += 1;
+      }
+      await this.api.delete(`/api/sync/history-bundle/${encodeURIComponent(bundle.id)}`).catch(() => undefined);
+      if (merged > 0) this.emit({ type: "log", data: { message: `история синхронизирована: ${merged}` } });
+      this.emitChats();
+    } catch (error) {
+      this.emit({ type: "log", data: { message: `history sync: ${errorText(error)}` } });
+    }
+  }
+
+  private async uploadIdentityEscrow(): Promise<void> {
+    if (!this.api.token) return;
+    const status = await this.api.get<SecurityStatus>("/api/security/status").catch(() => null);
+    if (!status || status.backup_mode === "strict") return;
+    const identity = this.requireIdentity();
+    await this.api
+      .put("/api/account/identity-backup", {
+        device_id: this.deviceId,
+        identity_secret: identity.secret_b64,
+      })
+      .catch(() => undefined);
+  }
+
+  // -- message ingest -----------------------------------------------------
+
+  private async ingestMessage(
+    dto: MessageDto,
+    options: { isHistory?: boolean } = {},
+  ): Promise<StoredMessage> {
+    let body: string | null = dto.body ?? null;
+    let payload: MessagePayload | null = null;
+    let decryptError: string | null = null;
+    let requiresUpdate = false;
+
+    const envelope = dto.e2e;
+    if (envelope) {
+      const version = Number(envelope.e2e_version ?? 0);
+      if (version <= PROTOCOL_VERSION) {
+        try {
+          payload = await this.decryptPayload(dto.chat_id, envelope);
+          body = typeof payload.body === "string" ? payload.body : "";
+        } catch (error) {
+          decryptError = errorText(error);
+          if (!isNoKeyError(decryptError)) {
+            this.emitIntegrity(dto.id, decryptError);
+            diag.warn("e2e", "decrypt failed", { message_id: dto.id, chat_id: dto.chat_id, error: decryptError });
+          }
+        }
+      } else {
+        requiresUpdate = true;
+      }
+    }
+    if (payload?.min_protocol_version && payload.min_protocol_version > PROTOCOL_VERSION) {
+      requiresUpdate = true;
+    }
+    if (!["text", "media", "system", "call"].includes(dto.kind)) requiresUpdate = true;
+
+    const hasBlob = dto.media ? await this.store.hasMedia(dto.id) : false;
+    const isFile = dto.media?.kind === "file";
+    let mediaState: MediaState = "none";
+    if (dto.media) {
+      if (hasBlob) mediaState = "local";
+      else if (decryptError) mediaState = "pending";
+      else mediaState = "pending";
+    }
+
+    const savedName = isFile ? (payload?.media_file_name ?? null) : null;
+    const view = this.makeView(dto, {
+      body,
+      payload,
+      decryptError,
+      requiresUpdate,
+      mediaState,
+      status: "sent",
+      fileDownloaded: isFile && hasBlob,
+      fileSavedName: isFile && hasBlob ? savedName : null,
+    });
+    await this.store.upsertMessage(view);
+
+    if (dto.media && !decryptError) {
+      if (isFile) {
+        // Attachments are never fetched behind the user's back in a browser:
+        // the card offers «Скачать» and the bytes are only pulled on that tap.
+        if (!hasBlob) {
+          const deferred = { ...view, media_state: "deferred" as MediaState };
+          await this.store.upsertMessage(deferred);
+          return deferred;
+        }
+      } else if (!hasBlob) {
+        const threshold = this.autoThreshold();
+        if (threshold === 0 || dto.media.size_bytes > threshold) {
+          await this.store.upsertMessage({ ...view, media_state: "deferred" });
+          if (!options.isHistory) {
+            this.emit({
+              type: "media_deferred",
+              data: { message_id: dto.id, size_bytes: dto.media.size_bytes },
+            });
+          }
+          return { ...view, media_state: "deferred" };
+        }
+        const stored = await this.downloadMedia(dto, payload, view);
+        if (stored) return stored;
+      }
+    }
+    return this.store.message(view.id) ?? view;
+  }
+
+  /**
+   * Decrypt with this device's identity; when the envelope carries no key for
+   * it (history written before this device existed) fall back to the account
+   * escrow identity, which is the oldest device of the account.
+   */
+  private async decryptPayload(chatId: string, envelope: E2eEnvelope): Promise<MessagePayload> {
+    const me = this.requireMe();
+    const identity = this.requireIdentity();
+    try {
+      return (await crypto.decryptMessage(identity.secret_b64, chatId, me.id, this.deviceId, envelope)) as MessagePayload;
+    } catch (error) {
+      const escrowSecret = this.store.getSetting("escrow_identity_secret");
+      const escrowDevice = this.store.getSetting("escrow_device_id");
+      if (!isNoKeyError(errorText(error)) || !escrowSecret || !escrowDevice || escrowDevice === this.deviceId) {
+        throw error;
+      }
+      return (await crypto.decryptMessage(escrowSecret, chatId, me.id, escrowDevice, envelope)) as MessagePayload;
+    }
+  }
+
+  /**
+   * Normal privacy mode: keep the account escrow identity as a read-only
+   * fallback so a fresh login (new phone, cleared Safari data) can read the
+   * history that existed before it. Returns true when a new escrow was stored.
+   */
+  private async adoptEscrowForHistory(): Promise<boolean> {
+    const backup = await this.api
+      .get<{ device_id: string; identity_secret: string } | null>("/api/account/identity-backup")
+      .catch(() => undefined);
+    if (backup === undefined) return false;
+    if (!backup) {
+      await this.forgetEscrow();
+      return false;
+    }
+    if (!backup.device_id || backup.device_id === this.deviceId) return false;
+    if (
+      this.store.getSetting("escrow_device_id") === backup.device_id &&
+      this.store.getSetting("escrow_identity_secret") === backup.identity_secret
+    ) {
+      return false;
+    }
+    try {
+      await crypto.derivePublic(backup.identity_secret);
+    } catch {
+      diag.warn("e2e", "escrow identity rejected (bad key)");
+      return false;
+    }
+    await this.store.setSetting("escrow_identity_secret", backup.identity_secret);
+    await this.store.setSetting("escrow_device_id", backup.device_id);
+    diag.info("e2e", "escrow identity adopted for old history", { escrow_device: backup.device_id });
+    return true;
+  }
+
+  private async forgetEscrow(): Promise<void> {
+    await this.store.setSetting("escrow_identity_secret", null);
+    await this.store.setSetting("escrow_device_id", null);
+  }
+
+  /** Re-read chats that still have undecryptable rows from the first message. */
+  private async redecryptHistory(): Promise<void> {
+    const chats = new Set<string>();
+    for (const chat of this.store.listChats()) {
+      if (this.store.messagesFor(chat.id).some((m) => m.decrypt_error && !m.body && !m.deleted)) {
+        chats.add(chat.id);
+      }
+    }
+    for (const chatId of chats) {
+      try {
+        await this.syncChat(chatId, 0);
+        this.emit({ type: "chat_history_updated", data: { chat_id: chatId } });
+      } catch (error) {
+        diag.warn("e2e", "redecrypt failed", { chat_id: chatId, error: errorText(error) });
+      }
+    }
+    if (chats.size > 0) this.emitChats();
+  }
+
+  private makeView(
+    dto: MessageDto,
+    options: {
+      body: string | null;
+      payload?: MessagePayload | null;
+      decryptError?: string | null;
+      requiresUpdate?: boolean;
+      mediaState: MediaState;
+      status?: string;
+      mediaSize?: number | null;
+      mediaName?: string | null;
+      fileDownloaded?: boolean;
+      fileSavedName?: string | null;
+    },
+  ): StoredMessage {
+    const me = this.me;
+    const media = dto.media;
+    const payload = options.payload ?? null;
+    return {
+      id: dto.id,
+      chat_id: dto.chat_id,
+      sender_id: dto.sender_id,
+      is_mine: me?.id === dto.sender_id,
+      kind: (["text", "media", "system", "call"].includes(dto.kind) ? dto.kind : "system") as MessageView["kind"],
+      media_kind: media?.kind ?? null,
+      body: options.body,
+      media_id: media?.media_id ?? null,
+      created_at: dto.created_at,
+      seq: dto.seq,
+      status: options.status ?? "sent",
+      media_state: options.mediaState,
+      media_mime: payload?.media_mime ?? media?.mime ?? null,
+      media_size: options.mediaSize ?? media?.size_bytes ?? null,
+      media_duration_ms: payload?.media_duration_ms ?? media?.duration_ms ?? null,
+      encrypted: Boolean(dto.e2e),
+      decrypt_error: options.decryptError ?? null,
+      reply_to_message_id: dto.reply_to_message_id ?? null,
+      edited_at: dto.edited_at ?? null,
+      deleted: Boolean(dto.deleted),
+      reactions: dto.reactions ?? [],
+      media_name: options.mediaName ?? payload?.media_file_name ?? null,
+      media_protected: false,
+      forwarded_from: payload?.forwarded_from ?? null,
+      requires_update: Boolean(options.requiresUpdate),
+      thread_root_id: dto.thread_root_id ?? null,
+      comments_count: dto.comments_count ?? 0,
+      views_count: dto.views_count ?? 0,
+      file_downloaded: options.fileDownloaded ?? false,
+      file_saved_name: options.fileSavedName ?? null,
+      e2e_json: dto.e2e ? JSON.stringify(dto.e2e) : null,
+    };
+  }
+
+  private async downloadMedia(
+    dto: MessageDto,
+    payload: MessagePayload | null,
+    base: StoredMessage,
+  ): Promise<StoredMessage | null> {
+    if (!dto.media) return null;
+    const media = dto.media;
+    if (await this.store.hasMedia(dto.id)) {
+      return this.store.message(dto.id) ?? base;
+    }
+    const fetched = await this.fetchMediaWithResume(media.media_id);
+    if (fetched.kind === "expired") {
+      const expired = { ...base, media_state: "expired" as MediaState };
+      await this.store.upsertMessage(expired);
+      this.emitWarning("Файл больше не доступен на сервере (истёк срок хранения).");
+      return expired;
+    }
+    if (fetched.kind !== "ok") {
+      return null;
+    }
+    const raw = fetched.bytes;
+    let bytes: Uint8Array = raw;
+    let size = raw.length;
+    if (payload) {
+      if (!payload.media_key_b64 || !payload.media_nonce_b64) return null;
+      bytes = await crypto.decryptMedia(raw, payload.media_key_b64, payload.media_nonce_b64);
+      const actual = await crypto.sha256(bytes);
+      if (payload.media_plaintext_sha256 && payload.media_plaintext_sha256 !== actual) {
+        this.emitIntegrity(dto.id, "хеш расшифрованного файла не совпадает");
+        return null;
+      }
+      size = bytes.length;
+    }
+    // The relay stores opaque octet-stream; trust metadata but let the magic
+    // bytes correct a generic/wrong type before the Blob is cached.
+    const mime = resolveMediaMime({
+      declared: payload?.media_mime ?? media.mime,
+      filename: payload?.media_file_name ?? null,
+      kind: media.kind,
+      bytes,
+    });
+    const blob = new Blob([bytesPart(bytes)], { type: mime });
+    await this.store.putMedia({ message_id: dto.id, media_id: media.media_id, mime, size, blob });
+    await this.api.post(`/api/media/${encodeURIComponent(media.media_id)}/delivered`).catch(() => undefined);
+    const view = this.store.message(dto.id) ?? base;
+    const updated: StoredMessage = {
+      ...view,
+      media_state: "local",
+      media_id: media.media_id,
+      media_mime: mime,
+      media_size: size,
+      media_duration_ms: payload?.media_duration_ms ?? view.media_duration_ms,
+      media_name: payload?.media_file_name ?? view.media_name,
+    };
+    await this.store.upsertMessage(updated);
+    this.emit({ type: "media_stored", data: { message_id: dto.id } });
+    this.emitStorage();
+    return updated;
+  }
+
+  /**
+   * Fetch a relay blob, resuming with `Range` after a dropped connection.
+   * The received prefix stays in memory for the duration of this call.
+   */
+  private async fetchMediaWithResume(
+    mediaId: string,
+  ): Promise<{ kind: "ok"; bytes: Uint8Array } | { kind: "expired" } | { kind: "failed" }> {
+    const path = `/api/media/${encodeURIComponent(mediaId)}`;
+    let parts: Uint8Array[] = [];
+    let received = 0;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      let response: Response;
+      try {
+        response = await this.api.bytes(path, received > 0 ? { Range: `bytes=${received}-` } : undefined);
+      } catch {
+        if (received > 0) continue;
+        return { kind: "failed" };
+      }
+      if (response.status === 404) return { kind: "expired" };
+      if (response.status === 416) {
+        parts = [];
+        received = 0;
+        continue;
+      }
+      if (received > 0 && response.status !== 206) {
+        parts = [];
+        received = 0;
+      }
+      if (!response.ok && response.status !== 206) return { kind: "failed" };
+      try {
+        const reader = response.body?.getReader();
+        if (reader) {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.length > 0) {
+              parts.push(value);
+              received += value.length;
+            }
+          }
+        } else {
+          const all = new Uint8Array(await response.arrayBuffer());
+          parts.push(all);
+          received += all.length;
+        }
+      } catch {
+        if (attempt === 2) return { kind: "failed" };
+        continue;
+      }
+      const bytes = new Uint8Array(received);
+      let offset = 0;
+      for (const part of parts) {
+        bytes.set(part, offset);
+        offset += part.length;
+      }
+      return { kind: "ok", bytes };
+    }
+    return { kind: "failed" };
+  }
+
+  private async handleMediaAvailable(data: Record<string, unknown>): Promise<void> {
+    const messageId = String(data.message_id ?? "");
+    const chatId = String(data.chat_id ?? "");
+    let view = this.store.message(messageId);
+    let dto: MessageDto | null = null;
+    if (!view) {
+      const messages = await this.api
+        .get<MessageDto[]>(`/api/messages?chat_id=${encodeURIComponent(chatId)}&after_seq=0`)
+        .catch(() => []);
+      for (const message of messages) {
+        const ingested = await this.ingestMessage(message, { isHistory: true });
+        if (message.id === messageId) {
+          view = ingested;
+          dto = message;
+        }
+      }
+    }
+    if (!view || view.media_state === "local") return;
+    const envelope = data.e2e as MessageDto["e2e"] | undefined;
+    if (!envelope && !view.e2e_json) return;
+    if (!dto) {
+      dto = {
+        id: view.id,
+        chat_id: view.chat_id,
+        sender_id: view.sender_id,
+        seq: view.seq,
+        kind: view.kind,
+        body: null,
+        created_at: view.created_at,
+        media: {
+          media_id: view.media_id ?? "",
+          kind: view.media_kind ?? "file",
+          mime: view.media_mime ?? "application/octet-stream",
+          size_bytes: view.media_size ?? 0,
+          sha256: "",
+          width: null,
+          height: null,
+          duration_ms: view.media_duration_ms ?? null,
+        },
+        e2e: envelope ?? (view.e2e_json ? JSON.parse(view.e2e_json) : null),
+        reply_to_message_id: view.reply_to_message_id,
+        edited_at: view.edited_at,
+        deleted: view.deleted,
+        reactions: view.reactions,
+      };
+    }
+    const payload = envelope ? await this.decryptPayload(dto.chat_id, envelope).catch(() => null) : null;
+    if (view.media_kind === "file" || dto.media?.kind === "file") {
+      if (view.media_state !== "expired") {
+        await this.store.upsertMessage({ ...view, media_state: "deferred" });
+      }
+      return;
+    }
+    const stored = await this.downloadMedia(dto, payload, view);
+    if (stored) this.emitMessage(stored);
+  }
+
+  private async deliverMedia(hasEnvelope: boolean, item: Record<string, unknown>): Promise<void> {
+    const messageId = String(item.message_id ?? "");
+    const chatId = String(item.chat_id ?? "");
+    const media = item.media as Record<string, unknown> | undefined;
+    if (!media) return;
+    const envelope = item.e2e as MessageDto["e2e"] | undefined;
+    if (hasEnvelope && !envelope) return;
+    const existing = this.store.message(messageId);
+    const dto: MessageDto = {
+      id: messageId,
+      chat_id: chatId,
+      sender_id: existing?.sender_id ?? "",
+      seq: existing?.seq ?? 0,
+      kind: "media",
+      body: null,
+      created_at: existing?.created_at ?? nowMs(),
+      media: {
+        media_id: String(media.media_id ?? ""),
+        kind: String(media.kind ?? "file"),
+        mime: String(media.mime ?? "application/octet-stream"),
+        size_bytes: Number(media.size_bytes ?? 0),
+        sha256: String(media.sha256 ?? ""),
+        width: null,
+        height: null,
+        duration_ms: null,
+      },
+      e2e: envelope ?? null,
+      reply_to_message_id: null,
+      edited_at: null,
+      deleted: false,
+      reactions: [],
+    };
+    const payload = envelope ? await this.decryptPayload(chatId, envelope).catch(() => null) : null;
+    const base =
+      existing ??
+      this.makeView(dto, {
+        body: null,
+        payload,
+        mediaState: "pending",
+      });
+    if (dto.media?.kind === "file" || existing?.media_kind === "file") {
+      // A file is only pulled when its card says «Скачать»; an expired blob
+      // stays expired instead of offering a download that would 404.
+      if (existing?.media_state !== "expired") {
+        await this.store.upsertMessage({ ...base, media_state: "deferred" });
+      }
+      return;
+    }
+    await this.downloadMedia(dto, payload, base);
+  }
+
+  // -- settings -----------------------------------------------------------
+
+  autoThreshold(): number {
+    const raw = this.store.getSetting("auto_download_max_bytes");
+    if (raw === null) return DEFAULT_AUTO_DOWNLOAD;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : DEFAULT_AUTO_DOWNLOAD;
+  }
+
+  cacheLimit(): number {
+    const raw = this.store.getSetting("cache_limit_bytes");
+    const value = raw === null ? DEFAULT_CACHE_LIMIT : Number(raw);
+    return Number.isFinite(value) && value > 0 ? value : DEFAULT_CACHE_LIMIT;
+  }
+
+  private serverSeq(chatId: string): number {
+    // Cleared history leaves a boundary behind: the catch-up must ask for
+    // messages *after* it, otherwise the wiped rows come straight back.
+    let max = this.store.chat(chatId)?.cleared_before_seq ?? 0;
+    for (const message of this.store.messagesFor(chatId)) {
+      if (message.status === "sent") max = Math.max(max, message.seq);
+    }
+    return max;
+  }
+
+  // -- public helpers used by the command dispatcher ---------------------
+
+  deviceLabel(): string {
+    return this.deviceName;
+  }
+
+  device(): string {
+    return this.deviceId;
+  }
+
+  identityPublic(): string {
+    return this.requireIdentity().public_b64;
+  }
+
+  setActiveChat(chatId: string | null): void {
+    this.activeChatId = chatId;
+  }
+
+  getActiveChatId(): string | null {
+    return this.activeChatId;
+  }
+
+  currentCallState(): CallDto | null {
+    return this.currentCall;
+  }
+
+  // -- cache / storage ----------------------------------------------------
+
+  storageStats(): StorageStats {
+    return this.store.storageStats(this.cacheLimit());
+  }
+
+  setCacheLimit(bytes: number): StorageStats {
+    const limit = CACHE_LIMIT_STEPS.reduce((best, step) =>
+      Math.abs(step - bytes) < Math.abs(best - bytes) ? step : best,
+    CACHE_LIMIT_STEPS[0]);
+    void this.store.setSetting("cache_limit_bytes", String(limit));
+    this.emitStorage();
+    return this.storageStats();
+  }
+
+  async clearCache(): Promise<StorageStats> {
+    return this.clearCacheFiltered(null, [], false);
+  }
+
+  async clearCacheFiltered(
+    chatId: string | null,
+    types: string[],
+    includeProtected: boolean,
+  ): Promise<StorageStats> {
+    const matching = [...this.store.messages.values()].filter((message) => {
+      if (!message.media_id) return false;
+      if (chatId && message.chat_id !== chatId) return false;
+      if (types.length > 0 && !types.includes(message.media_kind ?? "file")) return false;
+      if (message.media_protected && !includeProtected) return false;
+      return true;
+    });
+    for (const message of matching) {
+      await this.store.deleteMedia(message.id);
+      const updated: StoredMessage = {
+        ...message,
+        media_state: "evicted",
+        media_protected: includeProtected ? false : message.media_protected,
+        // The plaintext copy is gone with the blob, so the card must go back to
+        // «Скачать» instead of offering «Открыть» on a missing file.
+        file_downloaded: message.media_kind === "file" ? false : message.file_downloaded,
+        file_saved_name: message.media_kind === "file" ? null : message.file_saved_name,
+      };
+      await this.store.upsertMessage(updated);
+    }
+    this.emitStorage();
+    this.emitChats();
+    return this.storageStats();
+  }
+
+  async setMediaProtected(messageId: string, protectedFlag: boolean): Promise<StorageStats> {
+    const message = this.store.message(messageId);
+    if (!message) throw new Error("сообщение не найдено");
+    await this.store.upsertMessage({ ...message, media_protected: protectedFlag });
+    return this.storageStats();
+  }
+
+  autoDownloadBytes(): number {
+    return this.autoThreshold();
+  }
+
+  setAutoDownloadBytes(bytes: number): number {
+    const value = AUTO_DOWNLOAD_STEPS.reduce((best, step) =>
+      Math.abs(step - bytes) < Math.abs(best - bytes) ? step : best,
+    AUTO_DOWNLOAD_STEPS[0]);
+    void this.store.setSetting("auto_download_max_bytes", String(value));
+    return value;
+  }
+
+  async mediaPayload(messageId: string): Promise<MediaPayload> {
+    const record = await this.store.getMedia(messageId);
+    if (record) {
+      const bytes = new Uint8Array(await record.blob.arrayBuffer());
+      return {
+        status: "local",
+        mime: record.mime,
+        size_bytes: record.size,
+        data_b64: crypto.bytesToB64(bytes),
+      };
+    }
+    const view = this.store.message(messageId);
+    if (!view) return { status: "missing", mime: "", size_bytes: 0, data_b64: null };
+    const status =
+      view.media_state === "evicted" ||
+      view.media_state === "deferred" ||
+      view.media_state === "expired"
+        ? view.media_state
+        : "missing";
+    return {
+      status,
+      mime: view.media_mime ?? "",
+      size_bytes: view.media_size ?? 0,
+      data_b64: null,
+    };
+  }
+
+  // -- members / recipients ------------------------------------------------
+
+  async chatE2eInfo(chatId: string): Promise<ChatE2eInfo> {
+    const me = this.requireMe();
+    const keys = await this.api.get<ChatMemberKeyDto[]>(
+      `/api/chats/${encodeURIComponent(chatId)}/members`,
+    );
+    const members: E2eMemberInfo[] = [];
+    for (const key of keys) {
+      const devices: E2eDeviceInfo[] = [];
+      for (const device of key.devices) {
+        devices.push({
+          device_id: device.device_id,
+          device_name: device.device_name.trim() || device.device_id,
+          fingerprint: device.public_key ? await crypto.fingerprint(device.public_key).catch(() => null) : null,
+          is_me: key.user_id === me.id && device.device_id === this.deviceId,
+        });
+      }
+      members.push({
+        user_id: key.user_id,
+        username: key.username,
+        fingerprint: key.public_key ? await crypto.fingerprint(key.public_key).catch(() => null) : null,
+        is_me: key.user_id === me.id,
+        role: key.role,
+        devices,
+        avatar_id: key.avatar_id,
+        avatar_hash: key.avatar_hash,
+      });
+    }
+    const encrypted = members.every((member) =>
+      member.devices.length === 0
+        ? member.fingerprint !== null
+        : member.devices.every((device) => device.fingerprint !== null),
+    );
+    return { encrypted, members };
+  }
+
+  private async recipientsFor(chatId: string): Promise<crypto.Recipient[]> {
+    const me = this.requireMe();
+    const identity = this.requireIdentity();
+    const keys = await this.api.get<ChatMemberKeyDto[]>(
+      `/api/chats/${encodeURIComponent(chatId)}/members`,
+    );
+    const isSaved = this.store.chat(chatId)?.kind === "saved";
+    const recipients: crypto.Recipient[] = [];
+    let peerWithKey = false;
+    for (const key of keys) {
+      const isMe = key.user_id === me.id;
+      if (key.devices.length === 0) {
+        const publicKey = key.public_key?.trim();
+        if (!publicKey) continue;
+        recipients.push({
+          user_id: key.user_id,
+          device_id: `legacy:${key.user_id}`,
+          public_key: publicKey,
+        });
+        if (!isMe) peerWithKey = true;
+        continue;
+      }
+      for (const device of key.devices) {
+        // A stale device row without a published key cannot decrypt anything;
+        // skip it instead of failing the whole send.
+        const publicKey = device.public_key?.trim();
+        if (!publicKey) continue;
+        recipients.push({
+          user_id: key.user_id,
+          device_id: device.device_id,
+          public_key: publicKey,
+        });
+        if (!isMe) peerWithKey = true;
+      }
+    }
+    if (!recipients.some((r) => r.user_id === me.id && r.device_id === this.deviceId)) {
+      recipients.push({
+        user_id: me.id,
+        device_id: this.deviceId,
+        public_key: identity.public_b64,
+      });
+    }
+    // “Saved messages” only need the owner's devices; every other chat needs
+    // at least one recipient that can actually decrypt the message.
+    if (!isSaved && !peerWithKey) {
+      throw new Error(
+        "у получателя нет ни одного устройства с ключом E2E — попросите его войти в приложение",
+      );
+    }
+    if (recipients.length === 0) {
+      throw new Error("в чате нет получателей с ключами E2E");
+    }
+    return recipients;
+  }
+
+  // -- device key repair ---------------------------------------------------
+
+  /** Re-send this device's E2E key when the earlier publication was lost. */
+  private async ensureDeviceKeyPublished(): Promise<void> {
+    const identity = this.identity;
+    if (!identity || !this.api.token) return;
+    try {
+      const devices = await this.api.get<ChatMemberDeviceDto[]>("/api/auth/devices");
+      const mine = devices.find((device) => device.device_id === this.deviceId);
+      if (mine?.public_key?.trim() === identity.public_b64) return;
+      await this.api.post("/api/auth/device-key", { public_key: identity.public_b64 });
+    } catch {
+      /* a failed repair must not block the session */
+    }
+  }
+
+  // -- sending -------------------------------------------------------------
+
+  async sendText(
+    chatId: string,
+    body: string,
+    replyTo: string | null,
+    kind: "text" | "call" = "text",
+    forwardedFrom: string | null = null,
+    threadRootId: string | null = null,
+    clientId: string | null = null,
+  ): Promise<MessageView> {
+    const me = this.requireMe();
+    const text = body.trim();
+    if (!text) throw new Error("пустое сообщение");
+    // The official «Новости Связи» channel is public: posts and comments travel
+    // as plaintext, every other chat stays E2EE.
+    const isOfficial = this.store.chat(chatId)?.is_official ?? false;
+    let envelope: E2eEnvelope | null = null;
+    let payload: MessagePayload | null = null;
+    if (!isOfficial) {
+      const recipients = await this.recipientsFor(chatId);
+      payload = {
+        body: text,
+        forwarded_from: forwardedFrom ?? undefined,
+      };
+      envelope = await crypto.encryptMessage(
+        chatId,
+        { body: text, forwarded_from: forwardedFrom ?? undefined },
+        recipients,
+      );
+    }
+    const id = clientId ?? newId();
+    const local = this.makeView(
+      {
+        id,
+        chat_id: chatId,
+        sender_id: me.id,
+        seq: this.store.lastSeq(chatId),
+        kind,
+        body: text,
+        created_at: nowMs(),
+        media: null,
+        e2e: envelope,
+        reply_to_message_id: replyTo,
+        edited_at: null,
+        deleted: false,
+        reactions: [],
+        thread_root_id: threadRootId,
+      } as MessageDto,
+      { body: text, mediaState: "none", status: "sending" },
+    );
+    await this.store.upsertMessage(local);
+    this.emitMessage(local);
+    this.emitChats();
+    try {
+      const dto = await this.api.post<MessageDto>("/api/messages", {
+        client_id: id,
+        chat_id: chatId,
+        body: isOfficial ? text : "",
+        envelope,
+        reply_to_message_id: replyTo,
+        kind,
+        thread_root_id: threadRootId,
+      });
+      const merged = this.makeView(dto, {
+        body: text,
+        mediaState: "none",
+        status: "sent",
+        payload,
+      });
+      merged.id = id;
+      merged.seq = Math.max(dto.seq, local.seq);
+      await this.store.upsertMessage(merged);
+      this.emitMessage(this.store.message(id) ?? merged);
+      this.emitChats();
+      return this.store.message(id) ?? merged;
+    } catch (error) {
+      const failed: StoredMessage = { ...(this.store.message(id) ?? local), status: "failed" };
+      await this.store.upsertMessage(failed);
+      this.emitMessage(failed);
+      throw new Error(errorText(error));
+    }
+  }
+
+  /** Comment under a channel feed post (permission matrix enforced by the relay). */
+  async sendPostComment(
+    chatId: string,
+    postId: string,
+    body: string,
+    replyTo: string | null = null,
+  ): Promise<MessageView> {
+    return this.sendText(chatId, body, replyTo, "text", null, postId);
+  }
+
+  /** Attachment in a comment thread of a user channel (official channels are text-only). */
+  async sendPostCommentMedia(
+    chatId: string,
+    postId: string,
+    kind: string,
+    filename: string,
+    mime: string,
+    bytes: Uint8Array,
+    durationMs: number | null,
+    caption: string | null,
+  ): Promise<MessageView> {
+    if (this.store.chat(chatId)?.is_official) {
+      throw new Error("вложения в комментариях официального канала пока недоступны");
+    }
+    return this.sendMedia(chatId, kind, filename, mime, bytes, durationMs, caption, null, postId);
+  }
+
+  /** Toggle news-channel flags. Only the owner/admin of a non-official channel may. */
+  async updateChannelSettings(
+    chatId: string,
+    isChannel: boolean | null,
+    commentsEnabled: boolean | null,
+  ): Promise<ChatView> {
+    const body: Record<string, unknown> = {};
+    if (isChannel !== null) body.is_channel = isChannel;
+    if (commentsEnabled !== null) body.comments_enabled = commentsEnabled;
+    const dto = await this.api.patch<ChatDto>(
+      `/api/chats/${encodeURIComponent(chatId)}/channel`,
+      body,
+    );
+    return this.storeChat(dto);
+  }
+
+  /** Page through one post's comments, oldest first. */
+  async getPostComments(
+    chatId: string,
+    postId: string,
+    beforeSeq: number | null = null,
+  ): Promise<MessageView[]> {
+    const query = new URLSearchParams({ limit: "200" });
+    if (beforeSeq !== null) query.set("before_seq", String(beforeSeq));
+    const comments = await this.api.get<MessageDto[]>(
+      `/api/chats/${encodeURIComponent(chatId)}/posts/${encodeURIComponent(postId)}/comments?${query.toString()}`,
+    );
+    for (const dto of comments) await this.ingestMessage(dto, { isHistory: true });
+    return this.store
+      .messagesFor(chatId)
+      .filter(
+        (message) =>
+          message.thread_root_id === postId &&
+          !message.deleted &&
+          (beforeSeq === null || message.seq < beforeSeq),
+      )
+      .slice(-200);
+  }
+
+  /** Report feed-post views (idempotent) and patch the local counters. */
+  async markChannelViews(chatId: string, messageIds: string[]): Promise<ChannelViewCount[]> {
+    if (messageIds.length === 0) return [];
+    const response = await this.api.post<{ views: ChannelViewCount[] }>(
+      `/api/chats/${encodeURIComponent(chatId)}/views`,
+      { message_ids: messageIds },
+    );
+    for (const item of response.views) {
+      const existing = this.store.message(item.message_id);
+      if (!existing) continue;
+      const updated = { ...existing, views_count: item.views_count };
+      await this.store.upsertMessage(updated);
+      this.emitMessage(updated);
+    }
+    return response.views;
+  }
+
+  async sendCallHistory(
+    chatId: string,
+    compactJson: string,
+    callId: string | null = null,
+  ): Promise<MessageView> {
+    // Same room -> same message id, so a retry or a second session hits the
+    // relay's `client_id` idempotency check instead of adding a second card.
+    const clientId = callId ? `call-${callId}` : null;
+    return this.sendText(chatId, compactJson, null, "call", null, null, clientId);
+  }
+
+  async sendMedia(
+    chatId: string,
+    kind: string,
+    filename: string,
+    mime: string,
+    bytes: Uint8Array,
+    durationMs: number | null,
+    caption: string | null,
+    forwardedFrom: string | null = null,
+    threadRootId: string | null = null,
+  ): Promise<MessageView> {
+    const me = this.requireMe();
+    if (bytes.length === 0) throw new Error("пустой файл");
+    // Photos are stripped of EXIF/GPS and re-encoded locally before the bytes
+    // are encrypted with the recipient keys. Non-images fall back untouched.
+    let mediaWidth: number | null = null;
+    let mediaHeight: number | null = null;
+    if (kind === "photo") {
+      const sanitized = await crypto.sanitizePhoto(bytes);
+      if (sanitized) {
+        bytes = sanitized.bytes;
+        mime = sanitized.mime;
+        mediaWidth = sanitized.width;
+        mediaHeight = sanitized.height;
+      }
+    }
+    if (bytes.length > CHUNKED_THRESHOLD) {
+      return this.sendMediaChunked(
+        chatId,
+        kind,
+        filename,
+        mime,
+        bytes,
+        durationMs,
+        caption,
+        forwardedFrom,
+        mediaWidth,
+        mediaHeight,
+        threadRootId,
+      );
+    }
+    const messageId = newId();
+    const localMediaId = newId();
+    this.emitUpload(messageId, chatId, "encrypting", 0, bytes.length);
+    const plaintextSha = await crypto.sha256(bytes);
+    const encrypted = await crypto.encryptMedia(bytes);
+    const recipients = await this.recipientsFor(chatId);
+    const payload = {
+      body: caption ?? "",
+      media_key_b64: encrypted.key_b64,
+      media_nonce_b64: encrypted.nonce_b64,
+      media_mime: mime,
+      media_plaintext_sha256: plaintextSha,
+      media_duration_ms: durationMs ?? undefined,
+      media_file_name: kind === "file" && filename ? filename : undefined,
+      forwarded_from: forwardedFrom ?? undefined,
+    };
+    const envelope = await crypto.encryptMessage(chatId, payload, recipients);
+    await this.store.putMedia({
+      message_id: messageId,
+      media_id: localMediaId,
+      mime,
+      size: bytes.length,
+      blob: new Blob([bytesPart(bytes)], { type: mime }),
+    });
+    const local = this.makeView(
+      {
+        id: messageId,
+        chat_id: chatId,
+        sender_id: me.id,
+        seq: this.store.lastSeq(chatId),
+        kind: "media",
+        body: null,
+        created_at: nowMs(),
+        media: {
+          media_id: localMediaId,
+          kind,
+          mime,
+          size_bytes: bytes.length,
+          sha256: plaintextSha,
+          width: mediaWidth,
+          height: mediaHeight,
+          duration_ms: durationMs,
+        },
+        e2e: envelope,
+        reply_to_message_id: null,
+        thread_root_id: threadRootId,
+        edited_at: null,
+        deleted: false,
+        reactions: [],
+      } as MessageDto,
+      {
+        body: caption?.trim() ? caption : null,
+        payload: payload as MessagePayload,
+        mediaState: "local",
+        status: "sending",
+        mediaSize: bytes.length,
+        mediaName: kind === "file" && filename ? filename : null,
+      },
+    );
+    await this.store.upsertMessage(local);
+    this.emitMessage(local);
+    this.emitChats();
+    this.emitStorage();
+
+    const form = new FormData();
+    form.set("chat_id", chatId);
+    form.set("message_id", messageId);
+    form.set("kind", kind);
+    form.set("width", String(mediaWidth ?? 0));
+    form.set("height", String(mediaHeight ?? 0));
+    form.set("duration_ms", String(durationMs ?? 0));
+    form.set("e2e", JSON.stringify(envelope));
+    if (threadRootId) form.set("thread_root_id", threadRootId);
+    form.set(
+      "file",
+      new Blob([bytesPart(encrypted.ciphertext)], { type: "application/octet-stream" }),
+      "blob",
+    );
+
+    const total = encrypted.ciphertext.length;
+    this.emitUpload(messageId, chatId, "uploading", 0, total);
+    let lastPct = -1;
+    const upload = this.api.upload<MessageDto>("/api/media/upload", form, ({ sent, total: t }) => {
+      const pct = Math.floor((sent / Math.max(1, t)) * 100);
+      if (pct === lastPct) return;
+      lastPct = pct;
+      this.emitUpload(messageId, chatId, "uploading", sent, t);
+    });
+    this.uploads.set(messageId, upload.abort);
+
+    try {
+      const dto = await upload.promise;
+      this.uploads.delete(messageId);
+      this.emitUpload(messageId, chatId, "done", total, total);
+      const current = this.store.message(messageId) ?? local;
+      const merged: StoredMessage = {
+        ...current,
+        id: messageId,
+        seq: Math.max(dto.seq, current.seq),
+        media_id: dto.media?.media_id ?? current.media_id,
+        media_state: "local",
+        media_mime: mime,
+        media_size: bytes.length,
+        media_name: kind === "file" && filename ? filename : current.media_name,
+        status: "sent",
+        e2e_json: JSON.stringify(envelope),
+      };
+      await this.store.upsertMessage(merged);
+      const stored = this.store.message(messageId) ?? merged;
+      this.emitMessage(stored);
+      this.emitChats();
+      this.emitStorage();
+      return stored;
+    } catch (error) {
+      this.uploads.delete(messageId);
+      if (isApiFailure(error) && error.code === "cancelled") {
+        this.emitUpload(messageId, chatId, "cancelled", 0, total);
+        await this.store.deleteMessage(messageId);
+        this.emit({ type: "message_deleted", data: { chat_id: chatId, message_id: messageId } });
+        this.emitChats();
+        this.emitStorage();
+        throw new Error("загрузка отменена");
+      }
+      this.emitUpload(messageId, chatId, "failed", 0, total);
+      const failed: StoredMessage = { ...(this.store.message(messageId) ?? local), status: "failed" };
+      await this.store.upsertMessage(failed);
+      this.emitMessage(failed);
+      throw new Error(errorText(error));
+    }
+  }
+
+  /** Chunked (`SVYZCH01`) send path: resumable through IndexedDB. */
+  private async sendMediaChunked(
+    chatId: string,
+    kind: string,
+    filename: string,
+    mime: string,
+    bytes: Uint8Array,
+    durationMs: number | null,
+    caption: string | null,
+    forwardedFrom: string | null,
+    mediaWidth: number | null,
+    mediaHeight: number | null,
+    threadRootId: string | null = null,
+  ): Promise<MessageView> {
+    const me = this.requireMe();
+    const messageId = newId();
+    const localMediaId = newId();
+    this.emitUploadFull(messageId, chatId, "encrypting", 0, bytes.length, 0, 0, "uploading");
+    const plaintextSha = await crypto.sha256(bytes);
+    const encrypted = await crypto.encryptMediaChunked(bytes);
+    const container = encrypted.ciphertext;
+    const ranges = await crypto.chunkFrameRanges(container);
+    const containerSha = await crypto.sha256(container);
+    const containerBlake3 = await crypto.blake3Hex(container);
+    const recipients = await this.recipientsFor(chatId);
+    const payload = {
+      body: caption ?? "",
+      media_key_b64: encrypted.key_b64,
+      media_nonce_b64: encrypted.nonce_b64,
+      media_mime: mime,
+      media_plaintext_sha256: plaintextSha,
+      media_duration_ms: durationMs ?? undefined,
+      media_file_name: kind === "file" && filename ? filename : undefined,
+      forwarded_from: forwardedFrom ?? undefined,
+    };
+    const envelope = await crypto.encryptMessage(chatId, payload, recipients);
+    await this.store.putMedia({
+      message_id: messageId,
+      media_id: localMediaId,
+      mime,
+      size: bytes.length,
+      blob: new Blob([bytesPart(bytes)], { type: mime }),
+    });
+    const local = this.makeView(
+      {
+        id: messageId,
+        chat_id: chatId,
+        sender_id: me.id,
+        seq: this.store.lastSeq(chatId),
+        kind: "media",
+        body: null,
+        created_at: nowMs(),
+        media: {
+          media_id: localMediaId,
+          kind,
+          mime,
+          size_bytes: bytes.length,
+          sha256: plaintextSha,
+          width: mediaWidth,
+          height: mediaHeight,
+          duration_ms: durationMs,
+        },
+        e2e: envelope,
+        reply_to_message_id: null,
+        thread_root_id: threadRootId,
+        edited_at: null,
+        deleted: false,
+        reactions: [],
+      } as MessageDto,
+      {
+        body: caption?.trim() ? caption : null,
+        payload: payload as MessagePayload,
+        mediaState: "local",
+        status: "sending",
+        mediaSize: bytes.length,
+        mediaName: kind === "file" && filename ? filename : null,
+      },
+    );
+    await this.store.upsertMessage(local);
+    this.emitMessage(local);
+    this.emitChats();
+    this.emitStorage();
+
+    const record: StoredUpload = {
+      message_id: messageId,
+      chat_id: chatId,
+      upload_id: null,
+      kind,
+      mime,
+      filename,
+      duration_ms: durationMs,
+      width: mediaWidth,
+      height: mediaHeight,
+      caption,
+      forwarded_from: forwardedFrom,
+      thread_root_id: threadRootId,
+      plaintext_sha256: plaintextSha,
+      container_sha256: containerSha,
+      container_blake3: containerBlake3,
+      plaintext_size: bytes.length,
+      local_media_id: localMediaId,
+      ranges,
+      envelope,
+      container: new Blob([bytesPart(container)], { type: "application/octet-stream" }),
+      state: "uploading",
+      attempts: 0,
+      created_at: nowMs(),
+    };
+    await this.store.putUpload(record);
+    this.emitUploadFull(
+      messageId,
+      chatId,
+      "uploading",
+      0,
+      container.length,
+      0,
+      ranges.length,
+      "uploading",
+    );
+    return this.runChunkedUpload(record, container.length);
+  }
+
+  /** Retry an unfinished chunked upload from the first missing frame. */
+  async resumeUpload(messageId: string): Promise<MessageView> {
+    this.requireMe();
+    const record = await this.store.getUpload(messageId);
+    if (!record) throw new Error("нет незавершённой загрузки");
+    const total = record.ranges.reduce((sum, range) => sum + (range.end - range.start), 0);
+    this.emitUploadFull(
+      messageId,
+      record.chat_id,
+      "uploading",
+      0,
+      total,
+      0,
+      record.ranges.length,
+      "uploading",
+    );
+    return this.runChunkedUpload(record, total);
+  }
+
+  /** Unfinished uploads, for the retry affordance after a reload. */
+  async pendingUploads(): Promise<Array<Record<string, unknown>>> {
+    const rows = await this.store.listUploads();
+    return rows.map((row) => ({
+      message_id: row.message_id,
+      chat_id: row.chat_id,
+      state: row.state,
+      attempts: row.attempts,
+      plaintext_size: row.plaintext_size,
+      chunks_total: row.ranges.length,
+    }));
+  }
+
+  private async runChunkedUpload(record: StoredUpload, total: number): Promise<MessageView> {
+    const messageId = record.message_id;
+    const chatId = record.chat_id;
+    const chunksTotal = record.ranges.length;
+    const controller = new AbortController();
+    this.uploads.set(messageId, () => controller.abort());
+    try {
+      const dto = await this.uploadChunked(record, controller.signal);
+      this.uploads.delete(messageId);
+      this.emitUploadFull(messageId, chatId, "done", total, total, chunksTotal, chunksTotal, "done");
+      const current = this.store.message(messageId);
+      const merged: StoredMessage = {
+        ...(current ?? ({ id: messageId } as StoredMessage)),
+        id: messageId,
+        seq: Math.max(dto.seq, current?.seq ?? 0),
+        media_id: dto.media?.media_id ?? current?.media_id ?? null,
+        media_state: "local",
+        media_mime: record.mime,
+        media_size: record.plaintext_size,
+        media_name: record.kind === "file" && record.filename ? record.filename : current?.media_name ?? null,
+        status: "sent",
+        e2e_json: JSON.stringify(record.envelope),
+      };
+      await this.store.upsertMessage(merged);
+      await this.store.deleteUpload(messageId);
+      const stored = this.store.message(messageId) ?? merged;
+      this.emitMessage(stored);
+      this.emitChats();
+      this.emitStorage();
+      return stored;
+    } catch (error) {
+      this.uploads.delete(messageId);
+      const cancelled =
+        controller.signal.aborted || (isApiFailure(error) && error.code === "cancelled");
+      if (cancelled) {
+        this.emitUploadFull(messageId, chatId, "cancelled", 0, total, 0, chunksTotal, "paused");
+        await this.store.deleteUpload(messageId);
+        await this.store.deleteMessage(messageId);
+        this.emit({ type: "message_deleted", data: { chat_id: chatId, message_id: messageId } });
+        this.emitChats();
+        this.emitStorage();
+        throw new Error("загрузка отменена");
+      }
+      this.emitUploadFull(messageId, chatId, "failed", 0, total, 0, chunksTotal, "failed");
+      const latest = (await this.store.getUpload(messageId)) ?? record;
+      await this.store.putUpload({ ...latest, state: "failed", attempts: latest.attempts + 1 });
+      const failed: StoredMessage = {
+        ...(this.store.message(messageId) ?? ({ ...record, id: messageId } as unknown as StoredMessage)),
+        status: "failed",
+      };
+      await this.store.upsertMessage(failed);
+      this.emitMessage(failed);
+      throw new Error(errorText(error));
+    }
+  }
+
+  /** Open (or reopen) the relay session and upload only missing frames. */
+  private async uploadChunked(
+    record: StoredUpload,
+    signal: AbortSignal,
+  ): Promise<MessageDto> {
+    const container = new Uint8Array(await record.container.arrayBuffer());
+    let uploadId = record.upload_id;
+    let status: { chunks: number[]; completed: boolean } | null = null;
+    if (uploadId) {
+      try {
+        status = await this.api.get(`/api/media/uploads/${uploadId}`);
+      } catch (error) {
+        if (isApiFailure(error) && error.status === 404) {
+          uploadId = null;
+          status = null;
+        } else {
+          throw error;
+        }
+      }
+    }
+    if (!uploadId || !status) {
+      const init = await this.api.post<{ upload_id: string }>("/api/media/uploads/init", {
+        message_id: record.message_id,
+        chat_id: record.chat_id,
+        kind: record.kind,
+        mime: record.mime,
+        width: record.width,
+        height: record.height,
+        duration_ms: record.duration_ms,
+        size_bytes: container.length,
+        chunk_count: record.ranges.length,
+        sha256: record.container_sha256,
+        blake3: record.container_blake3,
+        e2e: JSON.stringify(record.envelope),
+        reply_to_message_id: null,
+        thread_root_id: record.thread_root_id ?? null,
+      });
+      uploadId = init.upload_id;
+      await this.store.putUpload({ ...record, upload_id: uploadId, state: "uploading" });
+      status = await this.api.get(`/api/media/uploads/${uploadId}`);
+    }
+    const currentStatus = status;
+    if (!uploadId || !currentStatus) {
+      throw new Error("не удалось открыть сессию загрузки");
+    }
+    if (currentStatus.completed) {
+      return this.api.post<MessageDto>(`/api/media/uploads/${uploadId}/complete`);
+    }
+    const have = new Set(currentStatus.chunks);
+    let chunksDone = have.size;
+    let bytesSent = record.ranges.reduce(
+      (sum, range, index) => (have.has(index) ? sum + (range.end - range.start) : sum),
+      0,
+    );
+    this.emitUploadFull(
+      record.message_id,
+      record.chat_id,
+      "uploading",
+      bytesSent,
+      container.length,
+      chunksDone,
+      record.ranges.length,
+      "uploading",
+    );
+    const missing = record.ranges.map((_, index) => index).filter((index) => !have.has(index));
+    let cursor = 0;
+    const worker = async () => {
+      while (true) {
+        const position = cursor;
+        cursor += 1;
+        if (position >= missing.length) return;
+        if (signal.aborted) throw new ApiFailure(0, "cancelled", "загрузка отменена");
+        const index = missing[position];
+        const range = record.ranges[index];
+        const bodyBytes = container.subarray(range.start, range.end);
+        const hash = await crypto.blake3Hex(bodyBytes);
+        const body = new Blob([bytesPart(bodyBytes)], { type: "application/octet-stream" });
+        let attempt = 0;
+        for (;;) {
+          try {
+            await this.api.putBytes(
+              `/api/media/uploads/${uploadId}/chunks/${index}`,
+              body,
+              { "X-Chunk-Blake3": hash, "Content-Type": "application/octet-stream" },
+            );
+            break;
+          } catch (error) {
+            const retryable =
+              !isApiFailure(error) ||
+              error.status === 0 ||
+              error.status >= 500 ||
+              error.status === 429;
+            if (!retryable || attempt >= 2 || signal.aborted) throw error;
+            attempt += 1;
+            await new Promise((resolve) => window.setTimeout(resolve, 200 * 3 ** attempt));
+            if (signal.aborted) throw new ApiFailure(0, "cancelled", "загрузка отменена");
+          }
+        }
+        chunksDone += 1;
+        bytesSent += range.end - range.start;
+        this.emitUploadFull(
+          record.message_id,
+          record.chat_id,
+          "uploading",
+          Math.min(bytesSent, container.length),
+          container.length,
+          chunksDone,
+          record.ranges.length,
+          "uploading",
+        );
+      }
+    };
+    await Promise.all(
+      Array.from({ length: UPLOAD_CONCURRENCY }, () => worker()),
+    );
+    return this.api.post<MessageDto>(`/api/media/uploads/${uploadId}/complete`);
+  }
+
+  private emitUploadFull(
+    messageId: string,
+    chatId: string,
+    stage: UploadStage,
+    bytesSent: number,
+    bytesTotal: number,
+    chunksDone: number,
+    chunksTotal: number,
+    state: string,
+  ): void {
+    this.emit({
+      type: "upload_progress",
+      data: {
+        message_id: messageId,
+        chat_id: chatId,
+        stage,
+        sent: bytesSent,
+        total: bytesTotal,
+        bytes_sent: bytesSent,
+        bytes_total: bytesTotal,
+        chunks_done: chunksDone,
+        chunks_total: chunksTotal,
+        state,
+      },
+    });
+  }
+
+  private emitUpload(messageId: string, chatId: string, stage: UploadStage, sent: number, total: number): void {
+    this.emit({ type: "upload_progress", data: { message_id: messageId, chat_id: chatId, stage, sent, total } });
+  }
+
+  cancelUpload(messageId: string): boolean {
+    const abort = this.uploads.get(messageId);
+    if (!abort) return false;
+    abort();
+    return true;
+  }
+
+  async forwardMessage(messageId: string, targetChatId: string): Promise<MessageView> {
+    const me = this.requireMe();
+    const view = this.store.message(messageId);
+    if (!view) throw new Error("сообщение не найдено");
+    if (view.decrypt_error) throw new Error("нельзя переслать нерасшифрованное сообщение");
+    if (view.kind === "call" || view.kind === "system") {
+      throw new Error("это сообщение нельзя переслать");
+    }
+    const author = await this.senderDisplayName(view.chat_id, view.sender_id, me.id);
+    if (view.kind === "media") {
+      if (view.media_state !== "local") {
+        throw new Error("нельзя переслать медиа, которого нет в локальном кэше");
+      }
+      const record = await this.store.getMedia(messageId);
+      if (!record) throw new Error("файл недоступен");
+      const bytes = new Uint8Array(await record.blob.arrayBuffer());
+      return this.sendMedia(
+        targetChatId,
+        view.media_kind ?? "file",
+        view.media_name ?? "",
+        record.mime,
+        bytes,
+        view.media_duration_ms,
+        view.body,
+        author,
+      );
+    }
+    return this.sendText(targetChatId, view.body ?? "", null, "text", author);
+  }
+
+  private async senderDisplayName(chatId: string, senderId: string, meId: string): Promise<string> {
+    if (senderId === meId) return "Вы";
+    try {
+      const info = await this.chatE2eInfo(chatId);
+      const member = info.members.find((m) => m.user_id === senderId);
+      if (member) return member.username;
+    } catch {
+      /* offline: generic label */
+    }
+    return "пользователь";
+  }
+  // -- reading -------------------------------------------------------------
+
+  listChats(): ChatView[] {
+    this.scheduleChatRefresh();
+    return this.store.listChats();
+  }
+
+  private chatRefreshAt = 0;
+
+  private scheduleChatRefresh(): void {
+    const now = nowMs();
+    if (!this.api.token || now - this.chatRefreshAt < 4000) return;
+    this.chatRefreshAt = now;
+    void this.api
+      .get<ChatDto[]>("/api/chats")
+      .then(async (chats) => {
+        for (const chat of chats) await this.store.upsertChat(chat);
+        this.emitChats();
+      })
+      .catch(() => undefined);
+  }
+
+  async openChat(chatId: string): Promise<MessageView[]> {
+    const generation = (this.switchGeneration += 1);
+    this.activeChatId = chatId;
+    await this.store.markRead(chatId);
+    await this.store.purgeExpired(chatId);
+    this.markChatRead(chatId);
+    this.emitChats();
+    // The relay pass (deletions + catch-up) runs in the background: opening a
+    // chat must not wait for the network, and a newer switch stops it.
+    void this.refreshChatInBackground(chatId, generation);
+    return this.chatWindow(chatId);
+  }
+
+  /**
+   * One page of local history above `beforeId`, oldest first. The PWA already
+   * holds the whole feed in IndexedDB, so this is a slice, not a request.
+   */
+  olderMessages(chatId: string, beforeId: string, limit = CHAT_HISTORY_PAGE): MessageView[] {
+    const feed = this.messages(chatId);
+    const index = feed.findIndex((message) => message.id === beforeId);
+    if (index <= 0) return [];
+    return feed.slice(Math.max(0, index - Math.max(1, limit)), index);
+  }
+
+  /** Newest window handed to the UI when a chat opens. */
+  private chatWindow(chatId: string): MessageView[] {
+    return this.messages(chatId).slice(-CHAT_INITIAL_WINDOW);
+  }
+
+  /** Relay refresh of one chat after its local window is already on screen. */
+  private async refreshChatInBackground(chatId: string, generation: number): Promise<void> {
+    try {
+      if (generation !== this.switchGeneration) return;
+      // `syncChat` starts with the deletion cursor, so a tombstone is applied
+      // before the catch-up page can resurrect the row.
+      const fetched = await this.syncChat(chatId);
+      if (generation !== this.switchGeneration) return;
+      if (fetched > 0) {
+        this.emit({ type: "chat_history_updated", data: { chat_id: chatId } });
+      }
+    } catch (error) {
+      diag.warn("sync", "open chat sync failed", { chat_id: chatId, error: errorText(error) });
+    }
+  }
+
+  /**
+   * Open a chat at one message. The feed slice is centred on the target so a
+   * search hit or profile-media item older than the newest window still
+   * arrives in the returned slice; the relay refresh happens in the background.
+   */
+  async openChatAt(chatId: string, messageId: string): Promise<MessageView[]> {
+    const generation = (this.switchGeneration += 1);
+    this.activeChatId = chatId;
+    await this.store.markRead(chatId);
+    await this.store.purgeExpired(chatId);
+    this.markChatRead(chatId);
+    this.emitChats();
+    void this.refreshChatInBackground(chatId, generation);
+    const feed = this.messages(chatId);
+    const target = this.store.message(messageId);
+    if (target && target.chat_id === chatId && !target.deleted && !target.thread_root_id) {
+      const index = feed.findIndex((message) => message.id === messageId);
+      if (index >= 0) return sliceAround(feed, index);
+    }
+    return feed.slice(-Math.max(CHAT_INITIAL_WINDOW, 500));
+  }
+
+  /** Where one message lives; `null` when the row is gone. */
+  messageLocation(messageId: string): MessageLocation | null {
+    const view = this.store.message(messageId);
+    if (!view || view.deleted) return null;
+    return {
+      chat_id: view.chat_id,
+      thread_root_id: view.thread_root_id ?? null,
+      created_at: view.created_at,
+      seq: view.seq,
+    };
+  }
+
+  messages(chatId: string): MessageView[] {
+    const me = this.me;
+    return this.store
+      .messagesFor(chatId)
+      // Comments live in a thread and never appear in the chat feed; a
+      // tombstone row must not come back either.
+      .filter((message) => !message.thread_root_id && !message.deleted)
+      .map((message) => ({
+        ...message,
+        is_mine: me ? message.sender_id === me.id : message.is_mine,
+      }));
+  }
+
+  leaveChat(): void {
+    this.activeChatId = null;
+  }
+
+  markChatRead(chatId: string): void {
+    if (!this.me?.read_receipts_enabled) return;
+    const seq = this.store.lastSeq(chatId);
+    if (seq > 0) {
+      this.sendClientEvent("mark_chat_read", { chat_id: chatId, last_read_seq: seq });
+    }
+  }
+
+  sendTyping(chatId: string, isTyping: boolean): void {
+    this.sendClientEvent("typing", { chat_id: chatId, is_typing: isTyping });
+  }
+
+  async downloadDeferredMedia(messageId: string): Promise<MediaPayload> {
+    const view = this.store.message(messageId);
+    if (!view || !view.e2e_json) throw new Error("сообщение не найдено");
+    const envelope = JSON.parse(view.e2e_json) as E2eEnvelope;
+    const payload = await this.decryptPayload(view.chat_id, envelope);
+    const dto = this.dtoFromView(view, envelope);
+    const stored = await this.downloadMedia(dto, payload, view);
+    if (stored) this.emitMessage(stored);
+    return this.mediaPayload(messageId);
+  }
+
+  private dtoFromView(view: StoredMessage, envelope: E2eEnvelope): MessageDto {
+    return {
+      id: view.id,
+      chat_id: view.chat_id,
+      sender_id: view.sender_id,
+      seq: view.seq,
+      kind: view.kind,
+      body: null,
+      created_at: view.created_at,
+      media:
+        view.media_id === null
+          ? null
+          : {
+              media_id: view.media_id,
+              kind: view.media_kind ?? "file",
+              mime: view.media_mime ?? "application/octet-stream",
+              size_bytes: view.media_size ?? 0,
+              sha256: "",
+              width: null,
+              height: null,
+              duration_ms: view.media_duration_ms,
+            },
+      e2e: envelope,
+      reply_to_message_id: view.reply_to_message_id,
+      edited_at: view.edited_at,
+      deleted: view.deleted,
+      reactions: view.reactions,
+    };
+  }
+
+  // -- message mutations -------------------------------------------------
+
+  async editMessage(messageId: string, body: string): Promise<MessageView> {
+    const me = this.requireMe();
+    const text = body.trim();
+    if (!text) throw new Error("пустое сообщение");
+    const existing = this.store.message(messageId);
+    if (!existing) throw new Error("сообщение не найдено");
+    const chat = this.store.chat(existing.chat_id);
+    const isOfficial = Boolean(chat?.is_official);
+    const isAdmin = chat?.role === "admin";
+    if (isOfficial) {
+      if (!isAdmin) throw new Error("редактировать посты канала может только администратор");
+    } else if (existing.sender_id !== me.id) {
+      throw new Error("редактировать можно только свои сообщения");
+    }
+    if (existing.kind !== "text") throw new Error("это сообщение нельзя редактировать");
+    let dto: MessageDto;
+    let envelope: unknown = null;
+    if (isOfficial) {
+      dto = await this.api.patch<MessageDto>(
+        `/api/messages/${encodeURIComponent(messageId)}`,
+        { body: text },
+      );
+    } else {
+      const recipients = await this.recipientsFor(existing.chat_id);
+      envelope = await crypto.encryptMessage(existing.chat_id, { body: text }, recipients);
+      dto = await this.api.patch<MessageDto>(
+        `/api/messages/${encodeURIComponent(messageId)}`,
+        { envelope },
+      );
+    }
+    const updated: StoredMessage = {
+      ...existing,
+      body: text,
+      edited_at: dto.edited_at ?? nowMs(),
+      e2e_json: isOfficial ? existing.e2e_json : JSON.stringify(envelope),
+    };
+    await this.store.upsertMessage(updated);
+    this.emitMessage(this.store.message(messageId) ?? updated);
+    this.emitChats();
+    return this.store.message(messageId) ?? updated;
+  }
+
+  async deleteMessage(messageId: string, forEveryone: boolean): Promise<void> {
+    this.requireMe();
+    const existing = this.store.message(messageId);
+    if (!existing) throw new Error("сообщение не найдено");
+    if (forEveryone) {
+      await this.api.delete(`/api/messages/${encodeURIComponent(messageId)}`);
+    }
+    // A group admin may wipe someone else's unread message: the badge must drop
+    // here, because the echoed tombstone finds no local row to count.
+    if (!existing.thread_root_id && existing.sender_id !== this.me?.id) {
+      await this.store.decrementUnread(existing.chat_id);
+    }
+    await this.store.deleteMessage(messageId);
+    await this.store.recomputeChatTail(existing.chat_id);
+    this.emit({ type: "message_deleted", data: { chat_id: existing.chat_id, message_id: messageId } });
+    this.emitChats();
+    this.emitStorage();
+  }
+
+  async toggleReaction(messageId: string, emoji: string): Promise<ReactionDto[]> {
+    const reactions = await this.api.post<ReactionDto[]>(
+      `/api/messages/${encodeURIComponent(messageId)}/reactions`,
+      { emoji },
+    );
+    const existing = this.store.message(messageId);
+    if (existing) {
+      await this.store.upsertMessage({ ...existing, reactions });
+      this.emitMessage(this.store.message(messageId) ?? existing);
+    }
+    return reactions;
+  }
+
+  async pinMessage(chatId: string, messageId: string): Promise<void> {
+    await this.api.post(`/api/chats/${encodeURIComponent(chatId)}/pin`, { message_id: messageId });
+    const chat = this.store.chat(chatId);
+    if (chat) await this.store.saveChat({ ...chat, pinned_message_id: messageId });
+    this.emitChats();
+  }
+
+  async unpinMessage(chatId: string): Promise<void> {
+    await this.api.delete(`/api/chats/${encodeURIComponent(chatId)}/pin`);
+    const chat = this.store.chat(chatId);
+    if (chat) await this.store.saveChat({ ...chat, pinned_message_id: null });
+    this.emitChats();
+  }
+
+  async setDisappearTtl(chatId: string, ttlSecs: number): Promise<ChatView> {
+    const chat = this.store.chat(chatId);
+    if (!chat) throw new Error("чат не найден");
+    const updated = { ...chat, disappear_ttl_secs: ttlSecs };
+    await this.store.saveChat(updated);
+    await this.store.purgeExpired(chatId);
+    this.emitChats();
+    return updated;
+  }
+
+  async setChatMuted(chatId: string, muted: boolean): Promise<ChatView> {
+    const chat = this.requireChat(chatId);
+    const updated = { ...chat, muted };
+    await this.store.saveChat(updated);
+    this.emitChats();
+    return updated;
+  }
+
+  async setChatPinned(chatId: string, pinned: boolean): Promise<ChatView> {
+    const chat = this.requireChat(chatId);
+    // The official channel is always the first row; pinning is meaningless.
+    if (chat.is_official) return chat;
+    const updated = { ...chat, is_pinned_chat: pinned };
+    await this.store.saveChat(updated);
+    this.emitChats();
+    return updated;
+  }
+
+  async setChatArchived(chatId: string, archived: boolean): Promise<ChatView> {
+    const chat = this.requireChat(chatId);
+    if (chat.is_official && archived) {
+      throw new Error("Официальный канал нельзя отправить в архив");
+    }
+    const updated = { ...chat, is_archived: archived };
+    await this.store.saveChat(updated);
+    this.emitChats();
+    return updated;
+  }
+
+  /** “Пометить как непрочитанное” — local reminder, not a read receipt. */
+  async setChatMarkedUnread(chatId: string, unread: boolean): Promise<ChatView> {
+    const chat = this.requireChat(chatId);
+    await this.store.setMarkedUnread(chatId, unread);
+    this.emitChats();
+    return this.store.chat(chatId) ?? chat;
+  }
+
+  /** “Очистить историю”: local rows first, then mirror the boundary best-effort. */
+  async clearChatHistory(chatId: string): Promise<void> {
+    this.requireChat(chatId);
+    const boundary = await this.store.clearChatHistory(chatId);
+    try {
+      const chat = await this.api.post<ChatDto>(
+        `/api/chats/${encodeURIComponent(chatId)}/clear`,
+        { cleared_before_seq: boundary },
+      );
+      // Another device may have cleared further; adopt the relay's (higher)
+      // boundary so this PWA does not keep rows that were wiped there.
+      await this.store.upsertChat(chat);
+    } catch (error) {
+      // The wipe is already local; a missing relay only delays the mirror.
+      diag.warn("sync", "clear history mirror failed", {
+        chat_id: chatId,
+        error: errorText(error),
+      });
+    }
+    this.emit({ type: "chat_history_updated", data: { chat_id: chatId } });
+    this.emitChats();
+    this.emitStorage();
+  }
+
+  /** “Удалить чат” in a direct chat: clear locally and hide until new activity. */
+  async deleteChatLocal(chatId: string): Promise<void> {
+    this.requireChat(chatId);
+    await this.store.clearChatHistory(chatId);
+    await this.store.setChatHidden(chatId, true);
+    if (this.activeChatId === chatId) this.activeChatId = null;
+    this.emit({ type: "chat_removed", data: { chat_id: chatId } });
+    this.emitChats();
+    this.emitStorage();
+  }
+
+  async saveChatDraft(chatId: string, draft: string | null): Promise<void> {
+    const chat = this.store.chat(chatId);
+    if (!chat) return;
+    const cleaned = draft?.trim() ? draft : null;
+    await this.store.saveChat({ ...chat, draft: cleaned });
+    this.emitChats();
+  }
+
+  private requireChat(chatId: string): ChatView {
+    const chat = this.store.chat(chatId);
+    if (!chat) throw new Error("чат не найден");
+    return chat;
+  }
+
+  // -- chat lifecycle ------------------------------------------------------
+
+  private async storeChat(dto: ChatDto): Promise<ChatView> {
+    const chat = await this.store.upsertChat(dto);
+    this.emitChats();
+    return chat;
+  }
+
+  async createChat(peerUsername: string): Promise<ChatView> {
+    const dto = await this.api.post<ChatDto>("/api/chats", { peer_username: peerUsername });
+    return this.storeChat(dto);
+  }
+
+  async createGroupChat(
+    title: string,
+    description: string | null,
+    inviteeIds: string[],
+    isChannel = false,
+    commentsEnabled = false,
+  ): Promise<ChatView> {
+    const dto = await this.api.post<ChatDto>("/api/chats/group", {
+      title,
+      description,
+      invitee_ids: inviteeIds,
+      is_channel: isChannel,
+      comments_enabled: isChannel && commentsEnabled,
+    });
+    return this.storeChat(dto);
+  }
+
+  async createSavedChat(): Promise<ChatView> {
+    const dto = await this.api.post<ChatDto>("/api/chats/saved");
+    return this.storeChat(dto);
+  }
+
+  async renameChat(chatId: string, title: string): Promise<ChatView> {
+    return this.updateChat(chatId, title, null);
+  }
+
+  async updateChatDescription(chatId: string, description: string): Promise<ChatView> {
+    return this.updateChat(chatId, null, description);
+  }
+
+  private async updateChat(
+    chatId: string,
+    title: string | null,
+    description: string | null,
+  ): Promise<ChatView> {
+    const body: Record<string, unknown> = {};
+    if (title !== null) body.title = title;
+    if (description !== null) body.description = description;
+    if (Object.keys(body).length === 0) throw new Error("нечего обновлять");
+    const dto = await this.api.patch<ChatDto>(`/api/chats/${encodeURIComponent(chatId)}`, body);
+    return this.storeChat(dto);
+  }
+
+  async leaveGroup(chatId: string): Promise<void> {
+    await this.api.post(`/api/chats/${encodeURIComponent(chatId)}/leave`);
+    await this.store.removeChat(chatId);
+    if (this.activeChatId === chatId) this.activeChatId = null;
+    this.emit({ type: "chat_removed", data: { chat_id: chatId } });
+    this.emitChats();
+    this.emitStorage();
+  }
+
+  // -- team ----------------------------------------------------------------
+
+  private async memberKeys(chatId: string): Promise<ChatMemberKeyDto[]> {
+    return this.api.get<ChatMemberKeyDto[]>(`/api/chats/${encodeURIComponent(chatId)}/members`);
+  }
+
+  async addMember(chatId: string, username: string): Promise<ChatMemberKeyDto[]> {
+    return this.api.post<ChatMemberKeyDto[]>(
+      `/api/chats/${encodeURIComponent(chatId)}/members`,
+      { username },
+    );
+  }
+
+  async kickMember(chatId: string, userId: string): Promise<ChatMemberKeyDto[]> {
+    await this.api.delete(
+      `/api/chats/${encodeURIComponent(chatId)}/members/${encodeURIComponent(userId)}`,
+    );
+    return this.memberKeys(chatId);
+  }
+
+  async setMemberRole(chatId: string, userId: string, role: string): Promise<ChatMemberKeyDto[]> {
+    await this.api.patch(
+      `/api/chats/${encodeURIComponent(chatId)}/members/${encodeURIComponent(userId)}/role`,
+      { role },
+    );
+    return this.memberKeys(chatId);
+  }
+
+  async listGroupInvites(): Promise<GroupInviteDto[]> {
+    return this.api.get<GroupInviteDto[]>("/api/group-invites");
+  }
+
+  async acceptGroupInvite(inviteId: string): Promise<ChatView> {
+    const dto = await this.api.post<ChatDto>(
+      `/api/group-invites/${encodeURIComponent(inviteId)}/accept`,
+    );
+    return this.storeChat(dto);
+  }
+
+  async declineGroupInvite(inviteId: string): Promise<GroupInviteDto[]> {
+    return this.api.post<GroupInviteDto[]>(
+      `/api/group-invites/${encodeURIComponent(inviteId)}/decline`,
+    );
+  }
+
+  async groupChatInvites(chatId: string): Promise<GroupInviteInfo[]> {
+    return this.api.get<GroupInviteInfo[]>(
+      `/api/chats/${encodeURIComponent(chatId)}/invites`,
+    );
+  }
+
+  async inviteToGroup(chatId: string, userIds: string[]): Promise<GroupInviteInfo[]> {
+    return this.api.post<GroupInviteInfo[]>(
+      `/api/chats/${encodeURIComponent(chatId)}/invites`,
+      { user_ids: userIds },
+    );
+  }
+
+  async cancelGroupInvite(chatId: string, inviteId: string): Promise<GroupInviteInfo[]> {
+    await this.api.delete(
+      `/api/chats/${encodeURIComponent(chatId)}/invites/${encodeURIComponent(inviteId)}`,
+    );
+    return this.groupChatInvites(chatId);
+  }
+
+  // -- search / directory --------------------------------------------------
+
+  async searchUsers(query: string, limit = 20): Promise<UserSearchResult[]> {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    return this.api.get<UserSearchResult[]>(
+      `/api/users/search?q=${encodeURIComponent(trimmed)}&limit=${limit}`,
+    );
+  }
+
+  async recentContacts(limit = 20): Promise<UserSearchResult[]> {
+    const me = this.requireMe();
+    const out: UserSearchResult[] = [];
+    for (const chat of this.store.listChats()) {
+      if (out.length >= limit) break;
+      if (chat.kind !== "direct" && chat.kind !== "group") continue;
+      const keys = await this.memberKeys(chat.id).catch(() => [] as ChatMemberKeyDto[]);
+      for (const key of keys) {
+        if (key.user_id === me.id || out.some((c) => c.user_id === key.user_id)) continue;
+        out.push({
+          user_id: key.user_id,
+          username: key.username,
+          display_name: key.display_name,
+          avatar_id: key.avatar_id,
+          avatar_hash: key.avatar_hash,
+        });
+        if (out.length >= limit) break;
+      }
+    }
+    return out;
+  }
+
+  searchMessages(chatId: string | null, query: string, limit = 100): SearchHit[] {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return [];
+    const hits: SearchHit[] = [];
+    const messages = [...this.store.messages.values()].sort(
+      (a, b) => b.created_at - a.created_at || b.seq - a.seq,
+    );
+    for (const message of messages) {
+      if (hits.length >= limit) break;
+      if (chatId && message.chat_id !== chatId) continue;
+      if (message.deleted || !message.body) continue;
+      const index = message.body.toLowerCase().indexOf(needle);
+      if (index < 0) continue;
+      const start = Math.max(0, index - 40);
+      const snippet = message.body.slice(start, Math.min(message.body.length, index + needle.length + 60));
+      hits.push({
+        message_id: message.id,
+        chat_id: message.chat_id,
+        chat_title: this.store.chat(message.chat_id)?.title ?? "",
+        sender_id: message.sender_id,
+        kind: message.kind,
+        seq: message.seq,
+        created_at: message.created_at,
+        snippet,
+        thread_root_id: message.thread_root_id ?? null,
+      });
+    }
+    return hits;
+  }
+
+  listChatMedia(chatId: string, category: string): MessageView[] {
+    const wanted = category === "video_note" ? "video_note" : category;
+    return this.messages(chatId).filter(
+      (message) => message.media_kind !== null && message.media_kind === wanted,
+    );
+  }
+
+  chatMediaCounts(chatId: string): MediaCategoryCount[] {
+    const counts = new Map<string, number>();
+    for (const message of this.messages(chatId)) {
+      if (!message.media_kind) continue;
+      counts.set(message.media_kind, (counts.get(message.media_kind) ?? 0) + 1);
+    }
+    return [...counts.entries()].map(([category, count]) => ({ category, count }));
+  }
+
+  // -- profile / blocked ---------------------------------------------------
+
+  async setProfile(displayName: string | null, bio: string | null): Promise<UserDto> {
+    const user = await this.api.patch<UserDto>("/api/users/me/profile", {
+      display_name: displayName,
+      bio,
+    });
+    this.me = user;
+    await this.store.setSetting("user", JSON.stringify(user));
+    return user;
+  }
+
+  async setReadReceipts(enabled: boolean): Promise<UserDto> {
+    const user = await this.api.patch<UserDto>("/api/users/me/profile", {
+      read_receipts_enabled: enabled,
+    });
+    this.me = user;
+    await this.store.setSetting("user", JSON.stringify(user));
+    return user;
+  }
+
+  async listBlockedUsers(): Promise<BlockedUserDto[]> {
+    return this.refreshBlockedUsers();
+  }
+
+  private async refreshBlockedUsers(): Promise<BlockedUserDto[]> {
+    const users = await this.api.get<BlockedUserDto[]>("/api/users/blocked");
+    this.store.setBlocked(users);
+    return users;
+  }
+
+  async blockUser(userId: string): Promise<BlockedUserDto[]> {
+    const users = await this.api.post<BlockedUserDto[]>(
+      `/api/users/${encodeURIComponent(userId)}/block`,
+    );
+    this.store.setBlocked(users);
+    return users;
+  }
+
+  async unblockUser(userId: string): Promise<BlockedUserDto[]> {
+    const users = await this.api.delete<BlockedUserDto[]>(
+      `/api/users/${encodeURIComponent(userId)}/block`,
+    );
+    this.store.setBlocked(users);
+    return users;
+  }
+
+  // -- avatars -------------------------------------------------------------
+
+  private avatarCache = new Map<string, string>();
+
+  async uploadMyAvatar(bytes: Uint8Array): Promise<AvatarUploadResponse> {
+    const sanitized = await crypto.sanitizeAvatarPhoto(bytes);
+    const payload = sanitized?.bytes ?? bytes;
+    const contentType = sanitized?.mime ?? "image/jpeg";
+    const result = await this.api.json<AvatarUploadResponse>("/api/users/me/avatar", {
+      method: "POST",
+      headers: { "Content-Type": contentType },
+      body: new Blob([bytesPart(payload)], { type: contentType }),
+    });
+    const user = this.me;
+    if (user) {
+      this.me = { ...user, avatar_id: result.avatar_id, avatar_hash: result.avatar_hash };
+      await this.store.setSetting("user", JSON.stringify(this.me));
+    }
+    return result;
+  }
+
+  async deleteMyAvatar(): Promise<void> {
+    await this.api.delete("/api/users/me/avatar");
+    if (this.me) {
+      this.me = { ...this.me, avatar_id: null, avatar_hash: null };
+      await this.store.setSetting("user", JSON.stringify(this.me));
+    }
+  }
+
+  async uploadChatAvatar(chatId: string, bytes: Uint8Array): Promise<AvatarUploadResponse> {
+    const sanitized = await crypto.sanitizeAvatarPhoto(bytes);
+    const payload = sanitized?.bytes ?? bytes;
+    const contentType = sanitized?.mime ?? "image/jpeg";
+    const result = await this.api.json<AvatarUploadResponse>(
+      `/api/chats/${encodeURIComponent(chatId)}/avatar`,
+      {
+        method: "POST",
+        headers: { "Content-Type": contentType },
+        body: new Blob([bytesPart(payload)], { type: contentType }),
+      },
+    );
+    const chat = this.store.chat(chatId);
+    if (chat) {
+      await this.store.saveChat({
+        ...chat,
+        avatar_id: result.avatar_id,
+        avatar_hash: result.avatar_hash,
+      });
+      this.emitChats();
+    }
+    return result;
+  }
+
+  async deleteChatAvatar(chatId: string): Promise<void> {
+    await this.api.delete(`/api/chats/${encodeURIComponent(chatId)}/avatar`);
+    const chat = this.store.chat(chatId);
+    if (chat) {
+      await this.store.saveChat({ ...chat, avatar_id: null, avatar_hash: null });
+      this.emitChats();
+    }
+  }
+
+  async avatarData(avatarId: string, hash: string): Promise<string> {
+    const key = `${avatarId}:${hash}`;
+    const cached = this.avatarCache.get(key);
+    if (cached) return cached;
+    const response = await this.api.bytes(`/api/avatars/${encodeURIComponent(avatarId)}`);
+    if (!response.ok) throw new Error(`аватар: ${response.status}`);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const mime = response.headers.get("content-type") ?? "image/jpeg";
+    const url = crypto.bytesToDataUrl(bytes, mime);
+    this.avatarCache.set(key, url);
+    return url;
+  }
+
+  // -- settings ------------------------------------------------------------
+
+  getSetting(key: string): string | null {
+    return this.store.getSetting(key);
+  }
+
+  async setSetting(key: string, value: string): Promise<void> {
+    await this.store.setSetting(key, value);
+  }
+
+  async engineInfo(): Promise<ProfileInfo> {
+    const identity = this.requireIdentity();
+    return {
+      profile: "Веб-приложение",
+      profile_dir: "браузер (IndexedDB)",
+      server_url: this.api.base,
+      username: this.me?.username ?? null,
+      user_id: this.me?.id ?? null,
+      identity_fingerprint: await crypto.fingerprint(identity.public_b64).catch(() => ""),
+    };
+  }
+
+  // -- security / 2FA ------------------------------------------------------
+
+  async securityStatus(): Promise<SecurityStatus> {
+    return this.api.get<SecurityStatus>("/api/security/status");
+  }
+
+  async totpSetup(currentPassword: string): Promise<TotpSetupResponse> {
+    return this.api.post<TotpSetupResponse>("/api/security/2fa/setup", {
+      current_password: currentPassword,
+    });
+  }
+
+  async totpEnable(code: string): Promise<TotpEnableResponse> {
+    return this.api.post<TotpEnableResponse>("/api/security/2fa/enable", { code: code.trim() });
+  }
+
+  async totpDisable(currentPassword: string): Promise<void> {
+    await this.api.post("/api/security/2fa/disable", { current_password: currentPassword });
+  }
+
+  async regenerateBackupCodes(currentPassword: string): Promise<BackupCodesResponse> {
+    return this.api.post<BackupCodesResponse>("/api/security/2fa/backup-codes", {
+      current_password: currentPassword,
+    });
+  }
+
+  async createRecoveryKey(currentPassword: string): Promise<string> {
+    const key = await crypto.createRecoveryKey();
+    const verifier = await crypto.recoveryVerifier(key);
+    const identity = this.requireIdentity();
+    const wrapped = await crypto.wrapIdentityForRecovery(key, this.deviceId, identity.secret_b64);
+    await this.api.put("/api/account/recovery-key", {
+      current_password: currentPassword,
+      auth_verifier: verifier,
+      wrapped_backup: wrapped,
+    });
+    return key;
+  }
+
+  async deleteRecoveryKey(currentPassword: string): Promise<void> {
+    await this.api.delete("/api/account/recovery-key", { current_password: currentPassword });
+  }
+
+  async setRecoveryMode(strict: boolean, currentPassword: string): Promise<SecurityStatus> {
+    const status = await this.api.post<SecurityStatus>("/api/account/recovery-mode", {
+      current_password: currentPassword,
+      strict,
+    });
+    if (!strict) await this.uploadIdentityEscrow();
+    return status;
+  }
+
+  private async installIdentity(deviceId: string, secretB64: string): Promise<void> {
+    if (!deviceId.trim()) throw new Error("пустой идентификатор устройства");
+    const publicB64 = await crypto.derivePublic(secretB64);
+    await this.store.setSetting("identity_secret", secretB64);
+    await this.store.setSetting("device_id", deviceId);
+    this.identity = { secret_b64: secretB64, public_b64: publicB64 };
+    this.deviceId = deviceId;
+  }
+
+  private async rebindCurrentSession(): Promise<void> {
+    const identity = this.requireIdentity();
+    await this.api.post("/api/auth/rebind-device", {
+      device_id: this.deviceId,
+      device_name: this.deviceName,
+      public_key: identity.public_b64,
+    });
+  }
+
+  async restoreIdentityFromEscrow(): Promise<boolean> {
+    const backup = await this.api.get<{ device_id: string; identity_secret: string } | null>(
+      "/api/account/identity-backup",
+    );
+    if (!backup) return false;
+    await this.installIdentity(backup.device_id, backup.identity_secret);
+    await this.rebindCurrentSession();
+    return true;
+  }
+
+  async recoverWithAdminCode(
+    username: string,
+    code: string,
+    newPassword: string,
+  ): Promise<RecoveryResultUi> {
+    await this.init();
+    const result = await this.api.post<RecoveryResponseDto>("/api/auth/recover/admin", {
+      username: username.trim(),
+      code: code.trim(),
+      new_password: newPassword,
+      device_name: this.deviceName,
+    });
+    await this.store.setSetting("token", result.session.token);
+    this.api.token = result.session.token;
+    let restored = false;
+    if (result.identity_backup) {
+      await this.installIdentity(result.identity_backup.device_id, result.identity_backup.identity_secret);
+      await this.rebindCurrentSession();
+      restored = true;
+    }
+    const user = await this.finishAuth(result.session);
+    return { user, strict: result.strict, restored_identity: restored, new_recovery_key: null };
+  }
+
+  async recoverWithKey(
+    username: string,
+    recoveryKey: string,
+    newPassword: string,
+  ): Promise<RecoveryResultUi> {
+    await this.init();
+    const verifier = await crypto.recoveryVerifier(recoveryKey.trim());
+    const result = await this.api.post<RecoveryResponseDto>("/api/auth/recover/key", {
+      username: username.trim(),
+      recovery_key_verifier: verifier,
+      new_password: newPassword,
+      device_name: this.deviceName,
+    });
+    await this.store.setSetting("token", result.session.token);
+    this.api.token = result.session.token;
+    let restored = false;
+    if (result.wrapped_backup) {
+      const backup = await crypto.unwrapIdentityWithRecovery(recoveryKey.trim(), result.wrapped_backup);
+      await this.installIdentity(backup.device_id, backup.secret_b64);
+      await this.rebindCurrentSession();
+      restored = true;
+    }
+    const user = await this.finishAuth(result.session);
+    const newKey = await this.createRecoveryKey(newPassword).catch(() => null);
+    return { user, strict: result.strict, restored_identity: restored, new_recovery_key: newKey };
+  }
+
+  // -- identity backup -----------------------------------------------------
+
+  async exportIdentityBackup(password: string): Promise<string> {
+    const identity = this.requireIdentity();
+    return crypto.exportBackup(password, this.deviceId, identity.secret_b64);
+  }
+
+  async importIdentityBackup(backup: string, password: string): Promise<string> {
+    const imported = await crypto.importBackup(backup, password);
+    await this.store.setSetting("identity_secret", imported.secret_b64);
+    await this.store.setSetting("device_id", imported.device_id);
+    this.identity = {
+      secret_b64: imported.secret_b64,
+      public_b64: await crypto.derivePublic(imported.secret_b64),
+    };
+    this.deviceId = imported.device_id;
+    return imported.device_id;
+  }
+
+  // -- admin / sessions ----------------------------------------------------
+
+  async adminUsers(): Promise<AdminUserDto[]> {
+    return this.api.get<AdminUserDto[]>("/api/admin/users");
+  }
+
+  /** Works signed out too: the API only adds a bearer token when one exists. */
+  async submitFeedback(request: FeedbackRequest): Promise<{ id: string }> {
+    return this.api.post<{ id: string }>("/api/feedback", request);
+  }
+
+  async adminFeedback(): Promise<FeedbackReportDto[]> {
+    return this.api.get<FeedbackReportDto[]>("/api/admin/feedback");
+  }
+
+  async adminSetFeedbackStatus(id: string, status: string): Promise<void> {
+    await this.api.patch(`/api/admin/feedback/${encodeURIComponent(id)}`, { status });
+  }
+
+  async adminIssueRecoveryCode(userId: string): Promise<AdminRecoveryCodeResponse> {
+    return this.api.post<AdminRecoveryCodeResponse>(
+      `/api/admin/users/${encodeURIComponent(userId)}/recovery-code`,
+    );
+  }
+
+  async adminRevokeRecoveryCodes(userId: string): Promise<void> {
+    await this.api.delete(`/api/admin/users/${encodeURIComponent(userId)}/recovery-code`);
+  }
+
+  async adminResetTotp(userId: string): Promise<void> {
+    await this.api.delete(`/api/admin/users/${encodeURIComponent(userId)}/2fa`);
+  }
+
+  async listSessions(): Promise<SessionInfo[]> {
+    return this.api.get<SessionInfo[]>("/api/auth/sessions");
+  }
+
+  async revokeSession(sessionId: string): Promise<void> {
+    await this.api.delete(`/api/auth/sessions/${encodeURIComponent(sessionId)}`);
+  }
+
+  async changePassword(
+    currentPassword: string,
+    newPassword: string,
+    revokeOtherSessions: boolean,
+  ): Promise<void> {
+    await this.api.post("/api/auth/change-password", {
+      current_password: currentPassword,
+      new_password: newPassword,
+      revoke_other_sessions: revokeOtherSessions,
+    });
+  }
+
+  async createInvite(
+    maxUses: number | null,
+    ttlHours: number | null,
+    label: string | null,
+  ): Promise<InviteCodeInfo> {
+    return this.api.post<InviteCodeInfo>("/api/admin/invites", {
+      max_uses: maxUses,
+      ttl_hours: ttlHours,
+      label: label?.trim() || null,
+    });
+  }
+
+  async listInvites(): Promise<InviteCodeInfo[]> {
+    return this.api.get<InviteCodeInfo[]>("/api/admin/invites");
+  }
+
+  async revokeInvite(code: string): Promise<void> {
+    await this.api.delete(`/api/admin/invites/${encodeURIComponent(code)}`);
+  }
+
+  // -- PIN lock ------------------------------------------------------------
+
+  pinStatus(): boolean {
+    return this.store.getSetting("pin_hash") !== null;
+  }
+
+  async setPin(pin: string): Promise<void> {
+    const { salt_b64, hash_b64 } = await crypto.hashPin(pin);
+    await this.store.setSetting("pin_salt", salt_b64);
+    await this.store.setSetting("pin_hash", hash_b64);
+  }
+
+  async verifyPin(pin: string): Promise<boolean> {
+    const hash = this.store.getSetting("pin_hash");
+    if (!hash) return true;
+    const salt = this.store.getSetting("pin_salt") ?? "";
+    return crypto.verifyPin(pin, salt, hash);
+  }
+
+  async clearPin(pin: string): Promise<boolean> {
+    if (!(await this.verifyPin(pin))) return false;
+    await this.store.setSetting("pin_hash", null);
+    await this.store.setSetting("pin_salt", null);
+    return true;
+  }
+
+  // -- ice / calls ---------------------------------------------------------
+
+  private iceCache: { config: IceConfigResponse; fetchedAt: number } | null = null;
+
+  async iceConfig(): Promise<IceConfigResponse> {
+    if (this.iceCache) {
+      const halfTtl = Math.max(this.iceCache.config.ttl_seconds, 60) * 500;
+      if (nowMs() - this.iceCache.fetchedAt < halfTtl) return this.iceCache.config;
+    }
+    try {
+      const config = await this.api.get<IceConfigResponse>("/api/calls/ice-config");
+      this.iceCache = { config, fetchedAt: nowMs() };
+      return config;
+    } catch (error) {
+      if (this.iceCache) return this.iceCache.config;
+      throw error;
+    }
+  }
+
+  startCall(chatId: string, kind: string, inviteeIds: string[]): void {
+    if (inviteeIds.length === 0) throw new Error("выберите хотя бы одного участника");
+    this.sendClientEvent("start_call", {
+      chat_id: chatId,
+      kind,
+      invitee_ids: inviteeIds,
+    });
+  }
+
+  acceptCall(callId: string): void {
+    const me = this.requireMe();
+    if (
+      this.currentCall &&
+      this.currentCall.call_id !== callId &&
+      this.currentCall.participants.some(
+        (participant) => participant.user_id === me.id && participant.state === "joined",
+      )
+    ) {
+      this.sendClientEvent("decline_call", { call_id: callId });
+      throw new Error("вы уже участвуете в другом звонке");
+    }
+    this.sendClientEvent("accept_call", { call_id: callId });
+  }
+
+  declineCall(callId: string): void {
+    this.sendClientEvent("decline_call", { call_id: callId });
+    this.forgetCall(callId);
+  }
+
+  leaveCall(callId: string): void {
+    this.sendClientEvent("leave_call", { call_id: callId });
+    this.forgetCall(callId);
+  }
+
+  endCall(callId: string): void {
+    this.sendClientEvent("end_call", { call_id: callId });
+    this.forgetCall(callId);
+  }
+
+  setCallMediaState(callId: string, muted: boolean, cameraOn: boolean, screenSharing: boolean): void {
+    this.sendClientEvent("set_call_media_state", {
+      call_id: callId,
+      muted,
+      camera_on: cameraOn,
+      screen_sharing: screenSharing,
+    });
+  }
+
+  sendCallSignal(callId: string, toUserId: string, signal: CallSignal): void {
+    this.sendClientEvent("call_signal", {
+      call_id: callId,
+      to_user_id: toUserId,
+      signal,
+    });
+  }
+
+  private forgetCall(callId: string): void {
+    if (this.currentCall?.call_id === callId) this.currentCall = null;
+  }
+
+  getActiveCall(): CallDto | null {
+    return this.currentCall;
+  }
+
+  // -- group calls (SFU) ---------------------------------------------------
+
+  async groupCallInfo(chatId: string): Promise<GroupCallInfo> {
+    return this.api.get<GroupCallInfo>(`/api/chats/${chatId}/call`);
+  }
+
+  groupCallJoin(chatId: string): void {
+    this.sendClientEvent("group_call_join", { chat_id: chatId });
+  }
+
+  groupCallSdp(chatId: string, sdp: string, kind: string): void {
+    this.sendClientEvent("group_call_sdp", { chat_id: chatId, sdp, kind });
+  }
+
+  groupCallIce(chatId: string, candidate: string): void {
+    this.sendClientEvent("group_call_ice", { chat_id: chatId, candidate });
+  }
+
+  groupCallState(
+    chatId: string,
+    muted: boolean | null,
+    cameraOn: boolean | null,
+    screenSharing: boolean | null,
+    audioLevel: number | null,
+  ): void {
+    this.sendClientEvent("group_call_state", {
+      chat_id: chatId,
+      muted,
+      camera_on: cameraOn,
+      screen_sharing: screenSharing,
+      audio_level: audioLevel,
+    });
+  }
+
+  groupCallLeave(chatId: string): void {
+    this.sendClientEvent("group_call_leave", { chat_id: chatId });
+  }
+
+  // -- device sync bundle --------------------------------------------------
+
+  async exportSyncBundle(passphrase: string): Promise<void> {
+    const payload = {
+      version: 1,
+      exported_at: nowMs(),
+      chats: this.store.listChats(),
+      messages: [...this.store.messages.values()],
+    };
+    const bundle = await crypto.exportSyncBundle(passphrase, JSON.stringify(payload));
+    await this.api.post("/api/sync/history-bundle", { bundle, target_device_id: null });
+  }
+
+  async importSyncBundle(passphrase: string): Promise<number> {
+    const bundle = await this.api.get<{ id: string; bundle: string } | null>("/api/sync/history-bundle");
+    if (!bundle) throw new Error("нет доступного пакета синхронизации (он живёт 15 минут)");
+    const json = await crypto.importSyncBundle(bundle.bundle, passphrase);
+    const payload = JSON.parse(json) as { chats?: ChatView[]; messages?: StoredMessage[] };
+    for (const chat of payload.chats ?? []) await this.store.saveChat(chat);
+    let imported = 0;
+    for (const message of payload.messages ?? []) {
+      const existing = this.store.message(message.id);
+      if (existing?.body && !message.body) continue;
+      await this.store.upsertMessage(message);
+      imported += 1;
+    }
+    this.emitChats();
+    return imported;
+  }
+
+  // -- files ---------------------------------------------------------------
+
+  async exportCachedMedia(messageId: string, suggestedName: string): Promise<string> {
+    const record = await this.store.getMedia(messageId);
+    const message = this.store.message(messageId);
+    if (!record) {
+      throw new Error(
+        message?.media_state === "expired"
+          ? "файл больше недоступен"
+          : "файла нет в локальном кэше",
+      );
+    }
+    const name = suggestedName.trim() || message?.media_name || `file-${messageId.slice(0, 8)}`;
+    const url = URL.createObjectURL(record.blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = name;
+    anchor.rel = "noopener";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    return name;
+  }
+
+  /**
+   * Pull one attachment into IndexedDB and keep it there. The card only offers
+   * «Открыть» after this resolves, and every later tap reads the local blob, so
+   * the relay is contacted exactly once per device.
+   */
+  async downloadFile(messageId: string): Promise<DownloadedFile> {
+    const message = this.store.message(messageId);
+    if (!message) throw new Error("Сообщение не найдено");
+    const total = message.media_size ?? 0;
+    if (message.file_downloaded) {
+      const cached = await this.store.getMedia(messageId);
+      if (cached) {
+        const file = this.downloadedFileOf(message, cached.size, cached.mime);
+        this.emitFileProgress(messageId, message.chat_id, "ready", cached.size, cached.size, file.file_name);
+        return file;
+      }
+    }
+    if (message.media_state === "expired") {
+      throw new Error("Срок хранения файла на сервере истёк");
+    }
+    const mediaId = message.media_id;
+    if (!mediaId) throw new Error("У сообщения нет вложения");
+    if (this.fileDownloadAborts.has(messageId)) throw new Error("Файл уже скачивается");
+
+    const controller = new AbortController();
+    this.fileDownloadAborts.set(messageId, controller);
+    let received = 0;
+    let reported = -1;
+    let reportedAt = 0;
+    const report = (value: number, expected: number, force = false) => {
+      const now = Date.now();
+      const percent = expected > 0 ? Math.min(100, Math.floor((value / expected) * 100)) : -1;
+      if (!force && now - reportedAt < 100 && percent === reported) return;
+      reported = percent;
+      reportedAt = now;
+      this.emitFileProgress(messageId, message.chat_id, "downloading", value, expected || total);
+    };
+
+    try {
+      report(0, total, true);
+      const raw = await this.streamBlob(
+        mediaId,
+        controller.signal,
+        (value, expected) => {
+          received = value;
+          report(value, expected);
+        },
+      );
+      received = raw.length;
+      this.emitFileProgress(messageId, message.chat_id, "decrypting", raw.length, raw.length || total);
+
+      let bytes = raw;
+      let payload: MessagePayload | null = null;
+      if (message.e2e_json) {
+        payload = await this.decryptPayload(message.chat_id, JSON.parse(message.e2e_json)).catch(() => null);
+      }
+      if (payload) {
+        if (!payload.media_key_b64 || !payload.media_nonce_b64) {
+          throw new Error("В сообщении нет ключа файла");
+        }
+        bytes = await crypto.decryptMedia(raw, payload.media_key_b64, payload.media_nonce_b64);
+        if (payload.media_plaintext_sha256) {
+          const digest = await crypto.sha256(bytes);
+          if (digest !== payload.media_plaintext_sha256) {
+            throw new Error("Файл повреждён при передаче");
+          }
+        }
+      }
+
+      const mime = resolveMediaMime({
+        declared: payload?.media_mime ?? message.media_mime,
+        filename: payload?.media_file_name ?? message.media_name,
+        kind: "file",
+        bytes,
+      });
+      const blob = new Blob([bytesPart(bytes)], { type: mime });
+      await this.store.putMedia({
+        message_id: messageId,
+        media_id: mediaId,
+        mime,
+        size: bytes.length,
+        blob,
+      });
+      const current = this.store.message(messageId) ?? message;
+      const updated: StoredMessage = {
+        ...current,
+        media_state: "local",
+        media_mime: mime,
+        media_size: bytes.length,
+        media_name: payload?.media_file_name ?? current.media_name,
+        file_downloaded: true,
+        file_saved_name:
+          current.file_saved_name ?? payload?.media_file_name ?? current.media_name ?? `file-${messageId.slice(0, 8)}`,
+      };
+      await this.store.upsertMessage(updated);
+      await this.api.post(`/api/media/${encodeURIComponent(mediaId)}/delivered`).catch(() => undefined);
+      this.emitStorage();
+      const file = this.downloadedFileOf(updated, bytes.length, mime);
+      this.emitFileProgress(messageId, message.chat_id, "ready", bytes.length, bytes.length, file.file_name);
+      return file;
+    } catch (error) {
+      if (controller.signal.aborted) {
+        this.emitFileProgress(messageId, message.chat_id, "cancelled", received, total);
+        throw new Error("Загрузка отменена");
+      }
+      const text = errorText(error);
+      if (/404|истёк/i.test(text)) {
+        const current = this.store.message(messageId) ?? message;
+        await this.store.upsertMessage({ ...current, media_state: "expired" });
+      }
+      diag.warn("media", "file download failed", { message_id: messageId, error: text });
+      this.emitFileProgress(messageId, message.chat_id, "failed", received, total, null, text);
+      throw error;
+    } finally {
+      this.fileDownloadAborts.delete(messageId);
+    }
+  }
+
+  cancelFileDownload(messageId: string): void {
+    this.fileDownloadAborts.get(messageId)?.abort();
+  }
+
+  /** Opens the local copy only; a missing blob never triggers a new download. */
+  async openDownloadedFile(messageId: string): Promise<void> {
+    const record = await this.store.getMedia(messageId);
+    const message = this.store.message(messageId);
+    if (!record) {
+      throw new Error(
+        message?.media_state === "expired"
+          ? "Файл больше недоступен на сервере"
+          : "Файл не найден на этом устройстве — скачайте его заново",
+      );
+    }
+    const url = URL.createObjectURL(record.blob);
+    const opened = window.open(url, "_blank", "noopener");
+    if (!opened) {
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.target = "_blank";
+      anchor.rel = "noopener";
+      anchor.download = this.fileSavedName(message);
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    }
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+
+  /** Browsers cannot reveal a folder: «Открыть папку» becomes «Сохранить» on the web. */
+  async revealDownloadedFile(messageId: string): Promise<void> {
+    await this.saveDownloadedFile(messageId);
+  }
+
+  async saveDownloadedFile(messageId: string): Promise<void> {
+    const record = await this.store.getMedia(messageId);
+    const message = this.store.message(messageId);
+    if (!record) throw new Error("Файл не найден на этом устройстве — скачайте его заново");
+    const name = this.fileSavedName(message);
+    const url = URL.createObjectURL(record.blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = name;
+    anchor.rel = "noopener";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
+
+  /** «В Файлы»/«Поделиться»: the system sheet when it accepts files, else a save. */
+  async shareDownloadedFile(messageId: string): Promise<void> {
+    const record = await this.store.getMedia(messageId);
+    const message = this.store.message(messageId);
+    if (!record) throw new Error("Файл не найден на этом устройстве — скачайте его заново");
+    const name = this.fileSavedName(message);
+    if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+      try {
+        const file = new File([record.blob], name, { type: record.mime || "application/octet-stream" });
+        if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: name });
+          return;
+        }
+      } catch (error) {
+        // The user closed the sheet or the platform refused the file: fall back
+        // to a plain save so the button is never a dead end.
+        diag.warn("media", "file share failed", { message_id: messageId, error: errorText(error) });
+      }
+    }
+    await this.saveDownloadedFile(messageId);
+  }
+
+  private fileSavedName(message: StoredMessage | null | undefined): string {
+    if (!message) return "file";
+    return (
+      message.file_saved_name ??
+      message.media_name ??
+      `file-${message.id.slice(0, 8)}`
+    );
+  }
+
+  private downloadedFileOf(
+    message: StoredMessage,
+    size: number,
+    mime: string,
+  ): DownloadedFile {
+    return {
+      message_id: message.id,
+      chat_id: message.chat_id,
+      path: "",
+      file_name: this.fileSavedName(message),
+      size_bytes: size,
+      mime,
+      created_at: Date.now(),
+    };
+  }
+
+  private emitFileProgress(
+    messageId: string,
+    chatId: string,
+    stage: FileDownloadStage,
+    received: number,
+    total: number,
+    savedName?: string | null,
+    error?: string | null,
+  ): void {
+    this.emit({
+      type: "file_download_progress",
+      data: {
+        message_id: messageId,
+        chat_id: chatId,
+        stage,
+        received,
+        total,
+        saved_name: savedName ?? null,
+        error: error ?? null,
+      },
+    });
+  }
+
+  /** Stream a relay blob so the bar moves with real bytes, not guesses. */
+  private async streamBlob(
+    mediaId: string,
+    signal: AbortSignal,
+    onProgress: (received: number, total: number) => void,
+  ): Promise<Uint8Array> {
+    const path = `/api/media/${encodeURIComponent(mediaId)}`;
+    let response: Response;
+    try {
+      response = await this.api.stream(path, signal);
+    } catch (error) {
+      if (signal.aborted) throw new Error("Загрузка отменена");
+      throw error;
+    }
+    if (response.status === 404) throw new Error("Срок хранения файла на сервере истёк");
+    if (!response.ok) throw new Error(`Не удалось скачать файл (HTTP ${response.status})`);
+    const declared = Number(response.headers.get("Content-Length") ?? 0);
+    const reader = response.body?.getReader();
+    const parts: Uint8Array[] = [];
+    let received = 0;
+    if (reader) {
+      for (;;) {
+        let chunk: ReadableStreamReadResult<Uint8Array>;
+        try {
+          chunk = await reader.read();
+        } catch (error) {
+          if (signal.aborted) throw new Error("Загрузка отменена");
+          throw error;
+        }
+        if (chunk.done) break;
+        const value = chunk.value;
+        if (value && value.length > 0) {
+          parts.push(value);
+          received += value.length;
+          onProgress(received, declared);
+        }
+      }
+    } else {
+      const all = new Uint8Array(await response.arrayBuffer());
+      parts.push(all);
+      received = all.length;
+      onProgress(received, declared);
+    }
+    const bytes = new Uint8Array(received);
+    let offset = 0;
+    for (const part of parts) {
+      bytes.set(part, offset);
+      offset += part.length;
+    }
+    return bytes;
+  }
+
+  // -- web push ------------------------------------------------------------
+
+  async vapidPublicKey(): Promise<{ public_key: string; enabled: boolean }> {
+    return this.api.get<{ public_key: string; enabled: boolean }>("/api/push/vapid-public-key");
+  }
+
+  async subscribeWebPush(subscription: {
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+  }): Promise<{ id: string }> {
+    return this.api.post<{ id: string }>("/api/push/web-subscribe", subscription);
+  }
+
+  async unsubscribeWebPush(): Promise<void> {
+    await this.api.delete("/api/push/web-subscribe");
+  }
+
+  // -- updates (PWA: served assets refresh themselves) ----------------------
+
+  currentPlatform(): string {
+    return "web";
+  }
+
+  appVersion(): string {
+    return APP_VERSION;
+  }
+
+  async checkUpdate(): Promise<ReleaseInfo | null> {
+    return null;
+  }
+}
+
+/** Normalise an invite URL, deep link or bare code to the canonical code. */
+export function extractInviteCode(input: string): string {
+  const value = input.trim();
+  if (!value) return "";
+  const deep = /^(?:svyaz|messeger):\/\/invite\/([A-Za-z0-9]+)/i.exec(value);
+  if (deep) return deep[1].toUpperCase();
+  const url = /\/invite\/([A-Za-z0-9]+)/i.exec(value);
+  if (url) return url[1].toUpperCase();
+  return value.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+}

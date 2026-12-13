@@ -1,0 +1,1685 @@
+import BrandLogo from "./BrandLogo";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { invoke } from "../bridge";
+import { diag } from "../diagnostics";
+import { formatBytes } from "../format";
+import type {
+  AdminUserDto,
+  BlockedUserDto,
+  InviteCodeInfo,
+  ReleaseInfo,
+  ServerInfoResponse,
+  SessionInfo,
+  StorageStats,
+  Theme,
+  UserDto,
+} from "../types";
+import type { PushState as WebPushState } from "../web/push";
+import StorageSettings from "./StorageSettings";
+import TransportSettingsCard from "./TransportSettings";
+import AudioSettingsCard from "./AudioSettingsCard";
+import { AdminFeedback, DiagnosticsPanel, FeedbackCard } from "./SupportSettings";
+import { SupportProjectCard } from "./SupportProject";
+import SecuritySettings from "./SecuritySettings";
+import Avatar from "./Avatar";
+import { ChevronLeftIcon } from "./icons";
+import Icon from "./Icon";
+import { UpdatePanel } from "./UpdateModal";
+import { currentVersionMessage, resolveUpdateCheck } from "../updateCheck";
+import { isWindowsDesktop } from "../windowsDesktop";
+import type { AndroidPermissionsStatus } from "../androidPermissions";
+import {
+  getAndroidPermissionsStatus,
+  getNotificationStatus,
+  isNativeAndroid,
+  openAppSettings,
+  openFullScreenIntentSettings,
+  openSystemNotificationSettings,
+  requestAndroidRuntimePermissions,
+  requestIgnoreBatteryOptimizations,
+  requestNotificationPermission,
+  setBackgroundServiceEnabled,
+  showNativeTestNotification,
+  type NotificationStatus,
+} from "../native";
+
+function formatDate(ms: number | null | undefined): string {
+  if (!ms) return "—";
+  return new Date(ms).toLocaleString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function PasswordAndDevices({ onLogout }: { onLogout: () => Promise<void> }) {
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [sessionsBusy, setSessionsBusy] = useState(false);
+
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmNewPassword, setConfirmNewPassword] = useState("");
+  const [revokeOthers, setRevokeOthers] = useState(true);
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [passwordMessage, setPasswordMessage] = useState<string | null>(null);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+
+  const loadSessions = async () => {
+    setSessionsBusy(true);
+    try {
+      setSessions(await invoke<SessionInfo[]>("list_sessions"));
+      setSessionsError(null);
+    } catch (err) {
+      setSessionsError(String(err));
+    } finally {
+      setSessionsBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadSessions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function submitPassword(event: React.FormEvent) {
+    event.preventDefault();
+    setPasswordError(null);
+    setPasswordMessage(null);
+    if (newPassword.length < 8) {
+      setPasswordError("Новый пароль должен содержать минимум 8 символов");
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setPasswordError("Новые пароли не совпадают");
+      return;
+    }
+    setPasswordBusy(true);
+    try {
+      await invoke("change_password", {
+        currentPassword,
+        newPassword,
+        revokeOtherSessions: revokeOthers,
+      });
+      setPasswordMessage(
+        revokeOthers ? "Пароль изменён, остальные сессии завершены" : "Пароль изменён",
+      );
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmNewPassword("");
+      await loadSessions();
+    } catch (err) {
+      setPasswordError(String(err));
+    } finally {
+      setPasswordBusy(false);
+    }
+  }
+
+  async function revokeSession(session: SessionInfo) {
+    try {
+      await invoke("revoke_session", { sessionId: session.id });
+      await loadSessions();
+    } catch (err) {
+      setSessionsError(String(err));
+    }
+  }
+
+  return (
+    <>
+      <div className="card">
+        <div className="setting-title">Смена пароля</div>
+        <form className="security-form" onSubmit={submitPassword}>
+          <label className="field">
+            <span className="muted small">Текущий пароль</span>
+            <input
+              type="password"
+              value={currentPassword}
+              onChange={(event) => setCurrentPassword(event.target.value)}
+              autoComplete="current-password"
+            />
+          </label>
+          <label className="field">
+            <span className="muted small">Новый пароль</span>
+            <input
+              type="password"
+              value={newPassword}
+              onChange={(event) => setNewPassword(event.target.value)}
+              placeholder="минимум 8 символов"
+              autoComplete="new-password"
+            />
+          </label>
+          <label className="field">
+            <span className="muted small">Повторите новый пароль</span>
+            <input
+              type="password"
+              value={confirmNewPassword}
+              onChange={(event) => setConfirmNewPassword(event.target.value)}
+              autoComplete="new-password"
+            />
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={revokeOthers}
+              onChange={(event) => setRevokeOthers(event.target.checked)}
+            />
+            <span>Завершить остальные сессии</span>
+          </label>
+          <button type="submit" className="primary" disabled={passwordBusy}>
+            {passwordBusy ? "Сохранение…" : "Изменить пароль"}
+          </button>
+          {passwordError && <div className="login-error">{passwordError}</div>}
+          {passwordMessage && <div className="muted small">{passwordMessage}</div>}
+        </form>
+      </div>
+
+      <div className="card">
+        <div className="setting-title">Активные устройства</div>
+        <p className="muted small">
+          Каждый вход создаёт отдельное устройство. Завершение сессии сразу закрывает
+          её подключение к серверу.
+        </p>
+        {sessionsError && <div className="login-error">{sessionsError}</div>}
+        <div className="session-list">
+          {sessions.map((session) => (
+            <div className="session-row" key={session.id}>
+              <div className="session-main">
+                <div className="session-name">
+                  {session.device_name || "Устройство"}
+                  {session.is_current && (
+                    <span className="session-badge">Текущее</span>
+                  )}
+                  {session.has_e2e_key === false && (
+                    <span
+                      className="session-badge session-badge-warn"
+                      title="Устройство не получает зашифрованные сообщения"
+                    >
+                      без ключа
+                    </span>
+                  )}
+                </div>
+                <div className="muted small">
+                  Вход: {formatDate(session.created_at)}
+                  {session.last_used_at
+                    ? ` · активна: ${formatDate(session.last_used_at)}`
+                    : ""}
+                </div>
+              </div>
+              {!session.is_current && (
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={sessionsBusy}
+                  onClick={() => void revokeSession(session)}
+                >
+                  Завершить
+                </button>
+              )}
+            </div>
+          ))}
+          {!sessions.length && !sessionsError && (
+            <div className="muted small">{sessionsBusy ? "Загрузка…" : "Сессий нет"}</div>
+          )}
+        </div>
+      </div>
+
+      <div className="card">
+        <button className="danger logout-button" onClick={() => void onLogout()}>
+          Выйти из аккаунта
+        </button>
+      </div>
+    </>
+  );
+}
+
+function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
+  const [pinEnabled, setPinEnabled] = useState(false);
+  const [pin, setPin] = useState("");
+  const [pinConfirm, setPinConfirm] = useState("");
+  const [pinCurrent, setPinCurrent] = useState("");
+  const [pinMessage, setPinMessage] = useState<string | null>(null);
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinBusy, setPinBusy] = useState(false);
+
+  const [blocked, setBlocked] = useState<BlockedUserDto[]>([]);
+  const [blockedError, setBlockedError] = useState<string | null>(null);
+
+  const loadBlocked = async () => {
+    try {
+      setBlocked(await invoke<BlockedUserDto[]>("list_blocked_users"));
+      setBlockedError(null);
+    } catch (err) {
+      setBlockedError(String(err));
+    }
+  };
+
+  useEffect(() => {
+    void invoke<boolean>("pin_status")
+      .then(setPinEnabled)
+      .catch(() => undefined);
+    void loadBlocked();
+  }, []);
+
+  async function enablePin(event: React.FormEvent) {
+    event.preventDefault();
+    setPinError(null);
+    setPinMessage(null);
+    if (!/^\d{4,8}$/.test(pin)) {
+      setPinError("ПИН-код — от 4 до 8 цифр");
+      return;
+    }
+    if (pin !== pinConfirm) {
+      setPinError("ПИН-коды не совпадают");
+      return;
+    }
+    setPinBusy(true);
+    try {
+      await invoke("set_pin", { pin });
+      setPinEnabled(true);
+      setPin("");
+      setPinConfirm("");
+      setPinMessage("ПИН-код установлен");
+    } catch (err) {
+      setPinError(String(err));
+    } finally {
+      setPinBusy(false);
+    }
+  }
+
+  async function disablePin() {
+    setPinError(null);
+    setPinMessage(null);
+    setPinBusy(true);
+    try {
+      const ok = await invoke<boolean>("clear_pin", { pin: pinCurrent });
+      if (!ok) {
+        setPinError("Неверный ПИН-код");
+        return;
+      }
+      setPinEnabled(false);
+      setPinCurrent("");
+      setPinMessage("ПИН-код отключён");
+    } catch (err) {
+      setPinError(String(err));
+    } finally {
+      setPinBusy(false);
+    }
+  }
+
+  async function unblock(userId: string) {
+    try {
+      await invoke("unblock_user", { userId });
+      await loadBlocked();
+      onBlockedChanged();
+    } catch (err) {
+      setBlockedError(String(err));
+    }
+  }
+
+  return (
+    <>
+      <div className="card">
+        <div className="setting-title">ПИН-код приложения</div>
+        <p className="muted small">
+          Локальная блокировка на этом устройстве. ПИН-код запрашивается при каждом
+          запуске.
+        </p>
+        {pinEnabled ? (
+          <div className="security-form">
+            <label className="field">
+              <span className="muted small">Текущий ПИН-код</span>
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                value={pinCurrent}
+                onChange={(event) =>
+                  setPinCurrent(event.target.value.replace(/\D/g, "").slice(0, 8))
+                }
+              />
+            </label>
+            <button
+              className="danger"
+              disabled={pinBusy || pinCurrent.length < 4}
+              onClick={() => void disablePin()}
+            >
+              Отключить ПИН-код
+            </button>
+          </div>
+        ) : (
+          <form className="security-form" onSubmit={enablePin}>
+            <label className="field">
+              <span className="muted small">Новый ПИН-код (4–8 цифр)</span>
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                value={pin}
+                onChange={(event) => setPin(event.target.value.replace(/\D/g, "").slice(0, 8))}
+              />
+            </label>
+            <label className="field">
+              <span className="muted small">Повторите ПИН-код</span>
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                value={pinConfirm}
+                onChange={(event) =>
+                  setPinConfirm(event.target.value.replace(/\D/g, "").slice(0, 8))
+                }
+              />
+            </label>
+            <button type="submit" className="primary" disabled={pinBusy}>
+              {pinBusy ? "Сохранение…" : "Установить ПИН-код"}
+            </button>
+          </form>
+        )}
+        {pinError && <div className="login-error">{pinError}</div>}
+        {pinMessage && <div className="muted small">{pinMessage}</div>}
+      </div>
+
+      <div className="card">
+        <div className="setting-title">Чёрный список</div>
+        <p className="muted small">
+          Сообщения заблокированных пользователей не показываются и не считаются
+          непрочитанными. Заблокировать можно из карточки чата.
+        </p>
+        {blockedError && <div className="login-error">{blockedError}</div>}
+        <div className="session-list">
+          {blocked.map((user) => (
+            <div className="session-row" key={user.user_id}>
+              <div className="session-main">
+                <div className="session-name">{user.display_name || user.username}</div>
+                <div className="muted small">@{user.username}</div>
+              </div>
+              <button className="ghost" onClick={() => void unblock(user.user_id)}>
+                Разблокировать
+              </button>
+            </div>
+          ))}
+          {!blocked.length && <div className="muted small">Никого не заблокировали</div>}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function inviteLink(invite: InviteCodeInfo): string {
+  return invite.invite_url || invite.deep_link || invite.code;
+}
+
+function AdminAccess() {
+  const [invites, setInvites] = useState<InviteCodeInfo[]>([]);
+  const [users, setUsers] = useState<AdminUserDto[]>([]);
+  const [label, setLabel] = useState("");
+  const [maxUses, setMaxUses] = useState(1);
+  const [ttlHours, setTtlHours] = useState<number | null>(24);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+  const [created, setCreated] = useState<InviteCodeInfo | null>(null);
+  const [pendingTotp, setPendingTotp] = useState<string | null>(null);
+  const [recovery, setRecovery] = useState<{
+    userId: string;
+    username: string;
+    code: string;
+    expiresAt: number;
+  } | null>(null);
+  const [adminNotice, setAdminNotice] = useState<string | null>(null);
+
+  const load = async () => {
+    try {
+      const [list, people] = await Promise.all([
+        invoke<InviteCodeInfo[]>("list_invites"),
+        invoke<AdminUserDto[]>("admin_users"),
+      ]);
+      setInvites(list);
+      setUsers(people);
+      setError(null);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function copy(value: string, key: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(key);
+      window.setTimeout(() => setCopied((current) => (current === key ? null : current)), 2500);
+    } catch {
+      setError("Не удалось скопировать — выделите ссылку вручную");
+    }
+  }
+
+  async function createInvite() {
+    setBusy(true);
+    setError(null);
+    try {
+      const invite = await invoke<InviteCodeInfo>("create_invite", {
+        maxUses,
+        ttlHours,
+        label: label.trim() || null,
+      });
+      setCreated(invite);
+      setLabel("");
+      setInvites(await invoke<InviteCodeInfo[]>("list_invites"));
+      await copy(inviteLink(invite), invite.code);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revoke(code: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      await invoke("revoke_invite", { code });
+      setInvites(await invoke<InviteCodeInfo[]>("list_invites"));
+      if (created?.code === code) setCreated(null);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const active = invites.filter((invite) => !invite.revoked);
+
+  async function issueRecovery(user: AdminUserDto) {
+    setBusy(true);
+    setError(null);
+    setAdminNotice(null);
+    try {
+      const response = await invoke<{ code: string; expires_at: number }>(
+        "admin_issue_recovery_code",
+        { userId: user.user_id },
+      );
+      setRecovery({
+        userId: user.user_id,
+        username: user.username,
+        code: response.code,
+        expiresAt: response.expires_at,
+      });
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resetTotp(userId: string, username: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      await invoke("admin_reset_totp", { userId });
+      setPendingTotp(null);
+      setAdminNotice(`Двухфакторная защита сброшена для @${username}`);
+      setUsers(await invoke<AdminUserDto[]>("admin_users"));
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revokeRecoveryCode(userId: string) {
+    setBusy(true);
+    try {
+      await invoke("admin_revoke_recovery_codes", { userId });
+      setRecovery(null);
+      setAdminNotice("Код восстановления отозван");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="card admin-access" id="settings-invites">
+      <div className="setting-title">Приглашения и доступ</div>
+      <p className="muted small">
+        Новые участники могут зарегистрироваться только по приглашению. Ссылку можно
+        отправить в любом мессенджере — она откроет приложение.
+      </p>
+
+      <div className="invite-create">
+        <label className="field compact invite-label-field">
+          <span className="muted small">Кому</span>
+          <input
+            value={label}
+            onChange={(event) => setLabel(event.target.value)}
+            maxLength={64}
+            placeholder="например, Анна"
+          />
+        </label>
+        <div className="field compact">
+          <span className="muted small">Использований</span>
+          <div className="segmented" role="group" aria-label="Сколько раз можно использовать">
+            {[1, 5, 10].map((value) => (
+              <button
+                key={value}
+                type="button"
+                className={maxUses === value ? "active" : ""}
+                onClick={() => setMaxUses(value)}
+              >
+                {value}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="field compact">
+          <span className="muted small">Срок</span>
+          <div className="segmented" role="group" aria-label="Срок действия ссылки">
+            {[
+              { hours: 24, label: "24 часа" },
+              { hours: 168, label: "7 дней" },
+              { hours: null, label: "Бессрочно" },
+            ].map((option) => (
+              <button
+                key={option.label}
+                type="button"
+                className={ttlHours === option.hours ? "active" : ""}
+                onClick={() => setTtlHours(option.hours)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <button type="button" className="primary" disabled={busy} onClick={() => void createInvite()}>
+        {busy ? "Создание…" : "Создать ссылку-приглашение"}
+      </button>
+      {error && <div className="login-error">{error}</div>}
+
+      {created && (
+        <div className="invite-created">
+          <div className="muted small">Готовая ссылка</div>
+          <div className="invite-link-row">
+            <span className="mono invite-link-text">{inviteLink(created)}</span>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => void copy(inviteLink(created), created.code)}
+            >
+              {copied === created.code ? "Скопировано" : "Скопировать"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="invite-list">
+        {active.map((invite) => (
+          <div className="invite-row" key={invite.code}>
+            <div className="invite-row-main">
+              <div className="invite-row-title">
+                {invite.label?.trim() || "Без названия"}
+                <span className="muted small">
+                  {" "}
+                  · {invite.uses}/{invite.max_uses}
+                  {invite.expires_at
+                    ? ` · до ${formatDate(invite.expires_at)}`
+                    : " · бессрочная"}
+                </span>
+              </div>
+              <div className="mono small invite-link-text muted">{inviteLink(invite)}</div>
+            </div>
+            <div className="invite-actions">
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => void copy(inviteLink(invite), invite.code)}
+              >
+                {copied === invite.code ? "Скопировано" : "Скопировать"}
+              </button>
+              <button
+                type="button"
+                className="ghost danger-text"
+                disabled={busy}
+                onClick={() => void revoke(invite.code)}
+              >
+                Отозвать
+              </button>
+            </div>
+          </div>
+        ))}
+        {!active.length && <div className="muted small">Активных ссылок пока нет</div>}
+      </div>
+
+      <div className="admin-users">
+        <div className="setting-title">Зарегистрированные ({users.length})</div>
+        <div className="admin-users-list">
+          {users.map((user) => (
+            <div className="admin-user-row" key={user.user_id}>
+              <div className="admin-user-main">
+                <span className="admin-user-name">{user.display_name || user.username}</span>
+                <span className="muted small">@{user.username}</span>
+                {user.is_server_admin && <span className="session-badge">Админ</span>}
+                {user.totp_enabled && <span className="session-badge">2FA</span>}
+                {user.backup_mode === "strict" && (
+                  <span className="session-badge">Приватность</span>
+                )}
+              </div>
+              <div className="admin-user-actions">
+                <span className="muted small">{formatDate(user.created_at)}</span>
+                {pendingTotp === user.user_id ? (
+                  <span className="invite-actions">
+                    <span className="muted small">Сбросить 2FA?</span>
+                    <button
+                      type="button"
+                      className="ghost danger-text"
+                      disabled={busy}
+                      onClick={() => void resetTotp(user.user_id, user.username)}
+                    >
+                      Да
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={() => setPendingTotp(null)}
+                    >
+                      Нет
+                    </button>
+                  </span>
+                ) : (
+                  <span className="invite-actions">
+                    <button
+                      type="button"
+                      className="ghost small-btn"
+                      disabled={busy}
+                      onClick={() => void issueRecovery(user)}
+                    >
+                      Сброс пароля
+                    </button>
+                    {user.totp_enabled && (
+                      <button
+                        type="button"
+                        className="ghost small-btn danger-text"
+                        disabled={busy}
+                        onClick={() => setPendingTotp(user.user_id)}
+                      >
+                        Сбросить 2FA
+                      </button>
+                    )}
+                  </span>
+                )}
+              </div>
+            </div>
+          ))}
+          {!users.length && <div className="muted small">Пока никого нет</div>}
+        </div>
+        {adminNotice && (
+          <div className="muted small" role="status">
+            {adminNotice}
+          </div>
+        )}
+      </div>
+
+      {recovery && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Код восстановления"
+        >
+          <div className="modal">
+            <div className="modal-head">
+              <h3>Код восстановления доступа</h3>
+              <button
+                type="button"
+                className="icon"
+                onClick={() => setRecovery(null)}
+              >
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            <p className="muted small">
+              Передайте этот одноразовый код пользователю @{recovery.username} по
+              доверенному каналу. Код действует до {formatDate(recovery.expiresAt)} и
+              работает один раз.
+            </p>
+            <div className="totp-secret">
+              <code className="mono">{recovery.code}</code>
+              <button
+                type="button"
+                className="ghost small-btn"
+                onClick={() => void copy(recovery.code, "recovery")}
+              >
+                {copied === "recovery" ? "Скопировано" : "Скопировать"}
+              </button>
+            </div>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="ghost danger-text"
+                disabled={busy}
+                onClick={() => void revokeRecoveryCode(recovery.userId)}
+              >
+                Отозвать код
+              </button>
+              <button type="button" className="primary" onClick={() => setRecovery(null)}>
+                Готово
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UpdateSettings() {
+  const [platform, setPlatform] = useState("");
+  const [release, setRelease] = useState<ReleaseInfo | null>(null);
+  const [checked, setChecked] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [currentVersion, setCurrentVersion] = useState("");
+  const [serverProtocol, setServerProtocol] = useState<ServerInfoResponse | null>(null);
+
+  useEffect(() => {
+    void invoke<string>("current_platform")
+      .then(setPlatform)
+      .catch(() => setPlatform("windows"));
+  }, []);
+
+  useEffect(() => {
+    void invoke<string>("app_version")
+      .then((value) => setCurrentVersion(value))
+      .catch(() => setCurrentVersion(""));
+  }, []);
+
+  useEffect(() => {
+    void invoke<ServerInfoResponse>("server_info")
+      .then(setServerProtocol)
+      .catch(() => setServerProtocol(null));
+  }, []);
+
+  async function check() {
+    if (!platform) return;
+    setBusy(true);
+    setError(null);
+    setRelease(null);
+    setChecked(false);
+    try {
+      const latest = await invoke<ReleaseInfo | null>("check_update", { platform });
+      const version = currentVersion || (await invoke<string>("app_version"));
+      if (!currentVersion) setCurrentVersion(version);
+      // A published build that is the same as (or older than) the installed one
+      // is not an update: never offer to download the current version again.
+      const status = resolveUpdateCheck(latest, version);
+      setRelease(status.kind === "available" ? status.release : null);
+      setChecked(true);
+    } catch (err) {
+      // The technical text (timeout, DNS, 5xx) is useful in the diagnostics log
+      // but confusing in the UI: show one clear sentence and keep the detail
+      // out of the way.
+      diag.error("updates", "check_update failed", { error: String(err) });
+      setError(
+        "Не удалось проверить обновления. Проверьте подключение к интернету и повторите попытку.",
+      );
+      setRelease(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const clientProtocol = 2;
+  const minProtocol = serverProtocol?.min_protocol_version ?? 0;
+  const unsupported = minProtocol > clientProtocol;
+
+  return (
+    <div className="card" id="settings-updates">
+      <div className="setting-title">Обновление приложения</div>
+      <p className="muted small">
+        Новая версия скачивается с вашего сервера, проверяется по подписи и устанавливается
+        автоматически.
+      </p>
+      {unsupported && (
+        <div className="toast notice" style={{ position: "static", marginBottom: 8 }}>
+          Сервер требует более новую версию приложения. Установите обновление ниже —
+          новые функции сейчас недоступны.
+        </div>
+      )}
+      <div className="profile-actions">
+        <button className="ghost" disabled={busy || !platform} onClick={() => void check()}>
+          {busy ? "Проверяем…" : "Проверить обновления"}
+        </button>
+      </div>
+      {checked && !release && !error && (
+        <div className="muted small">{currentVersionMessage(currentVersion)}</div>
+      )}
+      {release && <UpdatePanel release={release} />}
+      {error && <div className="login-error">{error}</div>}
+    </div>
+  );
+}
+
+export default function SettingsScreen({
+  stats,
+  limits,
+  me,
+  theme,
+  notifySound,
+  notifyShowText,
+  desktopToastEnabled,
+  onTheme,
+  onNotify,
+  onNotifyShowText,
+  onDesktopToast,
+  onAvatarUpload,
+  onAvatarDelete,
+  onSaveProfile,
+  onReadReceipts,
+  onLogout,
+  onBlockedChanged,
+  onLimit,
+  onClear,
+  onClearFiltered,
+  onBack,
+}: {
+  stats: StorageStats | null;
+  limits: number[];
+  me: UserDto | null;
+  theme: Theme;
+  notifySound: boolean;
+  notifyShowText: boolean;
+  desktopToastEnabled: boolean;
+  onTheme: (theme: Theme) => void;
+  onNotify: (enabled: boolean) => void;
+  onNotifyShowText: (enabled: boolean) => void;
+  onDesktopToast: (enabled: boolean) => void;
+  onAvatarUpload: (file: File) => void;
+  onAvatarDelete: () => void;
+  onSaveProfile: (displayName: string, bio: string) => Promise<void>;
+  onReadReceipts: (enabled: boolean) => void;
+  onLogout: () => Promise<void>;
+  onBlockedChanged: () => void;
+  onLimit: (bytes: number) => Promise<void>;
+  onClear: () => Promise<void>;
+  onClearFiltered: (
+    chatId: string | null,
+    types: string[],
+    includeProtected: boolean,
+  ) => Promise<void>;
+  onBack: () => void;
+}) {
+  const limit = stats?.limit_bytes ?? 1;
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const [displayNameDraft, setDisplayNameDraft] = useState(me?.display_name ?? "");
+  const [bioDraft, setBioDraft] = useState(me?.bio ?? "");
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [platform, setPlatform] = useState<string>("");
+  const [notifyStatus, setNotifyStatus] = useState<NotificationStatus | null>(null);
+  const [mediaPerms, setMediaPerms] = useState<AndroidPermissionsStatus | null>(null);
+  const [backgroundEnabled, setBackgroundEnabled] = useState(true);
+  const [closeToTray, setCloseToTray] = useState(true);
+  const [coldTray, setColdTray] = useState(true);
+  const [autostart, setAutostart] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [notifyError, setNotifyError] = useState<string | null>(null);
+  const [webPush, setWebPush] = useState<WebPushState | null>(null);
+  const [webPushBusy, setWebPushBusy] = useState(false);
+  const [webPushError, setWebPushError] = useState<string | null>(null);
+  const [webPushDiag, setWebPushDiag] = useState<{
+    supported: boolean;
+    standalone: boolean;
+    permission: string;
+    subscribed: boolean;
+    serverEnabled: boolean | null;
+  } | null>(null);
+  const [testInfo, setTestInfo] = useState<string | null>(null);
+  // The cache limit is persisted asynchronously (`set_cache_limit` → stats), so
+  // a controlled slider bound straight to `stats.limit_bytes` snaps back to the
+  // previous option between the drag event and the round trip. Keep the option
+  // the user is on while dragging and let the confirmed value take over after.
+  const [limitDraft, setLimitDraft] = useState<number | null>(null);
+  const limitDragging = useRef(false);
+
+  useEffect(() => {
+    setDisplayNameDraft(me?.display_name ?? "");
+    setBioDraft(me?.bio ?? "");
+  }, [me?.display_name, me?.bio]);
+
+  // The screen is remounted on every visit, but Safari keeps the previous scroll
+  // offset on a recycled layer; starting at the very top keeps the profile card
+  // in view and matches the header being pinned above the cards.
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, []);
+
+  const refreshNotifyStatus = useCallback(async () => {
+    setNotifyStatus(await getNotificationStatus().catch(() => null));
+    setMediaPerms(getAndroidPermissionsStatus());
+  }, []);
+
+  useEffect(() => {
+    void invoke<string>("current_platform")
+      .then((value) => {
+        setPlatform(value);
+        if (value === "web") {
+          void invoke<WebPushState>("web_push_state")
+            .then(setWebPush)
+            .catch(() => undefined);
+          void refreshWebPushDiag();
+        }
+      })
+      .catch(() => undefined);
+    void refreshNotifyStatus();
+    void invoke<string | null>("get_setting", { key: "background_service_enabled" })
+      .then((value) => setBackgroundEnabled(value !== "0"))
+      .catch(() => undefined);
+    void invoke<string | null>("get_setting", { key: "close_to_tray" })
+      .then((value) => setCloseToTray(value !== "0"))
+      .catch(() => undefined);
+    void invoke<string | null>("get_setting", { key: "cold_tray" })
+      .then((value) => setColdTray(value !== "0"))
+      .catch(() => undefined);
+    // The switch always reflects the real `HKCU\...\Run` state, so a value
+    // written by the installer or removed by hand shows up on every open.
+    void invoke<boolean>("get_autostart_enabled")
+      .then(setAutostart)
+      .catch(() => undefined);
+    const onFocus = () => void refreshNotifyStatus();
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("svyaz-node-android-resume", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("svyaz-node-android-resume", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+    };
+  }, [refreshNotifyStatus]);
+
+  async function enableNotifications() {
+    setNotifyError(null);
+    try {
+      const status = await requestNotificationPermission();
+      if (status === "denied") openSystemNotificationSettings();
+      await refreshNotifyStatus();
+      if (status === "granted" && isNativeAndroid()) setBackgroundServiceEnabled(true);
+    } catch (err) {
+      setNotifyError(String(err));
+    }
+  }
+
+  async function refreshWebPushDiag() {
+    setWebPushDiag(await invoke<NonNullable<typeof webPushDiag>>("web_push_diagnostics").catch(() => null));
+  }
+
+  async function sendTestNotification() {
+    setTestInfo(null);
+    setNotifyError(null);
+    try {
+      if (platform === "web") {
+        await invoke("web_push_resync").catch(() => undefined);
+        await invoke("web_push_test");
+        await refreshWebPushDiag();
+      } else if (!showNativeTestNotification()) {
+        await invoke("notify", { title: "Связь", body: "Тестовое уведомление: всё работает" });
+      }
+      setTestInfo("Тестовое уведомление отправлено. Если вы его не видите — проверьте настройки системы.");
+    } catch (err) {
+      setNotifyError(String(err));
+    }
+  }
+
+  async function toggleWebPush() {
+    setWebPushBusy(true);
+    setWebPushError(null);
+    try {
+      const next = await invoke<WebPushState>(
+        webPush?.status === "subscribed" ? "disable_web_push" : "enable_web_push",
+      );
+      setWebPush(next);
+      void refreshWebPushDiag();
+    } catch (err) {
+      setWebPushError(String(err));
+    } finally {
+      setWebPushBusy(false);
+    }
+  }
+
+  async function toggleAutostart(next: boolean) {
+    setNotifyError(null);
+    setAutostartBusy(true);
+    try {
+      // The command returns the state the registry actually holds, not the
+      // requested one, so a failed delete can never leave the switch “on”.
+      const effective = await invoke<boolean>("set_autostart_enabled", { enabled: next });
+      setAutostart(effective);
+    } catch (err) {
+      setNotifyError(`Не удалось изменить автозапуск: ${String(err)}`);
+    } finally {
+      setAutostartBusy(false);
+    }
+  }
+
+  const index = useMemo(() => {
+    if (!limits.length) return 0;
+    let best = 0;
+    let bestDelta = Number.MAX_SAFE_INTEGER;
+    limits.forEach((value, i) => {
+      const delta = Math.abs(value - limit);
+      if (delta < bestDelta) {
+        best = i;
+        bestDelta = delta;
+      }
+    });
+    return best;
+  }, [limits, limit]);
+
+  // A confirmed option (or any external change) clears the draft once the
+  // pointer is released; while dragging the draft always wins.
+  useEffect(() => {
+    if (!limitDragging.current) setLimitDraft(null);
+  }, [index]);
+
+  const sliderMax = Math.max(0, limits.length - 1);
+  const sliderIndex = Math.min(Math.max(limitDraft ?? index, 0), sliderMax);
+  // Recomputed on every render from the option the thumb is actually on.
+  const sliderPct =
+    sliderMax > 0 ? ((sliderIndex - 0) / (sliderMax - 0)) * 100 : 0;
+
+  return (
+    <div className="settings">
+      <header className="settings-head">
+        <button
+          type="button"
+          className="settings-back"
+          onClick={onBack}
+          aria-label="Вернуться к чатам"
+        >
+          <ChevronLeftIcon size={20} />
+          <span>К чатам</span>
+        </button>
+        <h2 className="settings-title">Настройки</h2>
+      </header>
+
+      <div className="settings-body" ref={bodyRef}>
+        <div className="card profile-card">
+        <Avatar
+          className="profile-avatar-large"
+          avatarId={me?.avatar_id}
+          hash={me?.avatar_hash}
+          name={me?.username ?? "Профиль"}
+        />
+        <div className="profile-card-body">
+          <div className="setting-title">{me?.display_name || me?.username || "Профиль"}</div>
+          <p className="muted small">
+            Фото сжимается на этом устройстве до 256×256 JPEG и только потом отправляется.
+          </p>
+          <div className="profile-actions">
+            <button className="ghost" onClick={() => avatarInputRef.current?.click()}>
+              Загрузить фото
+            </button>
+            {(me?.avatar_id || me?.avatar_hash) && (
+              <button className="ghost" onClick={onAvatarDelete}>
+                Удалить
+              </button>
+            )}
+            <input
+              ref={avatarInputRef}
+              type="file"
+              accept="image/*"
+              hidden
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) onAvatarUpload(file);
+                event.target.value = "";
+              }}
+            />
+          </div>
+          <form
+            className="profile-edit"
+            onSubmit={async (event) => {
+              event.preventDefault();
+              if (profileBusy) return;
+              setProfileBusy(true);
+              try {
+                await onSaveProfile(displayNameDraft.trim(), bioDraft.trim());
+              } finally {
+                setProfileBusy(false);
+              }
+            }}
+          >
+            <label>
+              <span className="muted small">Имя</span>
+              <input
+                value={displayNameDraft}
+                maxLength={64}
+                placeholder="Отображаемое имя"
+                onChange={(event) => setDisplayNameDraft(event.target.value)}
+              />
+            </label>
+            <label>
+              <span className="muted small">О себе</span>
+              <textarea
+                value={bioDraft}
+                maxLength={300}
+                rows={3}
+                placeholder="Немного о себе (до 300 символов)"
+                onChange={(event) => setBioDraft(event.target.value)}
+              />
+            </label>
+            <div className="profile-edit-actions">
+              <span className="muted small">{bioDraft.length}/300</span>
+              <button
+                type="submit"
+                className="ghost small-btn"
+                disabled={
+                  profileBusy ||
+                  !displayNameDraft.trim() ||
+                  (displayNameDraft.trim() === (me?.display_name ?? "") &&
+                    bioDraft.trim() === (me?.bio ?? ""))
+                }
+              >
+                Сохранить профиль
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <TransportSettingsCard />
+
+      <h3 className="section-title">Внешний вид и уведомления</h3>
+      <div className="card">
+        <div className="settings-row">
+          <div>
+            <div className="setting-title">Тема оформления</div>
+            <div className="muted small">
+              <Icon name="moon" size={13} /> Тёмная или <Icon name="sun" size={13} /> светлая.
+            </div>
+          </div>
+          <div className="segmented" role="group" aria-label="Тема">
+            <button
+              type="button"
+              className={theme === "dark" ? "active" : ""}
+              onClick={() => onTheme("dark")}
+            >
+              <Icon name="moon" size={14} /> Тёмная
+            </button>
+            <button
+              type="button"
+              className={theme === "light" ? "active" : ""}
+              onClick={() => onTheme("light")}
+            >
+              <Icon name="sun" size={14} /> Светлая
+            </button>
+          </div>
+        </div>
+
+        <div className="settings-row">
+          <div>
+            <div className="setting-title">Звук уведомлений</div>
+            <div className="muted small">Мягкий сигнал для входящих в неактивном чате.</div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={notifySound}
+            className={`switch ${notifySound ? "on" : ""}`}
+            onClick={() => onNotify(!notifySound)}
+          >
+            <span className="switch-knob" />
+          </button>
+        </div>
+
+        <div className="settings-row">
+          <div>
+            <div className="setting-title">Текст в уведомлениях</div>
+            <div className="muted small">
+              По умолчанию на компьютере видно имя чата и текст сообщения; на телефоне
+              — только «Новое сообщение». Выключите, чтобы скрыть текст.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={notifyShowText}
+            className={`switch ${notifyShowText ? "on" : ""}`}
+            onClick={() => onNotifyShowText(!notifyShowText)}
+          >
+            <span className="switch-knob" />
+          </button>
+        </div>
+
+        <div className="settings-row">
+          <div>
+            <div className="setting-title">Отчёты о прочтении</div>
+            <div className="muted small">
+              Собеседники видят «✓✓», когда вы прочитали сообщение. Если выключить,
+              ваши отметки перестанут отправляться, но чужие вы всё равно увидите.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={me?.read_receipts_enabled ?? true}
+            className={`switch ${me?.read_receipts_enabled ?? true ? "on" : ""}`}
+            onClick={() => onReadReceipts(!(me?.read_receipts_enabled ?? true))}
+          >
+            <span className="switch-knob" />
+          </button>
+        </div>
+      </div>
+
+      <h3 className="section-title">Уведомления</h3>
+      <div className="card">
+        <div className="settings-row">
+          <div>
+            <div className="setting-title">Системные уведомления</div>
+            <div className="muted small">
+              {notifyStatus?.permission === "granted"
+                ? "Уведомления включены"
+                : notifyStatus
+                  ? "Уведомления отключены в системе"
+                  : "Проверяем…"}
+            </div>
+          </div>
+          {notifyStatus?.permission === "prompt" ? (
+            <button
+              type="button"
+              className="primary small-btn"
+              onClick={() => void enableNotifications()}
+            >
+              Включить
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="ghost small-btn"
+              onClick={openSystemNotificationSettings}
+            >
+              Открыть настройки системы
+            </button>
+          )}
+        </div>
+
+        {platform === "web" && (
+          <div className="settings-row">
+            <div>
+              <div className="setting-title">Push-уведомления в браузере</div>
+              <div className="muted small">
+                {webPush?.status === "subscribed"
+                  ? "Приходят, даже когда вкладка закрыта."
+                  : webPush?.iosNeedsInstall
+                    ? "На iPhone: «Поделиться» → «На экран «Домой»», затем включите здесь."
+                    : webPush?.status === "denied"
+                      ? "Уведомления запрещены в настройках браузера."
+                      : webPush?.status === "unsupported"
+                        ? "Браузер не поддерживает push-уведомления."
+                        : "Сообщения и звонки, когда приложение закрыто."}
+              </div>
+            </div>
+            <button
+              type="button"
+              className={
+                webPush?.status === "subscribed" ? "ghost small-btn" : "primary small-btn"
+              }
+              disabled={
+                webPushBusy ||
+                webPush?.status === "unsupported" ||
+                webPush?.status === "denied" ||
+                webPush?.iosNeedsInstall === true
+              }
+              onClick={() => void toggleWebPush()}
+            >
+              {webPushBusy
+                ? "…"
+                : webPush?.status === "subscribed"
+                  ? "Отключить"
+                  : "Включить"}
+            </button>
+          </div>
+        )}
+
+        {webPushError && <div className="login-error">{webPushError}</div>}
+
+        {platform === "web" && webPushDiag && (
+          <div className="settings-row">
+            <div className="muted small">
+              Разрешение: {webPushDiag.permission === "granted" ? "выдано" : webPushDiag.permission === "denied" ? "запрещено" : "не выдано"}
+              {" · "}
+              Подписка: {webPushDiag.subscribed ? "есть" : "нет"}
+              {" · "}
+              Сервер: {webPushDiag.serverEnabled === null ? "нет ответа" : webPushDiag.serverEnabled ? "push включён" : "push не настроен"}
+              {" · "}
+              {webPushDiag.standalone ? "установленное приложение" : "вкладка браузера"}
+            </div>
+          </div>
+        )}
+
+        {(platform === "web" || platform === "android") && (
+          <div className="settings-row">
+            <div>
+              <div className="setting-title">Проверка уведомлений</div>
+              <div className="muted small">
+                {testInfo ?? "Покажет тестовое уведомление на этом устройстве."}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="ghost small-btn"
+              onClick={() => void sendTestNotification()}
+            >
+              Отправить тестовое уведомление
+            </button>
+          </div>
+        )}
+
+        {platform === "android" && (
+          <>
+            <div className="settings-row">
+              <div>
+                <div className="setting-title">Звонки на весь экран поверх блокировки</div>
+                <div className="muted small">
+                  {notifyStatus?.fullScreenIntent !== false
+                    ? "Разрешено: входящий звонок откроется на весь экран."
+                    : "Не разрешено: звонок придёт только уведомлением в шторке."}
+                </div>
+              </div>
+              {notifyStatus?.fullScreenIntent === false && (
+                <button
+                  type="button"
+                  className="primary small-btn"
+                  onClick={openFullScreenIntentSettings}
+                >
+                  Разрешить
+                </button>
+              )}
+            </div>
+            <div className="settings-row">
+              <div>
+                <div className="setting-title">Работа в фоне (батарея)</div>
+                <div className="muted small">
+                  {notifyStatus?.batteryUnrestricted
+                    ? "Система не ограничивает работу приложения."
+                    : "Система может останавливать приложение, чтобы экономить заряд."}
+                </div>
+              </div>
+              {!notifyStatus?.batteryUnrestricted && (
+                <button
+                  type="button"
+                  className="primary small-btn"
+                  onClick={requestIgnoreBatteryOptimizations}
+                >
+                  Разрешить в фоне
+                </button>
+              )}
+            </div>
+            <div className="settings-row">
+              <div>
+                <div className="setting-title">Микрофон и камера</div>
+                <div className="muted small">
+                  {mediaPerms === null || (mediaPerms.microphone && mediaPerms.camera)
+                    ? "Разрешено: голосовые, кружки и звонки работают."
+                    : "Не разрешено: звонки и запись голосовых не заработают."}
+                </div>
+              </div>
+              {mediaPerms && !(mediaPerms.microphone && mediaPerms.camera) && (
+                <button
+                  type="button"
+                  className="primary small-btn"
+                  onClick={() =>
+                    void requestAndroidRuntimePermissions().then((next) => {
+                      setMediaPerms(next);
+                      if (!(next.microphone && next.camera)) openAppSettings();
+                      void refreshNotifyStatus();
+                    })
+                  }
+                >
+                  Разрешить
+                </button>
+              )}
+            </div>
+            <div className="settings-row">
+              <div>
+                <div className="setting-title">Держать связь в фоне</div>
+                <div className="muted small">
+                  Тихая строка в шторке: сообщения и звонки приходят, пока приложение
+                  свёрнуто.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={backgroundEnabled}
+                className={`switch ${backgroundEnabled ? "on" : ""}`}
+                onClick={() => {
+                  const next = !backgroundEnabled;
+                  setBackgroundEnabled(next);
+                  setBackgroundServiceEnabled(next);
+                  void invoke("set_setting", {
+                    key: "background_service_enabled",
+                    value: next ? "1" : "0",
+                  }).catch(() => undefined);
+                }}
+              >
+                <span className="switch-knob" />
+              </button>
+            </div>
+          </>
+        )}
+
+        {isWindowsDesktop(platform) && (
+          <>
+            <div className="settings-row">
+              <div>
+                <div className="setting-title">Всплывающие уведомления в углу экрана</div>
+                <div className="muted small">
+                  Карточки в правом нижнем углу поверх других окон: клик открывает диалог,
+                  крестик — только закрывает карточку.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={desktopToastEnabled}
+                className={`switch ${desktopToastEnabled ? "on" : ""}`}
+                onClick={() => onDesktopToast(!desktopToastEnabled)}
+              >
+                <span className="switch-knob" />
+              </button>
+            </div>
+            <div className="settings-row">
+              <div>
+                <div className="setting-title">Сворачивать в трей при закрытии окна</div>
+                <div className="muted small">
+                  Приложение продолжает работать и получать сообщения без окна.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={closeToTray}
+                className={`switch ${closeToTray ? "on" : ""}`}
+                onClick={() => {
+                  const next = !closeToTray;
+                  setCloseToTray(next);
+                  void invoke("set_setting", {
+                    key: "close_to_tray",
+                    value: next ? "1" : "0",
+                  }).catch(() => undefined);
+                }}
+              >
+                <span className="switch-knob" />
+              </button>
+            </div>
+            <div className="settings-row">
+              <div>
+                <div className="setting-title">Холодный трей (экономия ОЗУ)</div>
+                <div className="muted small">
+                  Выгружать интерфейс при закрытии окна, оставляя в фоне только лёгкое
+                  ядро для сообщений и звонков.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={coldTray}
+                className={`switch ${coldTray ? "on" : ""}`}
+                onClick={() => {
+                  const next = !coldTray;
+                  setColdTray(next);
+                  void invoke("set_setting", {
+                    key: "cold_tray",
+                    value: next ? "1" : "0",
+                  }).catch(() => undefined);
+                }}
+              >
+                <span className="switch-knob" />
+              </button>
+            </div>
+            <div className="settings-row">
+              <div>
+                <div className="setting-title">Запускать при старте Windows</div>
+                <div className="muted small">
+                  Тихо открывать в трее при включении компьютера.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autostart}
+                aria-busy={autostartBusy}
+                disabled={autostartBusy}
+                className={`switch ${autostart ? "on" : ""}`}
+                onClick={() => void toggleAutostart(!autostart)}
+              >
+                <span className="switch-knob" />
+              </button>
+            </div>
+          </>
+        )}
+
+        {notifyError && <div className="login-error">{notifyError}</div>}
+      </div>
+
+      <h3 className="section-title">Хранилище и кэш</h3>
+      <StorageSettings
+        stats={stats}
+        onClearFiltered={onClearFiltered}
+        onClearAll={onClear}
+      />
+      <div className="card">
+        <div className="slider-head">
+          <span>Максимальный объём кэша</span>
+          <strong>{formatBytes(limits[sliderIndex] ?? limit)}</strong>
+        </div>
+        <input
+          className="slider"
+          type="range"
+          min={0}
+          max={sliderMax}
+          step={1}
+          value={sliderIndex}
+          style={{ "--range-pct": `${sliderPct}%` } as CSSProperties}
+          onPointerDown={() => {
+            limitDragging.current = true;
+          }}
+          onPointerUp={() => {
+            limitDragging.current = false;
+          }}
+          onPointerCancel={() => {
+            limitDragging.current = false;
+          }}
+          onBlur={() => {
+            limitDragging.current = false;
+          }}
+          onChange={(event) => {
+            const next = Number(event.target.value);
+            setLimitDraft(next);
+            const bytes = limits[next];
+            if (bytes) void onLimit(bytes);
+          }}
+        />
+        <div className="slider-stops">
+          {limits.map((value) => (
+            <span key={value} className="small muted">
+              {formatBytes(value).replace(".0 ", " ")}
+            </span>
+          ))}
+        </div>
+        <p className="muted small">
+          При уменьшении лимита самые старые файлы удаляются сразу. Сообщения остаются с
+          заглушкой.
+        </p>
+      </div>
+
+      <h3 className="section-title">Звонки</h3>
+      <div className="card">
+        <div className="setting-title call-card-title">
+          <span className="icon-badge kind-call">
+            <Icon name="headphones" size={16} />
+          </span>
+          Защищённый звонок
+        </div>
+        <p className="muted small">
+          Аудио и видео идут напрямую между устройствами и защищены шифрованием. Сервер
+          только помогает установить соединение.
+        </p>
+      </div>
+
+      <AudioSettingsCard />
+
+      <h3 className="section-title">Безопасность</h3>
+      <div className="card">
+        <div className="setting-title call-card-title">
+          <span className="icon-badge kind-photo">
+            <Icon name="shield" size={16} />
+          </span>
+          Фото очищаются до отправки
+        </div>
+        <p className="muted small">
+          Перед шифрованием «Связь» удаляет из фотографий EXIF, GPS-координаты, модель
+          камеры и прочие метаданные, а слишком большие снимки уменьшает. Всё происходит
+          на этом устройстве — сервер получает только уже очищенное изображение.
+        </p>
+      </div>
+      <PasswordAndDevices onLogout={onLogout} />
+      <SecuritySettings />
+      <PinAndBlocked onBlockedChanged={onBlockedChanged} />
+
+      <div className="settings-brand">
+        <BrandLogo size={44} />
+        <div>
+          <strong>Связь</strong>
+          <span className="muted small">Простой и безопасный мессенджер</span>
+        </div>
+      </div>
+
+      <SupportProjectCard />
+
+      <h3 className="section-title">Обновление приложения</h3>
+      <UpdateSettings />
+
+      <h3 className="section-title">Поддержка</h3>
+      <FeedbackCard />
+      <DiagnosticsPanel />
+
+      {me?.is_server_admin && (
+        <>
+          <h3 className="section-title">Приглашения и доступ</h3>
+          <AdminAccess />
+          <AdminFeedback />
+        </>
+      )}
+      </div>
+    </div>
+  );
+}

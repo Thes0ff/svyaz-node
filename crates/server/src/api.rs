@@ -1,0 +1,6257 @@
+//! HTTP API + WebSocket endpoint.
+
+use crate::apns::PushKind;
+use crate::auth::{client_ip, human_retry, valid_account_username, validate_password, AttemptKind};
+use crate::db::{DbError, DbResult, MediaUploadRow};
+use crate::relay::{AcceptMedia, ByteRange};
+use crate::security;
+use crate::{AppState, ServerConfig};
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
+use axum::{Extension, Json, Router};
+use base64::Engine as _;
+use hmac::{Hmac, Mac};
+use messeger_media_sfu::sfu::{SdpKind, SfuCommand, SfuHandle};
+use messeger_shared::{
+    now_ms, AddMemberRequest, AdminRecoveryCodeResponse, AdminUserDto, ApiErrorBody,
+    AvatarUploadResponse, BackupCodesResponse, BlockedUserDto, ChangePasswordRequest,
+    ChannelViewCount, ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatKind, ChatMemberKey,
+    ChatMemberRole, ClearChatHistoryRequest, ClientEvent, CreateChatRequest,
+    CreateGroupChatRequest, CreateInviteRequest, CreateInvitesRequest, DeliveredResponse,
+    E2eEnvelope, EditMessageRequest, EditOfficialNewsRequest, FeedbackCreated, FeedbackReportDto,
+    FeedbackRequest, FeedbackStatusRequest, GroupCallInfo, GroupInviteDto, GroupInviteInfo,
+    GroupInviteStatus, IceConfigResponse, IceServerConfig, IdentityBackupDto,
+    IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge, LoginRequest,
+    LoginResponse, LoginTwoFactorRequest, MediaKind, MediaUploadInitRequest,
+    MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto, MessageDto, MessageKind,
+    OfficialNewsRequest, OfficialNewsResponse, PasswordConfirmRequest, PinMessageRequest,
+    PresenceStatus, PublishDeviceKeyRequest, PushTokenRequest, RebindDeviceRequest,
+    RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode,
+    RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo, SecurityStatus,
+    SendReactionRequest, SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo,
+    SetRecoveryKeyRequest, SetRoleRequest, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
+    TotpEnableResponse, TotpSetupResponse, TransportInfo, UpdateChannelSettingsRequest,
+    UpdateChatRequest, UpdateProfileRequest, UserDto, UserSearchResult, VapidPublicKeyResponse,
+    WebPushSubscribeRequest, WebPushSubscribeResponse, E2E_VERSION, FEEDBACK_MAX_CONTACT,
+    FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS,
+    QUICK_REACTIONS, SERVER_VERSION, TURN_TTL_SECS,
+};
+use serde::Deserialize;
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::path::Path as FsPath;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tracing::info;
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let json_limit = state.config.json_body_limit_bytes.max(64 * 1024);
+    let big_limit = (MAX_MEDIA_BYTES as usize) + 2 * 1024 * 1024;
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/server-info", get(server_info))
+        .route("/api/transport", get(transport_info))
+        .route("/api/auth/register", post(register))
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/login/2fa", post(login_two_factor))
+        .route("/api/auth/rebind-device", post(rebind_device))
+        .route("/api/auth/recover/admin", post(recover_with_admin_code))
+        .route("/api/auth/recover/key", post(recover_with_key))
+        .route("/api/auth/logout", post(logout))
+        .route("/api/auth/sessions", get(list_sessions))
+        .route("/api/auth/devices", get(list_my_devices))
+        .route("/api/auth/device-key", post(publish_device_key))
+        .route("/api/auth/sessions/{session_id}", delete(revoke_session))
+        .route("/api/auth/change-password", post(change_password))
+        .route("/api/security/status", get(security_status))
+        .route("/api/security/2fa/setup", post(totp_setup))
+        .route("/api/security/2fa/enable", post(totp_enable))
+        .route("/api/security/2fa/disable", post(totp_disable))
+        .route("/api/security/2fa/backup-codes", post(totp_backup_codes))
+        .route(
+            "/api/account/identity-backup",
+            get(get_identity_backup).put(put_identity_backup),
+        )
+        .route("/api/account/recovery-mode", post(set_recovery_mode))
+        .route(
+            "/api/account/recovery-key",
+            axum::routing::put(set_recovery_key).delete(delete_recovery_key),
+        )
+        .route(
+            "/api/devices/push-token",
+            post(set_push_token).delete(delete_push_token),
+        )
+        .route("/api/push/vapid-public-key", get(vapid_public_key))
+        .route(
+            "/api/push/web-subscribe",
+            post(web_push_subscribe).delete(web_push_unsubscribe),
+        )
+        .route("/api/admin/invites", get(list_invites).post(create_invite))
+        .route("/api/admin/invites/{code}", delete(revoke_invite))
+        .route("/api/admin/users", get(list_admin_users))
+        .route(
+            "/api/admin/users/{user_id}/recovery-code",
+            post(admin_issue_recovery_code).delete(admin_revoke_recovery_code),
+        )
+        .route("/api/admin/users/{user_id}/2fa", delete(admin_reset_totp))
+        .route("/api/feedback", post(submit_feedback))
+        .route("/api/admin/feedback", get(list_feedback))
+        .route("/api/admin/feedback/{id}", patch(update_feedback))
+        .route("/api/invites/validate/{code}", get(validate_invite))
+        .route("/invite/{code}", get(invite_page))
+        .route("/download", get(download_page))
+        .route("/apps", get(apps_redirect))
+        .route("/api/calls/ice-config", get(ice_config))
+        .route("/api/me", get(me))
+        .route("/api/users/me/profile", patch(update_profile))
+        .route("/api/users/search", get(search_users))
+        .route("/api/users/blocked", get(list_blocked_users))
+        .route(
+            "/api/users/{user_id}/block",
+            post(block_user).delete(unblock_user),
+        )
+        .route(
+            "/api/sync/history-bundle",
+            get(fetch_sync_bundle).post(store_sync_bundle),
+        )
+        .route(
+            "/api/sync/history-bundle/{bundle_id}",
+            get(fetch_sync_bundle_by_id).delete(delete_sync_bundle),
+        )
+        .route("/api/releases/latest", get(latest_release))
+        // Tauri v2 updater endpoint for the Windows channel (signed latest.json).
+        .route(
+            "/api/releases/windows/latest.json",
+            get(latest_desktop_manifest),
+        )
+        .route("/api/releases/download/{filename}", get(download_release))
+        .route(
+            "/api/admin/releases",
+            post(upload_release).layer(DefaultBodyLimit::max(big_limit)),
+        )
+        .route(
+            "/api/users/me/avatar",
+            post(upload_my_avatar).delete(delete_my_avatar),
+        )
+        .route("/api/avatars/{avatar_id}", get(get_avatar))
+        .route("/api/chats", get(list_chats).post(create_chat))
+        .route("/api/chats/saved", post(create_saved_chat))
+        .route("/api/chats/group", post(create_group_chat))
+        .route("/api/group-invites", get(list_group_invites))
+        .route(
+            "/api/group-invites/{invite_id}/accept",
+            post(accept_group_invite),
+        )
+        .route(
+            "/api/group-invites/{invite_id}/decline",
+            post(decline_group_invite),
+        )
+        .route("/api/chats/{chat_id}", patch(update_chat))
+        .route(
+            "/api/chats/{chat_id}/channel",
+            patch(update_channel_settings),
+        )
+        .route("/api/chats/{chat_id}/views", post(mark_channel_views))
+        .route(
+            "/api/chats/{chat_id}/posts/{post_id}/comments",
+            get(list_post_comments),
+        )
+        .route("/api/admin/official-news", post(publish_official_news))
+        .route(
+            "/api/admin/official-news/{message_id}",
+            patch(edit_official_news),
+        )
+        .route(
+            "/api/chats/{chat_id}/members",
+            get(chat_member_keys).post(add_member),
+        )
+        .route(
+            "/api/chats/{chat_id}/members/{user_id}",
+            delete(kick_member),
+        )
+        .route(
+            "/api/chats/{chat_id}/members/{user_id}/role",
+            patch(set_member_role),
+        )
+        .route(
+            "/api/chats/{chat_id}/invites",
+            get(list_chat_invites).post(invite_members),
+        )
+        .route(
+            "/api/chats/{chat_id}/invites/{invite_id}",
+            delete(cancel_group_invite),
+        )
+        .route("/api/chats/{chat_id}/leave", post(leave_chat))
+        .route(
+            "/api/chats/{chat_id}/avatar",
+            post(upload_chat_avatar).delete(delete_chat_avatar),
+        )
+        .route("/api/chats/{chat_id}/deletions", get(list_deletions))
+        .route("/api/chats/{chat_id}/clear", post(clear_chat_history))
+        .route("/api/chats/{chat_id}/call", get(group_call_info))
+        .route(
+            "/api/chats/{chat_id}/pin",
+            post(pin_message).delete(unpin_message),
+        )
+        .route("/api/messages", get(list_messages).post(send_text))
+        .route(
+            "/api/messages/{message_id}",
+            patch(edit_message).delete(delete_message),
+        )
+        .route(
+            "/api/messages/{message_id}/reactions",
+            post(toggle_reaction),
+        )
+        .route(
+            "/api/media/upload",
+            post(upload_media).layer(DefaultBodyLimit::max(big_limit)),
+        )
+        .route("/api/media/uploads/init", post(media_upload_init))
+        .route("/api/media/uploads/{upload_id}", get(media_upload_status))
+        .route(
+            "/api/media/uploads/{upload_id}/chunks/{index}",
+            put(media_upload_chunk).layer(DefaultBodyLimit::max(
+                messeger_shared::MEDIA_CHUNK_MAX_BYTES as usize + 64 * 1024,
+            )),
+        )
+        .route(
+            "/api/media/uploads/{upload_id}/complete",
+            post(media_upload_complete),
+        )
+        .route("/api/media/{media_id}", get(download_media))
+        .route("/api/media/{media_id}/delivered", post(media_delivered))
+        .route("/ws", get(ws_upgrade))
+        .fallback(serve_web)
+        .layer(DefaultBodyLimit::max(json_limit))
+        .layer(cors_layer())
+        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn(client_ip_middleware))
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Duration::from_secs(600),
+        ))
+        .with_state(state)
+}
+
+/// `X-Real-IP` is trusted only when the TCP peer is loopback (nginx on the same
+/// box). Every rate-limited handler reads [`ClientIp`] from the request.
+#[derive(Debug, Clone)]
+pub struct ClientIp(pub String);
+
+async fn client_ip_middleware(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
+    req.extensions_mut()
+        .insert(ClientIp(client_ip(&headers, peer)));
+    next.run(req).await
+}
+
+/// Baseline hardening headers for every response (JSON and the invite page).
+async fn security_headers(req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let is_invite_page = path.starts_with("/invite/") || path == "/download";
+    // Everything outside the API, the socket and the invite landing page is the
+    // bundled PWA and needs a normal app CSP (WASM, blob media, same-origin WS).
+    let is_web_app = !path.starts_with("/api/")
+        && path != "/ws"
+        && path != "/download"
+        && path != "/apps"
+        && !path.starts_with("/invite/");
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    let csp = if path == "/download" {
+        // Self-contained page: inline style/script, own icons (favicon / touch icon).
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    } else if is_invite_page {
+        // The invite landing page is the only inline-script HTML we render; it
+        // needs one inline script (copy button) and inline styles, nothing else.
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    } else if is_web_app {
+        // PWA: hashed assets and the WASM crypto module from the same origin,
+        // blob/data URLs for local media previews, and the same-origin socket.
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    } else {
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    };
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(csp),
+    );
+    response
+}
+
+/// Origins the embedded UI can use:
+/// * `http://tauri.localhost` (Windows WebView2 custom protocol),
+/// * `https://tauri.localhost` / `tauri://localhost` (other Tauri backends),
+/// * local Vite / HTTP origins for `tauri dev` and manual testing.
+pub fn is_allowed_origin(origin: &str) -> bool {
+    matches!(
+        origin,
+        "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "tauri://localhost"
+            | "http://localhost:5179"
+            | "http://127.0.0.1:5179"
+            | "http://localhost:8088"
+            | "http://127.0.0.1:8088"
+            | "https://localhost:8443"
+            | "https://127.0.0.1:8443"
+    )
+}
+
+/// CORS that explicitly accepts the Tauri custom-protocol origin.
+///
+/// The bundled React UI talks to Rust over IPC, so this mainly protects against
+/// regressions if the webview ever calls the relay API directly.
+fn cors_layer() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            origin.to_str().map(is_allowed_origin).unwrap_or(false)
+        }))
+        .allow_methods(Any)
+        .allow_headers([
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::ACCEPT,
+        ])
+        .allow_private_network(true)
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+    retry_after: Option<u64>,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_request", msg)
+    }
+    fn unauthorized(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", msg)
+    }
+    fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "forbidden", msg)
+    }
+    fn conflict(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "conflict", msg)
+    }
+    fn not_found(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", msg)
+    }
+    fn internal(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", msg)
+    }
+    fn rate_limited(retry_after: u64) -> Self {
+        let wait = human_retry(retry_after.max(1));
+        let mut err = Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!("Слишком много попыток. Повторите через {wait}"),
+        );
+        err.retry_after = Some(retry_after.max(1));
+        err
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = ApiErrorBody {
+            code: self.code.to_string(),
+            message: self.message,
+        };
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(secs) = self.retry_after {
+            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+        response
+    }
+}
+
+impl From<DbError> for ApiError {
+    fn from(e: DbError) -> Self {
+        match e {
+            DbError::NotFound(m) => ApiError::not_found(m),
+            other => ApiError::internal(other.to_string()),
+        }
+    }
+}
+
+/// Run filesystem/SQLite work on the blocking pool. Every relay blob operation
+/// goes through here so a slow disk cannot stall the async runtime.
+async fn blocking<T, F>(f: F) -> Result<T, ApiError>
+where
+    F: FnOnce() -> DbResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => Err(ApiError::from(e)),
+        Err(e) => Err(ApiError::internal(format!("blocking task: {e}"))),
+    }
+}
+
+fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiError> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("missing bearer token"))
+}
+
+/// Resolve the caller and the session backing the request.
+fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<(UserDto, String), ApiError> {
+    require_auth_device(state, headers).map(|(user, session_id, _)| (user, session_id))
+}
+
+/// Resolve the caller, its session and the device bound to that session.
+fn require_auth_device(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(UserDto, String, String), ApiError> {
+    let token = bearer_token(headers)?;
+    let (user_id, session_id, device_id) = state
+        .db
+        .session_identity(token)?
+        .ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
+    let user = state
+        .db
+        .user_by_id(&user_id)?
+        .ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
+    let device_id = if device_id.trim().is_empty() {
+        legacy_device_id(&user.id)
+    } else {
+        device_id
+    };
+    Ok((user, session_id, device_id))
+}
+
+/// Synthetic ack identity for sessions created before multi-device support.
+fn legacy_device_id(user_id: &str) -> String {
+    format!("legacy:{user_id}")
+}
+
+fn require_user(state: &AppState, headers: &HeaderMap) -> Result<UserDto, ApiError> {
+    require_auth(state, headers).map(|(user, _)| user)
+}
+
+fn require_server_admin(user: &UserDto) -> Result<(), ApiError> {
+    if user.is_server_admin {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "требуются права администратора сервера",
+        ))
+    }
+}
+
+fn valid_username(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if !(2..=32).contains(&name.chars().count()) {
+        return None;
+    }
+    let ok = name
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    ok.then(|| name.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Chat snapshots / membership fan-out
+// ---------------------------------------------------------------------------
+
+/// Fill the direct-chat presence fields from the live hub + users table.
+fn decorate_chat(state: &AppState, chat: &mut ChatDto) {
+    if chat.kind == ChatKind::Direct {
+        if let Some(peer_id) = chat.peer_id.clone() {
+            let status = state.hub.presence(&peer_id);
+            chat.peer_online = status.is_online();
+            chat.peer_presence_status = Some(status);
+            if let Ok(Some(seen)) = state.db.last_seen_at(&peer_id) {
+                chat.peer_last_seen_at = Some(seen);
+            }
+        }
+    }
+}
+
+/// Personal snapshot of one chat (direct chats are titled after the peer).
+fn chat_snapshot_for(state: &AppState, chat_id: &str, user_id: &str) -> Option<ChatDto> {
+    let mut chat = state
+        .db
+        .chats_for_user(user_id)
+        .ok()?
+        .into_iter()
+        .find(|c| c.id == chat_id)?;
+    decorate_chat(state, &mut chat);
+    Some(chat)
+}
+
+/// Push the new title/role snapshot and member-key list to every current member.
+fn broadcast_chat_state(state: &AppState, chat_id: &str) {
+    let members = state.db.chat_member_ids(chat_id).unwrap_or_default();
+    let keys = state.db.chat_member_keys(chat_id).unwrap_or_default();
+    for member in &members {
+        if let Some(chat) = chat_snapshot_for(state, chat_id, member) {
+            state.hub.send(member, &ServerEvent::ChatUpdated { chat });
+        }
+        state.hub.send(
+            member,
+            &ServerEvent::ChatMembersUpdated {
+                chat_id: chat_id.to_string(),
+                members: keys.clone(),
+            },
+        );
+    }
+}
+
+/// Deliver one server-generated system line to every current member.
+fn broadcast_system(state: &AppState, chat_id: &str, message: &MessageDto) {
+    for member in state.db.chat_member_ids(chat_id).unwrap_or_default() {
+        state.hub.send(
+            &member,
+            &ServerEvent::NewMessage {
+                message: message.clone(),
+                chat: None,
+            },
+        );
+    }
+}
+
+/// Deliver a chat tombstone to one user (kicked / left).
+fn send_chat_removed(state: &AppState, chat_id: &str, user_id: &str) {
+    state.hub.send(
+        user_id,
+        &ServerEvent::ChatRemoved {
+            chat_id: chat_id.to_string(),
+        },
+    );
+}
+
+/// Tell every direct-chat peer that `user_id` changed the aggregated presence.
+/// `offline` also stamps `last_seen_at`; `online` deliberately does not (the
+/// connect path does it right before calling this). The `online` boolean stays
+/// `true` for `away` so 0.6.0 clients still draw a dot.
+fn broadcast_presence(state: &AppState, user_id: &str, status: PresenceStatus) {
+    let seen = now_ms();
+    if status == PresenceStatus::Offline {
+        let _ = state.db.set_last_seen(user_id, seen);
+    }
+    let peers = state
+        .db
+        .direct_chat_peers_for_user(user_id)
+        .unwrap_or_default();
+    for peer in peers {
+        state.hub.send(
+            &peer,
+            &ServerEvent::PresenceUpdated {
+                user_id: user_id.to_string(),
+                online: status.is_online(),
+                presence_status: Some(status),
+                last_seen_at: seen,
+            },
+        );
+    }
+}
+
+/// Real activity (a message, an upload, a typing frame) proves the account is
+/// alive even between connect/disconnect events. Peers already showing
+/// “online” need no refresh, but when the hub has no socket for this user the
+/// fresh `last_seen_at` keeps “был(а) в сети … назад” honest.
+fn touch_presence(state: &AppState, user_id: &str) {
+    let seen = now_ms();
+    let _ = state.db.set_last_seen(user_id, seen);
+    if state.hub.presence(user_id).is_online() {
+        return;
+    }
+    let peers = state
+        .db
+        .direct_chat_peers_for_user(user_id)
+        .unwrap_or_default();
+    for peer in peers {
+        state.hub.send(
+            &peer,
+            &ServerEvent::PresenceUpdated {
+                user_id: user_id.to_string(),
+                online: false,
+                presence_status: Some(PresenceStatus::Offline),
+                last_seen_at: seen,
+            },
+        );
+    }
+}
+
+/// A fresh socket must not wait for an unrelated event to learn that a peer is
+/// online: replay the current presence of every direct-chat peer right after
+/// `Ready`. Without this a reconnected client (cold tray wake, mobile resume)
+/// keeps showing a stale “был(а) в сети … назад” until someone types.
+async fn send_presence_snapshot(state: &AppState, socket: &mut WebSocket, user_id: &str) {
+    let peers = state
+        .db
+        .direct_chat_peers_for_user(user_id)
+        .unwrap_or_default();
+    for peer in peers {
+        let status = state.hub.presence(&peer);
+        let last_seen_at = state.db.last_seen_at(&peer).ok().flatten().unwrap_or(0);
+        let _ = send_event(
+            socket,
+            &ServerEvent::PresenceUpdated {
+                user_id: peer,
+                online: status.is_online(),
+                presence_status: Some(status),
+                last_seen_at,
+            },
+        )
+        .await;
+    }
+}
+
+/// Membership guard for read paths. A pending invitee learns that the chat
+/// exists (403 “accept the invite first”) instead of a misleading 404, while a
+/// total stranger still gets 404 so chat ids cannot be probed.
+fn ensure_chat_member(state: &AppState, chat_id: &str, user_id: &str) -> Result<(), ApiError> {
+    if state.db.is_member(chat_id, user_id)? {
+        return Ok(());
+    }
+    if state.db.has_pending_group_invite(chat_id, user_id)? {
+        return Err(ApiError::forbidden("сначала примите приглашение в группу"));
+    }
+    Err(ApiError::not_found("chat not found"))
+}
+
+/// Resolve the SFU handle for a group-call WS frame.
+///
+/// Enforces membership and the group kind *before* anything reaches the worker,
+/// so a direct chat or a stranger can never open a media m-line. Errors are the
+/// `(code, message)` pair sent back as `ServerEvent::Error`.
+fn group_call_handle(
+    state: &AppState,
+    chat_id: &str,
+    user_id: &str,
+) -> Result<SfuHandle, (String, String)> {
+    if !state.db.is_member(chat_id, user_id).unwrap_or(false) {
+        return Err((
+            "group_call_forbidden".into(),
+            "нет доступа к этой группе".into(),
+        ));
+    }
+    match state.db.chat_kind(chat_id) {
+        Ok(Some(ChatKind::Group)) => {}
+        _ => {
+            return Err((
+                "group_call_unavailable".into(),
+                "групповые звонки доступны только в группе".into(),
+            ))
+        }
+    }
+    match state.db.chat_channel_flags(chat_id) {
+        Ok(Some((false, _, false))) => {}
+        _ => {
+            return Err((
+                "group_call_unavailable".into(),
+                "групповые звонки недоступны в каналах".into(),
+            ))
+        }
+    }
+    match state.media.as_ref().and_then(|media| media.sfu()) {
+        Some(sfu) => Ok(sfu.clone()),
+        None => Err((
+            "group_calls_disabled".into(),
+            "групповые звонки отключены на сервере".into(),
+        )),
+    }
+}
+
+/// Admin-only guard for group mutations.
+fn require_group_admin(
+    state: &AppState,
+    chat_id: &str,
+    me: &UserDto,
+) -> Result<ChatKind, ApiError> {
+    let kind = state
+        .db
+        .chat_kind(chat_id)?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if kind != ChatKind::Group {
+        return Err(ApiError::bad_request("действие доступно только в группе"));
+    }
+    if !state
+        .db
+        .chat_member_role(chat_id, &me.id)?
+        .map(|r| r.is_admin())
+        .unwrap_or(false)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "только администратор группы может это сделать",
+        ));
+    }
+    Ok(kind)
+}
+
+/// What a send is targeting inside a chat. Channels split the feed (top-level
+/// posts by admins) from threads (comments by any member).
+#[derive(Debug, Clone)]
+enum SendTarget {
+    /// Ordinary message in a regular chat/direct chat.
+    Normal,
+    /// Top-level feed post in a channel (admins only).
+    Post,
+    /// Comment under one feed post.
+    Comment { root_id: String },
+}
+
+/// Enforce the channel permission matrix for text and media alike.
+///
+/// * non-channel: a `thread_root_id` is rejected (old clients never send one);
+/// * channel post: only the owner/admin may publish;
+/// * channel comment: comments must be enabled, the root must be a live
+///   top-level post of the same chat, and any member may comment;
+/// * official channel: messages are public, so an E2E envelope is refused.
+fn resolve_send_target(
+    state: &AppState,
+    chat_id: &str,
+    me: &UserDto,
+    thread_root_id: Option<&str>,
+    encrypted: bool,
+) -> Result<SendTarget, ApiError> {
+    let Some((is_channel, comments_enabled, is_official)) = state.db.chat_channel_flags(chat_id)?
+    else {
+        return Err(ApiError::not_found("chat not found"));
+    };
+    if !is_channel {
+        if thread_root_id.is_some() {
+            return Err(ApiError::bad_request(
+                "комментарии доступны только в каналах",
+            ));
+        }
+        return Ok(SendTarget::Normal);
+    }
+    if is_official && encrypted {
+        return Err(ApiError::bad_request(
+            "официальный канал публикует открытые сообщения",
+        ));
+    }
+    let is_admin = state
+        .db
+        .chat_member_role(chat_id, &me.id)?
+        .map(|role| role.is_admin())
+        .unwrap_or(false);
+    match thread_root_id {
+        None => {
+            if !is_admin {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "публиковать в канале может только владелец или администратор",
+                ));
+            }
+            Ok(SendTarget::Post)
+        }
+        Some(root_id) => {
+            if !comments_enabled {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "комментарии в этом канале отключены",
+                ));
+            }
+            match state.db.message_thread(chat_id, root_id)? {
+                Some((None, false)) => Ok(SendTarget::Comment {
+                    root_id: root_id.to_string(),
+                }),
+                Some((_, true)) | None => {
+                    Err(ApiError::bad_request("пост для комментария не найден"))
+                }
+                Some((Some(_), _)) => Err(ApiError::bad_request(
+                    "комментировать можно только пост канала",
+                )),
+            }
+        }
+    }
+}
+
+/// Push the fresh comment count of one post to every member after a comment was
+/// created or deleted. The feed post itself is not re-sent: clients patch the
+/// counter and the open thread refreshes from the comments endpoint.
+fn broadcast_thread_update(state: &AppState, chat_id: &str, root_message_id: &str, count: i64) {
+    for member in state.db.chat_member_ids(chat_id).unwrap_or_default() {
+        state.hub.send(
+            &member,
+            &ServerEvent::ThreadUpdated {
+                chat_id: chat_id.to_string(),
+                root_message_id: root_message_id.to_string(),
+                comments_count: count,
+            },
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let gc = state.config.clone();
+    Json(serde_json::json!({
+        "ok": true,
+        "protocol": messeger_shared::PROTOCOL_VERSION,
+        "version": SERVER_VERSION,
+        "ttl_secs": gc.ttl_secs,
+        "relay_dir": state.relay.tmp_dir().to_string_lossy(),
+    }))
+}
+
+/// Public anti-DPI transport description. Old clients ignore the extra route;
+/// when the listener is off it is just `{"enabled": false}`.
+async fn transport_info(State(state): State<Arc<AppState>>) -> Json<TransportInfo> {
+    Json(
+        state
+            .dpi
+            .as_ref()
+            .map(|dpi| dpi.info())
+            .unwrap_or_else(TransportInfo::disabled),
+    )
+}
+
+fn turn_is_configured(state: &AppState) -> bool {
+    let external = !state.config.turn_urls.is_empty()
+        && (state.config.turn_secret.is_some()
+            || (state.config.turn_username.is_some() && state.config.turn_password.is_some()));
+    external
+        || state
+            .media
+            .as_ref()
+            .map(|media| media.turn_enabled())
+            .unwrap_or(false)
+}
+
+async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoResponse> {
+    let bootstrap_open = state.db.count_users().unwrap_or(0) == 0;
+    Json(ServerInfoResponse {
+        invite_required: state.config.require_invite
+            && !state.config.bootstrap_invite
+            && !bootstrap_open,
+        bootstrap_open,
+        turn_configured: turn_is_configured(&state),
+        version: SERVER_VERSION.to_string(),
+        protocol_version: messeger_shared::PROTOCOL_VERSION,
+        min_protocol_version: messeger_shared::MIN_PROTOCOL_VERSION,
+    })
+}
+
+/// Notify every shared chat that a device was added or revoked. The payload is
+/// the fresh member/device snapshot so peers can wrap the next message without
+/// an extra request.
+fn broadcast_device_keys(state: &AppState, user_id: &str) {
+    let chats = state.db.chats_for_user(user_id).unwrap_or_default();
+    for chat in chats {
+        let members = state.db.chat_member_keys(&chat.id).unwrap_or_default();
+        let peers = state.db.chat_member_ids(&chat.id).unwrap_or_default();
+        let event = ServerEvent::DeviceKeysUpdated {
+            chat_id: chat.id.clone(),
+            members,
+        };
+        for peer in peers {
+            state.hub.send(&peer, &event);
+        }
+    }
+}
+
+async fn register(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(req): Json<RegisterRequest>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    let username = valid_account_username(&req.username)
+        .ok_or_else(|| ApiError::bad_request("никнейм: 3–32 символа, латиница/цифры/_-."))?;
+    validate_password(&req.password)
+        .ok_or_else(|| ApiError::bad_request("пароль должен содержать минимум 8 символов"))?;
+    let now = now_ms();
+    for key in [
+        format!("register:user:{}", username.to_ascii_lowercase()),
+        format!("register:ip:{ip}"),
+    ] {
+        if let Some(retry) = state.rate.hit(&key, now) {
+            return Err(ApiError::rate_limited(retry));
+        }
+    }
+    if state.db.find_user_by_username(&username)?.is_some() {
+        return Err(ApiError::conflict("этот никнейм уже занят"));
+    }
+
+    let existing = state.db.count_users()?;
+    let bootstrap_open = existing == 0;
+    let invite_required =
+        state.config.require_invite && !state.config.bootstrap_invite && !bootstrap_open;
+    let code = req
+        .invite_code
+        .as_deref()
+        .map(extract_invite_code)
+        .filter(|code| !code.is_empty());
+    let mut redeemed_code: Option<String> = None;
+    if invite_required {
+        let Some(code) = code else {
+            return Err(ApiError::forbidden("для регистрации нужен код приглашения"));
+        };
+        if !state.db.redeem_invite(&code, now_ms())? {
+            return Err(ApiError::forbidden(
+                "код приглашения недействителен, истёк или уже использован",
+            ));
+        }
+        redeemed_code = Some(code.to_string());
+    } else if let Some(code) = code {
+        // A voluntarily supplied code still consumes a use.
+        if state.db.redeem_invite(&code, now_ms())? {
+            redeemed_code = Some(code.to_string());
+        }
+    }
+
+    let password_hash = state
+        .argon
+        .hash(req.password)
+        .await
+        .map_err(ApiError::internal)?;
+    let user = state
+        .db
+        .register_user(
+            &username,
+            req.display_name.as_deref(),
+            &password_hash,
+            req.public_key.as_deref(),
+            redeemed_code.as_deref(),
+        )
+        .map_err(|e| match e {
+            DbError::Invalid(ref msg) if msg == "username_taken" => {
+                ApiError::conflict("этот никнейм уже занят")
+            }
+            other => ApiError::internal(other.to_string()),
+        })?;
+    let device_name = req.device_name.as_deref().unwrap_or_default();
+    let login = start_session(
+        &state,
+        user,
+        req.public_key.as_deref(),
+        device_name,
+        req.device_id.as_deref().unwrap_or_default(),
+        false,
+    )?;
+    // Every fresh account joins the official «Новости Связи» feed immediately.
+    if state.config.official_channel {
+        if let Err(e) = state.db.enroll_in_official_channel(&login.user.id) {
+            tracing::warn!("[news] enroll failed user={}: {e}", login.user.username);
+        }
+        // `OFFICIAL_CHANNEL_ADMINS` is usually configured before the named
+        // account exists, so honour it on registration too.
+        if state
+            .config
+            .official_channel_admins
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&login.user.username))
+        {
+            if let Err(e) = state
+                .db
+                .grant_official_channel_admins(std::slice::from_ref(&login.user.username))
+            {
+                tracing::warn!(
+                    "[news] admin grant failed user={}: {e}",
+                    login.user.username
+                );
+            }
+        }
+    }
+    info!(
+        "[auth] register user={} admin={} device={} token={}…",
+        login.user.username,
+        login.user.is_server_admin,
+        login.device_id,
+        &login.token[..8]
+    );
+    Ok(Json(login))
+}
+
+/// Create the session, publish the device key and wake peers when a device is
+/// new. Shared by password login, 2FA login and both recovery flows.
+fn start_session(
+    state: &AppState,
+    mut user: UserDto,
+    public_key: Option<&str>,
+    device_name: &str,
+    device_id: &str,
+    no_device: bool,
+) -> Result<LoginResponse, ApiError> {
+    if user.public_key.is_none() {
+        if let Some(key) = public_key.map(str::trim).filter(|k| !k.is_empty()) {
+            state.db.update_public_key(&user.id, key)?;
+            user.public_key = Some(key.to_string());
+        }
+    }
+    let (token, session_id) = state.db.create_session(&user.id, device_id, device_name)?;
+    let device_id = state
+        .db
+        .session_device(&session_id)?
+        .unwrap_or_else(|| legacy_device_id(&user.id));
+    // A service/CLI login is a session without a chat device: it must not show
+    // up in `user_devices`, because a device row without a published E2E key
+    // would otherwise block every message to users who share a chat with it.
+    if !no_device {
+        let new_device =
+            state
+                .db
+                .upsert_device(&user.id, &device_id, &session_id, device_name, public_key)?;
+        if new_device {
+            broadcast_device_keys(state, &user.id);
+        }
+    }
+    // A super-admin gets `admin` in the official channel on every entry point
+    // (password login, 2FA, recovery), not only on registration or restart.
+    if state.config.official_channel && state.config.is_super_admin_username(&user.username) {
+        if let Err(e) = state.db.enroll_in_official_channel(&user.id) {
+            tracing::warn!(
+                "[news] super-admin enroll failed user={}: {e}",
+                user.username
+            );
+        }
+        if let Err(e) = state
+            .db
+            .grant_official_channel_admins(std::slice::from_ref(&user.username))
+        {
+            tracing::warn!(
+                "[news] super-admin grant failed user={}: {e}",
+                user.username
+            );
+        }
+    }
+    Ok(LoginResponse {
+        token,
+        user,
+        device_id,
+    })
+}
+
+async fn login(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(req): Json<LoginRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    const WRONG: &str = "Неверный логин или пароль";
+    let Some(username) = valid_account_username(&req.username) else {
+        // Still burn one Argon2 hash: a malformed nickname must not answer faster
+        // than a real one.
+        state.argon.dummy_verify(req.password).await;
+        return Err(ApiError::unauthorized(WRONG));
+    };
+    let ip_key = format!("ip:login:{ip}");
+    let user_key = format!("user:login:{}", username.to_ascii_lowercase());
+    let now = now_ms();
+    if let Some(retry) = state
+        .attempts
+        .blocked(&ip_key, now)
+        .or_else(|| state.attempts.blocked(&user_key, now))
+    {
+        return Err(ApiError::rate_limited(retry));
+    }
+
+    let account = state.db.find_account_by_username(&username)?;
+    let Some((user, password_hash)) = account else {
+        state.argon.dummy_verify(req.password).await;
+        return Err(record_login_failure(&state, &ip_key, &user_key, WRONG));
+    };
+    let Some(password_hash) = password_hash else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "legacy_password_unset",
+            "для этого аккаунта ещё не задан пароль — зарегистрируйтесь заново или обратитесь к администратору",
+        ));
+    };
+    let ok = state
+        .argon
+        .verify(req.password, password_hash)
+        .await
+        .map_err(ApiError::internal)?;
+    if !ok {
+        return Err(record_login_failure(&state, &ip_key, &user_key, WRONG));
+    }
+    state.attempts.success(&ip_key);
+    state.attempts.success(&user_key);
+
+    let security = state.db.security_row(&user.id)?;
+    if security.totp_enabled {
+        let token = security::random_token(32);
+        let hash = security::sha256_hex(&token);
+        state.db.create_challenge(
+            &hash,
+            &user.id,
+            req.device_name.as_deref().unwrap_or_default(),
+            req.device_id.as_deref().unwrap_or_default(),
+            req.public_key.as_deref(),
+            security::CHALLENGE_TTL_MS,
+        )?;
+        info!(
+            "[auth] login 2fa required user={} device={}",
+            user.username,
+            req.device_id.as_deref().unwrap_or_default()
+        );
+        return Ok(Json(
+            serde_json::to_value(LoginChallenge {
+                requires_2fa: true,
+                challenge_token: token,
+            })
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+        ));
+    }
+
+    let login = start_session(
+        &state,
+        user,
+        req.public_key.as_deref(),
+        req.device_name.as_deref().unwrap_or_default(),
+        req.device_id.as_deref().unwrap_or_default(),
+        req.no_device,
+    )?;
+    info!(
+        "[auth] login user={} device={} token={}…",
+        login.user.username,
+        login.device_id,
+        &login.token[..8]
+    );
+    Ok(Json(
+        serde_json::to_value(login).map_err(|e| ApiError::internal(e.to_string()))?,
+    ))
+}
+
+/// Count one failed password check on both ladders and answer 429 when the
+/// failure tripped a cooldown (otherwise a generic 401).
+fn record_login_failure(state: &AppState, ip_key: &str, user_key: &str, message: &str) -> ApiError {
+    let now = now_ms();
+    let ip_retry = state.attempts.failure(ip_key, now, AttemptKind::Password);
+    let user_retry = state.attempts.failure(user_key, now, AttemptKind::Password);
+    match ip_retry.max(user_retry) {
+        Some(retry) => ApiError::rate_limited(retry),
+        None => ApiError::unauthorized(message),
+    }
+}
+
+/// Second step of a 2FA login: six-digit TOTP or one of the one-time backup
+/// codes. The challenge token is single-use and expires after five minutes.
+async fn login_two_factor(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(req): Json<LoginTwoFactorRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let now = now_ms();
+    if let Some(retry) = state.rate.hit(&format!("ip:2fa:{ip}"), now) {
+        return Err(ApiError::rate_limited(retry));
+    }
+    let hash = security::sha256_hex(req.challenge_token.trim());
+    let Some(challenge) = state.db.challenge(&hash, now)? else {
+        return Err(ApiError::unauthorized(
+            "Сессия входа истекла. Войдите заново",
+        ));
+    };
+    let code_key = format!("2fa:{}", challenge.user_id);
+    if let Some(retry) = state.attempts.blocked(&code_key, now) {
+        return Err(ApiError::rate_limited(retry));
+    }
+    let login_user = state
+        .db
+        .user_by_id(&challenge.user_id)?
+        .ok_or_else(|| ApiError::unauthorized("Аккаунт не найден"))?;
+
+    match check_second_factor(&state, &login_user.id, &req.code, now) {
+        Ok(()) => {
+            state.attempts.success(&code_key);
+            state.db.delete_challenge(&hash)?;
+            let public_key = req
+                .public_key
+                .as_deref()
+                .or(challenge.public_key.as_deref());
+            let device_name = if req.device_name.as_deref().unwrap_or_default().is_empty() {
+                challenge.device_name.as_str()
+            } else {
+                req.device_name.as_deref().unwrap_or_default()
+            };
+            let device_id = if req.device_id.as_deref().unwrap_or_default().is_empty() {
+                challenge.device_id.as_str()
+            } else {
+                req.device_id.as_deref().unwrap_or_default()
+            };
+            let login = start_session(
+                &state,
+                login_user,
+                public_key,
+                device_name,
+                device_id,
+                req.no_device,
+            )?;
+            info!(
+                "[auth] login 2fa ok user={} device={} token={}…",
+                login.user.username,
+                login.device_id,
+                &login.token[..8]
+            );
+            Ok(Json(
+                serde_json::to_value(login).map_err(|e| ApiError::internal(e.to_string()))?,
+            ))
+        }
+        Err(reason) => {
+            let attempts = state.db.bump_challenge_attempts(&hash)?;
+            if attempts >= 5 {
+                // Do not let a stolen challenge be ground down: drop it entirely.
+                state.db.delete_challenge(&hash)?;
+            }
+            if let Some(retry) = state.attempts.failure(&code_key, now, AttemptKind::Code) {
+                return Err(ApiError::rate_limited(retry));
+            }
+            Err(ApiError::unauthorized(reason))
+        }
+    }
+}
+
+/// Password recovery creates a throwaway device identity; once the client has
+/// restored the original one from the escrow (or its personal recovery key) it
+/// rebinds the session here so the relay and every peer use the real key.
+async fn rebind_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RebindDeviceRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (user, session_id, _current) = require_auth_device(&state, &headers)?;
+    let device_id = req.device_id.trim();
+    if device_id.is_empty() || device_id.len() > 128 {
+        return Err(ApiError::bad_request(
+            "некорректный идентификатор устройства",
+        ));
+    }
+    let public_key = req.public_key.trim();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(public_key)
+        .map_err(|_| ApiError::bad_request("некорректный ключ устройства"))?;
+    if decoded.len() != 32 {
+        return Err(ApiError::bad_request("некорректный ключ устройства"));
+    }
+    let device_name = if req.device_name.trim().is_empty() {
+        "Устройство".to_string()
+    } else {
+        req.device_name.trim().to_string()
+    };
+    state
+        .db
+        .rebind_session_device(&user.id, &session_id, device_id, &device_name, public_key)
+        .map_err(|e| match e {
+            DbError::Invalid(ref msg) if msg == "device belongs to another user" => {
+                ApiError::forbidden("это устройство принадлежит другому аккаунту")
+            }
+            other => ApiError::from(other),
+        })?;
+    broadcast_device_keys(&state, &user.id);
+    info!(
+        "[auth] session rebound user={} device={}",
+        user.username, device_id
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Verify a TOTP code (anti-replay) or consume a backup code.
+fn check_second_factor(
+    state: &AppState,
+    user_id: &str,
+    code: &str,
+    now: i64,
+) -> Result<(), &'static str> {
+    let security = state
+        .db
+        .security_row(user_id)
+        .map_err(|_| "Ошибка сервера")?;
+    if !security.totp_enabled {
+        return Err("Двухфакторная защита не включена");
+    }
+    let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
+        let sealed = security.totp_secret.as_deref().ok_or("Код неверен")?;
+        let raw = state.secrets.open(sealed).ok_or("Код неверен")?;
+        let step = security::verify_totp(&raw, &digits, now).ok_or("Код неверен или истёк")?;
+        // Anti-replay: a code may be used only once, even inside its window.
+        if !state
+            .db
+            .consume_totp_step(user_id, step)
+            .map_err(|_| "Ошибка сервера")?
+        {
+            return Err("Этот код уже был использован");
+        }
+        return Ok(());
+    }
+    let normalized = security::normalize_backup_code(code);
+    if normalized.len() < 6 {
+        return Err("Код неверен");
+    }
+    let hash = security::sha256_hex(&normalized);
+    match state.db.take_backup_code(user_id, &hash, now) {
+        Ok(true) => Ok(()),
+        _ => Err("Резервный код неверен или уже использован"),
+    }
+}
+
+/// Revoke one session: close its socket, drop the device's pending media acks
+/// (unlinking blobs that lose their last recipient) and forget the device key.
+fn close_session(state: &AppState, user_id: &str, session_id: &str, reason: &str) -> bool {
+    let device = state.db.session_device(session_id).ok().flatten();
+    let revoked = state
+        .db
+        .revoke_session(user_id, session_id)
+        .ok()
+        .flatten()
+        .is_some();
+    state.hub.revoke_session(
+        session_id,
+        &ServerEvent::SessionRevoked {
+            reason: reason.to_string(),
+        },
+    );
+    if let Some(device) = device.filter(|d| !d.trim().is_empty()) {
+        // The installation is leaving: its push token must not outlive the
+        // session, otherwise a revoked phone would keep receiving alerts.
+        let _ = state.db.delete_push_token(&device);
+        // Same for browser push subscriptions of this installation.
+        let _ = state.db.delete_web_push_for_device(&device);
+        if let Err(e) = state.relay.revoke_device(&device) {
+            tracing::warn!("[relay] revoke cleanup failed device={device}: {e}");
+        }
+        let remaining = state.db.sessions_for_device(&device).unwrap_or(0);
+        if remaining == 0 && state.db.remove_device(&device).unwrap_or(false) {
+            broadcast_device_keys(state, user_id);
+        }
+    }
+    revoked
+}
+
+async fn logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (user, session_id) = require_auth(&state, &headers)?;
+    close_session(&state, &user.id, &session_id, "logout");
+    info!(
+        "[auth] logout user={} session={}",
+        user.username, session_id
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn list_sessions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<SessionInfo>>, ApiError> {
+    let (user, session_id) = require_auth(&state, &headers)?;
+    Ok(Json(state.db.list_sessions(&user.id, &session_id)?))
+}
+
+async fn revoke_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (user, _) = require_auth(&state, &headers)?;
+    if !close_session(&state, &user.id, &session_id, "session_revoked") {
+        return Err(ApiError::not_found("сессия не найдена"));
+    }
+    info!(
+        "[auth] revoke session user={} session={session_id}",
+        user.username
+    );
+    Ok(Json(serde_json::json!({ "revoked": session_id })))
+}
+
+/// Register the opaque push token of the current installation.
+async fn set_push_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PushTokenRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (me, _session, device_id) = require_auth_device(&state, &headers)?;
+    let platform = req.platform.trim().to_ascii_lowercase();
+    let platform = match platform.as_str() {
+        "ios" => "ios".to_string(),
+        // `fcm` is the Firebase registration token of an Android install.
+        "android" | "fcm" => "android".to_string(),
+        _ => {
+            return Err(ApiError::bad_request(
+                "platform must be ios, android or fcm",
+            ))
+        }
+    };
+    let token = req.token.trim();
+    if token.is_empty() || token.len() > 4096 {
+        return Err(ApiError::bad_request("invalid push token"));
+    }
+    if device_id.trim().is_empty() {
+        return Err(ApiError::internal("session has no device id"));
+    }
+    state
+        .db
+        .set_push_token(&device_id, &me.id, &platform, token, req.sandbox)?;
+    info!(
+        "[push] registered user={} device={} platform={} sandbox={}",
+        me.username, device_id, platform, req.sandbox
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Forget this installation's token (also done when its session is revoked).
+async fn delete_push_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (_me, _session, device_id) = require_auth_device(&state, &headers)?;
+    let deleted = state.db.delete_push_token(&device_id)?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+/// Send a blind push to every offline iOS device of one user. Online users
+/// already have a live socket, so this only covers the “app is closed” case.
+fn push_offline(
+    state: &Arc<AppState>,
+    user_id: &str,
+    kind: PushKind,
+    chat_id: &str,
+    sender_name: &str,
+) {
+    let Ok(tokens) = state.db.push_tokens_for_user(user_id) else {
+        return;
+    };
+    // Android: blind FCM data message (no text) for devices without a live
+    // socket. Calls are rung separately by `callpush` with a full-screen UI.
+    if kind == PushKind::Message && state.fcm.is_enabled() {
+        let android: Vec<_> = tokens
+            .iter()
+            .filter(|token| token.platform == "android")
+            .filter(|token| match token.session_id.as_deref() {
+                Some(session) => !state.hub.is_session_online(session),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        if !android.is_empty() {
+            let state = state.clone();
+            let data = crate::fcm::message_new_data(chat_id, sender_name, now_ms());
+            tokio::spawn(async move {
+                let dead = state
+                    .fcm
+                    .notify_devices(&android, &data, crate::fcm::MESSAGE_TTL_SECS)
+                    .await;
+                for (device_id, token) in dead {
+                    let _ = state.db.delete_push_token_if(&device_id, &token);
+                }
+            });
+        }
+    }
+    // A user may have several devices; only the ones without a live socket need
+    // a push. Online devices already receive the normal WebSocket event.
+    let targets: Vec<_> = tokens
+        .into_iter()
+        .filter(|token| token.platform == "ios")
+        .filter(|token| match token.session_id.as_deref() {
+            Some(session) => !state.hub.is_session_online(session),
+            None => true,
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let apns = state.apns.clone();
+    let chat_id = chat_id.to_string();
+    tokio::spawn(async move {
+        apns.notify(&targets, kind, &chat_id).await;
+    });
+}
+
+/// The `applicationServerKey` a browser must pass to `PushManager.subscribe`.
+/// Public by design; `enabled = false` means the operator turned Web Push off.
+async fn vapid_public_key(State(state): State<Arc<AppState>>) -> Json<VapidPublicKeyResponse> {
+    Json(VapidPublicKeyResponse {
+        public_key: state.webpush.public_key().unwrap_or_default(),
+        enabled: state.webpush.enabled(),
+    })
+}
+
+/// Store the browser subscription of the current installation. The payload is
+/// opaque key material: no text, no filenames, no user identity beyond the
+/// authenticated session.
+async fn web_push_subscribe(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WebPushSubscribeRequest>,
+) -> Result<Json<WebPushSubscribeResponse>, ApiError> {
+    let (me, _session, device_id) = require_auth_device(&state, &headers)?;
+    if !state.webpush.enabled() {
+        return Err(ApiError::bad_request("Web Push отключён на сервере"));
+    }
+    let endpoint = req.endpoint.trim();
+    if endpoint.len() < 12 || endpoint.len() > 4096 {
+        return Err(ApiError::bad_request("invalid push endpoint"));
+    }
+    if !state.webpush.endpoint_allowed(endpoint) {
+        return Err(ApiError::bad_request("push endpoint must be https"));
+    }
+    let p256dh = req.p256dh.trim();
+    let auth = req.auth.trim();
+    if !crate::webpush::valid_subscription_keys(p256dh, auth) {
+        return Err(ApiError::bad_request("invalid push key material"));
+    }
+    if device_id.trim().is_empty() {
+        return Err(ApiError::internal("session has no device id"));
+    }
+    let id = state
+        .db
+        .upsert_web_push_subscription(&me.id, &device_id, endpoint, p256dh, auth)?;
+    info!(
+        "[push] web subscription user={} device={} id={}",
+        me.username, device_id, id
+    );
+    Ok(Json(WebPushSubscribeResponse { id }))
+}
+
+#[derive(Deserialize)]
+struct UnsubscribeQuery {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// Remove one subscription by id, or every subscription of this installation
+/// when no id is given (logout / “disable notifications”). Foreign ids look
+/// like a missing row, so they cannot be probed.
+async fn web_push_unsubscribe(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<UnsubscribeQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (me, _session, device_id) = require_auth_device(&state, &headers)?;
+    let deleted = match query
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => state.db.delete_web_push_subscription(id, &me.id)?,
+        None => {
+            state.db.delete_web_push_for_device(&device_id)?;
+            true
+        }
+    };
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+/// Blind Web Push to every browser of one user whose tab has no live socket.
+/// Runs detached: a slow push service must never delay the WebSocket echo.
+fn push_web_offline(state: &Arc<AppState>, user_id: &str, kind: &str, chat_id: &str) {
+    if !state.webpush.enabled() {
+        return;
+    }
+    let Ok(rows) = state.db.web_push_for_user(user_id) else {
+        return;
+    };
+    for row in rows {
+        if let Some(session) = row.session_id.as_deref() {
+            if state.hub.is_session_online(session) {
+                continue;
+            }
+        }
+        let sub = crate::webpush::WebPushSubscription {
+            id: row.id,
+            endpoint: row.endpoint,
+            p256dh: row.p256dh,
+            auth: row.auth,
+        };
+        let payload = crate::webpush::BlindPushPayload::blind(kind, chat_id);
+        let state = state.clone();
+        tokio::spawn(async move {
+            if state.webpush.send(&sub, &payload).await == crate::webpush::PushOutcome::Gone {
+                let _ = state.db.delete_web_push_by_endpoint(&sub.endpoint);
+            }
+        });
+    }
+}
+
+async fn change_password(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    const WRONG: &str = "Неверный текущий пароль";
+    let (user, session_id) = require_auth(&state, &headers)?;
+    validate_password(&req.new_password)
+        .ok_or_else(|| ApiError::bad_request("новый пароль должен содержать минимум 8 символов"))?;
+    let now = now_ms();
+    let check_key = format!("pw:{}", user.id);
+    if let Some(retry) = state.attempts.blocked(&check_key, now) {
+        return Err(ApiError::rate_limited(retry));
+    }
+    let Some((_, password_hash)) = state.db.find_account_by_username(&user.username)? else {
+        return Err(ApiError::internal("account disappeared"));
+    };
+    let Some(password_hash) = password_hash else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "legacy_password_unset",
+            "для этого аккаунта ещё не задан пароль",
+        ));
+    };
+    let ok = state
+        .argon
+        .verify(req.current_password, password_hash)
+        .await
+        .map_err(ApiError::internal)?;
+    if !ok {
+        if let Some(retry) = state
+            .attempts
+            .failure(&check_key, now, AttemptKind::Password)
+        {
+            return Err(ApiError::rate_limited(retry));
+        }
+        return Err(ApiError::unauthorized(WRONG));
+    }
+    state.attempts.success(&check_key);
+    let new_hash = state
+        .argon
+        .hash(req.new_password)
+        .await
+        .map_err(ApiError::internal)?;
+    state.db.set_password_hash(&user.id, &new_hash)?;
+    let mut closed = 0usize;
+    if req.revoke_other_sessions {
+        let ids = state.db.other_session_ids(&user.id, &session_id)?;
+        for id in ids {
+            if close_session(&state, &user.id, &id, "password_changed") {
+                closed += 1;
+            }
+        }
+    }
+    info!(
+        "[auth] change_password user={} revoked_others={closed}",
+        user.username
+    );
+    Ok(Json(
+        serde_json::json!({ "ok": true, "revoked_sessions": closed }),
+    ))
+}
+
+/// Revoke every session of an account (password reset / recovery).
+fn revoke_all_sessions(state: &AppState, user_id: &str) -> usize {
+    let ids = state.db.other_session_ids(user_id, "").unwrap_or_default();
+    let mut closed = 0;
+    for id in ids {
+        if close_session(state, user_id, &id, "password_reset") {
+            closed += 1;
+        }
+    }
+    closed
+}
+
+/// Confirm the caller's current password for a sensitive change.
+async fn verify_current_password(
+    state: &AppState,
+    user: &UserDto,
+    password: String,
+) -> Result<(), ApiError> {
+    const WRONG: &str = "Неверный пароль";
+    let key = format!("pw:{}", user.id);
+    let now = now_ms();
+    if let Some(retry) = state.attempts.blocked(&key, now) {
+        return Err(ApiError::rate_limited(retry));
+    }
+    let Some((_, Some(hash))) = state.db.find_account_by_username(&user.username)? else {
+        return Err(ApiError::internal("account disappeared"));
+    };
+    let ok = state
+        .argon
+        .verify(password, hash)
+        .await
+        .map_err(ApiError::internal)?;
+    if !ok {
+        if let Some(retry) = state.attempts.failure(&key, now, AttemptKind::Password) {
+            return Err(ApiError::rate_limited(retry));
+        }
+        return Err(ApiError::unauthorized(WRONG));
+    }
+    state.attempts.success(&key);
+    Ok(())
+}
+
+// -- password recovery ---------------------------------------------------
+
+/// “An administrator gave me a one-time reset code.” In normal mode the escrowed
+/// device identity is still on the server, so the recovered account can read the
+/// whole history even on a clean device.
+async fn recover_with_admin_code(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(req): Json<RecoverWithAdminCodeRequest>,
+) -> Result<Json<RecoveryResult>, ApiError> {
+    const BAD: &str = "Код восстановления недействителен или истёк";
+    let now = now_ms();
+    if let Some(retry) = state.rate.hit(&format!("ip:recover:{ip}"), now) {
+        return Err(ApiError::rate_limited(retry));
+    }
+    let username = valid_account_username(&req.username)
+        .ok_or_else(|| ApiError::bad_request("неверный никнейм"))?;
+    validate_password(&req.new_password)
+        .ok_or_else(|| ApiError::bad_request("пароль должен содержать минимум 8 символов"))?;
+    let key = format!("recover:{}", username.to_ascii_lowercase());
+    if let Some(retry) = state.attempts.blocked(&key, now) {
+        return Err(ApiError::rate_limited(retry));
+    }
+    let code = security::normalize_recovery_code(&req.code);
+    let Some(user) = state.db.find_user_by_username(&username)? else {
+        if let Some(retry) = state.attempts.failure(&key, now, AttemptKind::Code) {
+            return Err(ApiError::rate_limited(retry));
+        }
+        return Err(ApiError::unauthorized(BAD));
+    };
+    let code_hash = security::sha256_hex(&code);
+    if !state.db.take_recovery_code(&user.id, &code_hash, now)? {
+        if let Some(retry) = state.attempts.failure(&key, now, AttemptKind::Code) {
+            return Err(ApiError::rate_limited(retry));
+        }
+        return Err(ApiError::unauthorized(BAD));
+    }
+    state.attempts.success(&key);
+
+    let new_hash = state
+        .argon
+        .hash(req.new_password)
+        .await
+        .map_err(ApiError::internal)?;
+    state.db.set_password_hash(&user.id, &new_hash)?;
+    let revoked = revoke_all_sessions(&state, &user.id);
+    state.db.revoke_recovery_codes(&user.id)?;
+
+    let security = state.db.security_row(&user.id)?;
+    let strict = security.backup_mode == RecoveryMode::Strict;
+    let identity_backup = if strict {
+        None
+    } else {
+        security
+            .identity_backup
+            .as_deref()
+            .and_then(|sealed| state.secrets.open(sealed))
+            .and_then(|raw| serde_json::from_slice::<IdentityBackupDto>(&raw).ok())
+    };
+    let server_backup_available = identity_backup.is_some();
+    let session = start_session(
+        &state,
+        user.clone(),
+        None,
+        req.device_name.as_deref().unwrap_or_default(),
+        req.device_id.as_deref().unwrap_or_default(),
+        // The throwaway identity exists only until `/api/auth/rebind-device`
+        // restores the real key; publishing it would briefly block peer sends.
+        true,
+    )?;
+    info!(
+        "[auth] recovery by admin code user={} revoked_sessions={revoked} strict={strict}",
+        user.username
+    );
+    Ok(Json(RecoveryResult {
+        session,
+        wrapped_backup: None,
+        identity_backup,
+        server_backup_available,
+        strict,
+    }))
+}
+
+/// “I still have my personal recovery key.” The server verifies the key with an
+/// Argon2 hash, returns the opaque ciphertext and then invalidates that key: the
+/// client decrypts locally, mints a new key and uploads it.
+async fn recover_with_key(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(req): Json<RecoverWithKeyRequest>,
+) -> Result<Json<RecoveryResult>, ApiError> {
+    const BAD: &str = "Ключ восстановления не подходит";
+    let now = now_ms();
+    if let Some(retry) = state.rate.hit(&format!("ip:recover-key:{ip}"), now) {
+        return Err(ApiError::rate_limited(retry));
+    }
+    let username = valid_account_username(&req.username)
+        .ok_or_else(|| ApiError::bad_request("неверный никнейм"))?;
+    validate_password(&req.new_password)
+        .ok_or_else(|| ApiError::bad_request("пароль должен содержать минимум 8 символов"))?;
+    let key = format!("recover-key:{}", username.to_ascii_lowercase());
+    if let Some(retry) = state.attempts.blocked(&key, now) {
+        return Err(ApiError::rate_limited(retry));
+    }
+    let Some(user) = state.db.find_user_by_username(&username)? else {
+        if let Some(retry) = state.attempts.failure(&key, now, AttemptKind::Code) {
+            return Err(ApiError::rate_limited(retry));
+        }
+        return Err(ApiError::unauthorized(BAD));
+    };
+    let security = state.db.security_row(&user.id)?;
+    let Some(auth_hash) = security.recovery_auth_hash.clone() else {
+        return Err(ApiError::bad_request(
+            "для этого аккаунта не выпущен ключ восстановления",
+        ));
+    };
+    let verifier = req.recovery_key_verifier.trim().to_string();
+    if verifier.is_empty() || verifier.len() > 512 {
+        return Err(ApiError::bad_request("некорректный ключ"));
+    }
+    let ok = state
+        .argon
+        .verify(verifier, auth_hash)
+        .await
+        .map_err(ApiError::internal)?;
+    if !ok {
+        if let Some(retry) = state.attempts.failure(&key, now, AttemptKind::Code) {
+            return Err(ApiError::rate_limited(retry));
+        }
+        return Err(ApiError::unauthorized(BAD));
+    }
+    state.attempts.success(&key);
+    let wrapped = security.recovery_wrapped.clone();
+
+    let new_hash = state
+        .argon
+        .hash(req.new_password)
+        .await
+        .map_err(ApiError::internal)?;
+    state.db.set_password_hash(&user.id, &new_hash)?;
+    let revoked = revoke_all_sessions(&state, &user.id);
+    // The used recovery key is spent: the client must upload a fresh one.
+    state.db.clear_recovery_key(&user.id)?;
+
+    let session = start_session(
+        &state,
+        user.clone(),
+        None,
+        req.device_name.as_deref().unwrap_or_default(),
+        req.device_id.as_deref().unwrap_or_default(),
+        // The throwaway identity exists only until `/api/auth/rebind-device`
+        // restores the real key; publishing it would briefly block peer sends.
+        true,
+    )?;
+    info!(
+        "[auth] recovery by personal key user={} revoked_sessions={revoked}",
+        user.username
+    );
+    Ok(Json(RecoveryResult {
+        session,
+        wrapped_backup: wrapped,
+        identity_backup: None,
+        server_backup_available: false,
+        strict: security.backup_mode == RecoveryMode::Strict,
+    }))
+}
+
+// -- 2FA and recovery management ----------------------------------------
+
+async fn security_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<SecurityStatus>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let row = state.db.security_row(&me.id)?;
+    Ok(Json(SecurityStatus {
+        totp_enabled: row.totp_enabled,
+        backup_mode: row.backup_mode,
+        has_recovery_key: row.recovery_auth_hash.is_some(),
+        recovery_key_created_at: row.recovery_created_at,
+        backup_codes_left: row.backup_codes_left,
+    }))
+}
+
+async fn totp_setup(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PasswordConfirmRequest>,
+) -> Result<Json<TotpSetupResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    verify_current_password(&state, &me, req.current_password).await?;
+    let mut raw = [0u8; 20];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw);
+    let secret_base32 = security::base32_encode(&raw);
+    // Seal the raw key bytes, not the Base32 text: authenticator apps decode the
+    // Base32 secret from the QR code and HMAC the decoded bytes (RFC 6238).
+    let sealed = state.secrets.seal(&raw);
+    state.db.set_totp_secret(&me.id, &sealed)?;
+    info!("[auth] 2fa setup started user={}", me.username);
+    Ok(Json(TotpSetupResponse {
+        otpauth_url: security::otpauth_url(&secret_base32, &me.username),
+        secret_base32,
+    }))
+}
+
+async fn totp_enable(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<TotpEnableRequest>,
+) -> Result<Json<TotpEnableResponse>, ApiError> {
+    const BAD: &str = "Код неверен или истёк. Проверьте время на устройстве";
+    let me = require_user(&state, &headers)?;
+    let now = now_ms();
+    let key = format!("2fa-enable:{}", me.id);
+    if let Some(retry) = state.attempts.blocked(&key, now) {
+        return Err(ApiError::rate_limited(retry));
+    }
+    let row = state.db.security_row(&me.id)?;
+    let Some(sealed) = row.totp_secret.clone() else {
+        return Err(ApiError::bad_request("сначала начните настройку 2FA"));
+    };
+    let raw = state
+        .secrets
+        .open(&sealed)
+        .ok_or_else(|| ApiError::internal("cannot open totp secret"))?;
+    let Some(step) = security::verify_totp(&raw, &req.code, now) else {
+        if let Some(retry) = state.attempts.failure(&key, now, AttemptKind::Code) {
+            return Err(ApiError::rate_limited(retry));
+        }
+        return Err(ApiError::unauthorized(BAD));
+    };
+    state.attempts.success(&key);
+    state.db.enable_totp(&me.id, step)?;
+    let codes: Vec<String> = (0..security::BACKUP_CODE_COUNT)
+        .map(|_| security::generate_backup_code())
+        .collect();
+    let hashes: Vec<String> = codes
+        .iter()
+        .map(|code| security::sha256_hex(&security::normalize_backup_code(code)))
+        .collect();
+    state.db.replace_backup_codes(&me.id, &hashes)?;
+    info!("[auth] 2fa enabled user={}", me.username);
+    Ok(Json(TotpEnableResponse {
+        backup_codes: codes,
+    }))
+}
+
+async fn totp_disable(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PasswordConfirmRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    verify_current_password(&state, &me, req.current_password).await?;
+    state.db.disable_totp(&me.id)?;
+    info!("[auth] 2fa disabled user={}", me.username);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn totp_backup_codes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PasswordConfirmRequest>,
+) -> Result<Json<BackupCodesResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    verify_current_password(&state, &me, req.current_password).await?;
+    if !state.db.security_row(&me.id)?.totp_enabled {
+        return Err(ApiError::bad_request("2FA не включена"));
+    }
+    let codes: Vec<String> = (0..security::BACKUP_CODE_COUNT)
+        .map(|_| security::generate_backup_code())
+        .collect();
+    let hashes: Vec<String> = codes
+        .iter()
+        .map(|code| security::sha256_hex(&security::normalize_backup_code(code)))
+        .collect();
+    state.db.replace_backup_codes(&me.id, &hashes)?;
+    info!("[auth] 2fa backup codes regenerated user={}", me.username);
+    Ok(Json(BackupCodesResponse {
+        backup_codes: codes,
+    }))
+}
+
+/// Normal mode: hand the escrowed device identity back to a freshly recovered
+/// session. Strict mode always answers `null`.
+async fn get_identity_backup(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Option<IdentityBackupDto>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let row = state.db.security_row(&me.id)?;
+    if row.backup_mode == RecoveryMode::Strict {
+        return Ok(Json(None));
+    }
+    let Some(sealed) = row.identity_backup else {
+        return Ok(Json(None));
+    };
+    let raw = state.secrets.open(&sealed).unwrap_or_default();
+    Ok(Json(serde_json::from_slice(&raw).ok()))
+}
+
+/// Normal mode: the first device of an account registers the escrow. Later
+/// devices never overwrite it — the oldest identity is the one that unlocks the
+/// history that existed before those devices were added.
+async fn put_identity_backup(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<IdentityBackupRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let row = state.db.security_row(&me.id)?;
+    if row.backup_mode == RecoveryMode::Strict {
+        return Err(ApiError::forbidden(
+            "включён режим максимальной приватности: серверная копия отключена",
+        ));
+    }
+    if row.identity_backup.is_some() {
+        return Ok(Json(
+            serde_json::json!({ "stored": false, "existing": true }),
+        ));
+    }
+    let secret = req.identity_secret.trim();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(secret)
+        .map_err(|_| ApiError::bad_request("некорректный ключ устройства"))?;
+    if decoded.len() != 32 {
+        return Err(ApiError::bad_request("некорректный ключ устройства"));
+    }
+    if req.device_id.trim().is_empty() || req.device_id.len() > 128 {
+        return Err(ApiError::bad_request(
+            "некорректный идентификатор устройства",
+        ));
+    }
+    let payload = serde_json::json!({
+        "device_id": req.device_id.trim(),
+        "identity_secret": secret,
+    });
+    let sealed = state.secrets.seal(payload.to_string().as_bytes());
+    state.db.set_identity_backup(&me.id, Some(&sealed))?;
+    info!("[auth] identity escrow stored user={}", me.username);
+    Ok(Json(
+        serde_json::json!({ "stored": true, "existing": false }),
+    ))
+}
+
+async fn set_recovery_mode(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RecoveryModeRequest>,
+) -> Result<Json<SecurityStatus>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    verify_current_password(&state, &me, req.current_password).await?;
+    let mode = if req.strict {
+        RecoveryMode::Strict
+    } else {
+        RecoveryMode::Server
+    };
+    if req.strict {
+        // Turning the server copy off is irreversible for existing data, so it
+        // is only allowed once the user holds a working personal recovery key.
+        let row = state.db.security_row(&me.id)?;
+        if row.recovery_auth_hash.is_none() {
+            return Err(ApiError::bad_request(
+                "сначала создайте и сохраните ключ восстановления",
+            ));
+        }
+    }
+    state.db.set_backup_mode(&me.id, mode)?;
+    info!(
+        "[auth] backup mode user={} strict={}",
+        me.username, req.strict
+    );
+    security_status(State(state), headers).await
+}
+
+async fn set_recovery_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SetRecoveryKeyRequest>,
+) -> Result<Json<RecoveryKeyInfo>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    verify_current_password(&state, &me, req.current_password).await?;
+    let verifier = req.auth_verifier.trim();
+    let wrapped = req.wrapped_backup.trim();
+    if verifier.len() < 16 || verifier.len() > 512 {
+        return Err(ApiError::bad_request("некорректный ключ восстановления"));
+    }
+    if wrapped.is_empty() || wrapped.len() > 1024 * 1024 {
+        return Err(ApiError::bad_request("некорректный пакет восстановления"));
+    }
+    // Hash the client-derived verifier; the raw recovery key never reaches us.
+    let auth_hash = state
+        .argon
+        .hash(verifier.to_string())
+        .await
+        .map_err(ApiError::internal)?;
+    let now = now_ms();
+    state
+        .db
+        .set_recovery_key(&me.id, &auth_hash, wrapped, now)?;
+    info!("[auth] recovery key set user={}", me.username);
+    Ok(Json(RecoveryKeyInfo { created_at: now }))
+}
+
+async fn delete_recovery_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PasswordConfirmRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    verify_current_password(&state, &me, req.current_password).await?;
+    // Deleting the last recovery material while “maximum privacy” is on would
+    // make the account permanently unrecoverable, so require the normal mode.
+    if state.db.security_row(&me.id)?.backup_mode == RecoveryMode::Strict {
+        return Err(ApiError::bad_request(
+            "сначала верните обычный режим восстановления",
+        ));
+    }
+    state.db.clear_recovery_key(&me.id)?;
+    info!("[auth] recovery key removed user={}", me.username);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn admin_issue_recovery_code(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Result<Json<AdminRecoveryCodeResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    if state.db.user_by_id(&user_id)?.is_none() {
+        return Err(ApiError::not_found("пользователь не найден"));
+    }
+    let code = format!(
+        "{}-{}",
+        security::generate_backup_code(),
+        security::generate_backup_code()
+    );
+    let hash = security::sha256_hex(&security::normalize_recovery_code(&code));
+    let expires_at =
+        state
+            .db
+            .create_recovery_code(&user_id, &hash, &me.id, security::RECOVERY_CODE_TTL_MS)?;
+    info!(
+        "[auth] admin recovery code issued by={} user_id={user_id}",
+        me.username
+    );
+    Ok(Json(AdminRecoveryCodeResponse { code, expires_at }))
+}
+
+async fn admin_revoke_recovery_code(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let revoked = state.db.revoke_recovery_codes(&user_id)?;
+    info!(
+        "[auth] admin recovery codes revoked by={} user_id={user_id} count={revoked}",
+        me.username
+    );
+    Ok(Json(serde_json::json!({ "revoked": revoked })))
+}
+
+async fn admin_reset_totp(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    if state.db.user_by_id(&user_id)?.is_none() {
+        return Err(ApiError::not_found("пользователь не найден"));
+    }
+    state.db.disable_totp(&user_id)?;
+    info!(
+        "[auth] admin 2fa reset by={} user_id={user_id}",
+        me.username
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Accepts a bare code, `svyaz-node://invite/CODE`, the shared
+/// `svyaz://invite/CODE`, the legacy `messeger://invite/CODE` or a plain
+/// `https://host/invite/CODE` landing link. Every form contains `/invite/`, so
+/// one substring cut covers them all.
+fn extract_invite_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let candidate = if let Some(pos) = lower.find("/invite/") {
+        &trimmed[pos + "/invite/".len()..]
+    } else {
+        trimmed
+    };
+    candidate
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase()
+}
+
+/// Fill the shareable browser link and app deep link for an invite.
+fn fill_invite_links(config: &ServerConfig, invite: &mut InviteCodeInfo) {
+    let base = config.public_url.trim_end_matches('/');
+    invite.invite_url = format!("{base}/invite/{}", invite.code);
+    invite.deep_link = format!(
+        "{}://invite/{}",
+        messeger_shared::DEEP_LINK_SCHEME,
+        invite.code
+    );
+}
+
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+async fn create_invite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateInviteRequest>,
+) -> Result<Json<InviteCodeInfo>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let max_uses = req.max_uses.unwrap_or(1).clamp(1, 1000);
+    let expires_at = req
+        .ttl_hours
+        .filter(|hours| *hours > 0)
+        .map(|hours| now_ms() + hours.saturating_mul(3_600_000));
+    let label = req.label.as_deref().unwrap_or("").trim().to_string();
+    let mut code = String::new();
+    for _ in 0..8 {
+        let candidate = uuid::Uuid::new_v4().simple().to_string()[..8].to_uppercase();
+        if state
+            .db
+            .list_invites()?
+            .iter()
+            .all(|invite| invite.code != candidate)
+        {
+            code = candidate;
+            break;
+        }
+    }
+    if code.is_empty() {
+        return Err(ApiError::internal("не удалось сгенерировать код"));
+    }
+    let mut invite = state
+        .db
+        .create_invite(&code, Some(&me.id), max_uses, expires_at, &label)?;
+    fill_invite_links(&state.config, &mut invite);
+    info!("[auth] invite created by={} code={code}", me.username);
+    Ok(Json(invite))
+}
+
+async fn list_invites(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<InviteCodeInfo>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let mut invites = state.db.list_invites()?;
+    for invite in &mut invites {
+        fill_invite_links(&state.config, invite);
+    }
+    Ok(Json(invites))
+}
+
+async fn revoke_invite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(code): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let code = extract_invite_code(&code);
+    if !state.db.revoke_invite(&code)? {
+        return Err(ApiError::not_found("приглашение не найдено"));
+    }
+    info!("[auth] invite revoked by={} code={code}", me.username);
+    Ok(Json(serde_json::json!({ "revoked": true })))
+}
+
+async fn list_my_devices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<messeger_shared::ChatMemberDevice>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    // Settings must see every device, including old/service rows that never
+    // published an E2E key (they are marked in the UI and can be removed there).
+    // Chat recipients use `chat_member_keys`, which filters keyless rows out.
+    Ok(Json(state.db.devices_for_user(&me.id)?))
+}
+
+/// Repair a device key that failed to publish during login/restore. The server
+/// trusts the session's device id; the key must still be a real X25519 point.
+async fn publish_device_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PublishDeviceKeyRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (user, session_id, device_id) = require_auth_device(&state, &headers)?;
+    let public_key = req.public_key.trim();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(public_key)
+        .map_err(|_| ApiError::bad_request("некорректный ключ устройства"))?;
+    if decoded.len() != 32 {
+        return Err(ApiError::bad_request("некорректный ключ устройства"));
+    }
+    let device_name = state
+        .db
+        .session_device_name(&session_id)?
+        .unwrap_or_default();
+    let changed =
+        state
+            .db
+            .publish_device_key(&user.id, &device_id, &session_id, &device_name, public_key)?;
+    if user.public_key.is_none() {
+        state.db.update_public_key(&user.id, public_key)?;
+    }
+    if changed {
+        broadcast_device_keys(&state, &user.id);
+    }
+    info!(
+        "[auth] device key published user={} device={device_id} repaired={changed}",
+        user.username
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn list_admin_users(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<AdminUserDto>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    Ok(Json(state.db.admin_users()?))
+}
+
+// ---------------------------------------------------------------------------
+// «Жалобы и предложения»
+// ---------------------------------------------------------------------------
+
+fn clip_optional(value: Option<String>, max_chars: usize) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| v.chars().take(max_chars).collect())
+}
+
+/// Keep the newest part of a long log (the end is what explains the bug).
+fn clip_logs(value: Option<String>) -> Option<String> {
+    let logs = value.filter(|v| !v.trim().is_empty())?;
+    if logs.len() <= FEEDBACK_MAX_LOGS {
+        return Some(logs);
+    }
+    let mut start = logs.len() - FEEDBACK_MAX_LOGS;
+    while !logs.is_char_boundary(start) {
+        start += 1;
+    }
+    Some(logs[start..].to_string())
+}
+
+/// Works signed in and anonymously (login screen). A stale/invalid token is
+/// treated as anonymous rather than rejected: the user may be locked out.
+async fn submit_feedback(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    headers: HeaderMap,
+    Json(req): Json<FeedbackRequest>,
+) -> Result<Json<FeedbackCreated>, ApiError> {
+    let user = if headers.contains_key(header::AUTHORIZATION) {
+        require_user(&state, &headers).ok()
+    } else {
+        None
+    };
+    let now = now_ms();
+    let mut keys = vec![format!("feedback-ip:{ip}")];
+    if let Some(user) = &user {
+        keys.push(format!("feedback-user:{}", user.id));
+    }
+    for key in keys {
+        if let Some(retry) = state.feedback_rate.hit(&key, now) {
+            return Err(ApiError::rate_limited(retry));
+        }
+    }
+
+    let text = req.text.trim().to_string();
+    if text.is_empty() {
+        return Err(ApiError::bad_request("Опишите проблему или предложение"));
+    }
+    if text.chars().count() > FEEDBACK_MAX_TEXT {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("Текст слишком длинный (максимум {FEEDBACK_MAX_TEXT} символов)"),
+        ));
+    }
+    let clean = FeedbackRequest {
+        kind: req.kind,
+        text,
+        contact: clip_optional(req.contact, FEEDBACK_MAX_CONTACT),
+        logs: clip_logs(req.logs),
+        platform: clip_optional(req.platform, FEEDBACK_MAX_META),
+        app_version: clip_optional(req.app_version, 64),
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let user_id = user.as_ref().map(|u| u.id.clone());
+    let db = state.db.clone();
+    let ip_text = ip.to_string();
+    let row_id = id.clone();
+    blocking(move || db.insert_feedback(&row_id, user_id.as_deref(), &clean, &ip_text, now))
+        .await?;
+    info!(
+        "[feedback] report id={id} kind={} user={}",
+        req.kind.as_str(),
+        user.as_ref().map(|u| u.username.as_str()).unwrap_or("-")
+    );
+    Ok(Json(FeedbackCreated { id }))
+}
+
+#[derive(Deserialize)]
+struct FeedbackListQuery {
+    limit: Option<i64>,
+}
+
+async fn list_feedback(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<FeedbackListQuery>,
+) -> Result<Json<Vec<FeedbackReportDto>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    let db = state.db.clone();
+    Ok(Json(blocking(move || db.list_feedback(limit)).await?))
+}
+
+async fn update_feedback(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<FeedbackStatusRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let status = req.status.trim();
+    if status != "new" && status != "resolved" {
+        return Err(ApiError::bad_request("статус: new или resolved"));
+    }
+    let status = status.to_string();
+    let db = state.db.clone();
+    let row_id = id.clone();
+    let changed = blocking(move || db.set_feedback_status(&row_id, &status, now_ms())).await?;
+    if !changed {
+        return Err(ApiError::not_found("обращение не найдено"));
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Public, rate-limited: the registration form checks a link before sending it.
+async fn validate_invite(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Path(code): Path<String>,
+) -> Result<Json<InviteValidation>, ApiError> {
+    let code = extract_invite_code(&code);
+    if code.is_empty() {
+        return Ok(Json(InviteValidation {
+            valid: false,
+            reason: Some("Введите ссылку-приглашение".into()),
+        }));
+    }
+    let now = now_ms();
+    for key in [
+        format!("invite-validate:{code}"),
+        format!("invite-validate-ip:{ip}"),
+    ] {
+        if let Some(retry) = state.rate.hit(&key, now) {
+            return Err(ApiError::rate_limited(retry));
+        }
+    }
+    Ok(Json(match state.db.invite_problem(&code, now_ms())? {
+        None => InviteValidation {
+            valid: true,
+            reason: None,
+        },
+        Some(reason) => InviteValidation {
+            valid: false,
+            reason: Some(reason),
+        },
+    }))
+}
+
+/// Public landing page opened by the browser link. Deliberately plain: a card,
+/// an app deep link, a copy button and (when published) an APK download.
+fn web_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "Not found",
+    )
+        .into_response()
+}
+
+fn web_cache_control(rel: &str) -> &'static str {
+    if rel.starts_with("assets/") {
+        // Vite emits content-hashed names: safe to pin forever.
+        "public, max-age=31536000, immutable"
+    } else if rel.is_empty()
+        || rel == "index.html"
+        || rel == "sw.js"
+        || rel == "manifest.webmanifest"
+    {
+        "no-cache"
+    } else {
+        "public, max-age=86400"
+    }
+}
+
+fn web_content_type(path: &FsPath) -> String {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("wasm") => "application/wasm".to_string(),
+        Some("webmanifest") => "application/manifest+json".to_string(),
+        _ => mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .to_string(),
+    }
+}
+
+async fn serve_web_file(path: &FsPath, rel: &str, head_only: bool) -> Response {
+    let Ok(bytes) = tokio::fs::read(path).await else {
+        return web_not_found();
+    };
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, web_content_type(path)),
+            (header::CACHE_CONTROL, web_cache_control(rel).to_string()),
+        ],
+        bytes,
+    )
+        .into_response();
+    if head_only {
+        *response.body_mut() = Body::empty();
+    }
+    response
+}
+
+/// Static PWA (`MESSEGER_WEB_DIR`). Hashed assets are served as-is, unknown
+/// application paths fall back to `index.html`, and API/socket/invite paths are
+/// never shadowed. Without `MESSEGER_WEB_DIR` the relay behaves exactly as
+/// before (plain 404 for anything outside its routes).
+async fn serve_web(
+    State(state): State<Arc<AppState>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+) -> Response {
+    let Some(dir) = state.config.web_dir.clone() else {
+        return web_not_found();
+    };
+    let head_only = method == axum::http::Method::HEAD;
+    if method != axum::http::Method::GET && !head_only {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let raw_path = uri.path();
+    if raw_path == "/api"
+        || raw_path.starts_with("/api/")
+        || raw_path == "/ws"
+        || raw_path.starts_with("/ws/")
+        || raw_path.starts_with("/invite/")
+        || raw_path == "/download"
+        || raw_path == "/apps"
+        || raw_path.starts_with("/releases/")
+    {
+        return web_not_found();
+    }
+
+    let rel = raw_path.trim_start_matches('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in rel.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        // Reject traversal and Windows separators outright.
+        if segment == ".." || segment.contains('\\') || segment.contains('\0') {
+            return web_not_found();
+        }
+        segments.push(segment);
+    }
+
+    if segments.is_empty() {
+        return serve_web_file(&dir.join("index.html"), "index.html", head_only).await;
+    }
+    let candidate = segments
+        .iter()
+        .fold(dir.clone(), |acc, segment| acc.join(segment));
+    if tokio::fs::metadata(&candidate)
+        .await
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+    {
+        return serve_web_file(&candidate, rel, head_only).await;
+    }
+    // A missing file with an extension is a real 404; a route-looking path is
+    // handled by the SPA router in the browser.
+    if segments
+        .last()
+        .map(|segment| segment.contains('.'))
+        .unwrap_or(false)
+    {
+        return web_not_found();
+    }
+    serve_web_file(&dir.join("index.html"), "index.html", head_only).await
+}
+
+async fn invite_page(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Path(code): Path<String>,
+) -> Response {
+    let code = extract_invite_code(&code);
+    // Random invite URLs are cheap to probe: cap them per IP as well.
+    if state
+        .rate
+        .hit(&format!("invite-page:{ip}"), now_ms())
+        .is_some()
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                (header::RETRY_AFTER, "60"),
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            ],
+            "Слишком много запросов. Повторите через минуту.",
+        )
+            .into_response();
+    }
+    let problem = state.db.invite_problem(&code, now_ms()).ok().flatten();
+    let base = state.config.public_url.trim_end_matches('/');
+    let invite_url = html_escape(&format!("{base}/invite/{code}"));
+    let deep_link = html_escape(&format!(
+        "{}://invite/{code}",
+        messeger_shared::DEEP_LINK_SCHEME
+    ));
+    let valid = problem.is_none();
+
+    let download = if valid {
+        load_manifest(&state)
+            .await
+            .into_iter()
+            .filter(|release| release.platform.eq_ignore_ascii_case("android"))
+            .max_by_key(|release| release.uploaded_at)
+            .map(|release| {
+                format!(
+                    "<a class=\"btn ghost\" href=\"/api/releases/download/{}\">Скачать приложение</a>",
+                    html_escape(&release.filename)
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    // iOS builds live in TestFlight only, so the landing page links there instead
+    // of offering a download.
+    let testflight = if valid {
+        load_manifest(&state)
+            .await
+            .into_iter()
+            .filter(|release| release.platform.eq_ignore_ascii_case("ios"))
+            .filter_map(|release| release.testflight_url)
+            .max()
+            .map(|url| {
+                format!(
+                    "<a class=\"btn ghost\" href=\"{}\">Открыть в TestFlight</a>",
+                    html_escape(&url)
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    // A browser build can be used without installing anything: the button
+    // carries the invite code into the PWA, which asks for it after login.
+    let web_app = if valid && state.config.web_dir.is_some() {
+        format!(
+            "<a class=\"btn\" href=\"/?invite={code}\">Открыть «Связь» на iPhone (веб-приложение)</a>\
+             <p class=\"hint\">На iPhone откройте ссылку в Safari и добавьте «Связь» на экран «Домой» — приложение будет работать как обычное.</p>"
+        )
+    } else {
+        String::new()
+    };
+
+    let (headline, hint, actions) = if valid {
+        (
+            "Вас пригласили в Связь".to_string(),
+            "Надёжный мессенджер без рекламы. Откройте приглашение в приложении или скопируйте ссылку.".to_string(),
+            format!(
+                "<a class=\"btn\" href=\"{deep_link}\">Открыть в приложении</a>\
+                 <button class=\"btn ghost\" id=\"copy\" data-copy=\"{invite_url}\">Скопировать ссылку-приглашение</button>\
+                 {download}\n                 {testflight}\n                 {web_app}"
+            ),
+        )
+    } else {
+        (
+            "Приглашение недействительно".to_string(),
+            problem.unwrap_or_else(|| "Ссылка больше не работает".into()),
+            String::new(),
+        )
+    };
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Связь</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#0f1115; color:#e7ebf3; font-family:-apple-system,Segoe UI,Roboto,sans-serif; padding:24px; }}
+  .card {{ width:100%; max-width:420px; background:#161a21; border:1px solid #252b36; border-radius:20px;
+          padding:28px; box-shadow:0 18px 50px rgba(0,0,0,.55); }}
+  .logo {{ width:52px; height:52px; border-radius:14px; background:#4f7cff; display:flex; align-items:center;
+          justify-content:center; font-size:26px; margin-bottom:18px; }}
+  h1 {{ font-size:20px; margin:0 0 10px; }}
+  p {{ color:#8b95a7; line-height:1.5; margin:0 0 20px; }}
+  .btn {{ display:block; text-align:center; text-decoration:none; border:0; cursor:pointer; width:100%;
+         padding:12px 16px; border-radius:12px; background:#4f7cff; color:#fff; font-size:15px; margin-bottom:10px; }}
+  .btn.ghost {{ background:transparent; color:#e7ebf3; border:1px solid #354052; }}
+  .btn:active {{ transform:scale(.99); }}
+  .hint {{ color:#8b95a7; font-size:13px; line-height:1.45; margin:10px 0 0; }}
+  .code {{ font-family:ui-monospace,monospace; color:#8b95a7; font-size:13px; margin-top:8px; word-break:break-all; }}
+</style></head>
+<body><main class="card">
+  <div class="logo">💬</div>
+  <h1>{headline}</h1>
+  <p>{hint}</p>
+  {actions}
+  <div class="code">{invite_url}</div>
+</main>
+<script>
+  const copy = document.getElementById('copy');
+  if (copy) copy.addEventListener('click', async () => {{
+    try {{ await navigator.clipboard.writeText(copy.dataset.copy); copy.textContent = 'Скопировано'; }}
+    catch (e) {{ copy.textContent = copy.dataset.copy; }}
+  }});
+</script>
+</body></html>"#,
+        headline = html_escape(&headline),
+        hint = html_escape(&hint),
+        actions = actions,
+        invite_url = invite_url,
+    );
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response()
+}
+
+/// `/apps` is the short link people paste into chats; it lands on `/download`.
+async fn apps_redirect() -> Response {
+    (
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, "/download"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadQuery {
+    /// Optional `android|windows|ios` override for the highlighted card.
+    p: Option<String>,
+}
+
+/// Public download landing page: always rendered from the current release
+/// manifest, never cached, independent of the SPA bundle.
+async fn download_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<DownloadQuery>,
+) -> Response {
+    use crate::download_page::{render_download_page, Platform};
+    let detected = query
+        .p
+        .as_deref()
+        .and_then(Platform::from_hint)
+        .unwrap_or_else(|| {
+            Platform::from_user_agent(
+                headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or(""),
+            )
+        });
+    let releases = load_manifest(&state).await;
+    let html = render_download_page(
+        &releases,
+        detected,
+        &state.config.public_url,
+        env!("CARGO_PKG_VERSION"),
+    );
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::VARY, "User-Agent"),
+        ],
+        html,
+    )
+        .into_response()
+}
+fn build_ice_config(state: &AppState, user: &UserDto) -> IceConfigResponse {
+    let mut ice_servers = Vec::new();
+    if !state.config.stun_urls.is_empty() {
+        ice_servers.push(IceServerConfig {
+            urls: state.config.stun_urls.clone(),
+            username: None,
+            credential: None,
+        });
+    }
+    let mut turn_enabled = false;
+    let external_turn = !state.config.turn_urls.is_empty()
+        && (state.config.turn_secret.is_some()
+            || (state.config.turn_username.is_some() && state.config.turn_password.is_some()));
+    if external_turn {
+        turn_enabled = true;
+        let (username, credential) = if let Some(secret) = state.config.turn_secret.as_deref() {
+            let expiry = now_ms() / 1000 + TURN_TTL_SECS;
+            let username = format!("{expiry}:{}", user.id);
+            type HmacSha1 = Hmac<Sha1>;
+            let mut mac = HmacSha1::new_from_slice(secret.as_bytes())
+                .expect("HMAC accepts keys of any length");
+            mac.update(username.as_bytes());
+            let credential =
+                base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+            (Some(username), Some(credential))
+        } else {
+            (
+                state.config.turn_username.clone(),
+                state.config.turn_password.clone(),
+            )
+        };
+        ice_servers.push(IceServerConfig {
+            urls: state.config.turn_urls.clone(),
+            username,
+            credential,
+        });
+    }
+    // Embedded STUN/TURN relay: one entry with per-user REST credentials.
+    if let Some(media) = state.media.as_ref() {
+        let entries = media.turn_entries(&user.id);
+        if !entries.is_empty() {
+            turn_enabled = true;
+            ice_servers.extend(entries);
+        }
+    }
+    IceConfigResponse {
+        ice_servers,
+        ttl_seconds: TURN_TTL_SECS,
+        turn_enabled,
+    }
+}
+
+async fn ice_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<IceConfigResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    Ok(Json(build_ice_config(&state, &me)))
+}
+
+/// Current SFU room of a group chat. Only members can read it; every member can
+/// list participants, which is what the call UI needs to show the join button.
+async fn group_call_info(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+) -> Result<Json<GroupCallInfo>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    ensure_chat_member(&state, &chat_id, &me.id)?;
+    let kind = state
+        .db
+        .chat_kind(&chat_id)?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if kind != ChatKind::Group {
+        return Err(ApiError::bad_request(
+            "групповые звонки доступны только в группе",
+        ));
+    }
+    let (is_channel, _, is_official) = state
+        .db
+        .chat_channel_flags(&chat_id)?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if is_channel || is_official {
+        return Err(ApiError::bad_request(
+            "групповые звонки недоступны в каналах",
+        ));
+    }
+    let (participants, max_participants) = match state.media.as_ref().and_then(|m| m.sfu()) {
+        Some(sfu) => (sfu.participants(&chat_id), sfu.max_participants()),
+        None => (Vec::new(), state.config.sfu_max_participants.max(2)),
+    };
+    Ok(Json(GroupCallInfo {
+        chat_id,
+        active: !participants.is_empty(),
+        max_participants,
+        participants,
+    }))
+}
+
+async fn me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<UserDto>, ApiError> {
+    Ok(Json(require_user(&state, &headers)?))
+}
+
+/// Update the caller's display name and/or bio (PATCH semantics: absent fields
+/// are left untouched, an empty string clears the bio).
+async fn update_profile(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateProfileRequest>,
+) -> Result<Json<UserDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let display_name = match req.display_name.as_deref() {
+        Some(raw) => {
+            let name = raw.trim();
+            if name.is_empty() {
+                return Err(ApiError::bad_request("имя не может быть пустым"));
+            }
+            if name.chars().count() > 64 {
+                return Err(ApiError::bad_request("имя длиннее 64 символов"));
+            }
+            Some(name)
+        }
+        None => None,
+    };
+    if let Some(bio) = req.bio.as_deref() {
+        if bio.chars().count() > 300 {
+            return Err(ApiError::bad_request("описание длиннее 300 символов"));
+        }
+    }
+    let updated = state.db.update_user_profile(
+        &me.id,
+        display_name,
+        req.bio.as_deref(),
+        req.read_receipts_enabled,
+    )?;
+    Ok(Json(updated))
+}
+
+/// The caller's blacklist (only ids/usernames, never message content).
+async fn list_blocked_users(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<BlockedUserDto>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    Ok(Json(state.db.blocked_users(&me.id)?))
+}
+
+async fn block_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    if state.db.user_by_id(&user_id)?.is_none() {
+        return Err(ApiError::bad_request("пользователь не найден"));
+    }
+    state.db.block_user(&me.id, &user_id)?;
+    Ok(Json(serde_json::json!({ "blocked": user_id })))
+}
+
+async fn unblock_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    state.db.unblock_user(&me.id, &user_id)?;
+    Ok(Json(serde_json::json!({ "unblocked": user_id })))
+}
+
+/// Store an encrypted history bundle for this user's other devices (15 min).
+async fn store_sync_bundle(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SyncBundleRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (me, _session_id, device_id) = require_auth_device(&state, &headers)?;
+    if req.bundle.trim().is_empty() || req.bundle.len() > 8 * 1024 * 1024 {
+        return Err(ApiError::bad_request("некорректный размер пакета"));
+    }
+    let target = req
+        .target_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    if let Some(target) = target {
+        if !state.db.device_belongs_to(&me.id, target)? {
+            return Err(ApiError::bad_request("неизвестное устройство"));
+        }
+    }
+    let bundle_id = state
+        .db
+        .store_sync_bundle(&me.id, &device_id, req.bundle.trim(), target)?;
+    if let Some(target) = target {
+        state.hub.send(
+            &me.id,
+            &ServerEvent::AutoHistorySyncReady {
+                bundle_id: bundle_id.clone(),
+                target_device_id: target.to_string(),
+            },
+        );
+    }
+    Ok(Json(serde_json::json!({ "stored": true, "id": bundle_id })))
+}
+
+/// Newest live bundle from another device of the same user (`null` if none).
+async fn fetch_sync_bundle(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Option<SyncBundleDto>>, ApiError> {
+    let (me, _session_id, device_id) = require_auth_device(&state, &headers)?;
+    Ok(Json(state.db.latest_sync_bundle(&me.id, &device_id)?))
+}
+
+/// Consume one sealed bundle addressed to this device.
+async fn fetch_sync_bundle_by_id(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(bundle_id): Path<String>,
+) -> Result<Json<Option<SyncBundleDto>>, ApiError> {
+    let (me, _session_id, device_id) = require_auth_device(&state, &headers)?;
+    Ok(Json(
+        state.db.take_sync_bundle(&me.id, &device_id, &bundle_id)?,
+    ))
+}
+
+async fn delete_sync_bundle(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(bundle_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let deleted = state.db.delete_sync_bundle(&me.id, &bundle_id)?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+// -- self-hosted update channel -----------------------------------------
+
+/// Hard cap for one published installer (matches the relay media cap).
+const MAX_RELEASE_BYTES: u64 = 200 * 1024 * 1024;
+
+fn manifest_path(state: &AppState) -> std::path::PathBuf {
+    state.config.releases_dir.join("manifest.json")
+}
+
+fn read_manifest(path: &std::path::Path) -> Vec<ReleaseInfo> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<ReleaseInfo>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_manifest(path: &std::path::Path, releases: &[ReleaseInfo]) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(releases).map_err(|e| format!("manifest: {e}"))?;
+    std::fs::write(path, raw).map_err(|e| format!("manifest write: {e}"))
+}
+
+/// Manifest I/O runs on the blocking pool: a file read must never stall the async
+/// runtime (on a 1 vCPU relay that also freezes `/api/health` and the GC).
+async fn load_manifest(state: &AppState) -> Vec<ReleaseInfo> {
+    let path = manifest_path(state);
+    tokio::task::spawn_blocking(move || read_manifest(&path))
+        .await
+        .unwrap_or_default()
+}
+
+async fn save_manifest(state: &AppState, releases: Vec<ReleaseInfo>) -> Result<(), ApiError> {
+    let path = manifest_path(state);
+    tokio::task::spawn_blocking(move || write_manifest(&path, &releases))
+        .await
+        .map_err(|e| ApiError::internal(format!("manifest task: {e}")))?
+        .map_err(ApiError::internal)
+}
+
+/// Reject anything that could escape the releases directory.
+fn safe_release_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 200
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("..")
+        && !trimmed.starts_with('.')
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Validate and atomically replace `<releases>/latest.json` (Tauri v2 updater).
+///
+/// The payload is uploaded by the node operator (the release pipeline is not
+/// part of stage 0). Validation keeps a malformed manifest from breaking the
+/// channel, and every referenced URL must point at an installer that was
+/// really uploaded to this relay.
+fn write_latest_manifest(
+    dir: &std::path::Path,
+    raw: &str,
+    expected_version: &str,
+) -> Result<(), String> {
+    const MAX_LATEST_JSON: usize = 128 * 1024;
+    if raw.len() > MAX_LATEST_JSON {
+        return Err("latest.json слишком большой".into());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("latest.json: {e}"))?;
+    let version = value
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if version.is_empty() || version != expected_version.trim() {
+        return Err("latest.json: версия не совпадает с опубликованным релизом".into());
+    }
+    let platforms = value
+        .get("platforms")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "latest.json: нет platforms".to_string())?;
+    for (target, entry) in platforms {
+        let entry = entry
+            .as_object()
+            .ok_or_else(|| format!("latest.json: платформа {target} не объект"))?;
+        let signature = entry
+            .get("signature")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default();
+        if signature.is_empty() {
+            return Err(format!("latest.json: нет подписи для {target}"));
+        }
+        let url = entry
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default();
+        if !url.starts_with("https://") {
+            return Err(format!("latest.json: {target} должен ссылаться на https"));
+        }
+        if url.contains("/api/releases/download/") {
+            let name = url.rsplit('/').next().unwrap_or_default();
+            if !safe_release_filename(name) || !dir.join(name).exists() {
+                return Err(format!("latest.json: файл {name} не опубликован"));
+            }
+        }
+    }
+    let part = dir.join(format!(".latest-{}.part", uuid::Uuid::new_v4()));
+    std::fs::write(&part, raw.as_bytes()).map_err(|e| format!("latest.json write: {e}"))?;
+    std::fs::rename(&part, dir.join("latest.json"))
+        .map_err(|e| format!("latest.json rename: {e}"))?;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseQuery {
+    platform: Option<String>,
+}
+
+/// Newest published build for a platform (`null` when the channel is empty).
+async fn latest_release(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ReleaseQuery>,
+) -> Json<Option<ReleaseInfo>> {
+    let mut releases = load_manifest(&state).await;
+    if let Some(platform) = query
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        releases.retain(|release| release.platform.eq_ignore_ascii_case(platform));
+    }
+    releases.sort_by_key(|release| release.uploaded_at);
+    Json(releases.pop())
+}
+
+async fn download_release(
+    State(state): State<Arc<AppState>>,
+    Path(filename): Path<String>,
+) -> Result<Response, ApiError> {
+    if !safe_release_filename(&filename) {
+        return Err(ApiError::bad_request("недопустимое имя файла"));
+    }
+    let path = state.config.releases_dir.join(&filename);
+    // Stream the file: a 200 MB installer must not be buffered in RAM, and the
+    // open/stat has to stay off the async worker.
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| ApiError::not_found("релиз не найден"))?;
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let body = Body::from_stream(ReaderStream::new(file));
+    let mut response = Response::new(body);
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&len.to_string()).unwrap_or(HeaderValue::from_static("0")),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+            .unwrap_or(HeaderValue::from_static("attachment")),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// Tauri v2 updater manifest for the Windows channel.
+///
+/// The manifest is uploaded by the node operator and lives next to the
+/// installers. While nothing has been published the route answers `204` so an
+/// old client can fall back to a manual installer download instead of caching a
+/// broken JSON document.
+async fn latest_desktop_manifest(State(state): State<Arc<AppState>>) -> Response {
+    let path = state.config.releases_dir.join("latest.json");
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let mut response = Response::new(Body::from(bytes));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(_) => {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+    }
+}
+
+/// Drop the in-progress upload when validation fails after the file arrived.
+fn cleanup_upload(uploaded: &Option<(std::path::PathBuf, String, u64)>) {
+    if let Some((path, _, _)) = uploaded {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Admin-only: publish a binary into the self-hosted update channel.
+///
+/// `multipart/form-data` with the fields `platform`, `version`, `notes`,
+/// `filename`, optional `testflight_url` and a streamed `file` part. The bytes
+/// are written to a temporary file while sha256 is computed, then atomically
+/// renamed into place — a 200 MB installer never sits in server memory.
+async fn upload_release(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<ReleaseInfo>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+
+    let mut platform = String::new();
+    let mut version = String::new();
+    let mut notes = String::new();
+    let mut filename = String::new();
+    let mut testflight_url: Option<String> = None;
+    // Optional Tauri v2 updater manifest for the Windows channel. Sent in the
+    // same multipart request as the installer so the two land together.
+    let mut latest_json: Option<String> = None;
+    let mut uploaded: Option<(std::path::PathBuf, String, u64)> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("multipart: {e}")))?
+    {
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "file" {
+            if uploaded.is_some() {
+                return Err(ApiError::bad_request("ожидался один файл"));
+            }
+            let part = state
+                .config
+                .releases_dir
+                .join(format!(".upload-{}.part", uuid::Uuid::new_v4()));
+            let mut out = tokio::fs::File::create(&part)
+                .await
+                .map_err(|e| ApiError::internal(format!("release temp: {e}")))?;
+            let mut hasher = Sha256::new();
+            let mut size: u64 = 0;
+            let mut field = field;
+            loop {
+                let chunk = match field.chunk().await {
+                    Ok(chunk) => chunk,
+                    Err(e) => {
+                        drop(out);
+                        let _ = std::fs::remove_file(&part);
+                        return Err(ApiError::bad_request(format!("file read: {e}")));
+                    }
+                };
+                let Some(chunk) = chunk else { break };
+                size += chunk.len() as u64;
+                if size > MAX_RELEASE_BYTES {
+                    drop(out);
+                    let _ = std::fs::remove_file(&part);
+                    return Err(ApiError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "too_large",
+                        format!(
+                            "релиз больше {}",
+                            messeger_shared::format_bytes(MAX_RELEASE_BYTES)
+                        ),
+                    ));
+                }
+                hasher.update(&chunk);
+                if let Err(e) = out.write_all(&chunk).await {
+                    drop(out);
+                    let _ = std::fs::remove_file(&part);
+                    return Err(ApiError::internal(format!("release write: {e}")));
+                }
+            }
+            if let Err(e) = out.flush().await {
+                drop(out);
+                let _ = std::fs::remove_file(&part);
+                return Err(ApiError::internal(format!("release flush: {e}")));
+            }
+            drop(out);
+            uploaded = Some((part, hex::encode(hasher.finalize()), size));
+            continue;
+        }
+        let value = field
+            .text()
+            .await
+            .map_err(|e| ApiError::bad_request(format!("field {name}: {e}")))?;
+        match name.as_str() {
+            "platform" => platform = value,
+            "version" => version = value,
+            "notes" => notes = value,
+            "filename" => filename = value,
+            "latest_json" => {
+                if !value.trim().is_empty() {
+                    latest_json = Some(value);
+                }
+            }
+            "testflight_url" => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    testflight_url = Some(trimmed.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let platform = platform.trim().to_ascii_lowercase();
+    if platform.is_empty() || version.trim().is_empty() {
+        cleanup_upload(&uploaded);
+        return Err(ApiError::bad_request("нужны платформа и версия"));
+    }
+    let filename = filename.trim().to_string();
+    // iOS builds are distributed through TestFlight: registering them needs no
+    // binary, just the public invitation URL.
+    let fileless_ios = uploaded.is_none() && platform == "ios" && testflight_url.is_some();
+    if !fileless_ios && !safe_release_filename(&filename) {
+        cleanup_upload(&uploaded);
+        return Err(ApiError::bad_request("недопустимое имя файла"));
+    }
+    if let Some(url) = &testflight_url {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            cleanup_upload(&uploaded);
+            return Err(ApiError::bad_request("testflight_url должен быть http(s)"));
+        }
+    }
+    let (tmp, sha256, size) = match uploaded {
+        Some(upload) => upload,
+        None if fileless_ios => (std::path::PathBuf::new(), String::new(), 0),
+        None => return Err(ApiError::bad_request("missing file")),
+    };
+    if size == 0 && !fileless_ios {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ApiError::bad_request("пустой файл релиза"));
+    }
+    if !fileless_ios {
+        let target = state.config.releases_dir.join(&filename);
+        std::fs::rename(&tmp, &target)
+            .map_err(|e| ApiError::internal(format!("release rename: {e}")))?;
+    }
+
+    let info = ReleaseInfo {
+        platform,
+        version: version.trim().to_string(),
+        notes: notes.trim().to_string(),
+        filename,
+        sha256,
+        size,
+        uploaded_at: now_ms(),
+        testflight_url,
+    };
+    let mut releases = load_manifest(&state).await;
+    releases.retain(|release| {
+        !(release.platform == info.platform && release.filename == info.filename)
+    });
+    releases.push(info.clone());
+    save_manifest(&state, releases).await?;
+
+    // Windows auto-update: store `latest.json` atomically only after the
+    // installer itself is in place, and only if it references a real artifact.
+    if info.platform == "windows" {
+        if let Some(raw) = latest_json {
+            let dir = state.config.releases_dir.clone();
+            let expected = info.version.clone();
+            tokio::task::spawn_blocking(move || write_latest_manifest(&dir, &raw, &expected))
+                .await
+                .map_err(|e| ApiError::internal(format!("latest manifest task: {e}")))?
+                .map_err(ApiError::bad_request)?;
+        }
+    }
+
+    info!(
+        "release published: {} {} ({})",
+        info.platform, info.version, info.filename
+    );
+    Ok(Json(info))
+}
+
+async fn list_chats(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ChatDto>>, ApiError> {
+    let user = require_user(&state, &headers)?;
+    let mut chats = state.db.chats_for_user(&user.id)?;
+    for chat in &mut chats {
+        decorate_chat(&state, chat);
+    }
+    Ok(Json(chats))
+}
+
+/// Personal “Saved messages” chat. Idempotent: every user has exactly one.
+async fn create_saved_chat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<ChatDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let chat_id = state.db.get_or_create_saved_chat(&me.id)?;
+    let mut chat = state
+        .db
+        .chats_for_user(&me.id)?
+        .into_iter()
+        .find(|c| c.id == chat_id)
+        .ok_or_else(|| ApiError::internal("saved chat not found after creation"))?;
+    decorate_chat(&state, &mut chat);
+    Ok(Json(chat))
+}
+
+async fn create_chat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateChatRequest>,
+) -> Result<Json<ChatDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let peer_name = valid_username(&req.peer_username)
+        .ok_or_else(|| ApiError::bad_request("некорректный никнейм собеседника"))?;
+    let peer = state
+        .db
+        .find_user_by_username(&peer_name)?
+        .ok_or_else(|| ApiError::not_found(format!("пользователь {peer_name} ещё не входил")))?;
+    if peer.id == me.id {
+        return Err(ApiError::bad_request("нельзя создать чат с самим собой"));
+    }
+    let chat_id = state.db.get_or_create_direct_chat(&me.id, &peer.id)?;
+    let mut chat = state
+        .db
+        .chats_for_user(&me.id)?
+        .into_iter()
+        .find(|c| c.id == chat_id)
+        .ok_or_else(|| ApiError::internal("chat not found after creation"))?;
+    decorate_chat(&state, &mut chat);
+    Ok(Json(chat))
+}
+
+#[derive(Debug, Deserialize)]
+struct UserSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// `GET /api/users/search?q=&limit=` — registered users the caller may invite.
+async fn search_users(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UserSearchQuery>,
+) -> Result<Json<Vec<UserSearchResult>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let limit = q.limit.unwrap_or(20).clamp(1, 50);
+    Ok(Json(state.db.search_users(&q.q, &me.id, limit)?))
+}
+
+/// Resolve a mixed list of user ids and legacy nicknames into unique ids.
+/// Unknown ids or nicknames fail the whole request, so a group is never created
+/// with a silently missing invitee.
+fn resolve_invitees(
+    state: &AppState,
+    me: &UserDto,
+    ids: &[String],
+    usernames: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let Some(user) = state.db.user_by_id(id)? else {
+            return Err(ApiError::not_found("пользователь не найден"));
+        };
+        if user.id == me.id {
+            continue;
+        }
+        if !out.contains(&user.id) {
+            out.push(user.id);
+        }
+    }
+    let mut missing = Vec::new();
+    for raw in usernames {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let name = valid_username(raw)
+            .ok_or_else(|| ApiError::bad_request(format!("некорректный никнейм: {raw}")))?;
+        if name.eq_ignore_ascii_case(&me.username) {
+            continue;
+        }
+        match state.db.find_user_by_username(&name)? {
+            Some(user) => {
+                if !out.contains(&user.id) {
+                    out.push(user.id);
+                }
+            }
+            None => missing.push(name),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(ApiError::not_found(format!(
+            "пользователи не найдены: {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(out)
+}
+
+/// A pending invite may never reach someone with a block in either direction.
+fn invites_blocked(state: &AppState, a: &str, b: &str) -> DbResult<bool> {
+    Ok(state.db.is_blocked(a, b)? || state.db.is_blocked(b, a)?)
+}
+
+/// Push one fresh invitation to every active device of the invitee.
+fn send_group_invite(state: &AppState, invite_id: &str) {
+    let Ok(Some((_, _, _, invitee_id, GroupInviteStatus::Pending))) =
+        state.db.group_invite(invite_id)
+    else {
+        return;
+    };
+    if let Ok(Some(invite)) = state.db.group_invite_dto(invite_id) {
+        state
+            .hub
+            .send(&invitee_id, &ServerEvent::GroupInviteReceived { invite });
+    }
+}
+
+/// Tell one user (all of their devices) that an invitation is no longer live.
+fn send_group_invite_status(
+    state: &AppState,
+    user_id: &str,
+    invite_id: &str,
+    chat_id: &str,
+    status: GroupInviteStatus,
+) {
+    state.hub.send(
+        user_id,
+        &ServerEvent::GroupInviteUpdated {
+            invite_id: invite_id.to_string(),
+            chat_id: chat_id.to_string(),
+            status,
+        },
+    );
+}
+
+async fn create_group_chat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateGroupChatRequest>,
+) -> Result<Json<ChatDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let title = req.title.trim();
+    if title.is_empty() || title.chars().count() > 64 {
+        return Err(ApiError::bad_request("название группы: 1–64 символа"));
+    }
+    let description = req.description.as_deref().map(str::trim).unwrap_or("");
+    if description.chars().count() > 500 {
+        return Err(ApiError::bad_request("описание длиннее 500 символов"));
+    }
+
+    let mut legacy_names = req.members.clone();
+    legacy_names.extend(req.member_usernames.iter().cloned());
+    let invitees = resolve_invitees(&state, &me, &req.invitee_ids, &legacy_names)?;
+
+    let is_channel = req.is_channel;
+    let chat_id = state.db.create_group_chat_with_flags(
+        title,
+        is_channel,
+        req.comments_enabled && is_channel,
+    )?;
+    state
+        .db
+        .add_chat_member_with_role(&chat_id, &me.id, ChatMemberRole::Admin)?;
+    if !description.is_empty() {
+        state
+            .db
+            .update_chat_description(&chat_id, Some(description))?;
+    }
+
+    // The creator may start a group alone; everyone here gets a pending invite.
+    let mut invited = 0;
+    for invitee in &invitees {
+        if invites_blocked(&state, &me.id, invitee)? {
+            continue;
+        }
+        if let Some(invite_id) =
+            state
+                .db
+                .create_group_invite(&chat_id, &me.id, invitee, now_ms())?
+        {
+            send_group_invite(&state, &invite_id);
+            invited += 1;
+        }
+    }
+
+    let chat = state
+        .db
+        .chats_for_user(&me.id)?
+        .into_iter()
+        .find(|c| c.id == chat_id)
+        .ok_or_else(|| ApiError::internal("group chat not found after creation"))?;
+    info!(
+        "[chats] group created id={} title={} invited={}",
+        chat_id, title, invited
+    );
+    Ok(Json(chat))
+}
+
+#[derive(Debug, Deserialize)]
+struct MessagesQuery {
+    chat_id: String,
+    #[serde(default)]
+    after_seq: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+async fn list_messages(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<MessagesQuery>,
+) -> Result<Json<Vec<MessageDto>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    ensure_chat_member(&state, &q.chat_id, &me.id)?;
+    let limit = q.limit.unwrap_or(500).clamp(1, 1000);
+    // Cleared history stays hidden even if the device asks from seq 0.
+    let floor = state
+        .db
+        .cleared_before_seq(&q.chat_id, &me.id)?
+        .max(q.after_seq.unwrap_or(0));
+    Ok(Json(state.db.messages_after(&q.chat_id, floor, limit)?))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeletionsQuery {
+    #[serde(default)]
+    after: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// `GET /api/chats/:id/deletions?after=<deleted_at>` — tombstones of a chat.
+///
+/// `messages?after_seq=` only ever returns live rows, so a device that missed a
+/// `MessageDeleted` frame had no way to learn about it. This cursor is
+/// independent of `seq` and survives arbitrarily long offline periods.
+async fn list_deletions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+    Query(q): Query<DeletionsQuery>,
+) -> Result<Json<Vec<MessageDeletionDto>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    ensure_chat_member(&state, &chat_id, &me.id)?;
+    let limit = q.limit.unwrap_or(500).clamp(1, 2000);
+    Ok(Json(state.db.deletions_since(
+        &chat_id,
+        q.after.unwrap_or(0),
+        limit,
+    )?))
+}
+
+/// `POST /api/chats/:id/clear` — remember this account's “Очистить историю”
+/// boundary. The relay stores only the integer and mirrors it to the same
+/// user's other sessions; the peer's history is never touched.
+async fn clear_chat_history(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+    Json(req): Json<ClearChatHistoryRequest>,
+) -> Result<Json<ChatDto>, ApiError> {
+    let (me, session_id) = require_auth(&state, &headers)?;
+    ensure_chat_member(&state, &chat_id, &me.id)?;
+    let boundary = state
+        .db
+        .set_cleared_before_seq(&chat_id, &me.id, req.cleared_before_seq)?;
+    if boundary.1 {
+        state.hub.send_except_session(
+            &me.id,
+            &session_id,
+            &ServerEvent::ChatHistoryCleared {
+                chat_id: chat_id.clone(),
+                cleared_before_seq: boundary.0,
+            },
+        );
+    }
+    chat_snapshot_for(&state, &chat_id, &me.id)
+        .map(Json)
+        .ok_or_else(|| ApiError::internal("chat vanished after clear"))
+}
+
+async fn chat_member_keys(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+) -> Result<Json<Vec<ChatMemberKey>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    ensure_chat_member(&state, &chat_id, &me.id)?;
+    Ok(Json(state.db.chat_member_keys(&chat_id)?))
+}
+
+async fn update_chat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+    Json(req): Json<UpdateChatRequest>,
+) -> Result<Json<ChatDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    if !state.db.is_member(&chat_id, &me.id)? {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    if req.title.is_none() && req.description.is_none() {
+        return Err(ApiError::bad_request("нечего обновлять"));
+    }
+
+    let kind = state
+        .db
+        .chat_kind(&chat_id)?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+
+    if let Some(raw_title) = req.title.as_deref() {
+        // Renaming is reserved for group admins.
+        require_group_admin(&state, &chat_id, &me)?;
+        let title = raw_title.trim();
+        if title.is_empty() {
+            return Err(ApiError::bad_request("название не может быть пустым"));
+        }
+        if title.chars().count() > 64 {
+            return Err(ApiError::bad_request("название длиннее 64 символов"));
+        }
+        state.db.update_chat_title(&chat_id, title)?;
+        let line = format!("{} изменил(а) название на «{}»", me.username, title);
+        let msg = state
+            .db
+            .insert_system_message(&chat_id, &me.id, &line, now_ms())?;
+        broadcast_system(&state, &chat_id, &msg);
+    }
+
+    if let Some(raw_description) = req.description.as_deref() {
+        // In a group only an admin may edit the description; in a direct chat
+        // either participant can.
+        if kind == ChatKind::Group {
+            require_group_admin(&state, &chat_id, &me)?;
+        }
+        let trimmed = raw_description.trim();
+        if trimmed.chars().count() > 500 {
+            return Err(ApiError::bad_request("описание длиннее 500 символов"));
+        }
+        let value = (!trimmed.is_empty()).then_some(trimmed);
+        state.db.update_chat_description(&chat_id, value)?;
+    }
+
+    broadcast_chat_state(&state, &chat_id);
+    chat_snapshot_for(&state, &chat_id, &me.id)
+        .map(Json)
+        .ok_or_else(|| ApiError::internal("chat vanished after update"))
+}
+
+/// `PATCH /api/chats/:id/channel` — owner/admin of a regular group toggles the
+/// news-channel flags. The official channel is managed by the server itself.
+async fn update_channel_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+    Json(req): Json<UpdateChannelSettingsRequest>,
+) -> Result<Json<ChatDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    ensure_chat_member(&state, &chat_id, &me.id)?;
+    let Some((_, _, is_official)) = state.db.chat_channel_flags(&chat_id)? else {
+        return Err(ApiError::not_found("chat not found"));
+    };
+    if is_official {
+        return Err(ApiError::forbidden(
+            "официальный канал настраивается только администратором сервера",
+        ));
+    }
+    require_group_admin(&state, &chat_id, &me)?;
+    if req.is_channel.is_none() && req.comments_enabled.is_none() {
+        return Err(ApiError::bad_request("нечего обновлять"));
+    }
+    state
+        .db
+        .set_channel_settings(&chat_id, req.is_channel, req.comments_enabled)?;
+    broadcast_chat_state(&state, &chat_id);
+    chat_snapshot_for(&state, &chat_id, &me.id)
+        .map(Json)
+        .ok_or_else(|| ApiError::internal("chat vanished after channel update"))
+}
+
+#[derive(Debug, Deserialize)]
+struct CommentsQuery {
+    #[serde(default)]
+    before_seq: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// `GET /api/chats/:id/posts/:post_id/comments` — history-style pagination of
+/// one channel thread, oldest last (clients reverse for rendering).
+async fn list_post_comments(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((chat_id, post_id)): Path<(String, String)>,
+    Query(q): Query<CommentsQuery>,
+) -> Result<Json<Vec<MessageDto>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    ensure_chat_member(&state, &chat_id, &me.id)?;
+    let Some((is_channel, _, _)) = state.db.chat_channel_flags(&chat_id)? else {
+        return Err(ApiError::not_found("chat not found"));
+    };
+    if !is_channel {
+        return Err(ApiError::bad_request("это не канал"));
+    }
+    match state.db.message_thread(&chat_id, &post_id)? {
+        Some((None, false)) => {}
+        _ => return Err(ApiError::not_found("пост не найден")),
+    }
+    // A cleared boundary also hides older comments; never page below it.
+    let boundary = state.db.cleared_before_seq(&chat_id, &me.id)?;
+    if q.before_seq.is_some_and(|before| before <= boundary) {
+        return Ok(Json(Vec::new()));
+    }
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    Ok(Json(state.db.comments_for_post(
+        &chat_id,
+        &post_id,
+        q.before_seq,
+        limit,
+    )?))
+}
+
+/// `POST /api/chats/:id/views` — idempotent unique-viewer accounting for feed
+/// posts. Foreign ids are silently skipped.
+async fn mark_channel_views(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+    Json(req): Json<ChannelViewsRequest>,
+) -> Result<Json<ChannelViewsResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    ensure_chat_member(&state, &chat_id, &me.id)?;
+    let Some((is_channel, _, _)) = state.db.chat_channel_flags(&chat_id)? else {
+        return Err(ApiError::not_found("chat not found"));
+    };
+    if !is_channel {
+        return Err(ApiError::bad_request("это не канал"));
+    }
+    if req.message_ids.len() > 500 {
+        return Err(ApiError::bad_request("слишком много сообщений за раз"));
+    }
+    let ids: Vec<String> = req
+        .message_ids
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let counts = state.db.record_message_views(&chat_id, &ids, &me.id)?;
+    Ok(Json(ChannelViewsResponse {
+        views: counts
+            .into_iter()
+            .map(|(message_id, views_count)| ChannelViewCount {
+                message_id,
+                views_count,
+            })
+            .collect(),
+    }))
+}
+
+/// Render the optional bold headline above the body without adding a column:
+/// the client's safe rich-text parser renders the leading `**…**` line.
+fn official_post_body(text: &str, title: Option<&str>) -> String {
+    match title.map(str::trim).filter(|title| !title.is_empty()) {
+        Some(title) => format!("**{title}**\n{text}"),
+        None => text.to_string(),
+    }
+}
+
+/// `POST /api/admin/official-news` — server admin publishes a plaintext post to
+/// the official «Новости Связи» channel for every current and future account.
+async fn publish_official_news(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<OfficialNewsRequest>,
+) -> Result<Json<OfficialNewsResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let chat_id = state
+        .db
+        .official_channel_id()?
+        .ok_or_else(|| ApiError::not_found("официальный канал не настроен"))?;
+    let text = req.text.trim();
+    if text.is_empty() {
+        return Err(ApiError::bad_request("пустой текст новости"));
+    }
+    if text.chars().count() > 4000 {
+        return Err(ApiError::bad_request("новость длиннее 4000 символов"));
+    }
+    let body = official_post_body(text, req.title.as_deref());
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let seq = state.db.insert_thread_message(
+        &message_id,
+        &chat_id,
+        &me.id,
+        MessageKind::Text,
+        Some(&body),
+        None,
+        None,
+        now_ms(),
+        None,
+        None,
+    )?;
+    let message = state
+        .db
+        .message_by_id(&message_id)?
+        .ok_or_else(|| ApiError::internal("news post vanished after insert"))?;
+    for member in state.db.chat_member_ids(&chat_id)? {
+        let recipient_chat = chat_snapshot_for(&state, &chat_id, &member);
+        state.hub.send(
+            &member,
+            &ServerEvent::NewMessage {
+                message: message.clone(),
+                chat: recipient_chat,
+            },
+        );
+        if member != me.id {
+            push_offline(
+                &state,
+                &member,
+                PushKind::Message,
+                &chat_id,
+                &me.display_name,
+            );
+            push_web_offline(&state, &member, "message", &chat_id);
+        }
+    }
+    if req.pin {
+        state.db.set_pinned_message(&chat_id, Some(&message_id))?;
+        broadcast_pin(&state, &chat_id, Some(&message_id));
+    }
+    info!(
+        "[news] published id={} chat={} by={}",
+        message_id, chat_id, me.username
+    );
+    Ok(Json(OfficialNewsResponse {
+        chat_id,
+        message_id,
+        seq,
+    }))
+}
+
+/// `PATCH /api/admin/official-news/:message_id` — edit an already published
+/// official post in place.
+async fn edit_official_news(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(message_id): Path<String>,
+    Json(req): Json<EditOfficialNewsRequest>,
+) -> Result<Json<MessageDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    let chat_id = state
+        .db
+        .official_channel_id()?
+        .ok_or_else(|| ApiError::not_found("официальный канал не настроен"))?;
+    let existing = state
+        .db
+        .message_by_id(&message_id)?
+        .filter(|message| message.chat_id == chat_id && message.thread_root_id.is_none())
+        .filter(|message| !message.deleted && message.kind == MessageKind::Text)
+        .ok_or_else(|| ApiError::not_found("новость не найдена"))?;
+    let text = req.text.trim();
+    if text.is_empty() {
+        return Err(ApiError::bad_request("пустой текст новости"));
+    }
+    if text.chars().count() > 4000 {
+        return Err(ApiError::bad_request("новость длиннее 4000 символов"));
+    }
+    let body = official_post_body(text, req.title.as_deref());
+    state
+        .db
+        .set_message_body(&existing.id, Some(&body), now_ms())?;
+    let message = state
+        .db
+        .message_by_id(&message_id)?
+        .ok_or_else(|| ApiError::internal("news post vanished after edit"))?;
+    for member in state.db.chat_member_ids(&chat_id)? {
+        state.hub.send(
+            &member,
+            &ServerEvent::MessageEdited {
+                message: message.clone(),
+            },
+        );
+    }
+    Ok(Json(message))
+}
+
+async fn add_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+    Json(req): Json<AddMemberRequest>,
+) -> Result<Json<Vec<ChatMemberKey>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_group_admin(&state, &chat_id, &me)?;
+    let username = req.username.trim();
+    let Some(user) = state.db.find_user_by_username(username)? else {
+        return Err(ApiError::not_found("пользователь не найден"));
+    };
+    if state.db.is_member(&chat_id, &user.id)? {
+        return Err(ApiError::bad_request("пользователь уже в группе"));
+    }
+    if state.db.has_pending_group_invite(&chat_id, &user.id)? {
+        return Err(ApiError::bad_request("приглашение уже отправлено"));
+    }
+    if invites_blocked(&state, &me.id, &user.id)? {
+        return Err(ApiError::bad_request("пользователь недоступен"));
+    }
+    let invite_id = state
+        .db
+        .create_group_invite(&chat_id, &me.id, &user.id, now_ms())?
+        .ok_or_else(|| ApiError::bad_request("приглашение уже отправлено"))?;
+    send_group_invite(&state, &invite_id);
+    // Legacy endpoint: membership still only changes when the invitee accepts.
+    Ok(Json(state.db.chat_member_keys(&chat_id)?))
+}
+
+/// `POST /api/chats/:id/invites` — admin invites registered users by id.
+async fn invite_members(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+    Json(req): Json<CreateInvitesRequest>,
+) -> Result<Json<Vec<GroupInviteInfo>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_group_admin(&state, &chat_id, &me)?;
+    for raw in &req.user_ids {
+        let user_id = raw.trim();
+        if user_id.is_empty() || user_id == me.id {
+            continue;
+        }
+        let Some(user) = state.db.user_by_id(user_id)? else {
+            continue;
+        };
+        if state.db.is_member(&chat_id, &user.id)? {
+            continue;
+        }
+        if state.db.has_pending_group_invite(&chat_id, &user.id)? {
+            continue;
+        }
+        if invites_blocked(&state, &me.id, &user.id)? {
+            continue;
+        }
+        if let Some(invite_id) =
+            state
+                .db
+                .create_group_invite(&chat_id, &me.id, &user.id, now_ms())?
+        {
+            send_group_invite(&state, &invite_id);
+        }
+    }
+    Ok(Json(state.db.pending_group_invites(&chat_id)?))
+}
+
+/// `GET /api/chats/:id/invites` — admin: pending invites of this group.
+async fn list_chat_invites(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+) -> Result<Json<Vec<GroupInviteInfo>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_group_admin(&state, &chat_id, &me)?;
+    Ok(Json(state.db.pending_group_invites(&chat_id)?))
+}
+
+/// `DELETE /api/chats/:id/invites/:invite_id` — admin revokes a pending invite.
+async fn cancel_group_invite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((chat_id, invite_id)): Path<(String, String)>,
+) -> Result<Json<Vec<GroupInviteInfo>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_group_admin(&state, &chat_id, &me)?;
+    let Some((_, invite_chat, _, invitee_id, status)) = state.db.group_invite(&invite_id)? else {
+        return Err(ApiError::not_found("приглашение не найдено"));
+    };
+    if invite_chat != chat_id {
+        return Err(ApiError::not_found("приглашение не найдено"));
+    }
+    if status != GroupInviteStatus::Pending {
+        return Err(ApiError::bad_request("приглашение уже не активно"));
+    }
+    if !state
+        .db
+        .finish_group_invite(&invite_id, None, GroupInviteStatus::Cancelled, now_ms())?
+    {
+        return Err(ApiError::bad_request("приглашение уже не активно"));
+    }
+    send_group_invite_status(
+        &state,
+        &invitee_id,
+        &invite_id,
+        &chat_id,
+        GroupInviteStatus::Cancelled,
+    );
+    Ok(Json(state.db.pending_group_invites(&chat_id)?))
+}
+
+/// `GET /api/group-invites` — incoming pending invites of the caller.
+async fn list_group_invites(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<messeger_shared::GroupInviteDto>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    Ok(Json(state.db.incoming_group_invites(&me.id)?))
+}
+
+/// `POST /api/group-invites/:id/accept` — the invitee joins the group.
+async fn accept_group_invite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(invite_id): Path<String>,
+) -> Result<Json<ChatDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let Some((_, chat_id, _, invitee_id, status)) = state.db.group_invite(&invite_id)? else {
+        return Err(ApiError::not_found("приглашение не найдено"));
+    };
+    if invitee_id != me.id {
+        // Do not leak someone else's invite.
+        return Err(ApiError::not_found("приглашение не найдено"));
+    }
+    if status != GroupInviteStatus::Pending {
+        return Err(ApiError::bad_request("приглашение уже обработано"));
+    }
+    if state.db.chat_kind(&chat_id)? != Some(ChatKind::Group) {
+        let _ = state.db.finish_group_invite(
+            &invite_id,
+            Some(&me.id),
+            GroupInviteStatus::Cancelled,
+            now_ms(),
+        );
+        return Err(ApiError::not_found("группа больше не существует"));
+    }
+    let Some(chat_id) =
+        state
+            .db
+            .accept_group_invite(&invite_id, &me.id, ChatMemberRole::Member, now_ms())?
+    else {
+        return Err(ApiError::bad_request("приглашение уже обработано"));
+    };
+
+    let line = format!("{} принял(а) приглашение в группу", me.username);
+    let msg = state
+        .db
+        .insert_system_message(&chat_id, &me.id, &line, now_ms())?;
+    broadcast_system(&state, &chat_id, &msg);
+
+    // The new member's devices need the chat before the next message arrives.
+    if let Some(chat) = chat_snapshot_for(&state, &chat_id, &me.id) {
+        state.hub.send(&me.id, &ServerEvent::ChatCreated { chat });
+    }
+    let keys = state.db.chat_member_keys(&chat_id).unwrap_or_default();
+    for member in state.db.chat_member_ids(&chat_id).unwrap_or_default() {
+        state.hub.send(
+            &member,
+            &ServerEvent::ChatMembersUpdated {
+                chat_id: chat_id.clone(),
+                members: keys.clone(),
+            },
+        );
+        state.hub.send(
+            &member,
+            &ServerEvent::DeviceKeysUpdated {
+                chat_id: chat_id.clone(),
+                members: keys.clone(),
+            },
+        );
+    }
+    send_group_invite_status(
+        &state,
+        &me.id,
+        &invite_id,
+        &chat_id,
+        GroupInviteStatus::Accepted,
+    );
+    let inviter_id = state
+        .db
+        .group_invite(&invite_id)?
+        .map(|(_, _, inviter, _, _)| inviter)
+        .unwrap_or_default();
+    if !inviter_id.is_empty() && inviter_id != me.id {
+        send_group_invite_status(
+            &state,
+            &inviter_id,
+            &invite_id,
+            &chat_id,
+            GroupInviteStatus::Accepted,
+        );
+    }
+
+    chat_snapshot_for(&state, &chat_id, &me.id)
+        .map(Json)
+        .ok_or_else(|| ApiError::internal("chat vanished after accepting the invite"))
+}
+
+/// `POST /api/group-invites/:id/decline` — the invitee refuses the invite.
+async fn decline_group_invite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(invite_id): Path<String>,
+) -> Result<Json<Vec<GroupInviteDto>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let Some((_, chat_id, inviter_id, invitee_id, status)) = state.db.group_invite(&invite_id)?
+    else {
+        return Err(ApiError::not_found("приглашение не найдено"));
+    };
+    if invitee_id != me.id {
+        return Err(ApiError::not_found("приглашение не найдено"));
+    }
+    if status != GroupInviteStatus::Pending {
+        return Err(ApiError::bad_request("приглашение уже обработано"));
+    }
+    if !state.db.finish_group_invite(
+        &invite_id,
+        Some(&me.id),
+        GroupInviteStatus::Declined,
+        now_ms(),
+    )? {
+        return Err(ApiError::bad_request("приглашение уже обработано"));
+    }
+    send_group_invite_status(
+        &state,
+        &me.id,
+        &invite_id,
+        &chat_id,
+        GroupInviteStatus::Declined,
+    );
+    if inviter_id != me.id {
+        send_group_invite_status(
+            &state,
+            &inviter_id,
+            &invite_id,
+            &chat_id,
+            GroupInviteStatus::Declined,
+        );
+    }
+    Ok(Json(state.db.incoming_group_invites(&me.id)?))
+}
+
+async fn kick_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((chat_id, user_id)): Path<(String, String)>,
+) -> Result<Json<Vec<ChatMemberKey>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_group_admin(&state, &chat_id, &me)?;
+    if user_id == me.id {
+        return Err(ApiError::bad_request(
+            "чтобы выйти самому, используйте «Выйти из группы»",
+        ));
+    }
+    let Some(target) = state.db.user_by_id(&user_id)? else {
+        return Err(ApiError::not_found("пользователь не найден"));
+    };
+    if !state.db.is_member(&chat_id, &user_id)? {
+        return Err(ApiError::not_found("пользователь не в группе"));
+    }
+    let target_is_admin = state
+        .db
+        .chat_member_role(&chat_id, &user_id)?
+        .map(|r| r.is_admin())
+        .unwrap_or(false);
+    if target_is_admin && state.db.admin_count(&chat_id)? <= 1 {
+        return Err(ApiError::bad_request(
+            "нельзя исключить последнего администратора",
+        ));
+    }
+    state.db.remove_chat_member(&chat_id, &user_id)?;
+    if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
+        sfu.kick_user(&chat_id, &user_id);
+    }
+    send_chat_removed(&state, &chat_id, &user_id);
+    let line = format!("{} исключил(а) {}", me.username, target.username);
+    let msg = state
+        .db
+        .insert_system_message(&chat_id, &me.id, &line, now_ms())?;
+    broadcast_system(&state, &chat_id, &msg);
+    broadcast_chat_state(&state, &chat_id);
+    Ok(Json(state.db.chat_member_keys(&chat_id)?))
+}
+
+async fn set_member_role(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((chat_id, user_id)): Path<(String, String)>,
+    Json(req): Json<SetRoleRequest>,
+) -> Result<Json<Vec<ChatMemberKey>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_group_admin(&state, &chat_id, &me)?;
+    let Some(target) = state.db.user_by_id(&user_id)? else {
+        return Err(ApiError::not_found("пользователь не найден"));
+    };
+    let current = state
+        .db
+        .chat_member_role(&chat_id, &user_id)?
+        .ok_or_else(|| ApiError::not_found("пользователь не в группе"))?;
+    if current == req.role {
+        return Ok(Json(state.db.chat_member_keys(&chat_id)?));
+    }
+    if current.is_admin() && !req.role.is_admin() && state.db.admin_count(&chat_id)? <= 1 {
+        return Err(ApiError::bad_request(
+            "нельзя снять права с последнего администратора",
+        ));
+    }
+    state
+        .db
+        .set_chat_member_role(&chat_id, &user_id, req.role)?;
+    let line = if req.role.is_admin() {
+        format!(
+            "{} назначил(а) {} администратором",
+            me.username, target.username
+        )
+    } else {
+        format!(
+            "{} снял(а) права администратора с {}",
+            me.username, target.username
+        )
+    };
+    let msg = state
+        .db
+        .insert_system_message(&chat_id, &me.id, &line, now_ms())?;
+    broadcast_system(&state, &chat_id, &msg);
+    broadcast_chat_state(&state, &chat_id);
+    Ok(Json(state.db.chat_member_keys(&chat_id)?))
+}
+
+async fn leave_chat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let kind = state
+        .db
+        .chat_kind(&chat_id)?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if kind != ChatKind::Group {
+        return Err(ApiError::bad_request("выйти можно только из группы"));
+    }
+    let role = state
+        .db
+        .chat_member_role(&chat_id, &me.id)?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    let was_last_admin = role.is_admin() && state.db.admin_count(&chat_id)? <= 1;
+    state.db.remove_chat_member(&chat_id, &me.id)?;
+    if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
+        sfu.kick_user(&chat_id, &me.id);
+    }
+    send_chat_removed(&state, &chat_id, &me.id);
+
+    let remaining = state.db.member_count(&chat_id)?;
+    if remaining == 0 {
+        // Nobody left: close the group entirely.
+        state.db.delete_chat(&chat_id)?;
+        if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
+            sfu.leave_chat(&chat_id);
+        }
+        return Ok(Json(serde_json::json!({ "closed": true })));
+    }
+    if was_last_admin {
+        // Keep the group manageable: hand admin to the earliest member.
+        if let Some(next) = state.db.earliest_member(&chat_id)? {
+            state
+                .db
+                .set_chat_member_role(&chat_id, &next, ChatMemberRole::Admin)?;
+        }
+    }
+    let line = format!("{} вышел(ла) из группы", me.username);
+    let msg = state
+        .db
+        .insert_system_message(&chat_id, &me.id, &line, now_ms())?;
+    broadcast_system(&state, &chat_id, &msg);
+    broadcast_chat_state(&state, &chat_id);
+    Ok(Json(serde_json::json!({ "closed": false })))
+}
+
+async fn edit_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(message_id): Path<String>,
+    Json(req): Json<EditMessageRequest>,
+) -> Result<Json<MessageDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let existing = state
+        .db
+        .message_by_id(&message_id)?
+        .ok_or_else(|| ApiError::not_found("сообщение не найдено"))?;
+    if !state.db.is_member(&existing.chat_id, &me.id)? {
+        return Err(ApiError::not_found("сообщение не найдено"));
+    }
+    if existing.kind != MessageKind::Text || existing.deleted {
+        return Err(ApiError::bad_request("это сообщение нельзя редактировать"));
+    }
+    let is_official = state
+        .db
+        .chat_channel_flags(&existing.chat_id)?
+        .map(|(_is_channel, _comments_enabled, is_official)| is_official)
+        .unwrap_or(false);
+    if is_official {
+        // The official channel is plaintext and server-managed: any admin may
+        // edit any post (including one authored by another admin or a system
+        // account). Ordinary members never reach here.
+        let is_admin = state
+            .db
+            .chat_member_role(&existing.chat_id, &me.id)?
+            .map(|role| role.is_admin())
+            .unwrap_or(false);
+        if !is_admin {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "редактировать посты канала может только администратор",
+            ));
+        }
+        let body = req
+            .body
+            .as_deref()
+            .map(str::trim)
+            .filter(|body| !body.is_empty())
+            .ok_or_else(|| ApiError::bad_request("пустой текст поста"))?;
+        state
+            .db
+            .set_message_body(&message_id, Some(body), now_ms())?;
+    } else {
+        if existing.sender_id != me.id {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "редактировать можно только свои сообщения",
+            ));
+        }
+        let envelope = req
+            .envelope
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("нужен e2e-конверт"))?;
+        if envelope.e2e_version != E2E_VERSION {
+            return Err(ApiError::bad_request("unsupported e2e version"));
+        }
+        if envelope.wrapped_keys.is_empty() {
+            return Err(ApiError::bad_request("e2e envelope has no wrapped keys"));
+        }
+        let envelope_json = serde_json::to_string(envelope)
+            .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?;
+        state
+            .db
+            .edit_message(&message_id, &envelope_json, now_ms())?;
+    }
+    let message = state
+        .db
+        .message_by_id(&message_id)?
+        .ok_or_else(|| ApiError::internal("message vanished after edit"))?;
+    // Send to every session of every member, including the editor's own other
+    // devices: a channel admin editing a post authored by someone else must not
+    // leave stale copies behind. The event is idempotent.
+    for member in state.db.chat_member_ids(&existing.chat_id)? {
+        state.hub.send(
+            &member,
+            &ServerEvent::MessageEdited {
+                message: message.clone(),
+            },
+        );
+    }
+    info!(
+        "[messages] edited id={} chat={} by={} official={is_official}",
+        message_id, existing.chat_id, me.username
+    );
+    Ok(Json(message))
+}
+
+async fn delete_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(message_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let existing = state
+        .db
+        .message_by_id(&message_id)?
+        .ok_or_else(|| ApiError::not_found("сообщение не найдено"))?;
+    if !state.db.is_member(&existing.chat_id, &me.id)? {
+        return Err(ApiError::not_found("сообщение не найдено"));
+    }
+    let kind = state
+        .db
+        .chat_kind(&existing.chat_id)?
+        .unwrap_or(ChatKind::Direct);
+    let is_author = existing.sender_id == me.id;
+    let is_group_admin = kind == ChatKind::Group
+        && state
+            .db
+            .chat_member_role(&existing.chat_id, &me.id)?
+            .map(|r| r.is_admin())
+            .unwrap_or(false);
+    if !is_author && !is_group_admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "удалить для всех может только автор или администратор",
+        ));
+    }
+    let was_pinned =
+        state.db.pinned_message_id(&existing.chat_id)?.as_deref() == Some(message_id.as_str());
+    let deleted_at = state.db.delete_message_for_all(&message_id)?;
+    // Unlink relay blobs immediately; nobody needs them any more.
+    let relay = state.relay.clone();
+    let stale = message_id.clone();
+    let _ = tokio::task::spawn_blocking(move || relay.delete_blobs_for_message(&stale)).await;
+    // Every session of every member, including the other devices of the author
+    // and the author's own current connection. `send_except_session` used to
+    // skip the whole author account, so a second device kept the bubble forever.
+    for member in state.db.chat_member_ids(&existing.chat_id)? {
+        state.hub.send(
+            &member,
+            &ServerEvent::MessageDeleted {
+                message_id: message_id.clone(),
+                chat_id: existing.chat_id.clone(),
+                deleted_by: me.id.clone(),
+                deleted_at,
+                thread_root_id: existing.thread_root_id.clone(),
+            },
+        );
+    }
+    if was_pinned {
+        broadcast_pin(&state, &existing.chat_id, None);
+    }
+    info!(
+        "[messages] deleted-for-all id={} chat={} by={} admin={}",
+        message_id,
+        existing.chat_id,
+        me.username,
+        is_group_admin && !is_author
+    );
+    if let Some(root_id) = existing.thread_root_id.clone() {
+        let count = state.db.comments_count(&existing.chat_id, &root_id)?;
+        broadcast_thread_update(&state, &existing.chat_id, &root_id, count);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn toggle_reaction(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(message_id): Path<String>,
+    Json(req): Json<SendReactionRequest>,
+) -> Result<Json<Vec<messeger_shared::ReactionDto>>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let emoji = req.emoji.trim();
+    if !QUICK_REACTIONS.contains(&emoji) {
+        return Err(ApiError::bad_request("неподдерживаемая реакция"));
+    }
+    let existing = state
+        .db
+        .message_by_id(&message_id)?
+        .ok_or_else(|| ApiError::not_found("сообщение не найдено"))?;
+    if !state.db.is_member(&existing.chat_id, &me.id)? {
+        return Err(ApiError::not_found("сообщение не найдено"));
+    }
+    if existing.deleted {
+        return Err(ApiError::bad_request("сообщение удалено"));
+    }
+    let reactions = state.db.toggle_reaction(&message_id, &me.id, emoji)?;
+    for member in state.db.chat_member_ids(&existing.chat_id)? {
+        if member == me.id {
+            continue;
+        }
+        state.hub.send(
+            &member,
+            &ServerEvent::ReactionUpdated {
+                chat_id: existing.chat_id.clone(),
+                message_id: message_id.clone(),
+                reactions: reactions.clone(),
+            },
+        );
+    }
+    Ok(Json(reactions))
+}
+
+// -- avatars / pins ---------------------------------------------------------
+
+const MAX_AVATAR_BYTES: usize = 128 * 1024;
+
+fn avatar_mime(headers: &HeaderMap) -> &'static str {
+    match headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "image/png" => "image/png",
+        "image/webp" => "image/webp",
+        _ => "image/jpeg",
+    }
+}
+
+fn store_avatar(
+    state: &AppState,
+    owner_kind: &str,
+    owner_id: &str,
+    headers: &HeaderMap,
+    bytes: &[u8],
+) -> Result<AvatarUploadResponse, ApiError> {
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request("пустой файл аватара"));
+    }
+    if bytes.len() > MAX_AVATAR_BYTES {
+        return Err(ApiError::bad_request("аватар больше 128 КБ"));
+    }
+    let hash = hex::encode(Sha256::digest(bytes));
+    let avatar_id = uuid::Uuid::new_v4().to_string();
+    state.db.set_avatar(
+        owner_kind,
+        owner_id,
+        &avatar_id,
+        bytes,
+        avatar_mime(headers),
+        &hash,
+    )?;
+    Ok(AvatarUploadResponse {
+        avatar_id,
+        avatar_hash: hash,
+    })
+}
+
+async fn upload_my_avatar(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<AvatarUploadResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let resp = store_avatar(&state, "user", &me.id, &headers, &bytes)?;
+    // Every chat where this user appears gets a fresh ChatDto with the new avatar.
+    for chat in state.db.chats_for_user(&me.id).unwrap_or_default() {
+        broadcast_chat_state(&state, &chat.id);
+    }
+    Ok(Json(resp))
+}
+
+async fn delete_my_avatar(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let me = require_user(&state, &headers)?;
+    state.db.clear_avatar("user", &me.id)?;
+    for chat in state.db.chats_for_user(&me.id).unwrap_or_default() {
+        broadcast_chat_state(&state, &chat.id);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn upload_chat_avatar(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+    bytes: Bytes,
+) -> Result<Json<AvatarUploadResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    if !state.db.is_member(&chat_id, &me.id)? {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    let role = state
+        .db
+        .chat_member_role(&chat_id, &me.id)?
+        .unwrap_or_default();
+    if role != ChatMemberRole::Admin {
+        return Err(ApiError::forbidden("аватар группы меняет только админ"));
+    }
+    let resp = store_avatar(&state, "chat", &chat_id, &headers, &bytes)?;
+    broadcast_chat_state(&state, &chat_id);
+    Ok(Json(resp))
+}
+
+async fn delete_chat_avatar(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let me = require_user(&state, &headers)?;
+    if !state.db.is_member(&chat_id, &me.id)? {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    let role = state
+        .db
+        .chat_member_role(&chat_id, &me.id)?
+        .unwrap_or_default();
+    if role != ChatMemberRole::Admin {
+        return Err(ApiError::forbidden("аватар группы меняет только админ"));
+    }
+    state.db.clear_avatar("chat", &chat_id)?;
+    broadcast_chat_state(&state, &chat_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_avatar(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(avatar_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = require_user(&state, &headers)?;
+    let (bytes, mime, hash) = state
+        .db
+        .avatar(&avatar_id)?
+        .ok_or_else(|| ApiError::not_found("avatar not found"))?;
+    let mut out = HeaderMap::new();
+    out.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("image/jpeg")),
+    );
+    out.insert(
+        header::ETAG,
+        HeaderValue::from_str(&format!("\"{hash}\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
+    );
+    out.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400"),
+    );
+    Ok((StatusCode::OK, out, bytes).into_response())
+}
+
+fn broadcast_pin(state: &AppState, chat_id: &str, pinned: Option<&str>) {
+    for member in state.db.chat_member_ids(chat_id).unwrap_or_default() {
+        if let Some(mut chat) = chat_snapshot_for(state, chat_id, &member) {
+            chat.pinned_message_id = pinned.map(|id| id.to_string());
+            state.hub.send(&member, &ServerEvent::ChatUpdated { chat });
+        }
+        state.hub.send(
+            &member,
+            &ServerEvent::ChatPinUpdated {
+                chat_id: chat_id.to_string(),
+                pinned_message_id: pinned.map(|id| id.to_string()),
+            },
+        );
+    }
+}
+
+async fn pin_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+    Json(req): Json<PinMessageRequest>,
+) -> Result<StatusCode, ApiError> {
+    let me = require_user(&state, &headers)?;
+    if !state.db.is_member(&chat_id, &me.id)? {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    let role = state
+        .db
+        .chat_member_role(&chat_id, &me.id)?
+        .unwrap_or_default();
+    // Direct chats: both participants may pin; groups: admins only.
+    let is_direct = matches!(state.db.chat_kind(&chat_id)?, Some(ChatKind::Direct));
+    if !is_direct && role != ChatMemberRole::Admin {
+        return Err(ApiError::forbidden("закреплять может только админ группы"));
+    }
+    state
+        .db
+        .set_pinned_message(&chat_id, Some(&req.message_id))?;
+    broadcast_pin(&state, &chat_id, Some(&req.message_id));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn unpin_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let me = require_user(&state, &headers)?;
+    if !state.db.is_member(&chat_id, &me.id)? {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    let role = state
+        .db
+        .chat_member_role(&chat_id, &me.id)?
+        .unwrap_or_default();
+    let is_direct = matches!(state.db.chat_kind(&chat_id)?, Some(ChatKind::Direct));
+    if !is_direct && role != ChatMemberRole::Admin {
+        return Err(ApiError::forbidden("откреплять может только админ группы"));
+    }
+    state.db.set_pinned_message(&chat_id, None)?;
+    broadcast_pin(&state, &chat_id, None);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn send_text(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SendTextRequest>,
+) -> Result<Json<MessageDto>, ApiError> {
+    let (me, session_id) = require_auth(&state, &headers)?;
+    if !state.db.is_member(&req.chat_id, &me.id)? {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    let target = resolve_send_target(
+        &state,
+        &req.chat_id,
+        &me,
+        req.thread_root_id.as_deref(),
+        req.envelope.is_some(),
+    )?;
+    let thread_root_id = match &target {
+        SendTarget::Comment { root_id } => Some(root_id.as_str()),
+        _ => None,
+    };
+
+    // With an E2E envelope the server is blind: it validates the shape but
+    // never sees the plaintext body.
+    let envelope_json = match &req.envelope {
+        Some(env) => {
+            if env.e2e_version != E2E_VERSION {
+                return Err(ApiError::bad_request("unsupported e2e version"));
+            }
+            if env.wrapped_keys.is_empty() {
+                return Err(ApiError::bad_request("e2e envelope has no wrapped keys"));
+            }
+            Some(
+                serde_json::to_string(env)
+                    .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?,
+            )
+        }
+        None => None,
+    };
+
+    let body = req.body.trim();
+    if envelope_json.is_none() {
+        if body.is_empty() {
+            return Err(ApiError::bad_request("пустое сообщение"));
+        }
+        if body.chars().count() > 4000 {
+            return Err(ApiError::bad_request("сообщение длиннее 4000 символов"));
+        }
+    }
+    let kind = req.kind.unwrap_or(MessageKind::Text);
+    match kind {
+        MessageKind::Text => {}
+        // A call-history card is always E2E: the server must not see its JSON.
+        MessageKind::Call if envelope_json.is_some() => {}
+        MessageKind::Call => return Err(ApiError::bad_request("call message must be E2E")),
+        _ => return Err(ApiError::bad_request("unsupported message kind")),
+    }
+    let message_id = req
+        .client_id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    // Idempotent retry: same client_id returns the stored message.
+    if let Some(existing) = state.db.message_by_id(&message_id)? {
+        return Ok(Json(existing));
+    }
+
+    let encrypted = envelope_json.is_some();
+    let stored_body = if encrypted { None } else { Some(body) };
+    if let Some(reply_id) = req.reply_to_message_id.as_deref() {
+        match state.db.message_by_id(reply_id)? {
+            Some(target) if target.chat_id == req.chat_id => {}
+            _ => return Err(ApiError::bad_request("цитируемое сообщение не найдено")),
+        }
+    }
+    state.db.insert_thread_message(
+        &message_id,
+        &req.chat_id,
+        &me.id,
+        req.kind.unwrap_or(MessageKind::Text),
+        stored_body,
+        None,
+        envelope_json.as_deref(),
+        now_ms(),
+        req.reply_to_message_id.as_deref(),
+        thread_root_id,
+    )?;
+    info!(
+        "[messages] stored id={} chat={} sender={} encrypted={} body_len={}",
+        message_id,
+        req.chat_id,
+        me.username,
+        encrypted,
+        stored_body.map(|b| b.chars().count()).unwrap_or(0)
+    );
+    let msg = state
+        .db
+        .message_by_id(&message_id)?
+        .ok_or_else(|| ApiError::internal("message vanished after insert"))?;
+    // Sending is real activity: refresh presence even if the socket died mid-way.
+    touch_presence(&state, &me.id);
+    if let Some(root_id) = thread_root_id {
+        let count = state.db.comments_count(&req.chat_id, root_id)?;
+        broadcast_thread_update(&state, &req.chat_id, root_id, count);
+    }
+    let members = state.db.chat_member_ids(&req.chat_id)?;
+    for member in &members {
+        // Decorate: a raw `chats_for_user` row always says `peer_online: false`,
+        // so every delivered message used to overwrite the peer's live presence
+        // in the recipient's list — “wrote a message → immediately offline”.
+        let recipient_chat = chat_snapshot_for(&state, &req.chat_id, member);
+        let event = ServerEvent::NewMessage {
+            message: msg.clone(),
+            chat: recipient_chat,
+        };
+        if member == &me.id {
+            // Mirror to the sender's other devices, but never back to the
+            // device that sent it.
+            state.hub.send_except_session(member, &session_id, &event);
+        } else {
+            state.hub.send(member, &event);
+            push_offline(
+                &state,
+                member,
+                PushKind::Message,
+                &req.chat_id,
+                &me.display_name,
+            );
+            push_web_offline(&state, member, "message", &req.chat_id);
+        }
+    }
+    Ok(Json(msg))
+}
+
+async fn upload_media(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<MessageDto>, ApiError> {
+    let (me, session_id) = require_auth(&state, &headers)?;
+    let sender_device_id = state
+        .db
+        .session_device(&session_id)?
+        .unwrap_or_else(|| legacy_device_id(&me.id));
+
+    let mut chat_id: Option<String> = None;
+    let mut kind: Option<MediaKind> = None;
+    let mut message_id: Option<String> = None;
+    let mut mime: Option<String> = None;
+    let mut width: Option<i64> = None;
+    let mut height: Option<i64> = None;
+    let mut duration_ms: Option<i64> = None;
+    let mut e2e_raw: Option<String> = None;
+    let mut reply_to_message_id: Option<String> = None;
+    let mut thread_root_id: Option<String> = None;
+    let mut file: Option<Vec<u8>> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("multipart: {e}")))?
+    {
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "file" {
+            let content_type = field.content_type().map(|s| s.to_string());
+            let data = field
+                .bytes()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("file read: {e}")))?;
+            if data.len() as u64 > MAX_MEDIA_BYTES {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too_large",
+                    format!(
+                        "файл больше {}",
+                        messeger_shared::format_bytes(MAX_MEDIA_BYTES)
+                    ),
+                ));
+            }
+            if let Some(ct) = content_type {
+                mime.get_or_insert(ct);
+            }
+            file = Some(data.to_vec());
+            continue;
+        }
+        let value = field
+            .text()
+            .await
+            .map_err(|e| ApiError::bad_request(format!("field {name}: {e}")))?;
+        match name.as_str() {
+            "chat_id" => chat_id = Some(value),
+            "message_id" => message_id = Some(value),
+            "kind" => {
+                kind = Some(
+                    value
+                        .parse::<MediaKind>()
+                        .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                )
+            }
+            "mime" => mime = Some(value),
+            "width" => width = value.parse().ok(),
+            "height" => height = value.parse().ok(),
+            "duration_ms" => duration_ms = value.parse().ok(),
+            "e2e" => e2e_raw = Some(value),
+            "reply_to_message_id" => {
+                let v = value.trim();
+                if !v.is_empty() {
+                    reply_to_message_id = Some(v.to_string());
+                }
+            }
+            "thread_root_id" => {
+                let v = value.trim();
+                if !v.is_empty() {
+                    thread_root_id = Some(v.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let chat_id = chat_id.ok_or_else(|| ApiError::bad_request("missing chat_id"))?;
+    let kind = kind.ok_or_else(|| ApiError::bad_request("missing kind"))?;
+    let bytes = file.ok_or_else(|| ApiError::bad_request("missing file"))?;
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request("пустой файл"));
+    }
+    if !state.db.is_member(&chat_id, &me.id)? {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    let target = resolve_send_target(
+        &state,
+        &chat_id,
+        &me,
+        thread_root_id.as_deref(),
+        e2e_raw.is_some(),
+    )?;
+    let thread_root_id = match &target {
+        SendTarget::Comment { root_id } => Some(root_id.clone()),
+        _ => None,
+    };
+
+    let message_id = message_id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    // Parse and validate the envelope, but keep the blob opaque. The server must
+    // never know the original MIME type or filename.
+    let e2e_envelope = validate_e2e_envelope(e2e_raw)?;
+    let encrypted = e2e_envelope.is_some();
+    let mime = if encrypted {
+        "application/octet-stream".to_string()
+    } else {
+        mime.unwrap_or_else(|| kind.default_mime().to_string())
+    };
+
+    let relay = state.relay.clone();
+    let move_message_id = message_id.clone();
+    let move_chat_id = chat_id.clone();
+    let move_sender_id = me.id.clone();
+    let accepted = blocking(move || {
+        relay.accept(AcceptMedia {
+            message_id: move_message_id.clone(),
+            chat_id: move_chat_id.clone(),
+            sender_id: move_sender_id.clone(),
+            sender_device_id,
+            kind,
+            mime,
+            width,
+            height,
+            duration_ms,
+            bytes,
+            blake3: None,
+            e2e_envelope,
+            reply_to_message_id,
+            thread_root_id,
+        })
+    })
+    .await?;
+
+    let message = publish_accepted_media(&state, &me, &session_id, &chat_id, accepted).await?;
+    Ok(Json(message))
+}
+
+// ---------------------------------------------------------------------------
+// Resumable chunked media uploads
+// ---------------------------------------------------------------------------
+
+fn is_hex64(value: &str) -> bool {
+    value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn upload_status(db: &crate::db::Db, row: &MediaUploadRow) -> Result<MediaUploadStatus, ApiError> {
+    let chunks = db.media_upload_chunks(&row.upload_id)?;
+    let received: i64 = chunks.iter().map(|(_, size)| *size).sum();
+    Ok(MediaUploadStatus {
+        upload_id: row.upload_id.clone(),
+        message_id: row.message_id.clone(),
+        chat_id: row.chat_id.clone(),
+        chunk_count: row.chunk_count,
+        size_bytes: row.size_bytes,
+        chunks: chunks.into_iter().map(|(index, _)| index).collect(),
+        received_bytes: received,
+        completed: row.completed_media_id.is_some(),
+        media_id: row.completed_media_id.clone(),
+    })
+}
+
+/// Open a resumable upload. All metadata is fixed here, so a chunk PUT is a
+/// tiny opaque body the relay can hash without parsing anything else.
+async fn media_upload_init(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MediaUploadInitRequest>,
+) -> Result<Json<MediaUploadInitResponse>, ApiError> {
+    let (me, session_id, device_id) = require_auth_device(&state, &headers)?;
+    if !state.db.is_member(&req.chat_id, &me.id)? {
+        return Err(ApiError::not_found("chat not found"));
+    }
+    if req.size_bytes <= 0 || req.chunk_count == 0 {
+        return Err(ApiError::bad_request("пустой файл"));
+    }
+    if req.size_bytes as u64 > MAX_MEDIA_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            format!(
+                "файл больше {}",
+                messeger_shared::format_bytes(MAX_MEDIA_BYTES)
+            ),
+        ));
+    }
+    let message_id = req.message_id.trim().to_string();
+    if message_id.is_empty() {
+        return Err(ApiError::bad_request("missing message_id"));
+    }
+    let target = resolve_send_target(
+        &state,
+        &req.chat_id,
+        &me,
+        req.thread_root_id.as_deref(),
+        req.e2e.is_some(),
+    )?;
+    let thread_root_id = match &target {
+        SendTarget::Comment { root_id } => Some(root_id.clone()),
+        _ => None,
+    };
+
+    // A crashed client retries the same message id: keep its staging directory
+    // so already-uploaded chunks are not sent twice.
+    if let Some(existing) = state.db.media_upload_for_message(&me.id, &message_id)? {
+        if existing.chat_id == req.chat_id
+            && existing.size_bytes == req.size_bytes
+            && existing.chunk_count == req.chunk_count
+            && existing.thread_root_id.as_deref() == thread_root_id.as_deref()
+        {
+            return Ok(Json(MediaUploadInitResponse {
+                chunk_count: existing.chunk_count,
+                upload_id: existing.upload_id,
+            }));
+        }
+        state.db.delete_media_upload(&existing.upload_id)?;
+        state.relay.cleanup_upload(&existing.upload_id);
+    }
+
+    let e2e_envelope = validate_e2e_envelope(req.e2e.clone())?;
+    let mime = if e2e_envelope.is_some() {
+        "application/octet-stream".to_string()
+    } else if req.mime.trim().is_empty() {
+        req.kind.default_mime().to_string()
+    } else {
+        req.mime.trim().to_string()
+    };
+    let now = now_ms();
+    let upload_id = uuid::Uuid::new_v4().to_string();
+    let row = MediaUploadRow {
+        upload_id: upload_id.clone(),
+        user_id: me.id.clone(),
+        session_id: Some(session_id),
+        device_id: Some(device_id),
+        message_id,
+        chat_id: req.chat_id.clone(),
+        kind: req.kind,
+        mime,
+        width: req.width,
+        height: req.height,
+        duration_ms: req.duration_ms,
+        size_bytes: req.size_bytes,
+        chunk_count: req.chunk_count,
+        sha256: req.sha256.filter(|value| is_hex64(value)),
+        blake3: req.blake3.filter(|value| is_hex64(value)),
+        e2e_envelope,
+        reply_to_message_id: req
+            .reply_to_message_id
+            .filter(|value| !value.trim().is_empty()),
+        thread_root_id,
+        created_at: now,
+        expires_at: now + MEDIA_UPLOAD_TTL_MS,
+        completed_media_id: None,
+    };
+    let chunk_count = row.chunk_count;
+    state.db.create_media_upload(&row)?;
+    let relay = state.relay.clone();
+    let dir_id = upload_id.clone();
+    blocking(move || relay.ensure_upload_dir(&dir_id)).await?;
+    Ok(Json(MediaUploadInitResponse {
+        upload_id,
+        chunk_count,
+    }))
+}
+
+/// Which chunks the relay already holds, so a client resumes from the first gap.
+async fn media_upload_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(upload_id): Path<String>,
+) -> Result<Json<MediaUploadStatus>, ApiError> {
+    let (me, _session_id, _device_id) = require_auth_device(&state, &headers)?;
+    let row = state
+        .db
+        .media_upload(&upload_id)?
+        .filter(|row| row.user_id == me.id)
+        .ok_or_else(|| ApiError::not_found("upload not found"))?;
+    Ok(Json(upload_status(&state.db, &row)?))
+}
+
+/// Store one encrypted frame. `X-Chunk-Blake3` must match the body, and a retry
+/// of an already-stored frame is a no-op instead of a duplicate write.
+async fn media_upload_chunk(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((upload_id, index)): Path<(String, u32)>,
+    body: Bytes,
+) -> Result<Json<MediaUploadStatus>, ApiError> {
+    let (me, _session_id, _device_id) = require_auth_device(&state, &headers)?;
+    let row = state
+        .db
+        .media_upload(&upload_id)?
+        .filter(|row| row.user_id == me.id)
+        .ok_or_else(|| ApiError::not_found("upload not found"))?;
+    if row.completed_media_id.is_some() {
+        return Err(ApiError::conflict("загрузка уже завершена"));
+    }
+    if index >= row.chunk_count {
+        return Err(ApiError::bad_request("неверный номер фрагмента"));
+    }
+    if body.is_empty() {
+        return Err(ApiError::bad_request("пустой фрагмент"));
+    }
+    if body.len() > messeger_shared::MEDIA_CHUNK_MAX_BYTES as usize + 64 * 1024 {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "фрагмент слишком большой",
+        ));
+    }
+    let expected = headers
+        .get("x-chunk-blake3")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| is_hex64(value))
+        .ok_or_else(|| ApiError::bad_request("missing or invalid X-Chunk-Blake3"))?
+        .to_ascii_lowercase();
+    let actual = blake3::hash(&body).to_hex().to_string();
+    if actual != expected {
+        return Err(ApiError::bad_request("blake3 фрагмента не совпадает"));
+    }
+    let stored = state.db.media_upload_chunk_blake3(&row.upload_id, index)?;
+    if stored.as_deref() == Some(actual.as_str())
+        && state
+            .relay
+            .upload_chunk_path(&row.upload_id, index)
+            .exists()
+    {
+        return Ok(Json(upload_status(&state.db, &row)?));
+    }
+
+    let relay = state.relay.clone();
+    let dir_id = row.upload_id.clone();
+    let data = body.to_vec();
+    let size = data.len() as i64;
+    blocking(move || {
+        relay.ensure_upload_dir(&dir_id)?;
+        let path = relay.upload_chunk_path(&dir_id, index);
+        let part = path.with_extension("part");
+        std::fs::write(&part, &data)
+            .map_err(|e| DbError::Invalid(format!("write {part:?}: {e}")))?;
+        std::fs::rename(&part, &path)
+            .map_err(|e| DbError::Invalid(format!("rename {part:?}: {e}")))?;
+        Ok(())
+    })
+    .await?;
+    state
+        .db
+        .put_media_upload_chunk(&row.upload_id, index, size, &actual)?;
+    Ok(Json(upload_status(&state.db, &row)?))
+}
+
+/// Concatenate the chunks, verify size/sha256/blake3 and publish a normal
+/// media message. Idempotent: a second call returns the stored message.
+async fn media_upload_complete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(upload_id): Path<String>,
+) -> Result<Json<MessageDto>, ApiError> {
+    let (me, session_id, _device_id) = require_auth_device(&state, &headers)?;
+    let row = state
+        .db
+        .media_upload(&upload_id)?
+        .filter(|row| row.user_id == me.id)
+        .ok_or_else(|| ApiError::not_found("upload not found"))?;
+    if row.completed_media_id.is_some() {
+        return state
+            .db
+            .message_by_id(&row.message_id)?
+            .map(Json)
+            .ok_or_else(|| ApiError::not_found("upload already completed"));
+    }
+
+    let chunks = state.db.media_upload_chunks(&row.upload_id)?;
+    if chunks.len() != row.chunk_count as usize {
+        let have: HashSet<u32> = chunks.iter().map(|(index, _)| *index).collect();
+        let missing: Vec<String> = (0..row.chunk_count)
+            .filter(|index| !have.contains(index))
+            .map(|index| index.to_string())
+            .collect();
+        return Err(ApiError::bad_request(format!(
+            "не хватает фрагментов: {}",
+            missing.join(", ")
+        )));
+    }
+
+    let relay = state.relay.clone();
+    let dir_id = row.upload_id.clone();
+    let chunk_count = row.chunk_count;
+    let size_bytes = row.size_bytes;
+    let sha256 = row.sha256.clone();
+    let blake3_root = row.blake3.clone();
+    let assembled = match blocking(move || {
+        relay.assemble_upload(
+            &dir_id,
+            chunk_count,
+            size_bytes,
+            sha256.as_deref(),
+            blake3_root.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(path) => path,
+        Err(e) => {
+            // The stored bytes cannot produce the declared file: start fresh.
+            state.db.delete_media_upload(&row.upload_id)?;
+            state.relay.cleanup_upload(&row.upload_id);
+            return Err(e);
+        }
+    };
+
+    let accept = AcceptMedia {
+        message_id: row.message_id.clone(),
+        chat_id: row.chat_id.clone(),
+        sender_id: me.id.clone(),
+        sender_device_id: row
+            .device_id
+            .clone()
+            .unwrap_or_else(|| legacy_device_id(&me.id)),
+        kind: row.kind,
+        mime: row.mime.clone(),
+        width: row.width,
+        height: row.height,
+        duration_ms: row.duration_ms,
+        bytes: Vec::new(),
+        blake3: row.blake3.clone(),
+        e2e_envelope: row.e2e_envelope.clone(),
+        reply_to_message_id: row.reply_to_message_id.clone(),
+        thread_root_id: row.thread_root_id.clone(),
+    };
+    let relay = state.relay.clone();
+    let source = assembled.clone();
+    let accepted = match blocking(move || relay.accept_path(accept, source)).await {
+        Ok(accepted) => accepted,
+        Err(e) => {
+            state.db.delete_media_upload(&row.upload_id)?;
+            state.relay.cleanup_upload(&row.upload_id);
+            return Err(e);
+        }
+    };
+    state
+        .db
+        .complete_media_upload(&row.upload_id, &accepted.media.media_id)?;
+    state.relay.cleanup_upload(&row.upload_id);
+    let message = publish_accepted_media(&state, &me, &session_id, &row.chat_id, accepted).await?;
+    Ok(Json(message))
+}
+
+/// Parse a single `Range: bytes=...` header. Anything the relay does not
+/// support (multiple ranges, garbage) is ignored and the full blob is served.
+fn parse_byte_range(value: &str) -> Option<ByteRange> {
+    let spec = value.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start, end) = spec.split_once('-')?;
+    let start = start.trim();
+    let end = end.trim();
+    if start.is_empty() {
+        let suffix: u64 = end.parse().ok()?;
+        (suffix > 0).then_some(ByteRange::Suffix(suffix))
+    } else {
+        let start: u64 = start.parse().ok()?;
+        let end = if end.is_empty() {
+            None
+        } else {
+            Some(end.parse::<u64>().ok()?)
+        };
+        if matches!(end, Some(end) if end < start) {
+            return None;
+        }
+        Some(ByteRange::FromTo(start, end))
+    }
+}
+
+/// Validate an opaque E2E envelope. Returns `None` for plaintext (legacy) media.
+fn validate_e2e_envelope(e2e_raw: Option<String>) -> Result<Option<String>, ApiError> {
+    match e2e_raw {
+        Some(raw) => {
+            let env: E2eEnvelope = serde_json::from_str(&raw)
+                .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?;
+            if env.e2e_version != E2E_VERSION {
+                return Err(ApiError::bad_request("unsupported e2e version"));
+            }
+            if env.wrapped_keys.is_empty() {
+                return Err(ApiError::bad_request("e2e envelope has no wrapped keys"));
+            }
+            Ok(Some(raw))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Fan a freshly accepted media message out to every member and their devices.
+async fn publish_accepted_media(
+    state: &Arc<AppState>,
+    me: &UserDto,
+    session_id: &str,
+    chat_id: &str,
+    accepted: crate::relay::AcceptResult,
+) -> Result<MessageDto, ApiError> {
+    let message_id = accepted.message.id.clone();
+    touch_presence(state, &me.id);
+    if let Some(root_id) = accepted.message.thread_root_id.clone() {
+        let count = state.db.comments_count(chat_id, &root_id)?;
+        broadcast_thread_update(state, chat_id, &root_id, count);
+    }
+    let members = state.db.chat_member_ids(chat_id)?;
+    for member in &members {
+        // Same decoration rule as text messages: never ship the bare DB row
+        // whose `peer_online` is always false.
+        let recipient_chat = chat_snapshot_for(state, chat_id, member);
+        let event = ServerEvent::NewMessage {
+            message: accepted.message.clone(),
+            chat: recipient_chat,
+        };
+        if member == &me.id {
+            // Mirror the upload to the sender's other devices, but not back to
+            // the device that just uploaded it.
+            state.hub.send_except_session(member, session_id, &event);
+        } else {
+            state.hub.send(member, &event);
+            push_offline(state, member, PushKind::Message, chat_id, &me.display_name);
+            push_web_offline(state, member, "message", chat_id);
+        }
+    }
+
+    let pending = accepted.recipients.len() as i64;
+    let mut notified: HashSet<String> = HashSet::new();
+    for (_, recipient) in &accepted.recipients {
+        if !notified.insert(recipient.clone()) {
+            continue;
+        }
+        let event = ServerEvent::MediaAvailable {
+            media: accepted.media.clone(),
+            message_id: message_id.clone(),
+            chat_id: chat_id.to_string(),
+            sender_id: me.id.clone(),
+            pending,
+            e2e: accepted.message.e2e.clone(),
+        };
+        if recipient == &me.id {
+            state.hub.send_except_session(recipient, session_id, &event);
+        } else {
+            state.hub.send(recipient, &event);
+        }
+    }
+    Ok(accepted.message)
+}
+
+async fn download_media(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(media_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let requested = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_byte_range);
+    let relay = state.relay.clone();
+    let user_id = me.id.clone();
+    let media = media_id.clone();
+    let blob = blocking(move || relay.read_blob_range(&media, &user_id, requested)).await?;
+    let total = blob.total;
+    if requested.is_some() && !blob.satisfiable {
+        let mut response = (StatusCode::RANGE_NOT_SATISFIABLE, Body::empty()).into_response();
+        let out = response.headers_mut();
+        if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
+            out.insert(header::CONTENT_RANGE, value);
+        }
+        out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        return Ok(response);
+    }
+
+    let len = blob.bytes.len();
+    let etag = blob
+        .blake3
+        .clone()
+        .unwrap_or_else(|| blob.info.sha256.clone());
+    let status = if requested.is_some() {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let mut response = (status, blob.bytes).into_response();
+    let out = response.headers_mut();
+    // Always ship opaque bytes: the real MIME type lives inside the encrypted
+    // envelope, never in a header the relay could leak.
+    out.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
+        out.insert(header::CONTENT_LENGTH, value);
+    }
+    out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !etag.is_empty() {
+        if let Ok(value) = HeaderValue::from_str(&format!("\"{etag}\"")) {
+            out.insert(header::ETAG, value);
+        }
+    }
+    if let Some(hash) = blob.blake3.as_deref().filter(|hash| !hash.is_empty()) {
+        if let Ok(value) = HeaderValue::from_str(hash) {
+            out.insert(axum::http::HeaderName::from_static("x-media-blake3"), value);
+        }
+    }
+    if requested.is_some() {
+        if let Ok(value) =
+            HeaderValue::from_str(&format!("bytes {}-{}/{total}", blob.start, blob.end))
+        {
+            out.insert(header::CONTENT_RANGE, value);
+        }
+    }
+    Ok(response)
+}
+
+async fn media_delivered(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(media_id): Path<String>,
+) -> Result<Json<DeliveredResponse>, ApiError> {
+    let (_me, _session_id, device_id) = require_auth_device(&state, &headers)?;
+    let relay = state.relay.clone();
+    let media = media_id.clone();
+    let outcome = blocking(move || relay.mark_delivered(&media, &device_id)).await?;
+    Ok(Json(DeliveredResponse {
+        media_id,
+        remaining: outcome.remaining,
+        deleted: outcome.deleted,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct WsQuery {
+    token: String,
+}
+
+async fn ws_upgrade(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some((user_id, session_id, device_id)) = state.db.session_identity(&q.token).ok().flatten()
+    else {
+        return ApiError::unauthorized("invalid token").into_response();
+    };
+    let Some(user) = state.db.user_by_id(&user_id).ok().flatten() else {
+        return ApiError::unauthorized("invalid token").into_response();
+    };
+    let device_id = if device_id.trim().is_empty() {
+        legacy_device_id(&user.id)
+    } else {
+        device_id
+    };
+    ws.on_upgrade(move |socket| ws_session(state, user, session_id, device_id, socket))
+}
+
+async fn ws_session(
+    state: Arc<AppState>,
+    user: UserDto,
+    session_id: String,
+    device_id: String,
+    mut socket: WebSocket,
+) {
+    info!(
+        "[ws] connected user={} session={session_id} device={device_id}",
+        user.username
+    );
+    // A second device (or a reconnect that races the old socket's teardown)
+    // must not re-announce presence that peers already see. The aggregate can
+    // still change: an idle PC (`away`) upgrading to `online` when the phone
+    // reconnects is exactly the transition peers need.
+    let was_present = state.hub.presence(&user.id);
+    let (conn_id, mut rx) = state.hub.register(&user.id, &session_id);
+    let _ = state.db.set_last_seen(&user.id, now_ms());
+    let present = state.hub.presence(&user.id);
+    if present != was_present {
+        broadcast_presence(&state, &user.id, present);
+    }
+
+    let _ = send_event(
+        &mut socket,
+        &ServerEvent::Ready {
+            protocol: messeger_shared::PROTOCOL_VERSION,
+            user: user.clone(),
+        },
+    )
+    .await;
+    send_presence_snapshot(&state, &mut socket, &user.id).await;
+
+    // Tell a freshly connected client everything it still owes an ack for.
+    let relay = state.relay.clone();
+    let pending_device = device_id.clone();
+    match tokio::task::spawn_blocking(move || relay.pending_for_device(&pending_device)).await {
+        Ok(Ok(items)) if !items.is_empty() => {
+            info!(
+                "[ws] resync user={} pending_media={}",
+                user.username,
+                items.len()
+            );
+            let _ = send_event(&mut socket, &ServerEvent::PendingMedia { items }).await;
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!("[ws] pending lookup failed: {e}"),
+        Err(e) => tracing::warn!("[ws] pending task failed: {e}"),
+    }
+
+    // Reconnecting client: re-announce calls it is already part of.
+    for event in state.calls.snapshot_for(&user.id) {
+        let _ = send_event(&mut socket, &event).await;
+    }
+
+    let mut keepalive = tokio::time::interval(Duration::from_secs(25));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    keepalive.tick().await;
+    let mut last_inbound = tokio::time::Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = keepalive.tick() => {
+                // 90 s of silence means the peer is gone (dropped mobile link,
+                // sleeping laptop). Close so the hub does not accumulate dead
+                // sockets — that was one of the ways the relay gradually ran
+                // out of resources.
+                if last_inbound.elapsed() > Duration::from_secs(90) {
+                    break;
+                }
+                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            inbound = socket.recv() => {
+                last_inbound = tokio::time::Instant::now();
+                match inbound {
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<ClientEvent>(text.as_str()) {
+                            Ok(ClientEvent::Ping) => {
+                                let _ = send_event(&mut socket, &ServerEvent::Pong).await;
+                            }
+                            Ok(ClientEvent::SetPresence { status }) => {
+                                // Presence lives on the socket, so one account can
+                                // hold an `online` PC and an `offline` phone at the
+                                // same time. Only a change of the aggregate is
+                                // worth a frame: closing one of two tabs must not
+                                // flash the peer offline.
+                                let before = state.hub.presence(&user.id);
+                                state.hub.set_conn_presence(&conn_id, status);
+                                let after = state.hub.presence(&user.id);
+                                if after != before {
+                                    broadcast_presence(&state, &user.id, after);
+                                }
+                            }
+                            Ok(ClientEvent::MediaDelivered { media_id }) => {
+                                let relay = state.relay.clone();
+                                let device = device_id.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    relay.mark_delivered(&media_id, &device)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(e)) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error {
+                                            code: "delivery_failed".into(),
+                                            message: e.to_string(),
+                                        }).await;
+                                    }
+                                    Err(e) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error {
+                                            code: "delivery_failed".into(),
+                                            message: e.to_string(),
+                                        }).await;
+                                    }
+                                }
+                            }
+                            Ok(ClientEvent::HistoryRequest { chat_id, after_seq }) => {
+                                let result = if state.db.is_member(&chat_id, &user.id).unwrap_or(false) {
+                                    let floor = state
+                                        .db
+                                        .cleared_before_seq(&chat_id, &user.id)
+                                        .unwrap_or(0)
+                                        .max(after_seq);
+                                    state.db.messages_after(&chat_id, floor, 500)
+                                } else {
+                                    Err(DbError::NotFound("chat not found".into()))
+                                };
+                                match result {
+                                    Ok(messages) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::HistoryBatch {
+                                            chat_id,
+                                            messages,
+                                        }).await;
+                                    }
+                                    Err(e) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error {
+                                            code: "history_failed".into(),
+                                            message: e.to_string(),
+                                        }).await;
+                                    }
+                                }
+                            }
+                            Ok(ClientEvent::StartCall { chat_id, kind, invitee_ids }) => {
+                                match state.calls.start(
+                                    &state.hub,
+                                    &state.db,
+                                    &chat_id,
+                                    kind,
+                                    &user.id,
+                                    &invitee_ids,
+                                ) {
+                                    Ok(call) => {
+                                        // Blind push for invitees whose iOS device is
+                                        // offline; online ones are already ringing.
+                                        for participant in &call.participants {
+                                            if participant.user_id != user.id {
+                                                push_offline(
+                                                    &state,
+                                                    &participant.user_id,
+                                                    PushKind::Call,
+                                                    &chat_id,
+                                                    &user.display_name,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error {
+                                            code: e.code().into(),
+                                            message: e.to_string(),
+                                        }).await;
+                                    }
+                                }
+                            }
+                            Ok(ClientEvent::AcceptCall { call_id }) => {
+                                if let Err(e) = state.calls.accept(&state.hub, &call_id, &user.id) {
+                                    let _ = send_event(&mut socket, &ServerEvent::Error {
+                                        code: e.code().into(),
+                                        message: e.to_string(),
+                                    }).await;
+                                } else {
+                                    // The invite is handled on this device: stop the
+                                    // ringtone on the user's other devices.
+                                    state.hub.send_user_except_session(
+                                        &user.id,
+                                        &session_id,
+                                        &ServerEvent::CallHandledElsewhere {
+                                            call_id: call_id.clone(),
+                                            by_user_id: user.id.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                            Ok(ClientEvent::DeclineCall { call_id }) => {
+                                if let Err(e) = state.calls.decline(&state.hub, &call_id, &user.id) {
+                                    let _ = send_event(&mut socket, &ServerEvent::Error {
+                                        code: e.code().into(),
+                                        message: e.to_string(),
+                                    }).await;
+                                } else {
+                                    state.hub.send_user_except_session(
+                                        &user.id,
+                                        &session_id,
+                                        &ServerEvent::CallHandledElsewhere {
+                                            call_id: call_id.clone(),
+                                            by_user_id: user.id.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                            Ok(ClientEvent::LeaveCall { call_id }) => {
+                                if let Err(e) = state.calls.leave(&state.hub, &call_id, &user.id) {
+                                    let _ = send_event(&mut socket, &ServerEvent::Error {
+                                        code: e.code().into(),
+                                        message: e.to_string(),
+                                    }).await;
+                                }
+                            }
+                            Ok(ClientEvent::EndCall { call_id }) => {
+                                if let Err(e) = state
+                                    .calls
+                                    .end(&state.hub, &state.db, &call_id, &user.id)
+                                {
+                                    let _ = send_event(&mut socket, &ServerEvent::Error {
+                                        code: e.code().into(),
+                                        message: e.to_string(),
+                                    }).await;
+                                }
+                            }
+                            Ok(ClientEvent::SetCallMediaState {
+                                call_id,
+                                muted,
+                                camera_on,
+                                screen_sharing,
+                            }) => {
+                                if let Err(e) = state.calls.set_media(
+                                    &state.hub,
+                                    &call_id,
+                                    &user.id,
+                                    muted,
+                                    camera_on,
+                                    screen_sharing,
+                                ) {
+                                    let _ = send_event(&mut socket, &ServerEvent::Error {
+                                        code: e.code().into(),
+                                        message: e.to_string(),
+                                    }).await;
+                                }
+                            }
+                            Ok(ClientEvent::CallSignal { call_id, to_user_id, signal }) => {
+                                match state.calls.signal(&call_id, &user.id, &to_user_id, &signal) {
+                                    Ok(signal) => state.hub.send(&to_user_id, &ServerEvent::CallSignal {
+                                        call_id,
+                                        from_user_id: user.id.clone(),
+                                        signal,
+                                    }),
+                                    Err(e) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error {
+                                            code: e.code().into(),
+                                            message: e.to_string(),
+                                        }).await;
+                                    }
+                                }
+                            }
+                            Ok(ClientEvent::Typing { chat_id, is_typing }) => {
+                                touch_presence(&state, &user.id);
+                                if state.db.is_member(&chat_id, &user.id).unwrap_or(false) {
+                                    let members = state
+                                        .db
+                                        .chat_member_ids(&chat_id)
+                                        .unwrap_or_default();
+                                    state.hub.broadcast_except(
+                                        &members,
+                                        Some(&user.id),
+                                        &ServerEvent::Typing {
+                                            chat_id,
+                                            user_id: user.id.clone(),
+                                            is_typing,
+                                        },
+                                    );
+                                }
+                            }
+                            Ok(ClientEvent::MarkChatRead { chat_id, last_read_seq }) => {
+                                if last_read_seq > 0
+                                    && state.db.is_member(&chat_id, &user.id).unwrap_or(false)
+                                    && state.db.read_receipts_enabled(&user.id).unwrap_or(false)
+                                {
+                                    match state.db.mark_chat_read(&chat_id, &user.id, last_read_seq) {
+                                        Ok(true) => {
+                                            let members = state
+                                                .db
+                                                .chat_member_ids(&chat_id)
+                                                .unwrap_or_default();
+                                            state.hub.broadcast_except(
+                                                &members,
+                                                None,
+                                                &ServerEvent::ReadReceiptUpdated {
+                                                    chat_id,
+                                                    user_id: user.id.clone(),
+                                                    last_read_seq,
+                                                },
+                                            );
+                                        }
+                                        Ok(false) => {}
+                                        Err(e) => {
+                                            tracing::warn!("[ws] mark read failed: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(ClientEvent::ClearChatHistory {
+                                chat_id,
+                                cleared_before_seq,
+                            }) => {
+                                if state.db.is_member(&chat_id, &user.id).unwrap_or(false) {
+                                    match state.db.set_cleared_before_seq(
+                                        &chat_id,
+                                        &user.id,
+                                        cleared_before_seq,
+                                    ) {
+                                        Ok((boundary, true)) => {
+                                            // Only this account's other sessions learn
+                                            // about the boundary; the peer is untouched.
+                                            state.hub.send_except_session(
+                                                &user.id,
+                                                &session_id,
+                                                &ServerEvent::ChatHistoryCleared {
+                                                    chat_id,
+                                                    cleared_before_seq: boundary,
+                                                },
+                                            );
+                                        }
+                                        Ok((_, false)) => {}
+                                        Err(e) => {
+                                            tracing::warn!("[ws] clear history failed: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(ClientEvent::GroupCallJoin { chat_id }) => {
+                                match group_call_handle(&state, &chat_id, &user.id) {
+                                    Ok(sfu) => {
+                                        sfu.send(SfuCommand::Join {
+                                            chat_id,
+                                            session_id: session_id.clone(),
+                                            user_id: user.id.clone(),
+                                            device_id: device_id.clone(),
+                                            display_name: user.display_name.clone(),
+                                        });
+                                    }
+                                    Err((code, message)) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error {
+                                            code,
+                                            message,
+                                        }).await;
+                                    }
+                                }
+                            }
+                            Ok(ClientEvent::GroupCallSdp { chat_id, sdp, kind }) => {
+                                let Some(kind) = SdpKind::parse(&kind) else {
+                                    let _ = send_event(&mut socket, &ServerEvent::Error {
+                                        code: "bad_event".into(),
+                                        message: "ожидался kind = offer|answer".into(),
+                                    }).await;
+                                    continue;
+                                };
+                                match group_call_handle(&state, &chat_id, &user.id) {
+                                    Ok(sfu) => {
+                                        sfu.send(SfuCommand::Sdp {
+                                            chat_id,
+                                            session_id: session_id.clone(),
+                                            kind,
+                                            sdp,
+                                        });
+                                    }
+                                    Err((code, message)) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error {
+                                            code,
+                                            message,
+                                        }).await;
+                                    }
+                                }
+                            }
+                            Ok(ClientEvent::GroupCallIce { chat_id, candidate }) => {
+                                match group_call_handle(&state, &chat_id, &user.id) {
+                                    Ok(sfu) => {
+                                        sfu.send(SfuCommand::Ice {
+                                            chat_id,
+                                            session_id: session_id.clone(),
+                                            candidate,
+                                        });
+                                    }
+                                    Err((code, message)) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error {
+                                            code,
+                                            message,
+                                        }).await;
+                                    }
+                                }
+                            }
+                            Ok(ClientEvent::GroupCallState {
+                                chat_id,
+                                muted,
+                                camera_on,
+                                screen_sharing,
+                                audio_level,
+                            }) => {
+                                match group_call_handle(&state, &chat_id, &user.id) {
+                                    Ok(sfu) => {
+                                        sfu.send(SfuCommand::State {
+                                            chat_id,
+                                            session_id: session_id.clone(),
+                                            muted,
+                                            camera_on,
+                                            screen_sharing,
+                                            audio_level,
+                                        });
+                                    }
+                                    Err((code, message)) => {
+                                        let _ = send_event(&mut socket, &ServerEvent::Error {
+                                            code,
+                                            message,
+                                        }).await;
+                                    }
+                                }
+                            }
+                            Ok(ClientEvent::GroupCallLeave { chat_id }) => {
+                                if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
+                                    sfu.send(SfuCommand::Leave {
+                                        chat_id,
+                                        session_id: session_id.clone(),
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                let _ = send_event(&mut socket, &ServerEvent::Error {
+                                    code: "bad_event".into(),
+                                    message: e.to_string(),
+                                }).await;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = socket.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => {
+                        tracing::warn!("[ws] socket error user={}: {e}", user.username);
+                        break;
+                    }
+                }
+            }
+            outbound = rx.recv() => {
+                match outbound {
+                    Some(event) => {
+                        if send_event(&mut socket, &event).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    let before = state.hub.presence(&user.id);
+    state.hub.unregister(&conn_id);
+    // Leaving the socket must also leave every SFU room it was part of,
+    // unless the same session already reconnected on a newer socket.
+    if !state.hub.is_session_online(&session_id) {
+        if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
+            sfu.disconnect_session(&session_id);
+        }
+    }
+    // This socket may have been one of several (phone + PC): only a change of
+    // the aggregated status is announced. Closing a stale socket used to send
+    // `offline` while another device was still live, and no later `online`
+    // followed — peers stayed stuck on “был(а) в сети”.
+    let after = state.hub.presence(&user.id);
+    if after != before {
+        if after == PresenceStatus::Offline {
+            state.calls.on_disconnect(&state.hub, &user.id);
+        }
+        broadcast_presence(&state, &user.id, after);
+    }
+    info!("[ws] disconnected user={}", user.username);
+}
+
+async fn send_event(socket: &mut WebSocket, event: &ServerEvent) -> Result<(), ()> {
+    let payload = match serde_json::to_string(event) {
+        Ok(p) => p,
+        Err(_) => return Err(()),
+    };
+    socket
+        .send(Message::Text(payload.into()))
+        .await
+        .map_err(|_| ())
+}
+
+/// Re-exported so tests can build the config struct without importing lib internals.
+pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
+    ServerConfig {
+        data_dir: dir.into(),
+        bind: "127.0.0.1".to_string(),
+        port: 0,
+        ttl_secs: messeger_shared::RELAY_TTL_SECS,
+        gc_interval_secs: messeger_shared::RELAY_GC_INTERVAL_SECS,
+        call_ring_timeout_secs: messeger_shared::CALL_RING_TIMEOUT_SECS,
+        // Tests are not rate-limit targets by default; the security suite lowers
+        // this per config to assert 429 without disturbing anyone else.
+        require_invite: false,
+        bootstrap_invite: false,
+        public_url: "http://127.0.0.1:8088".to_string(),
+        auth_rate_limit_max: 10_000,
+        auth_rate_limit_window_secs: 60,
+        argon2_concurrency: 4,
+        json_body_limit_bytes: 512 * 1024,
+        stun_urls: Vec::new(),
+        turn_urls: Vec::new(),
+        turn_secret: None,
+        turn_username: None,
+        turn_password: None,
+        releases_dir: std::path::PathBuf::new(),
+        apns: None,
+        fcm: None,
+        call_push_schedule_ms: Vec::new(),
+        web_dir: None,
+        dpi_udp_listen: None,
+        dpi_transport_key: None,
+        dpi_public_port: None,
+        dpi_public_host: None,
+        // Most suites assert exact chat counts; the official channel is opt-in
+        // for tests that exercise it.
+        official_channel: false,
+        official_channel_admins: Vec::new(),
+        // The production default, so the super-admin suite can register `3Pex`.
+        super_admin_usernames: vec!["3pex".to_string()],
+        // Media listeners are opt-in per suite; group-call tests enable them on a
+        // `127.0.0.1:0` bind.
+        turn_enabled: false,
+        turn_bind_addr: "127.0.0.1:0".to_string(),
+        turn_public_ip: None,
+        turn_realm: "svyaz-test".to_string(),
+        turn_secret_embedded: None,
+        turn_relay_port_min: 49_152,
+        turn_relay_port_max: 49_252,
+        sfu_bind_addr: None,
+        sfu_public_ip: None,
+        sfu_max_participants: messeger_media_sfu::sfu::SFU_MAX_PARTICIPANTS,
+    }
+}
+
+// Silence unused import warnings for DbResult (used implicitly by ? in helpers).
+#[allow(dead_code)]
+fn _assert_db_result(_: DbResult<()>) {}
