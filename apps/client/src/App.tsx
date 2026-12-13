@@ -27,6 +27,8 @@ import GroupCallOverlay from "./components/GroupCallOverlay";
 import IncomingCallModal from "./components/IncomingCallModal";
 import Lightbox, { type LightboxItem } from "./components/Lightbox";
 import LoginScreen, { type AuthMode, type InviteCheck } from "./components/LoginScreen";
+import NodeConnectScreen from "./components/NodeConnectScreen";
+import SetupWizard, { type SetupAdminValues } from "./components/SetupWizard";
 import AndroidPermissionsWizard from "./components/AndroidPermissionsWizard";
 import NotificationOnboardingModal from "./components/NotificationOnboardingModal";
 import {
@@ -106,11 +108,24 @@ import type {
   ReleaseInfo,
   SearchHit,
   ServerInfoResponse,
+  SetupClaimOutcome,
   StorageStats,
   Theme,
   UploadState,
   UserDto,
 } from "./types";
+import {
+  claimProblem,
+  fetchNodeInfo,
+  loadPinnedNode,
+  localStoragePinStorage,
+  parseSetupLink,
+  pinnedFromInfo,
+  NodeSetupError,
+  type NodeInfo,
+  type PinnedNode,
+  type SetupLink,
+} from "./nodeSetup";
 
 // Screens that are opened rarely are split into their own chunks: the startup
 // bundle stays small and the WebView parses less code on a cold-tray wake.
@@ -214,6 +229,20 @@ export default function App() {
   const [twoFactorCode, setTwoFactorCode] = useState("");
   const [forgotOpen, setForgotOpen] = useState(false);
   const [serverInfo, setServerInfo] = useState<ServerInfoResponse | null>(null);
+  const [pinnedNode, setPinnedNode] = useState<PinnedNode | null>(() =>
+    loadPinnedNode(localStoragePinStorage()),
+  );
+  const [nodeConnectOpen, setNodeConnectOpen] = useState(false);
+  const [nodeConnectKey, setNodeConnectKey] = useState(0);
+  const [nodeConnectNote, setNodeConnectNote] = useState<string | null>(null);
+  const [setupLink, setSetupLink] = useState<SetupLink | null>(null);
+  const [setupWizard, setSetupWizard] = useState<{
+    url: string;
+    info: NodeInfo;
+    token: string;
+  } | null>(null);
+  const [setupBusy, setSetupBusy] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
   const [e2eInfo, setE2eInfo] = useState<ChatE2eInfo | null>(null);
   const [groupOpen, setGroupOpen] = useState(false);
   const [composeSignal, setComposeSignal] = useState(0);
@@ -1199,7 +1228,55 @@ export default function App() {
     void (async () => {
       try {
         const engineInfo = await invoke<ProfileInfo>("engine_info");
-        setInfo(engineInfo);
+        // The pinned node survives restarts: the native engine starts from the
+        // address baked into the build, so a user who connected to their own
+        // node would otherwise fall back to that address on every start. In the
+        // PWA the page is already served by the node, so there is nothing to do.
+        let resolvedInfo = engineInfo;
+        const savedNode = loadPinnedNode(localStoragePinStorage());
+        if (isTauri() && savedNode && savedNode.url !== engineInfo.server_url) {
+          resolvedInfo = await invoke<ProfileInfo>("set_server_url", {
+            url: savedNode.url,
+          }).catch(() => engineInfo);
+        }
+        setInfo(resolvedInfo);
+        // TOFU on every start: re-read the node identity and compare it with
+        // the pinned key. A signed answer with another key (or one that does
+        // not match its own id) opens the node screen instead of silently
+        // sending the saved session to a swapped node. A timeout or clock skew
+        // is a normal offline start and must not block login.
+        let nodeKeySuspect = false;
+        if (savedNode && savedNode.url === resolvedInfo.server_url) {
+          try {
+            const fresh = await fetchNodeInfo(savedNode.url, { timeoutMs: 6000 });
+            if (fresh.public_key !== savedNode.publicKey) {
+              nodeKeySuspect = true;
+            } else {
+              setPinnedNode(pinnedFromInfo(savedNode.url, fresh, savedNode.pinnedAt));
+            }
+          } catch (error) {
+            nodeKeySuspect =
+              error instanceof NodeSetupError &&
+              [
+                "bad_key",
+                "bad_signature",
+                "node_id_mismatch",
+                "fingerprint_mismatch",
+                "bad_response",
+              ].includes(error.code);
+          }
+          if (nodeKeySuspect) {
+            setPinnedNode(savedNode);
+            setSetupLink(null);
+            setNodeConnectNote(
+              "Ключ узла изменился с момента последнего подключения. " +
+                "Проверьте новый отпечаток, прежде чем подключаться.",
+            );
+            setNodeConnectKey((value) => value + 1);
+            setNodeConnectOpen(true);
+            return;
+          }
+        }
         // One round-trip instead of a dozen serial awaits: each `invoke` is a
         // full IPC hop, and the cold-tray wake used to pay for them one by one
         // before anything appeared on screen.
@@ -1437,6 +1514,58 @@ export default function App() {
     return () => {
       delete (window as unknown as { __messegerInvite?: (code: string) => void })
         .__messegerInvite;
+    };
+  }, []);
+
+  // Setup deep links: `svyaz-node://setup?...` from a QR code, the Windows
+  // protocol handler or the Android intent. The link opens the node connect
+  // screen, which verifies the signature before anything is pinned.
+  useEffect(() => {
+    let stop: (() => void) | null = null;
+    let disposed = false;
+    // The native side keeps a deep link until the UI asks for it. Once the
+    // link is handled (from the event or the fragment), drain the pending copy
+    // so a stale link cannot reopen the wizard on the next start.
+    const drain = () => {
+      void invoke<string | null>("take_pending_deep_link").catch(() => undefined);
+    };
+    const apply = (raw: unknown) => {
+      if (typeof raw !== "string" || !raw.trim()) return;
+      drain();
+      const link = parseSetupLink(raw);
+      if (link) {
+        setSetupWizard(null);
+        setSetupLink(link);
+        setNodeConnectNote(null);
+        setNodeConnectKey((value) => value + 1);
+        setNodeConnectOpen(true);
+        return;
+      }
+      // Not a setup link: keep the invite hand-off working.
+      (
+        window as unknown as { __messegerInvite?: (codeOrLink: string) => void }
+      ).__messegerInvite?.(raw);
+    };
+    // PWA hand-off: the node's own web app receives the link in the fragment,
+    // which is never sent to the server. Strip it before the user sees it.
+    const params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    const fromHash = params.get("svyaz-setup");
+    if (fromHash) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      apply(fromHash);
+    }
+    void invoke<string | null>("take_pending_deep_link")
+      .then((raw) => {
+        if (raw) apply(raw);
+      })
+      .catch(() => undefined);
+    void listen<string>("deep-link", (event) => apply(event.payload)).then((unlisten) => {
+      if (disposed) unlisten();
+      else stop = unlisten;
+    });
+    return () => {
+      disposed = true;
+      stop?.();
     };
   }, []);
 
@@ -1790,6 +1919,96 @@ export default function App() {
     if (me) map.set(me.id, "Вы");
     return map;
   }, [e2eInfo, me]);
+
+  /** Open the node picker, optionally pre-filled with a setup link. */
+  function openNodeConnect(link: SetupLink | null) {
+    setSetupLink(link);
+    setSetupWizard(null);
+    setSetupError(null);
+    setNodeConnectNote(null);
+    setNodeConnectKey((value) => value + 1);
+    setNodeConnectOpen(true);
+    setError(null);
+  }
+
+  /** A verified node was confirmed (and pinned) on the connect screen. */
+  async function handleNodeConnected({
+    url,
+    info: node,
+    setup,
+  }: {
+    url: string;
+    info: NodeInfo;
+    setup: SetupLink | null;
+  }) {
+    // Selecting another node ends the current session first: the old token
+    // belongs to the previous node and must not be replayed against the new one.
+    // Re-trusting the same address (a rotated key) keeps the session.
+    if (me && url !== info?.server_url) await doLogout();
+    setPinnedNode(pinnedFromInfo(url, node));
+    await invoke("set_server_url", { url });
+    const fresh = await invoke<ServerInfoResponse>("server_info").catch(() => null);
+    setServerInfo(
+      fresh ?? {
+        invite_required: node.registration_mode === "invite_only",
+        bootstrap_open: node.setup_required,
+        turn_configured: node.capabilities.turn,
+        version: node.version,
+      },
+    );
+    setNodeConnectOpen(false);
+    setSetupLink(null);
+    setNodeConnectNote(null);
+    setError(null);
+    setInviteCheck({ state: "idle" });
+    if (node.setup_required && setup) {
+      setSetupError(null);
+      setSetupWizard({ url, info: node, token: setup.token });
+      return;
+    }
+    setSetupWizard(null);
+    // No token: the first account on a bare node registers without an invite.
+    setAuthMode(node.setup_required ? "register" : "login");
+  }
+
+  /** Submit the first-admin wizard (`POST /api/setup/claim`). */
+  async function doSetupClaim(values: SetupAdminValues) {
+    if (!setupWizard) return;
+    setSetupBusy(true);
+    setSetupError(null);
+    try {
+      const outcome = await invoke<SetupClaimOutcome>("setup_claim", {
+        setupToken: setupWizard.token,
+        username: values.username,
+        password: values.password,
+        displayName: values.displayName || null,
+      });
+      if (outcome.result === "failed") {
+        const problem = claimProblem({
+          status: outcome.http_status,
+          message: outcome.message,
+        });
+        setSetupError(problem.message);
+        if (problem.action === "login") {
+          setSetupWizard(null);
+          setAuthMode("login");
+          setLoginName(values.username);
+          setError(problem.message);
+        }
+        return;
+      }
+      setSetupWizard(null);
+      await finishLogin(outcome.user);
+    } finally {
+      setSetupBusy(false);
+    }
+  }
+
+  /** «Сменить узел»: open the picker first; the current session is closed only
+   *  when a different node is actually confirmed. */
+  function changeNode() {
+    openNodeConnect(null);
+  }
 
   async function doLogin(event: React.FormEvent) {
     event.preventDefault();
@@ -2992,6 +3211,47 @@ export default function App() {
     await groupCallCtl.join(chat.id);
   }
 
+  if (nodeConnectOpen) {
+    return (
+      <div className="app-frame">
+        <WindowTitleBar />
+        <NodeConnectScreen
+          key={nodeConnectKey}
+          initialLink={setupLink}
+          initialUrl={pinnedNode?.url ?? null}
+          initialError={nodeConnectNote}
+          pinned={pinnedNode}
+          onClose={() => {
+            setNodeConnectOpen(false);
+            setSetupLink(null);
+            setNodeConnectNote(null);
+          }}
+          onConnected={handleNodeConnected}
+        />
+      </div>
+    );
+  }
+
+  if (setupWizard && !me) {
+    return (
+      <div className="app-frame">
+        <WindowTitleBar />
+        <SetupWizard
+          nodeName={setupWizard.info.node_name}
+          nodeUrl={setupWizard.url}
+          fingerprint={setupWizard.info.fingerprint}
+          busy={setupBusy}
+          error={setupError}
+          onSubmit={(values) => void doSetupClaim(values)}
+          onBack={() => {
+            setSetupError(null);
+            openNodeConnect(null);
+          }}
+        />
+      </div>
+    );
+  }
+
   if (!me) {
     return (
       <div className="app-frame">
@@ -3005,6 +3265,9 @@ export default function App() {
         inviteCode={inviteCode}
         inviteRequired={inviteRequired}
         inviteCheck={inviteCheck}
+        nodeName={pinnedNode?.nodeName ?? null}
+        nodeFingerprint={pinnedNode?.fingerprint ?? null}
+        onChangeNode={() => openNodeConnect(null)}
         busy={busy}
         error={error}
         twoFactor={twoFactorChallenge !== null}
@@ -3086,6 +3349,8 @@ export default function App() {
               stats={stats}
               limits={limits}
               me={me}
+              node={pinnedNode}
+              onChangeNode={() => void changeNode()}
               theme={theme}
               notifySound={notifySound}
               notifyShowText={notifyShowText}

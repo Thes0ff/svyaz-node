@@ -69,6 +69,9 @@ export default function LoginScreen({
   inviteCode,
   inviteRequired,
   inviteCheck,
+  nodeName,
+  nodeFingerprint,
+  onChangeNode,
   busy,
   error,
   twoFactor,
@@ -93,6 +96,9 @@ export default function LoginScreen({
   inviteCode: string;
   inviteRequired: boolean;
   inviteCheck: InviteCheck;
+  nodeName: string | null;
+  nodeFingerprint: string | null;
+  onChangeNode: () => void;
   busy: boolean;
   error: string | null;
   twoFactor: boolean;
@@ -178,6 +184,27 @@ export default function LoginScreen({
             <h1>Связь</h1>
             <p className="muted">Простой и безопасный мессенджер</p>
           </div>
+        </div>
+
+        <div className="login-node">
+          <span className="muted small">Узел</span>
+          <span className="login-node-name">{nodeName || "Узел Связь"}</span>
+          {nodeFingerprint ? (
+            <span className="node-fingerprint" title="Отпечаток ключа узла">
+              {nodeFingerprint}
+            </span>
+          ) : (
+            <span className="muted small" title="Ключ узла ещё не подтверждён">
+              не подтверждён
+            </span>
+          )}
+          <button
+            type="button"
+            className="login-node-change"
+            onClick={onChangeNode}
+          >
+            {nodeFingerprint ? "Сменить узел" : "Подключить узел"}
+          </button>
         </div>
 
         <div className="segmented auth-tabs" role="tablist" aria-label="Вход или регистрация">

@@ -186,6 +186,26 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
         optStr(args, "displayName"),
         optStr(args, "inviteCode"),
       );
+    case "setup_claim": {
+      try {
+        const user = await engine.setupClaim(
+          str(args, "setupToken"),
+          str(args, "username"),
+          str(args, "password"),
+          optStr(args, "displayName"),
+        );
+        return { result: "ok", user };
+      } catch (error) {
+        const failure = error as { status?: number; message?: string };
+        return {
+          result: "failed",
+          http_status: typeof failure.status === "number" ? failure.status : 0,
+          message: failure.message || String(error),
+        };
+      }
+    }
+    case "take_pending_deep_link":
+      return null;
     case "logout":
       stopWebMicTest();
       return engine.logout();

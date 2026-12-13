@@ -323,6 +323,27 @@ export class WebEngine {
     return this.finishAuth(data);
   }
 
+  /** First-run bootstrap: redeem the setup token and start the admin session. */
+  async setupClaim(
+    setupToken: string,
+    username: string,
+    password: string,
+    displayName: string | null,
+  ): Promise<UserDto> {
+    await this.init();
+    const identity = this.requireIdentity();
+    const data = await this.api.post<LoginResponseDto>("/api/setup/claim", {
+      setup_token: setupToken.trim(),
+      username: username.trim(),
+      password,
+      display_name: displayName?.trim() || null,
+      public_key: identity.public_b64,
+      device_name: this.deviceName,
+      device_id: this.deviceId,
+    });
+    return this.finishAuth(data);
+  }
+
   private async finishAuth(data: LoginResponseDto): Promise<UserDto> {
     await this.store.setSetting("token", data.token);
     await this.store.setSetting("user", JSON.stringify(data.user));

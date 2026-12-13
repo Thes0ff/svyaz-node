@@ -35,6 +35,16 @@
 !define AUTOSTART_VALUE "SvyazNode"
 !define AUTOSTART_FLAG "--autostart"
 
+; ---------------------------------------------------------------------------
+; svyaz-node:// protocol
+; ---------------------------------------------------------------------------
+; The first-run QR links to `svyaz-node://setup?url=…&node_id=…&token=…`.
+; Registering the scheme per user lets a scanned link from the browser or the
+; phone hand-off open the client. The app forwards `%1` into its deep-link
+; intake (`DeepLinkState`); a second launch is intercepted by the single
+; instance plugin, so the URL reaches the running tray process.
+!define DEEP_LINK_PROTOCOL_KEY "Software\Classes\svyaz-node"
+
 !include LogicLib.nsh
 !include nsDialogs.nsh
 
@@ -85,6 +95,12 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; The URL scheme is needed in every install mode: a setup link can arrive
+  ; long after the installer finished.
+  WriteRegStr HKCU "${DEEP_LINK_PROTOCOL_KEY}" "" "URL:Svyaz setup link"
+  WriteRegStr HKCU "${DEEP_LINK_PROTOCOL_KEY}" "URL Protocol" ""
+  WriteRegStr HKCU "${DEEP_LINK_PROTOCOL_KEY}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+
   ; Silent (/S), passive (/P, the updater) and update (/UPDATE) installs never
   ; show pages, so there is no checkbox. They must preserve the user's choice:
   ; only rewrite the path of an entry that already exists, never create one.
@@ -154,9 +170,9 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  ; Real uninstall only (`/UPDATE` keeps the entry). The Tauri template may
-  ; also remove `Run\${PRODUCTNAME}`; this deletes the actual value name.
+  ; Real uninstall only (`/UPDATE` keeps both the autostart and the scheme).
   ${If} $UpdateMode <> 1
     DeleteRegValue HKCU "${AUTOSTART_RUN_KEY}" "${AUTOSTART_VALUE}"
+    DeleteRegKey HKCU "${DEEP_LINK_PROTOCOL_KEY}"
   ${EndIf}
 !macroend

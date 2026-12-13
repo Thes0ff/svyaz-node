@@ -42,10 +42,10 @@ use messeger_shared::{
     RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
     RegisterRequest, ReleaseInfo, SecurityStatus, SendReactionRequest, SendTextRequest,
     ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest,
-    SyncBundleDto, SyncBundleRequest, TotpEnableRequest, TotpEnableResponse, TotpSetupResponse,
-    UpdateChannelSettingsRequest, UpdateChatRequest, UpdateProfileRequest, UserDto,
-    UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES, E2E_VERSION,
-    MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
+    SetupClaimRequest, SyncBundleDto, SyncBundleRequest, TotpEnableRequest, TotpEnableResponse,
+    TotpSetupResponse, UpdateChannelSettingsRequest, UpdateChatRequest, UpdateProfileRequest,
+    UserDto, UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES,
+    E2E_VERSION, MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -225,6 +225,11 @@ pub enum EngineError {
     Crypto(#[from] crate::crypto::CryptoError),
     #[error("{message}")]
     Api { code: String, message: String },
+    /// `POST /api/setup/claim` failure. The HTTP status is kept so the setup
+    /// wizard can tell an expired link (403) from a used one (410) and from an
+    /// already configured node (409).
+    #[error("{message}")]
+    SetupClaim { status: u16, message: String },
     #[error("аудио: {0}")]
     Audio(#[from] AudioError),
     #[error("{0}")]
@@ -1259,6 +1264,48 @@ impl Engine {
             .send()
             .await?;
         let data: LoginResponse = parse_json(resp).await?;
+        self.finish_auth(data).await
+    }
+
+    /// Redeem the one-time bootstrap token printed by the node on first start
+    /// and become its first administrator. The server answers with the same
+    /// `LoginResponse` as a normal login, so the session starts immediately.
+    pub async fn setup_claim(
+        &self,
+        setup_token: &str,
+        username: &str,
+        password: &str,
+        display_name: Option<&str>,
+    ) -> Result<UserDto, EngineError> {
+        let resp = self
+            .http
+            .post(self.url("/api/setup/claim"))
+            .json(&SetupClaimRequest {
+                setup_token: setup_token.trim().to_string(),
+                username: username.trim().to_string(),
+                password: password.to_string(),
+                display_name: display_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                public_key: Some(self.identity().public_b64()),
+                device_name: Some(self.device_name()),
+                device_id: Some(self.device_id()),
+            })
+            .send()
+            .await?;
+        let (status, bytes) = read_json_bytes(resp).await?;
+        if !status.is_success() {
+            let message = serde_json::from_slice::<ApiErrorBody>(&bytes)
+                .map(|body| body.message)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).chars().take(300).collect());
+            return Err(EngineError::SetupClaim {
+                status: status.as_u16(),
+                message,
+            });
+        }
+        let data: LoginResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| EngineError::Other(format!("ответ сервера: {e}")))?;
         self.finish_auth(data).await
     }
 

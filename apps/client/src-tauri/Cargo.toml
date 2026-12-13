@@ -30,6 +30,9 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 
 [target.'cfg(windows)'.dependencies]
+# A second `svyaz-node://` launch forwards its argv to the running app instead
+# of opening another engine on the same profile.
+tauri-plugin-single-instance = "2"
 # Windows autostart is a single HKCU Run value; winreg keeps quoting sane.
 winreg = "0.56"
 # Non-activating ShowWindow/SetWindowPos for the desktop toast overlay.

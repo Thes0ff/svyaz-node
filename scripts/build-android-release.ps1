@@ -80,6 +80,27 @@ if ($gradlePatched -ne $gradleText) {
 }
 if ($gradlePatched -notmatch "(?m)^\s*minSdk\s*=\s*$ApiLevel\b") { throw "could not enforce minSdk = $ApiLevel in $gradleFile" }
 
+# Ensure the `svyaz-node://setup` deep link is declared in the generated
+# manifest. `tauri android init` does not add custom schemes and `gen/` is
+# local, so a regenerated project would otherwise lose the intent filter.
+$manifestFile = Join-Path $GenDir "app\src\main\AndroidManifest.xml"
+if (-not (Test-Path $manifestFile)) { throw "Android manifest not found: $manifestFile" }
+$manifestText = [System.IO.File]::ReadAllText($manifestFile)
+if ($manifestText -notmatch 'android:scheme="svyaz-node"') {
+    $filter = @'
+<intent-filter>
+  <action android:name="android.intent.action.VIEW" />
+  <category android:name="android.intent.category.DEFAULT" />
+  <category android:name="android.intent.category.BROWSABLE" />
+  <data android:scheme="svyaz-node" />
+</intent-filter>
+'@
+    $manifestPatched = $manifestText -replace '(?s)(<activity\b[^>]*android:name="\.MainActivity"[^>]*>)', ('$1' + [Environment]::NewLine + $filter)
+    if ($manifestPatched -eq $manifestText) { throw "MainActivity not found in $manifestFile" }
+    [System.IO.File]::WriteAllText($manifestFile, $manifestPatched, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "  manifest: svyaz-node:// deep link added"
+}
+
 $sysroot = Join-Path $env:NDK_HOME "toolchains\llvm\prebuilt\windows-x86_64\sysroot"
 $apiLibDir = Join-Path $sysroot "usr\lib\$triple\$ApiLevel"
 if (-not (Test-Path (Join-Path $apiLibDir "libaaudio.so"))) {

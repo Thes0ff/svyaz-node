@@ -26,7 +26,8 @@ import { ChevronLeftIcon } from "./icons";
 import Icon from "./Icon";
 import { UpdatePanel } from "./UpdateModal";
 import { currentVersionMessage, resolveUpdateCheck } from "../updateCheck";
-import { isWindowsDesktop } from "../windowsDesktop";
+import { isWindowsDesktop } from "../windowsDesktop"
+import type { PinnedNode } from "../nodeSetup";;
 import type { AndroidPermissionsStatus } from "../androidPermissions";
 import {
   getAndroidPermissionsStatus,
@@ -871,6 +872,8 @@ export default function SettingsScreen({
   stats,
   limits,
   me,
+  node,
+  onChangeNode,
   theme,
   notifySound,
   notifyShowText,
@@ -893,6 +896,8 @@ export default function SettingsScreen({
   stats: StorageStats | null;
   limits: number[];
   me: UserDto | null;
+  node: PinnedNode | null;
+  onChangeNode: () => void;
   theme: Theme;
   notifySound: boolean;
   notifyShowText: boolean;
@@ -1195,6 +1200,38 @@ export default function SettingsScreen({
       </div>
 
       <TransportSettingsCard />
+
+      <h3 className="section-title">Узел</h3>
+      <div className="card node-settings-card">
+        <div className="node-card-head">
+          <div>
+            <div className="setting-title">{node?.nodeName || "Узел Связь"}</div>
+            <div className="muted small">{node?.url || "адрес не сохранён"}</div>
+          </div>
+          <span
+            className={
+              node?.registrationMode === "open" ? "node-badge open" : "node-badge"
+            }
+          >
+            {node?.registrationMode === "open"
+              ? "Открытая регистрация"
+              : "По приглашениям"}
+          </span>
+        </div>
+        <div className="node-fingerprint-row">
+          <span className="muted small">Отпечаток ключа</span>
+          <span className="node-fingerprint">{node?.fingerprint || "—"}</span>
+        </div>
+        <p className="muted small">
+          Ключ узла проверяется при каждом подключении. Смена ключа потребует
+          подтверждения, а вход на другой узел завершит текущую сессию.
+        </p>
+        <div className="node-connect-actions">
+          <button type="button" className="ghost" onClick={onChangeNode}>
+            Сменить узел
+          </button>
+        </div>
+      </div>
 
       <h3 className="section-title">Внешний вид и уведомления</h3>
       <div className="card">

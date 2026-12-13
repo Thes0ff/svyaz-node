@@ -1,4 +1,4 @@
-# Build a debug (default) or release Android APK with every cache on G:.
+﻿# Build a debug (default) or release Android APK with every cache on G:.
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File .\scripts\build-android.ps1
@@ -71,6 +71,31 @@ if (-not (Test-Path $GenDir)) {
 }
 else {
     Write-Host "[1/3] Android project already generated: $GenDir" -ForegroundColor DarkGray
+}
+
+# Ensure the `svyaz-node://setup` deep link is declared in the generated
+# manifest. `tauri android init` does not add custom schemes and `gen/` is
+# local, so a regenerated project would otherwise lose the intent filter.
+$manifestFile = Join-Path $GenDir "app\src\main\AndroidManifest.xml"
+if (Test-Path $manifestFile) {
+    $manifestText = [System.IO.File]::ReadAllText($manifestFile)
+    if ($manifestText -notmatch 'android:scheme="svyaz-node"') {
+        $filter = @'
+<intent-filter>
+  <action android:name="android.intent.action.VIEW" />
+  <category android:name="android.intent.category.DEFAULT" />
+  <category android:name="android.intent.category.BROWSABLE" />
+  <data android:scheme="svyaz-node" />
+</intent-filter>
+'@
+        $manifestPatched = $manifestText -replace '(?s)(<activity\b[^>]*android:name="\.MainActivity"[^>]*>)', ('$1' + [Environment]::NewLine + $filter)
+        if ($manifestPatched -eq $manifestText) {
+            Write-Warning "MainActivity not found in $manifestFile; the svyaz-node:// deep link was NOT added"
+        } else {
+            [System.IO.File]::WriteAllText($manifestFile, $manifestPatched, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "      manifest: svyaz-node:// deep link added"
+        }
+    }
 }
 
 $targets = switch ($Abi) {

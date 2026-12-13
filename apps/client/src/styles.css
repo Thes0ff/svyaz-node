@@ -13990,3 +13990,196 @@ html.desktop-titlebar .login {
   top: var(--titlebar-height);
   height: calc(100% - var(--titlebar-height) - var(--keyboard-offset, 0px));
 }
+/* -- stage 1B: node identity, setup link and first-admin wizard ----------- */
+
+.login-node {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-top: 14px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  font-size: 12px;
+}
+
+.login-node-name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.login-node-change {
+  margin-left: auto;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.login-node-change:hover {
+  text-decoration: underline;
+}
+
+.node-connect-card {
+  width: 520px;
+}
+
+.node-connect-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.node-connect-actions > button {
+  flex: 1 1 160px;
+}
+
+.node-scan {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #000;
+}
+
+.node-scan video {
+  width: 100%;
+  max-height: 260px;
+  border-radius: 10px;
+  object-fit: cover;
+}
+
+.node-scan .muted {
+  color: #c6cbd6;
+}
+
+.node-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-elev));
+}
+
+.node-card-compact {
+  margin-top: 16px;
+  padding: 12px;
+}
+
+.node-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.node-card-name {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.node-badge {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.node-badge.open {
+  border-color: color-mix(in srgb, #3aa76d 45%, var(--line));
+  background: color-mix(in srgb, #3aa76d 14%, transparent);
+}
+
+.node-fingerprint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+
+.node-fingerprint {
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 13px;
+  letter-spacing: 0.08em;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.node-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.node-cap {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.node-note {
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.node-note.ok {
+  border-color: color-mix(in srgb, #3aa76d 40%, var(--line));
+  background: color-mix(in srgb, #3aa76d 10%, transparent);
+}
+
+.node-key-alert {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 55%, var(--line));
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.node-key-alert p {
+  margin: 6px 0;
+}
+
+.node-trust {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.node-settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}

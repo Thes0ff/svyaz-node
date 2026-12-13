@@ -336,6 +336,11 @@ export type LoginResult =
   | { status: "done"; user: UserDto }
   | { status: "two_factor"; challenge_token: string };
 
+/** Reply of the `setup_claim` command; failures keep the HTTP status. */
+export type SetupClaimOutcome =
+  | { result: "ok"; user: UserDto }
+  | { result: "failed"; http_status: number; message: string };
+
 export interface RecoveryResultUi {
   user: UserDto;
   strict: boolean;

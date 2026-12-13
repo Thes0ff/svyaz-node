@@ -4,10 +4,10 @@
 use base64::Engine as _;
 use messeger_client_core::{
     default_server_url, AudioDevices, AudioSettings, CallMode, ChatE2eInfo, ChatView,
-    ConnectionState, Engine, EngineConfig, EngineEvent, ErrorCallback, LevelCallback, LoginOutcome,
-    MediaCategoryCount, MediaPayload, MessageView, NativeCallEvent, NativeIceServerConfig,
-    NativeIceState, ProfileInfo, SdpKind, SearchHit, StorageStats, TransportMode,
-    TransportSettings,
+    ConnectionState, Engine, EngineConfig, EngineError, EngineEvent, ErrorCallback, LevelCallback,
+    LoginOutcome, MediaCategoryCount, MediaPayload, MessageView, NativeCallEvent,
+    NativeIceServerConfig, NativeIceState, ProfileInfo, SdpKind, SearchHit, StorageStats,
+    TransportMode, TransportSettings,
 };
 #[cfg(desktop)]
 use messeger_shared::CallParticipantState;
@@ -40,6 +40,55 @@ use unread_indicator::{BadgeRenderer, RgbaIcon};
 
 struct AppState {
     engine: Arc<Engine>,
+}
+
+/// A `svyaz-node://` link delivered by the Windows protocol handler or the
+/// Android `OpenURL` intent. It survives until the React UI asks for it, so a
+/// link that starts the app is never lost before the listener exists.
+struct DeepLinkState(std::sync::Mutex<Option<String>>);
+
+impl Default for DeepLinkState {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+}
+
+/// Schemes `parseSetupLink` accepts on the client (`svyaz://` and `messeger://`
+/// stay for backwards-compatible invite links).
+fn is_deep_link(raw: &str) -> bool {
+    let value = raw.trim().to_ascii_lowercase();
+    ["svyaz-node://", "svyaz://", "messeger://"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+}
+
+/// Store the link for the next UI start. Returns `false` for a foreign argument
+/// (for example a path or an autostart flag).
+fn set_pending_deep_link(app: &tauri::AppHandle, raw: &str) -> bool {
+    let url = raw.trim();
+    if !is_deep_link(url) {
+        return false;
+    }
+    if let Some(state) = app.try_state::<DeepLinkState>() {
+        *state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(url.to_string());
+    }
+    true
+}
+
+/// A running app receives the link through an event; a cold tray also gets its
+/// window back. The pending copy covers a WebView that was not rebuilt yet.
+fn remember_deep_link(app: &tauri::AppHandle, raw: &str) {
+    if !set_pending_deep_link(app, raw) {
+        return;
+    }
+    #[cfg(desktop)]
+    wake_main_window(app);
+    if let Err(error) = app.emit_to("main", "deep-link", raw.trim()) {
+        tracing::debug!("deep link emit failed: {error}");
+    }
 }
 
 /// Last geometry of the main window, replayed when the WebView is recreated
@@ -842,6 +891,51 @@ async fn register(
         )
         .await
         .map_err(err)
+}
+
+/// Reply of `POST /api/setup/claim` for the first-admin wizard. A failure is a
+/// value, not a rejected promise, because the UI needs the HTTP status to tell
+/// an expired link from a used one and from an already configured node.
+#[derive(serde::Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+enum SetupClaimResult {
+    Ok { user: UserDto },
+    Failed { http_status: u16, message: String },
+}
+
+#[tauri::command]
+async fn setup_claim(
+    state: tauri::State<'_, AppState>,
+    setup_token: String,
+    username: String,
+    password: String,
+    display_name: Option<String>,
+) -> Result<SetupClaimResult, String> {
+    let engine = state.engine.clone();
+    let outcome = engine
+        .setup_claim(&setup_token, &username, &password, display_name.as_deref())
+        .await;
+    Ok(match outcome {
+        Ok(user) => SetupClaimResult::Ok { user },
+        Err(EngineError::SetupClaim { status, message }) => SetupClaimResult::Failed {
+            http_status: status,
+            message,
+        },
+        Err(error) => SetupClaimResult::Failed {
+            http_status: 0,
+            message: error.to_string(),
+        },
+    })
+}
+
+/// Hand a startup deep link to the login screen once and forget it.
+#[tauri::command]
+fn take_pending_deep_link(state: tauri::State<'_, DeepLinkState>) -> Option<String> {
+    state
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
 }
 
 #[tauri::command]
@@ -3699,7 +3793,18 @@ pub fn run() {
         .with_ansi(true)
         .init();
 
-    let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
+    let builder = tauri::Builder::default();
+    // Must be the first plugin: a `svyaz-node://` link clicked in a browser
+    // starts a second process, which forwards its argv to the running app
+    // instead of opening a second engine on the same SQLite database.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(
+        |app, argv, _cwd| match argv.iter().find(|arg| is_deep_link(arg)) {
+            Some(link) => remember_deep_link(app, link),
+            None => wake_main_window(app),
+        },
+    ));
+    let builder = builder.plugin(tauri_plugin_notification::init());
     // Updater/process are desktop-only dependencies: Android updates through the
     // APK bridge and iOS through TestFlight, so mobile never compiles them.
     #[cfg(desktop)]
@@ -3788,6 +3893,14 @@ pub fn run() {
             });
             app.manage(ToastQueue::default());
             app.manage(PendingWakeup::default());
+            app.manage(DeepLinkState::default());
+
+            // Windows starts a protocol link as `svyaz-node.exe <url>`; keep it
+            // until the React UI mounts (it asks once through the command).
+            #[cfg(desktop)]
+            if let Some(link) = std::env::args().skip(1).find(|arg| is_deep_link(arg)) {
+                set_pending_deep_link(app.handle(), link.as_str());
+            }
 
             // Desktop: keep the WebView2 profile next to the client profile; Tauri
             // otherwise defaults to %LOCALAPPDATA% on C:, which has almost no space.
@@ -3998,6 +4111,8 @@ pub fn run() {
             admin_revoke_recovery_codes,
             admin_reset_totp,
             register,
+            setup_claim,
+            take_pending_deep_link,
             logout,
             export_identity_backup,
             import_identity_backup,
@@ -4166,12 +4281,22 @@ pub fn run() {
         .build(tauri::tauri_build_context!())
         .expect("error while building Svyaz")
         .run(|app_handle, event| {
-            // Android/iOS can kill the process without a clean window close, so
-            // release the microphone/speakers from the exit hook as well.
-            if let tauri::RunEvent::Exit = event {
-                if let Some(state) = app_handle.try_state::<AppState>() {
-                    state.engine.stop_native_call();
+            // Android delivers `svyaz-node://setup?...` here from the
+            // `VIEW`/`BROWSABLE` intent filter declared in the APK manifest.
+            match event {
+                tauri::RunEvent::Opened { urls } => {
+                    for url in urls {
+                        remember_deep_link(app_handle, url.as_str());
+                    }
                 }
+                // Android/iOS can kill the process without a clean window close,
+                // so release the microphone/speakers from the exit hook as well.
+                tauri::RunEvent::Exit => {
+                    if let Some(state) = app_handle.try_state::<AppState>() {
+                        state.engine.stop_native_call();
+                    }
+                }
+                _ => {}
             }
         });
 }
