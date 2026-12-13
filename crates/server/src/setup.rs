@@ -15,8 +15,10 @@
 //! memory of the process that printed it, and in the QR code on screen.
 
 use std::io::IsTerminal;
+use std::path::Path;
 
-use messeger_shared::SETUP_DEEP_LINK_PREFIX;
+use messeger_shared::{SERVER_VERSION, SETUP_DEEP_LINK_PREFIX};
+use serde::{Deserialize, Serialize};
 
 use crate::db::{Db, DbResult};
 use crate::node::{render_qr_terminal, NodeIdentity};
@@ -50,6 +52,93 @@ pub fn setup_link(base_url: &str, node_id: &str, token: &str) -> String {
         encode_component(node_id),
         encode_component(token),
     )
+}
+
+/// Machine-readable first-run state for the desktop sidecar.
+///
+/// The laptop client starts `svyaz-server --setup-info-file <PATH>` and reads
+/// this JSON instead of scraping the ASCII QR code. The file lives in the
+/// client profile, is written with `0600` on Unix, and is rewritten without a
+/// token (never deleted on Windows while the client may still read it) as soon
+/// as the administrator is created.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupInfo {
+    /// Base URL phones/clients should use (LAN IP for the embedded node).
+    pub url: String,
+    pub node_id: String,
+    /// One-time bootstrap token; `None` once the node has an administrator.
+    pub setup_token: Option<String>,
+    pub setup_required: bool,
+    pub node_name: String,
+    pub version: String,
+}
+
+impl SetupInfo {
+    pub fn new(base_url: &str, node: &NodeIdentity, node_name: &str, token: Option<&str>) -> Self {
+        Self {
+            url: base_url.to_string(),
+            node_id: node.node_id(),
+            setup_token: token.map(str::to_string),
+            setup_required: token.is_some(),
+            node_name: node_name.to_string(),
+            version: SERVER_VERSION.to_string(),
+        }
+    }
+}
+
+/// Write the setup state atomically (`tmp` → `rename`) with owner-only access.
+///
+/// A partial file would make the desktop wizard show a corrupt link, and a
+/// world-readable one would leak the one-time token to other users of the PC.
+pub fn write_setup_info_file(path: &Path, info: &SetupInfo) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let json = serde_json::to_vec_pretty(info)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::io::Write::write_all(&mut file, &json)?;
+        std::io::Write::flush(&mut file)?;
+    }
+    // `rename` replaces the target atomically on Unix. Windows refuses to
+    // replace an existing file, so the old copy is removed first; the client
+    // tolerates a missing file for the instant between the two calls.
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Refresh the file described by `config.setup_info_file`, if the operator
+/// asked for one. Errors are logged by the caller, never fatal: a node must
+/// still start when the profile directory is read-only.
+pub fn refresh_setup_info_file(
+    config: &ServerConfig,
+    node: &NodeIdentity,
+    token: Option<&str>,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    let Some(path) = config.setup_info_file.as_deref() else {
+        return Ok(None);
+    };
+    let base_url = resolve_base_url(config);
+    let info = SetupInfo::new(&base_url, node, &config.node_name, token);
+    write_setup_info_file(path, &info)?;
+    Ok(Some(path.to_path_buf()))
 }
 
 /// Base URL advertised in the setup link and in the console banner.

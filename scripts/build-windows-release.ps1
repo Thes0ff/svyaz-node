@@ -54,6 +54,26 @@ if (Test-Path $SignPasswordFile) {
 
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
+# --- embedded node (stage 1C) ---------------------------------------------
+# The installer carries `svyaz-server.exe` as a Tauri sidecar so «Запустить на
+# этом ПК» works out of the box. Tauri requires the file to be named with the
+# host target triple; `build.rs` adds `bundle.externalBin` only when this flag
+# is set, so an ordinary `cargo check`/`pnpm dev` never needs the binary and
+# never fails on the empty `binaries/` directory.
+Write-Host "Building the embedded node (svyaz-server)..." -ForegroundColor Cyan
+cargo +stable build --release -p messeger-server
+if ($LASTEXITCODE -ne 0) { throw "svyaz-server build failed (exit $LASTEXITCODE)" }
+$triple = (& rustc +stable -vV | Select-String '^host:\s*(.+)$').Matches[0].Groups[1].Value.Trim()
+if (-not $triple) { throw "could not determine the host target triple" }
+$sidecarDir = Join-Path $TauriDir "binaries"
+New-Item -ItemType Directory -Force -Path $sidecarDir | Out-Null
+$sidecarSource = Join-Path $env:CARGO_TARGET_DIR "release\svyaz-server.exe"
+if (-not (Test-Path $sidecarSource)) { throw "svyaz-server.exe not found: $sidecarSource" }
+$sidecar = Join-Path $sidecarDir "svyaz-server-$triple.exe"
+Copy-Item $sidecarSource $sidecar -Force
+$env:SVYAZ_BUNDLE_SIDECAR = "1"
+Write-Host "  sidecar : $sidecar"
+
 Write-Host ""
 Write-Host "Building Windows NSIS installer" -ForegroundColor Cyan
 Write-Host "  version : $Version"

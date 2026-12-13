@@ -1,0 +1,1202 @@
+// Desktop-only supervisor for the embedded node (stage 1C).
+//
+// The “создать свой сервер» path runs a real `svyaz-server` process next to the
+// client: the node keeps its own SQLite, BlobStore and Ed25519 identity, and the
+// client only starts/stops it and shows honest LAN/UPnP reachability. Everything
+// here is compiled for desktop targets only (see `mod local_server` in `lib.rs`);
+// Android has no business spawning a server and the PWA cannot.
+//
+// Contract:
+//   * config        — `<profile>/local_server.json` (this file is the only state
+//                     that survives a client restart; `enabled` means “start the
+//                     node again next time”);
+//   * setup info    — `<profile>/local-server-setup.json`, written by the server
+//                     itself (`--setup-info-file`) and parsed here, never parsed
+//                     from console output;
+//   * logs          — `<profile>/local-server.log`, append-only, truncated when
+//                     it grows past 5 MiB so a forgotten node cannot fill the PC;
+//   * binary        — the Tauri sidecar `svyaz-server[.exe]` next to the client,
+//                     or `target/{debug,release}/svyaz-server` during development
+//                     (also `SVYAZ_SERVER_BIN` for tests and unusual layouts).
+//
+// The supervisor never holds a mutex across an `.await`: `Child` is moved out of
+// the state, awaited on a blocking thread, then the result is written back.
+
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tauri::Manager;
+use tracing::{info, warn};
+
+/// File with the persisted [`LocalServerConfig`], inside the client profile.
+pub const CONFIG_FILE: &str = "local_server.json";
+/// Machine-readable first-run state written by the node (`--setup-info-file`).
+pub const SETUP_FILE: &str = "local-server-setup.json";
+/// Append-only node log; the panel links to it when the node refuses to start.
+pub const LOG_FILE: &str = "local-server.log";
+/// Default data directory, relative to the client profile.
+pub const DEFAULT_DATA_DIR: &str = "local-server-data";
+/// Default port matches `messeger_shared::DEFAULT_PORT` (dev HTTP/API/WS).
+pub const DEFAULT_PORT: u16 = 8088;
+/// Default node name of a home node.
+pub const DEFAULT_NODE_NAME: &str = "Домашний узел";
+/// Sidecar base name (the Windows build appends `.exe`).
+pub const SIDECAR_BASE: &str = "svyaz-server";
+/// Rotate the log once it grows past this many bytes.
+pub const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+/// How long `start` waits for `GET /api/node/info` before giving up.
+const START_HEALTH_TIMEOUT: Duration = Duration::from_secs(12);
+/// How long `stop` waits for a graceful exit before killing the process.
+/// Windows has no portable graceful signal, so the value is Unix-only.
+#[cfg(not(windows))]
+const STOP_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Persisted configuration of the embedded node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LocalServerConfig {
+    /// The user turned the node on; it is started again on the next app launch.
+    pub enabled: bool,
+    /// Start the client (and the node) at Windows login.
+    pub autostart_with_system: bool,
+    /// Absolute data directory; empty means [`DEFAULT_DATA_DIR`] in the profile.
+    pub data_dir: String,
+    pub port: u16,
+    pub node_name: String,
+    /// Try UPnP on the home router; off by default for a VPS deployment.
+    pub upnp_enabled: bool,
+}
+
+impl Default for LocalServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            autostart_with_system: false,
+            data_dir: String::new(),
+            port: DEFAULT_PORT,
+            node_name: DEFAULT_NODE_NAME.to_string(),
+            upnp_enabled: true,
+        }
+    }
+}
+
+impl LocalServerConfig {
+    /// Defaults bound to a concrete client profile.
+    pub fn for_profile(profile: &Path) -> Self {
+        Self {
+            data_dir: profile
+                .join(DEFAULT_DATA_DIR)
+                .to_string_lossy()
+                .into_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Fill unset fields (a hand-edited `local_server.json`) and trim text.
+    pub fn normalize(&mut self, profile: &Path) {
+        if self.data_dir.trim().is_empty() {
+            self.data_dir = profile
+                .join(DEFAULT_DATA_DIR)
+                .to_string_lossy()
+                .into_owned();
+        }
+        if self.node_name.trim().is_empty() {
+            self.node_name = DEFAULT_NODE_NAME.to_string();
+        } else {
+            let trimmed = self.node_name.trim().to_string();
+            self.node_name = trimmed;
+        }
+    }
+
+    /// Reject values that would make the node fail at startup with a cryptic
+    /// error (`port 0`, an empty name, a filesystem root as data dir).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.port == 0 {
+            return Err("порт должен быть в диапазоне 1–65535".to_string());
+        }
+        let name = self.node_name.trim();
+        if name.is_empty() {
+            return Err("имя узла не может быть пустым".to_string());
+        }
+        if name.chars().count() > 64 {
+            return Err("имя узла длиннее 64 символов".to_string());
+        }
+        if self.data_dir.trim().is_empty() {
+            return Err("выберите каталог данных узла".to_string());
+        }
+        Ok(())
+    }
+
+    /// Absolute data directory (a relative value resolves against the profile).
+    pub fn data_dir_path(&self, profile: &Path) -> PathBuf {
+        let raw = self.data_dir.trim();
+        if raw.is_empty() {
+            return profile.join(DEFAULT_DATA_DIR);
+        }
+        let path = Path::new(raw);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            profile.join(path)
+        }
+    }
+}
+
+/// Where the server binary lives and whether this install can start a node.
+#[derive(Debug, Clone, Serialize)]
+pub struct BinaryInfo {
+    pub path: Option<String>,
+    pub available: bool,
+}
+
+/// Last known LAN/UPnP answer (`GET /api/node/local-network`), mirrored here so
+/// the panel keeps working while the node is booting.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct NetworkAnswer {
+    #[serde(default)]
+    lan_urls: Vec<String>,
+    #[serde(default)]
+    external_url: Option<String>,
+    #[serde(default)]
+    reachability: Option<String>,
+    #[serde(default)]
+    upnp_error: Option<String>,
+    #[serde(default)]
+    external_ip: Option<String>,
+}
+
+/// Subset of `/api/node/info` needed by the panel and by the start health check.
+#[derive(Debug, Clone, Deserialize)]
+struct NodeInfoAnswer {
+    node_id: String,
+    node_name: String,
+    version: String,
+    #[serde(default)]
+    setup_required: bool,
+}
+
+/// Machine-readable first-run file written by `svyaz-server`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetupFile {
+    pub url: String,
+    pub node_id: String,
+    #[serde(default)]
+    pub setup_token: Option<String>,
+    #[serde(default)]
+    pub setup_required: bool,
+    #[serde(default)]
+    pub node_name: String,
+    #[serde(default)]
+    pub version: String,
+}
+
+/// Answer of `local_server_status`; the UI renders it as-is.
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalServerStatus {
+    pub available: bool,
+    pub binary_path: Option<String>,
+    pub config: LocalServerConfig,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub uptime_secs: Option<u64>,
+    /// `svyaz-node://setup?…` while the node has no administrator.
+    pub setup_link: Option<String>,
+    pub setup_required: bool,
+    pub node_id: Option<String>,
+    pub node_name: Option<String>,
+    pub node_version: Option<String>,
+    pub lan_urls: Vec<String>,
+    pub external_url: Option<String>,
+    /// `lan_only` | `public_upnp` | `cgnat_or_no_upnp`.
+    pub reachability: String,
+    pub upnp_error: Option<String>,
+    pub external_ip: Option<String>,
+    pub data_dir: String,
+    pub data_bytes: u64,
+    pub log_path: String,
+    pub last_error: Option<String>,
+}
+
+impl LocalServerStatus {
+    fn stopped(config: LocalServerConfig, profile: &Path, binary: BinaryInfo) -> Self {
+        let data_dir = config.data_dir_path(profile);
+        Self {
+            available: binary.available,
+            binary_path: binary.path,
+            running: false,
+            pid: None,
+            uptime_secs: None,
+            setup_link: None,
+            setup_required: false,
+            node_id: None,
+            node_name: None,
+            node_version: None,
+            lan_urls: Vec::new(),
+            external_url: None,
+            reachability: "lan_only".to_string(),
+            upnp_error: None,
+            external_ip: None,
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            data_bytes: 0,
+            log_path: profile.join(LOG_FILE).to_string_lossy().into_owned(),
+            last_error: None,
+            config,
+        }
+    }
+}
+
+/// Process-wide supervisor state, managed by `run()`.
+pub struct LocalServerState {
+    profile_dir: PathBuf,
+    child: Mutex<Option<Child>>,
+    started_at: Mutex<Option<Instant>>,
+    last_error: Mutex<Option<String>>,
+    /// Data-directory size is cached: walking a media store on every 5 s poll
+    /// would be wasteful, and the number does not need to be live to the byte.
+    usage: Mutex<Option<(Instant, u64)>>,
+}
+
+impl LocalServerState {
+    pub fn new(profile_dir: PathBuf) -> Self {
+        Self {
+            profile_dir,
+            child: Mutex::new(None),
+            started_at: Mutex::new(None),
+            last_error: Mutex::new(None),
+            usage: Mutex::new(None),
+        }
+    }
+}
+
+fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// -- config ------------------------------------------------------------------
+
+pub fn config_path(profile: &Path) -> PathBuf {
+    profile.join(CONFIG_FILE)
+}
+
+/// Read `local_server.json`. A corrupt file never prevents the client from
+/// starting: defaults are used and the panel will overwrite it on save.
+pub fn load_config(profile: &Path) -> LocalServerConfig {
+    let parsed = std::fs::read(config_path(profile))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<LocalServerConfig>(&raw).ok());
+    match parsed {
+        Some(mut config) => {
+            config.normalize(profile);
+            if config.validate().is_ok() {
+                config
+            } else {
+                LocalServerConfig::for_profile(profile)
+            }
+        }
+        None => LocalServerConfig::for_profile(profile),
+    }
+}
+
+/// Write the config atomically, owner-readable only on Unix.
+pub fn save_config(profile: &Path, config: &LocalServerConfig) -> Result<(), String> {
+    let mut config = config.clone();
+    config.normalize(profile);
+    config.validate()?;
+    if let Err(error) = std::fs::create_dir_all(profile) {
+        return Err(format!("каталог профиля: {error}"));
+    }
+    let json = serde_json::to_vec_pretty(&config)
+        .map_err(|error| format!("конфигурация узла: {error}"))?;
+    let path = config_path(profile);
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|error| format!("{}: {error}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(&json)
+            .and_then(|_| file.flush())
+            .map_err(|error| format!("{}: {error}", tmp.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        // Windows `rename` refuses to replace an existing file.
+        let _ = std::fs::remove_file(&path);
+    }
+    std::fs::rename(&tmp, &path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(())
+}
+
+fn mark_enabled(profile: &Path, enabled: bool) {
+    let mut config = load_config(profile);
+    if config.enabled == enabled {
+        return;
+    }
+    config.enabled = enabled;
+    if let Err(error) = save_config(profile, &config) {
+        warn!("local server: cannot persist enabled={enabled}: {error}");
+    }
+}
+
+// -- binary discovery --------------------------------------------------------
+
+fn binary_name() -> &'static str {
+    if cfg!(windows) {
+        "svyaz-server.exe"
+    } else {
+        SIDECAR_BASE
+    }
+}
+
+/// Find the node executable without relying on the Tauri shell plugin.
+///
+/// Order matters: an explicit env override (tests, portable install), the
+/// sidecar copied next to the client by the installer, then a development
+/// checkout's cargo target directory.
+pub fn discover_binary() -> BinaryInfo {
+    let name = binary_name();
+    if let Ok(raw) = std::env::var("SVYAZ_SERVER_BIN") {
+        let candidate = PathBuf::from(raw.trim());
+        if candidate.is_file() {
+            return BinaryInfo {
+                path: Some(candidate.to_string_lossy().into_owned()),
+                available: true,
+            };
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(name));
+            // Tests and `cargo run` start from `target/<profile>/`; a sibling
+            // `svyaz-server` is exactly what `cargo build` produces.
+            for ancestor in dir.ancestors().take(6) {
+                candidates.push(ancestor.join("target").join("debug").join(name));
+                candidates.push(ancestor.join("target").join("release").join(name));
+            }
+        }
+    }
+    // Last resort during development: the workspace root next to the client.
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(manifest.join("target").join("debug").join(name));
+    candidates.push(manifest.join("target").join("release").join(name));
+
+    for candidate in candidates {
+        if candidate.is_file() {
+            return BinaryInfo {
+                path: Some(candidate.to_string_lossy().into_owned()),
+                available: true,
+            };
+        }
+    }
+    BinaryInfo {
+        path: None,
+        available: false,
+    }
+}
+
+// -- setup info --------------------------------------------------------------
+
+pub fn setup_path(profile: &Path) -> PathBuf {
+    profile.join(SETUP_FILE)
+}
+
+/// Read the first-run state file (written by the node, never by the client).
+pub fn read_setup_file(profile: &Path) -> Option<SetupFile> {
+    let raw = std::fs::read(setup_path(profile)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Rebuild the deep link the server printed. Only a fresh token is used: an
+/// already-claimed node has no `setup_token`, so the panel offers “подключиться”.
+pub fn setup_link(file: &SetupFile) -> Option<String> {
+    let token = file
+        .setup_token
+        .as_deref()
+        .filter(|token| !token.is_empty())?;
+    Some(format!(
+        "svyaz-node://setup?url={}&node_id={}&token={}",
+        encode_component(&file.url),
+        encode_component(&file.node_id),
+        encode_component(token)
+    ))
+}
+
+// -- LAN/UPnP ----------------------------------------------------------------
+
+fn lan_ipv4_addresses() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        let Ok(local) = socket.local_addr() else {
+            continue;
+        };
+        if let IpAddr::V4(ip) = local.ip() {
+            if !ip.is_loopback() && !ip.is_unspecified() && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+async fn fetch_network(port: u16) -> Option<NetworkAnswer> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1_500))
+        .build()
+        .ok()?;
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/api/node/local-network"))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<NetworkAnswer>().await.ok()
+}
+
+async fn fetch_node_info(port: u16) -> Option<NodeInfoAnswer> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1_500))
+        .build()
+        .ok()?;
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/api/node/info"))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<NodeInfoAnswer>().await.ok()
+}
+
+// -- state helpers -----------------------------------------------------------
+
+fn running_pid(state: &LocalServerState) -> (Option<u32>, Option<String>) {
+    let mut guard = lock(&state.child);
+    let Some(child) = guard.as_mut() else {
+        return (None, None);
+    };
+    match child.try_wait() {
+        Ok(None) => (Some(child.id()), None),
+        Ok(Some(status)) => {
+            *guard = None;
+            *lock(&state.started_at) = None;
+            (None, Some(format!("узел завершился ({status})")))
+        }
+        Err(error) => (Some(child.id()), Some(error.to_string())),
+    }
+}
+
+fn dir_size(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(path) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > 50_000 {
+                return total;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn cached_dir_size(state: &LocalServerState, root: &Path) -> u64 {
+    {
+        let usage = lock(&state.usage);
+        if let Some((at, bytes)) = usage.as_ref() {
+            if at.elapsed() < Duration::from_secs(30) {
+                return *bytes;
+            }
+        }
+    }
+    let bytes = dir_size(root);
+    *lock(&state.usage) = Some((Instant::now(), bytes));
+    bytes
+}
+
+fn tail_log(path: &Path) -> Option<String> {
+    let raw = std::fs::read(path).ok()?;
+    let start = raw.len().saturating_sub(4 * 1024);
+    let text = String::from_utf8_lossy(&raw[start..]);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .rev()
+        .take(3)
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.into_iter().rev().collect::<Vec<&str>>().join(" · "))
+    }
+}
+
+fn rotate_log(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= LOG_ROTATE_BYTES {
+        return;
+    }
+    let old = path.with_extension("log.old");
+    let _ = std::fs::remove_file(&old);
+    let _ = std::fs::rename(path, &old);
+}
+
+// -- status ------------------------------------------------------------------
+
+pub async fn status(state: &LocalServerState) -> Result<LocalServerStatus, String> {
+    let profile = state.profile_dir.as_path();
+    let config = load_config(profile);
+    let binary = discover_binary();
+    let mut status = LocalServerStatus::stopped(config.clone(), profile, binary);
+    let (pid, wait_error) = running_pid(state);
+    if let Some(error) = wait_error {
+        *lock(&state.last_error) = Some(error);
+    }
+    status.running = pid.is_some();
+    status.pid = pid;
+    status.uptime_secs = if pid.is_some() {
+        lock(&state.started_at).map(|at| at.elapsed().as_secs())
+    } else {
+        None
+    };
+
+    let setup = read_setup_file(profile);
+    if let Some(file) = setup.as_ref() {
+        status.setup_required = file.setup_required && file.setup_token.is_some();
+        status.setup_link = setup_link(file);
+        status.node_id = Some(file.node_id.clone());
+        status.node_name = Some(file.node_name.clone());
+        status.node_version = Some(file.version.clone());
+        if !file.url.trim().is_empty() {
+            status.lan_urls = vec![file.url.clone()];
+        }
+    }
+    if status.running {
+        if let Some(network) = fetch_network(config.port).await {
+            if !network.lan_urls.is_empty() {
+                status.lan_urls = network.lan_urls;
+            }
+            status.external_url = network.external_url;
+            status.reachability = network
+                .reachability
+                .unwrap_or_else(|| "lan_only".to_string());
+            status.upnp_error = network.upnp_error;
+            status.external_ip = network.external_ip;
+        }
+        if status.node_id.is_none() {
+            if let Some(info) = fetch_node_info(config.port).await {
+                status.node_id = Some(info.node_id);
+                status.node_name = Some(info.node_name);
+                status.node_version = Some(info.version);
+                status.setup_required = info.setup_required;
+            }
+        }
+    }
+    if status.lan_urls.is_empty() {
+        status.lan_urls = lan_ipv4_addresses()
+            .into_iter()
+            .map(|ip| format!("http://{ip}:{}", config.port))
+            .collect();
+    }
+    status.data_dir = config.data_dir_path(profile).to_string_lossy().into_owned();
+    status.data_bytes = cached_dir_size(state, Path::new(&status.data_dir));
+    status.last_error = lock(&state.last_error).clone();
+    Ok(status)
+}
+
+// -- start / stop ------------------------------------------------------------
+
+/// Start the node, wait for its signed `/api/node/info`, and keep the process.
+/// The tray is refreshed by the command wrappers, not here, so the same
+/// function is usable from the background autostart and from tests without an
+/// `AppHandle`.
+pub async fn start(state: &LocalServerState) -> Result<LocalServerStatus, String> {
+    let profile = state.profile_dir.clone();
+    let config = load_config(&profile);
+    config.validate()?;
+    if !discover_binary().available {
+        let message = "Не найден svyaz-server: соберите узел (`cargo build -p messeger-server`) \
+                       или установите релиз рядом с приложением."
+            .to_string();
+        *lock(&state.last_error) = Some(message.clone());
+        return Err(message);
+    }
+    stop(state).await?;
+
+    let data_dir = config.data_dir_path(&profile);
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|error| format!("каталог данных {}: {error}", data_dir.display()))?;
+    let log_path = profile.join(LOG_FILE);
+    rotate_log(&log_path);
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|error| format!("журнал узла {}: {error}", log_path.display()))?;
+    let log_stderr = log
+        .try_clone()
+        .map_err(|error| format!("журнал узла: {error}"))?;
+    let binary = discover_binary()
+        .path
+        .ok_or_else(|| "Не найден svyaz-server".to_string())?;
+
+    let mut command = Command::new(&binary);
+    command
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--bind-host")
+        .arg("0.0.0.0")
+        .arg("--port")
+        .arg(config.port.to_string())
+        .arg("--setup-info-file")
+        .arg(setup_path(&profile))
+        .env(
+            "SVYAZ_UPNP_ENABLED",
+            if config.upnp_enabled { "1" } else { "0" },
+        )
+        .env("SVYAZ_NODE_NAME", config.node_name.clone())
+        // A home node is invite-only out of the box; the operator opens it in
+        // the admin settings after the first administrator exists.
+        .env("SVYAZ_REGISTRATION_MODE", "invite_only")
+        .env(
+            "RUST_LOG",
+            std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_stderr));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // A GUI client must not flash a console window for the node.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = command
+        .spawn()
+        .map_err(|error| format!("не удалось запустить {binary}: {error}"))?;
+    info!(
+        "local server: started pid={} port={} data={}",
+        child.id(),
+        config.port,
+        data_dir.display()
+    );
+    *lock(&state.child) = Some(child);
+    *lock(&state.started_at) = Some(Instant::now());
+    *lock(&state.last_error) = None;
+    mark_enabled(&profile, true);
+
+    let deadline = Instant::now() + START_HEALTH_TIMEOUT;
+    let mut healthy = false;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if fetch_node_info(config.port).await.is_some() {
+            healthy = true;
+            break;
+        }
+        if running_pid(state).0.is_none() {
+            break;
+        }
+    }
+    if !healthy {
+        let detail = tail_log(&log_path).unwrap_or_else(|| "журнал пуст".to_string());
+        let _ = stop(state).await;
+        let message = format!("Узел не ответил на порту {}. {}", config.port, detail);
+        *lock(&state.last_error) = Some(message.clone());
+        return Err(message);
+    }
+    status(state).await
+}
+
+/// Stop the node. On Unix asks for `SIGTERM` first so axum can close the
+/// listener and SQLite can checkpoint; Windows has no portable graceful signal,
+/// so the child is terminated and WAL recovery covers the next start.
+pub async fn stop(state: &LocalServerState) -> Result<(), String> {
+    let Some(child) = lock(&state.child).take() else {
+        *lock(&state.started_at) = None;
+        return Ok(());
+    };
+    mark_enabled(&state.profile_dir, false);
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status();
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut child = child;
+        #[cfg(windows)]
+        {
+            // No portable graceful signal: terminate and let SQLite recover the
+            // WAL on the next start.
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok::<(), String>(())
+        }
+        #[cfg(not(windows))]
+        {
+            let deadline = Instant::now() + STOP_TIMEOUT;
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => return Ok(()),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(error) => {
+                        let _ = child.kill();
+                        return Err(error.to_string());
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|error| format!("остановка узла: {error}"))?
+    .map_err(|error| format!("остановка узла: {error}"))?;
+    info!("local server: pid={pid} stopped");
+    *lock(&state.started_at) = None;
+    Ok(())
+}
+
+/// Synchronous stop for `RunEvent::Exit`, where no async runtime is guaranteed.
+pub fn stop_on_exit(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<LocalServerState>() else {
+        return;
+    };
+    let Some(mut child) = lock(&state.child).take() else {
+        return;
+    };
+    mark_enabled(&state.profile_dir, false);
+    // Unix gets a real SIGTERM so axum closes the listener and SQLite
+    // checkpoints; the bounded wait keeps a hung server from blocking logout.
+    // On Windows the process is terminated immediately and WAL recovery covers
+    // the next start (`Child::kill` has no graceful variant).
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status();
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Start on app boot when the user left the node enabled. Called once from
+/// `run().setup`; a failure is logged and shown in the panel, never fatal.
+pub fn spawn_autostart(app: tauri::AppHandle) {
+    let Some(state) = app.try_state::<LocalServerState>() else {
+        return;
+    };
+    let config = load_config(&state.profile_dir);
+    if !config.enabled && !config.autostart_with_system {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<LocalServerState>();
+        if let Err(error) = start(&state).await {
+            warn!("local server autostart failed: {error}");
+        }
+        refresh_tray(&app);
+    });
+}
+
+/// Tray menu line that reports the embedded node (stage 1C). It is its own
+/// item because the unread badge already owns the tooltip; two writers to one
+/// tooltip would clobber each other.
+static NODE_TRAY_ITEM: std::sync::OnceLock<tauri::menu::MenuItem<tauri::Wry>> =
+    std::sync::OnceLock::new();
+
+/// Called once from `setup_tray`; the clone updates its own text later.
+pub(crate) fn register_tray_item(item: tauri::menu::MenuItem<tauri::Wry>) {
+    let _ = NODE_TRAY_ITEM.set(item);
+}
+
+fn set_tray_status(state: Option<&str>) {
+    let Some(item) = NODE_TRAY_ITEM.get() else {
+        return;
+    };
+    let label = match state {
+        Some(state) => format!("Мой сервер: {state}"),
+        None => "Мой сервер: —".to_string(),
+    };
+    let _ = item.set_text(label);
+}
+
+/// Tray menu row is the always-visible status even in a cold tray.
+pub fn refresh_tray(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<LocalServerState>() else {
+        return;
+    };
+    let (pid, _) = running_pid(&state);
+    set_tray_status(Some(if pid.is_some() {
+        "работает"
+    } else if discover_binary().available {
+        "остановлен"
+    } else {
+        "не найден"
+    }));
+}
+
+// -- Tauri commands ----------------------------------------------------------
+
+#[tauri::command]
+pub async fn local_server_status(
+    state: tauri::State<'_, LocalServerState>,
+) -> Result<LocalServerStatus, String> {
+    // The autostart spawn and a manual start may race; status is read-only and
+    // always reflects whatever process is currently alive.
+    status(state.inner()).await
+}
+
+#[tauri::command]
+pub async fn local_server_start(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LocalServerState>,
+) -> Result<LocalServerStatus, String> {
+    let result = start(state.inner()).await;
+    refresh_tray(&app);
+    result
+}
+
+#[tauri::command]
+pub async fn local_server_stop(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LocalServerState>,
+) -> Result<LocalServerStatus, String> {
+    let state = state.inner();
+    stop(state).await?;
+    *lock(&state.last_error) = None;
+    refresh_tray(&app);
+    status(state).await
+}
+
+/// Shared by the “перезапустить” button and by a config change that needs a
+/// fresh process (port, data dir, node name, UPnP).
+async fn restart(state: &LocalServerState) -> Result<LocalServerStatus, String> {
+    stop(state).await?;
+    start(state).await
+}
+
+#[tauri::command]
+pub async fn local_server_restart(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LocalServerState>,
+) -> Result<LocalServerStatus, String> {
+    let result = restart(state.inner()).await;
+    refresh_tray(&app);
+    result
+}
+
+#[tauri::command]
+pub async fn local_server_update_config(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LocalServerState>,
+    config: LocalServerConfig,
+) -> Result<LocalServerStatus, String> {
+    let state = state.inner();
+    let profile = state.profile_dir.clone();
+    let previous = load_config(&profile);
+    let mut next = config;
+    next.normalize(&profile);
+    next.validate()?;
+    // The switch in this panel owns the per-user Run entry too, so “start with
+    // Windows” is not a server-only setting the rest of the app ignores.
+    if next.autostart_with_system != previous.autostart_with_system {
+        let _ = crate::autostart::set_enabled(next.autostart_with_system);
+    }
+    save_config(&profile, &next)?;
+    let needs_restart = running_pid(state).0.is_some()
+        && (previous.port != next.port
+            || previous.data_dir != next.data_dir
+            || previous.node_name != next.node_name
+            || previous.upnp_enabled != next.upnp_enabled);
+    if needs_restart {
+        let result = restart(state).await;
+        refresh_tray(&app);
+        return result;
+    }
+    status(state).await
+}
+
+#[tauri::command]
+pub async fn local_server_pick_data_dir(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |path| {
+        let _ = tx.send(path);
+    });
+    let picked = rx
+        .await
+        .map_err(|_| "диалог выбора каталога закрылся".to_string())?;
+    Ok(picked
+        .and_then(|path| path.into_path().ok())
+        .map(|path| path.to_string_lossy().into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_profile(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("svyaz-local-server-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("profile dir");
+        dir
+    }
+
+    #[test]
+    fn defaults_are_a_home_node_with_upnp() {
+        let profile = temp_profile("defaults");
+        let config = LocalServerConfig::for_profile(&profile);
+        assert!(!config.enabled);
+        assert!(!config.autostart_with_system);
+        assert_eq!(config.port, DEFAULT_PORT);
+        assert_eq!(config.node_name, DEFAULT_NODE_NAME);
+        assert!(config.upnp_enabled);
+        assert_eq!(
+            config.data_dir_path(&profile),
+            profile.join(DEFAULT_DATA_DIR)
+        );
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn missing_fields_fall_back_and_config_round_trips() {
+        let profile = temp_profile("round-trip");
+        // A hand-edited file that predates a field must not reset the node.
+        std::fs::write(config_path(&profile), r#"{"enabled":true,"port":9000}"#)
+            .expect("write config");
+        let loaded = load_config(&profile);
+        assert!(loaded.enabled);
+        assert_eq!(loaded.port, 9000);
+        assert_eq!(loaded.node_name, DEFAULT_NODE_NAME);
+        assert!(loaded.upnp_enabled);
+        save_config(&profile, &loaded).expect("save config");
+        assert_eq!(load_config(&profile), loaded);
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn invalid_config_is_rejected() {
+        let profile = temp_profile("invalid");
+        let mut config = LocalServerConfig::for_profile(&profile);
+        config.port = 0;
+        assert!(config.validate().is_err());
+
+        config = LocalServerConfig::for_profile(&profile);
+        config.node_name = "   ".to_string();
+        assert!(config.validate().is_err());
+
+        config = LocalServerConfig::for_profile(&profile);
+        config.node_name = "у".repeat(65);
+        assert!(config.validate().is_err());
+
+        config = LocalServerConfig::for_profile(&profile);
+        config.data_dir = String::new();
+        assert!(config.validate().is_err());
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn relative_data_dir_resolves_against_the_profile() {
+        let profile = temp_profile("relative");
+        let mut config = LocalServerConfig::for_profile(&profile);
+        config.data_dir = "node-data".to_string();
+        assert_eq!(config.data_dir_path(&profile), profile.join("node-data"));
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn setup_link_carries_url_id_and_token() {
+        let file = SetupFile {
+            url: "http://192.168.1.5:8088".to_string(),
+            node_id: "svyaz1abc".to_string(),
+            setup_token: Some("abcdefghijkl".to_string()),
+            setup_required: true,
+            node_name: "Домашний узел".to_string(),
+            version: "0.6.2".to_string(),
+        };
+        let link = setup_link(&file).expect("fresh node has a link");
+        assert!(link.starts_with("svyaz-node://setup?"));
+        assert!(link.contains("url=http%3A%2F%2F192.168.1.5%3A8088"));
+        assert!(link.contains("node_id=svyaz1abc"));
+        assert!(link.ends_with("token=abcdefghijkl"));
+
+        let claimed = SetupFile {
+            setup_token: None,
+            setup_required: false,
+            ..file
+        };
+        assert!(setup_link(&claimed).is_none());
+    }
+
+    #[test]
+    fn binary_discovery_prefers_the_env_override() {
+        let profile = temp_profile("binary");
+        let fake = profile.join(binary_name());
+        std::fs::write(&fake, b"not a real server").expect("fake binary");
+        // The env var is process-wide; this test is the only writer and reads it
+        // back immediately, so a serialised cargo test run sees no interference.
+        std::env::set_var("SVYAZ_SERVER_BIN", &fake);
+        let found = discover_binary();
+        std::env::remove_var("SVYAZ_SERVER_BIN");
+        assert!(found.available);
+        assert_eq!(found.path.as_deref(), Some(fake.to_string_lossy().as_ref()));
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn log_rotation_keeps_the_previous_file() {
+        let profile = temp_profile("log-rotate");
+        let log = profile.join(LOG_FILE);
+        std::fs::write(&log, vec![b'x'; (LOG_ROTATE_BYTES + 10) as usize]).expect("big log");
+        rotate_log(&log);
+        assert!(!log.exists(), "a rotated log is moved aside");
+        assert!(log.with_extension("log.old").exists());
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn data_size_walks_the_directory() {
+        let profile = temp_profile("usage");
+        std::fs::create_dir_all(profile.join("blobs")).expect("blobs");
+        std::fs::write(profile.join("blobs/a"), b"12345").expect("a");
+        std::fs::write(profile.join("b"), b"123").expect("b");
+        assert_eq!(dir_size(&profile), 8);
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    /// End-to-end supervisor check against the real node binary.
+    ///
+    /// Ignored by default: it needs a compiled `svyaz-server`, which an ordinary
+    /// `cargo test` does not produce. Run it explicitly before a release:
+    ///
+    /// ```text
+    /// cargo build -p messeger-server
+    /// $env:SVYAZ_SERVER_BIN = "$env:CARGO_TARGET_DIR\debug\svyaz-server.exe"
+    /// cargo test -p messeger-client --lib local_server::tests::smoke -- --ignored
+    /// ```
+    #[tokio::test]
+    #[ignore = "requires a built svyaz-server (set SVYAZ_SERVER_BIN)"]
+    async fn smoke_start_health_and_stop() {
+        let profile = temp_profile("smoke");
+        assert!(
+            discover_binary().available,
+            "set SVYAZ_SERVER_BIN to a built svyaz-server"
+        );
+        // Never fight a node the developer already runs on the default port: a
+        // bound UDP socket reports a free TCP port often enough for a test.
+        let port = {
+            let socket = UdpSocket::bind("127.0.0.1:0").expect("free port");
+            socket.local_addr().expect("local addr").port()
+        };
+        let mut config = LocalServerConfig::for_profile(&profile);
+        config.port = port;
+        config.upnp_enabled = false;
+        config.node_name = "Тестовый узел".to_string();
+        save_config(&profile, &config).expect("save config");
+
+        let state = LocalServerState::new(profile.clone());
+        let started = start(&state).await.expect("node starts");
+        assert!(started.running);
+        assert!(started.pid.is_some());
+        assert!(started.uptime_secs.is_some());
+        assert!(
+            started
+                .node_id
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("svyaz1"),
+            "node_id from /api/node/info: {:?}",
+            started.node_id
+        );
+        assert_eq!(started.node_name.as_deref(), Some("Тестовый узел"));
+        assert!(started.setup_required, "a fresh node needs its first admin");
+        assert!(started
+            .setup_link
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("svyaz-node://setup?"));
+
+        // The node itself wrote the machine-readable file the panel reads, and
+        // the token in it is the one from the link.
+        let file = read_setup_file(&profile).expect("setup info file");
+        assert!(file.url.starts_with("http://"), "url: {}", file.url);
+        assert!(file.url.ends_with(&format!(":{port}")), "url: {}", file.url);
+        assert!(file.setup_token.as_deref().unwrap_or("").len() >= 8);
+        assert!(started
+            .setup_link
+            .unwrap()
+            .contains(&file.setup_token.clone().expect("token is in the link")));
+
+        stop(&state).await.expect("node stops");
+        let stopped = status(&state).await.expect("status after stop");
+        assert!(!stopped.running);
+        assert!(stopped.pid.is_none());
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+}

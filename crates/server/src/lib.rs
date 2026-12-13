@@ -16,6 +16,7 @@ pub mod dpi;
 pub mod fcm;
 pub mod federation;
 pub mod media;
+pub mod network;
 pub mod node;
 pub mod relay;
 pub mod security;
@@ -163,6 +164,14 @@ pub struct ServerConfig {
     /// (`SVYAZ_MEDIA_RETENTION_MODE`): `max_disk_gb` (default), `ttl_days` or
     /// `forever`. Runtime overrides live in `node_settings`.
     pub media_retention: relay::RetentionPolicy,
+    /// Stage 1C: optional machine-readable first-run file
+    /// (`--setup-info-file`). The desktop sidecar reads it instead of parsing
+    /// the ASCII QR code.
+    pub setup_info_file: Option<PathBuf>,
+    /// Stage 1C: try to open HTTP/TURN/SFU ports through the home router with
+    /// UPnP (`SVYAZ_UPNP_ENABLED`). Off for a normal VPS; the desktop sidecar
+    /// turns it on for a home PC.
+    pub upnp_enabled: bool,
 }
 
 impl Default for ServerConfig {
@@ -222,6 +231,8 @@ impl Default for ServerConfig {
             directory_cache_max: 50_000,
             pow_difficulty_bits: 19,
             media_retention: relay::RetentionPolicy::default(),
+            setup_info_file: None,
+            upnp_enabled: false,
         }
     }
 }
@@ -232,12 +243,19 @@ impl ServerConfig {
     /// Returns an error for an invalid value instead of silently falling back:
     /// a typo in `SVYAZ_FEDERATION_MODE` must stop the node at startup, not
     /// leave it in an unexpected trust mode.
+    /// `SVYAZ_BIND_ADDR` is accepted as an alias of `SVYAZ_BIND` for operator
+    /// scripts that predate the rename.
     pub fn from_env() -> Result<Self, String> {
         let mut cfg = Self::default();
         if let Ok(dir) = env_any(&["SVYAZ_DATA_DIR", "MESSENGER_DATA_DIR", "MESSEGER_DATA_DIR"]) {
             cfg.data_dir = PathBuf::from(dir);
         }
-        if let Ok(bind) = env_any(&["SVYAZ_BIND", "MESSENGER_BIND", "MESSEGER_BIND"]) {
+        if let Ok(bind) = env_any(&[
+            "SVYAZ_BIND",
+            "SVYAZ_BIND_ADDR",
+            "MESSENGER_BIND",
+            "MESSEGER_BIND",
+        ]) {
             cfg.bind = bind;
         }
         if let Ok(port) = env_any(&["SVYAZ_PORT", "MESSENGER_PORT", "MESSEGER_PORT"]) {
@@ -245,6 +263,12 @@ impl ServerConfig {
                 cfg.port = port;
             }
         }
+        if let Ok(path) = env_any(&["SVYAZ_SETUP_INFO_FILE", "MESSENGER_SETUP_INFO_FILE"]) {
+            if !path.trim().is_empty() {
+                cfg.setup_info_file = Some(PathBuf::from(path.trim()));
+            }
+        }
+        cfg.upnp_enabled = env_flag("SVYAZ_UPNP_ENABLED");
         if let Ok(ttl) = std::env::var("MESSENGER_TTL_SECS") {
             if let Ok(ttl) = ttl.parse() {
                 cfg.ttl_secs = ttl;
@@ -605,6 +629,8 @@ pub struct AppState {
     pub media: Option<Arc<media::MediaState>>,
     /// S2S HTTP client and the replay-nonce memory.
     pub federation: federation::FederationState,
+    /// Stage 1C: last known LAN/UPnP reachability, refreshed in the background.
+    pub network: network::NetworkState,
 }
 
 impl AppState {
@@ -705,6 +731,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
         dpi,
         media,
         federation,
+        network: network::NetworkState::initial(&config),
         config: config.clone(),
     }))
 }
@@ -737,6 +764,14 @@ pub fn spawn_gc(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
 /// Bind and serve until cancelled.
 pub async fn run(config: ServerConfig) -> Result<()> {
     let state = build_state(&config)?;
+    // The desktop sidecar reads this file instead of scraping the QR code. Write
+    // it before the listener starts so the client never has to guess whether the
+    // node is simply still booting. A read-only profile must not stop the node.
+    if let Err(error) =
+        setup::refresh_setup_info_file(&config, &state.node, state.setup_token.as_deref())
+    {
+        warn!("cannot write setup info file: {error}");
+    }
     let app = build_router(state.clone());
     let addr: SocketAddr = format!("{}:{}", config.bind, config.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr)
@@ -817,12 +852,42 @@ pub async fn run(config: ServerConfig) -> Result<()> {
     media::spawn_events(state.clone());
     federation::spawn(state.clone());
     federation::spawn_directory_sync(state.clone());
+    network::spawn(state.clone());
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
+    info!("Svyaz node stopped (SQLite and sockets closed)");
     Ok(())
+}
+
+/// Resolve on Ctrl-C (all platforms) or `SIGTERM` (Linux service / sidecar stop),
+/// so axum stops accepting connections and the process can flush SQLite.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            warn!("cannot listen for Ctrl-C: {error}");
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => warn!("cannot listen for SIGTERM: {error}"),
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    info!("shutdown requested, closing listeners");
 }
 
 fn is_wildcard_bind(bind: &str) -> bool {
@@ -931,6 +996,13 @@ pub async fn spawn_test_server_with_state(
     config: ServerConfig,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>, Arc<AppState>)> {
     let state = build_state(&config)?;
+    // Keep test helpers faithful to `run()`: a suite that asks for a setup info
+    // file must see exactly what the desktop sidecar sees.
+    if let Err(error) =
+        setup::refresh_setup_info_file(&config, &state.node, state.setup_token.as_deref())
+    {
+        warn!("cannot write setup info file: {error}");
+    }
     let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind((config.bind.as_str(), config.port)).await?;
     let addr = listener.local_addr()?;

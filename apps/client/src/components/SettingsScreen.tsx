@@ -23,7 +23,8 @@ import StorageSettings from "./StorageSettings";
 import TransportSettingsCard from "./TransportSettings";
 import AudioSettingsCard from "./AudioSettingsCard";
 import { AdminFeedback, DiagnosticsPanel, FeedbackCard } from "./SupportSettings";
-import { SupportProjectCard } from "./SupportProject";
+import { BoostyPerksCard, SupportProjectCard } from "./SupportProject";
+import LocalServerPanel from "./LocalServerPanel";
 import SecuritySettings from "./SecuritySettings";
 import Avatar from "./Avatar";
 import { ChevronLeftIcon } from "./icons";
@@ -642,7 +643,7 @@ function MediaStorageCard() {
         : "При переполнении квоты первыми удаляются самые старые тяжёлые оригиналы, превью остаются.";
 
   return (
-    <div className="card">
+    <div className="card" id="media-storage">
       <div className="setting-title">Хранилище медиа</div>
       <p className="muted small">
         Сервер видит только шифртекст: ни имён файлов, ни типа содержимого. Медиа
@@ -1530,6 +1531,8 @@ export default function SettingsScreen({
         </div>
       </div>
 
+      <LocalServerPanel isAdmin={Boolean(me?.is_server_admin)} />
+
       <h3 className="section-title">Внешний вид и уведомления</h3>
       <div className="card">
         <div className="settings-row">
@@ -2001,6 +2004,7 @@ export default function SettingsScreen({
       </div>
 
       <SupportProjectCard />
+      <BoostyPerksCard />
 
       <h3 className="section-title">Обновление приложения</h3>
       <UpdateSettings />

@@ -9,7 +9,7 @@ use crate::federation::{
 };
 use crate::relay::{AcceptMedia, AcceptPreview, ByteRange, RetentionMode};
 use crate::security;
-use crate::{AppState, ServerConfig};
+use crate::{setup, AppState, ServerConfig};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, OriginalUri, Path, Query, State};
@@ -71,6 +71,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health))
         .route("/api/server-info", get(server_info))
         .route("/api/node/info", get(node_info))
+        .route("/api/node/local-network", get(node_local_network))
         .route("/api/federation/v1/ping", post(federation_ping))
         .route("/api/federation/v1/events", post(federation_events))
         .route(
@@ -123,6 +124,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/admin/node/settings",
             get(admin_node_settings).patch(update_admin_node_settings),
         )
+        .route("/api/admin/node/network", get(admin_node_network))
         .route("/api/admin/storage/stats", get(admin_storage_stats))
         .route("/api/admin/storage/prune", post(admin_storage_prune))
         .route("/api/setup/claim", post(setup_claim))
@@ -987,6 +989,24 @@ fn build_node_info(state: &AppState) -> Result<NodeInfoResponse, ApiError> {
 /// `GET /api/node/info` — public node identity, capabilities and setup state.
 async fn node_info(State(state): State<Arc<AppState>>) -> Result<Json<NodeInfoResponse>, ApiError> {
     Ok(Json(build_node_info(&state)?))
+}
+
+/// `GET /api/node/local-network` — LAN/UPnP reachability for the desktop
+/// sidecar, readable only from the same machine (loopback TCP peer).
+///
+/// The admin endpoint needs a session, but the sidecar control panel shows the
+/// LAN address and QR code *before* the first administrator exists. Answering
+/// only loopback peers keeps the topology off the LAN; everybody else gets the
+/// same 404 as an unknown route.
+async fn node_local_network(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Result<Json<crate::network::NetworkStatus>, ApiError> {
+    if !peer.ip().is_loopback() {
+        return Err(ApiError::not_found("not found"));
+    }
+    state.network.refresh_lan(state.config.port);
+    Ok(Json(state.network.snapshot()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1995,6 +2015,21 @@ async fn update_admin_node_settings(
     }))
 }
 
+/// `GET /api/admin/node/network` — honest LAN/UPnP reachability of this node.
+///
+/// A home node behind a router cannot be reached from mobile data without a
+/// port mapping; the admin panel shows exactly that instead of promising a
+/// public address it does not have.
+async fn admin_node_network(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<crate::network::NetworkStatus>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    require_server_admin(&me)?;
+    state.network.refresh_lan(state.config.port);
+    Ok(Json(state.network.snapshot()))
+}
+
 /// `GET /api/admin/storage/stats` — how much of the disk the media store uses.
 async fn admin_storage_stats(
     State(state): State<Arc<AppState>>,
@@ -2752,6 +2787,12 @@ async fn setup_claim(
         login.device_id,
         &token[..token.len().min(4)]
     );
+    // The bootstrap token is burned: rewrite the machine-readable file without
+    // it so the desktop wizard cannot offer a dead link. The node itself keeps
+    // running, so this is a best-effort refresh, not a reason to fail the claim.
+    if let Err(error) = setup::refresh_setup_info_file(&state.config, &state.node, None) {
+        tracing::warn!("[setup] cannot refresh setup info file: {error}");
+    }
     Ok(Json(login))
 }
 
@@ -8524,6 +8565,8 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
             max_disk_gb: 10,
             ttl_days: 90,
         },
+        setup_info_file: None,
+        upnp_enabled: false,
     }
 }
 

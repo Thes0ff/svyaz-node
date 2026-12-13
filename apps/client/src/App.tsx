@@ -28,6 +28,9 @@ import IncomingCallModal from "./components/IncomingCallModal";
 import Lightbox, { type LightboxItem } from "./components/Lightbox";
 import LoginScreen, { type AuthMode, type InviteCheck } from "./components/LoginScreen";
 import NodeConnectScreen from "./components/NodeConnectScreen";
+import StartScreen from "./components/StartScreen";
+import CreateServerWizard from "./components/CreateServerWizard";
+import { canRunLocalServer, showStartScreen, type StartPath } from "./localServer";
 import SetupWizard, { type SetupAdminValues } from "./components/SetupWizard";
 import AndroidPermissionsWizard from "./components/AndroidPermissionsWizard";
 import NotificationOnboardingModal from "./components/NotificationOnboardingModal";
@@ -237,6 +240,12 @@ export default function App() {
   const [nodeConnectOpen, setNodeConnectOpen] = useState(false);
   const [nodeConnectKey, setNodeConnectKey] = useState(0);
   const [nodeConnectNote, setNodeConnectNote] = useState<string | null>(null);
+  // Address the picker starts with when a flow already knows it (VPS address
+  // from the create-server wizard); a pinned node is the fallback.
+  const [nodeConnectSeed, setNodeConnectSeed] = useState<string | null>(null);
+  // «Меня пригласили» explains where the invite code will be asked for.
+  const [nodeConnectIntro, setNodeConnectIntro] = useState<string | null>(null);
+  const [createServerOpen, setCreateServerOpen] = useState(false);
   const [setupLink, setSetupLink] = useState<SetupLink | null>(null);
   const [setupWizard, setSetupWizard] = useState<{
     url: string;
@@ -1549,6 +1558,9 @@ export default function App() {
         setSetupWizard(null);
         setSetupLink(link);
         setNodeConnectNote(null);
+        setNodeConnectSeed(null);
+        setNodeConnectIntro(null);
+        setCreateServerOpen(false);
         setNodeConnectKey((value) => value + 1);
         setNodeConnectOpen(true);
         return;
@@ -1932,12 +1944,19 @@ export default function App() {
     return map;
   }, [e2eInfo, me]);
 
-  /** Open the node picker, optionally pre-filled with a setup link. */
-  function openNodeConnect(link: SetupLink | null) {
+  /** Open the node picker, optionally pre-filled with a setup link or address. */
+  function openNodeConnect(
+    link: SetupLink | null,
+    seedUrl: string | null = null,
+    intro: string | null = null,
+  ) {
     setSetupLink(link);
     setSetupWizard(null);
     setSetupError(null);
     setNodeConnectNote(null);
+    setNodeConnectSeed(seedUrl);
+    setNodeConnectIntro(intro);
+    setCreateServerOpen(false);
     setNodeConnectKey((value) => value + 1);
     setNodeConnectOpen(true);
     setError(null);
@@ -3261,6 +3280,10 @@ export default function App() {
     await groupCallCtl.join(chat.id);
   }
 
+  // A node can only live on a desktop build; the same flag hides every entry
+  // point on Android and in the PWA (`canRunLocalServer` is the single source).
+  const desktopServer = canRunLocalServer();
+
   if (nodeConnectOpen) {
     return (
       <div className="app-frame">
@@ -3268,15 +3291,35 @@ export default function App() {
         <NodeConnectScreen
           key={nodeConnectKey}
           initialLink={setupLink}
-          initialUrl={pinnedNode?.url ?? null}
+          initialUrl={nodeConnectSeed ?? pinnedNode?.url ?? null}
           initialError={nodeConnectNote}
+          intro={nodeConnectIntro}
           pinned={pinnedNode}
           onClose={() => {
             setNodeConnectOpen(false);
             setSetupLink(null);
             setNodeConnectNote(null);
+            setNodeConnectIntro(null);
           }}
           onConnected={handleNodeConnected}
+        />
+      </div>
+    );
+  }
+
+  if (createServerOpen && !me) {
+    return (
+      <div className="app-frame">
+        <WindowTitleBar />
+        <CreateServerWizard
+          desktop={desktopServer}
+          onBack={() => setCreateServerOpen(false)}
+          onConnectSetup={(raw) => {
+            const link = parseSetupLink(raw);
+            if (link) openNodeConnect(link);
+            else openNodeConnect(null);
+          }}
+          onConnectAddress={(url) => openNodeConnect(null, url)}
         />
       </div>
     );
@@ -3298,6 +3341,46 @@ export default function App() {
             openNodeConnect(null);
           }}
         />
+      </div>
+    );
+  }
+
+  // First run in the installed app: nothing is known yet — no session, no pinned
+  // node, no invite. The PWA is served by its own node, so it keeps the login
+  // form: its three cards would only offer it the node it is already on.
+  const nativeShell = isTauri() || isNativeAndroid();
+  if (
+    showStartScreen({
+      nativeShell,
+      booted: Boolean(info),
+      loggedIn: Boolean(me),
+      hasPinnedNode: Boolean(pinnedNode),
+      hasInvite: Boolean(inviteCode),
+      setupWizardOpen: Boolean(setupWizard),
+    })
+  ) {
+    const pick = (path: StartPath) => {
+      if (path === "create") {
+        setCreateServerOpen(true);
+        return;
+      }
+      openNodeConnect(
+        null,
+        null,
+        path === "invited"
+          ? "Вставьте адрес узла, с которого пришло приглашение. Код приглашения подставится при регистрации."
+          : null,
+      );
+    };
+    return (
+      <div className="app-frame">
+        <WindowTitleBar />
+        <StartScreen desktop={desktopServer} onPick={pick} />
+        {/* Android asks for notifications, microphone and camera once, on the
+            very first screen — the cards must not hide that wizard. */}
+        {permsWizard && (
+          <AndroidPermissionsWizard initial={permsWizard} onClose={closePermsWizard} />
+        )}
       </div>
     );
   }

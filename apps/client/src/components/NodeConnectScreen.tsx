@@ -66,6 +66,7 @@ export default function NodeConnectScreen({
   initialLink,
   initialUrl,
   initialError,
+  intro,
   pinned,
   onClose,
   onConnected,
@@ -73,6 +74,8 @@ export default function NodeConnectScreen({
   initialLink: SetupLink | null;
   initialUrl?: string | null;
   initialError?: string | null;
+  /** Flow-specific first paragraph («Меня пригласили» vs «Сменить узел»). */
+  intro?: string | null;
   pinned: PinnedNode | null;
   onClose: () => void;
   onConnected: (result: {
@@ -290,8 +293,8 @@ export default function NodeConnectScreen({
           <div>
             <h1>Подключение к узлу</h1>
             <p className="muted small">
-              Отсканируйте QR-код из терминала сервера или вставьте ссылку
-              настройки / адрес узла.
+              {intro ??
+                "Отсканируйте QR-код из терминала сервера или вставьте ссылку настройки / адрес узла."}
             </p>
           </div>
         </div>

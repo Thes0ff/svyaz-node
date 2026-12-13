@@ -21,6 +21,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # `codegen` embeds the built frontend in the build script, so cargo tracks
 # `frontendDist` with rerun-if-changed and the binary can never keep stale UI.
 tauri-build = { version = "2", features = ["codegen"] }
+# Stage 1C: merge the conditional sidecar into `TAURI_CONFIG` for releases.
+serde_json = { workspace = true }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 # Seamless self-update (Windows/macOS/Linux). Android updates through the APK
@@ -28,6 +30,11 @@ tauri-build = { version = "2", features = ["codegen"] }
 # be compiled for mobile targets.
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+# Stage 1C: folder picker for the embedded node data directory.
+tauri-plugin-dialog = "2"
+# Stage 1C: the desktop supervisor probes the node it just started
+# (`/api/node/info`, `/api/node/local-network`).
+reqwest = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # A second `svyaz-node://` launch forwards its argv to the running app instead

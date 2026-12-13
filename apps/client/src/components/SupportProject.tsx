@@ -2,6 +2,9 @@ import { useEffect } from "react";
 import type { ReactNode } from "react";
 import { isTauri } from "../bridge";
 import {
+  BOOSTY_PERKS,
+  BOOSTY_PERKS_TEXT,
+  BOOSTY_PERKS_TITLE,
   BOOSTY_URL,
   SUPPORT_CTA,
   SUPPORT_TEXT,
@@ -101,6 +104,30 @@ export function SupportProjectCard() {
         <div className="setting-title">{SUPPORT_TITLE}</div>
       </div>
       <p className="muted small support-text">{SUPPORT_TEXT}</p>
+      <SupportProjectLink />
+    </div>
+  );
+}
+
+/**
+ * «Связь на Boosty»: what the project page is for. The same `BOOSTY_URL` powers
+ * every entry point — there is no second donation link anywhere in the client.
+ */
+export function BoostyPerksCard() {
+  return (
+    <div className="card support-card">
+      <div className="support-card-head">
+        <span className="support-heart" aria-hidden="true">
+          <HeartIcon size={20} />
+        </span>
+        <div className="setting-title">{BOOSTY_PERKS_TITLE}</div>
+      </div>
+      <p className="muted small support-text">{BOOSTY_PERKS_TEXT}</p>
+      <ul className="boosty-perks">
+        {BOOSTY_PERKS.map((perk) => (
+          <li key={perk}>{perk}</li>
+        ))}
+      </ul>
       <SupportProjectLink />
     </div>
   );

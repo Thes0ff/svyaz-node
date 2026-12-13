@@ -62,6 +62,10 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 # First-run setup QR code in the terminal. Default features pull image/svg
 # encoders we never use; only the module matrix is needed.
 qrcode = { version = "0.14", default-features = false }
+# Stage 1C: home-router UPnP/NAT-PMP port mapping for the desktop sidecar.
+# Pure Rust (hyper already in the tree); only the HTTP port and the TURN/SFU
+# UDP ports are mapped, in a background task with a short timeout.
+igd-next = { version = "0.17", features = ["aio_tokio"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

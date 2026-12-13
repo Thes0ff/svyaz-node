@@ -21,6 +21,9 @@ use std::path::PathBuf;
 #[derive(Debug, Default)]
 struct Cli {
     data_dir: Option<PathBuf>,
+    bind_host: Option<String>,
+    port: Option<u16>,
+    setup_info_file: Option<PathBuf>,
     print_setup: bool,
 }
 
@@ -37,6 +40,15 @@ fn main() -> Result<()> {
     let mut config = ServerConfig::from_env().map_err(|error| anyhow::anyhow!(error))?;
     if let Some(dir) = cli.data_dir {
         config.data_dir = dir;
+    }
+    if let Some(bind) = cli.bind_host {
+        config.bind = bind;
+    }
+    if let Some(port) = cli.port {
+        config.port = port;
+    }
+    if let Some(path) = cli.setup_info_file {
+        config.setup_info_file = Some(path);
     }
     if cli.print_setup {
         // Reprint (and rotate) the first-run link, then exit: a running service
@@ -60,6 +72,24 @@ fn parse_args() -> Result<Option<Cli>> {
                     .context("--data-dir requires a path: --data-dir <PATH>")?;
                 cli.data_dir = Some(PathBuf::from(value));
             }
+            "--bind-host" | "--bind" => {
+                let value = args
+                    .next()
+                    .context("--bind-host requires an address: --bind-host 0.0.0.0")?;
+                cli.bind_host = Some(value);
+            }
+            "--port" => {
+                let value = args
+                    .next()
+                    .context("--port requires a number: --port 8088")?;
+                cli.port = Some(parse_port(&value)?);
+            }
+            "--setup-info-file" => {
+                let value = args
+                    .next()
+                    .context("--setup-info-file requires a path: --setup-info-file <PATH>")?;
+                cli.setup_info_file = Some(PathBuf::from(value));
+            }
             "--print-setup" => cli.print_setup = true,
             "--help" | "-h" => {
                 print_help();
@@ -69,13 +99,45 @@ fn parse_args() -> Result<Option<Cli>> {
                 println!("svyaz-server {SERVER_VERSION}");
                 return Ok(None);
             }
-            other => match other.strip_prefix("--data-dir=") {
-                Some(value) if !value.is_empty() => cli.data_dir = Some(PathBuf::from(value)),
-                _ => bail!("неизвестный аргумент `{other}` — см. `svyaz-server --help`"),
-            },
+            other => {
+                if let Some(value) = other.strip_prefix("--data-dir=") {
+                    if !value.is_empty() {
+                        cli.data_dir = Some(PathBuf::from(value));
+                        continue;
+                    }
+                }
+                if let Some(value) = other
+                    .strip_prefix("--bind-host=")
+                    .or_else(|| other.strip_prefix("--bind="))
+                {
+                    if !value.is_empty() {
+                        cli.bind_host = Some(value.to_string());
+                        continue;
+                    }
+                }
+                if let Some(value) = other.strip_prefix("--port=") {
+                    cli.port = Some(parse_port(value)?);
+                    continue;
+                }
+                if let Some(value) = other.strip_prefix("--setup-info-file=") {
+                    if !value.is_empty() {
+                        cli.setup_info_file = Some(PathBuf::from(value));
+                        continue;
+                    }
+                }
+                bail!("неизвестный аргумент `{other}` — см. `svyaz-server --help`");
+            }
         }
     }
     Ok(Some(cli))
+}
+
+fn parse_port(raw: &str) -> Result<u16> {
+    raw.trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port > 0)
+        .with_context(|| format!("некорректный порт `{raw}` (ожидается 1–65535)"))
 }
 
 fn print_help() {
@@ -87,14 +149,20 @@ fn print_help() {
          \x20 svyaz-server --print-setup       вывести (или перегенерировать) ссылку\n\
          \x20                               настройки и QR-код\n\
          \x20 svyaz-server --data-dir <PATH>   каталог данных (по умолчанию ./svyaz-data)\n\
+         \x20 svyaz-server --bind-host <ADDR>  адрес прослушивания (по умолчанию 0.0.0.0)\n\
+         \x20 svyaz-server --port <PORT>       порт HTTP/API (по умолчанию 8088)\n\
+         \x20 svyaz-server --setup-info-file <PATH>\n\
+         \x20                               писать состояние первого запуска в JSON\n\
          \x20 svyaz-server --version           версия сервера\n\
          \x20 svyaz-server --help              эта справка\n\
          \n\
          Переменные окружения (основные):\n\
-         \x20 SVYAZ_DATA_DIR, SVYAZ_BIND, SVYAZ_PORT, SVYAZ_PUBLIC_URL,\n\
-         \x20 SVYAZ_NODE_NAME, SVYAZ_REGISTRATION_MODE=invite_only|open,\n\
+         \x20 SVYAZ_DATA_DIR, SVYAZ_BIND, SVYAZ_BIND_ADDR, SVYAZ_PORT,\n\
+         \x20 SVYAZ_PUBLIC_URL, SVYAZ_NODE_NAME,\n\
+         \x20 SVYAZ_REGISTRATION_MODE=invite_only|open,\n\
          \x20 SVYAZ_ANNOUNCEMENTS_ENABLED=0|1,\n\
-         \x20 SVYAZ_FEDERATION_MODE=off|allowlist|open\n\
+         \x20 SVYAZ_FEDERATION_MODE=off|allowlist|open,\n\
+         \x20 SVYAZ_UPNP_ENABLED=0|1\n\
          \n\
          Первый запуск создаёт ключ узла, печатает ссылку настройки\n\
          svyaz-node://setup?… и QR-код для приложения «Связь»."
@@ -116,10 +184,19 @@ fn print_setup(config: &ServerConfig) -> Result<()> {
         Ok(Some(token)) => {
             let base_url = setup::resolve_base_url(config);
             let link = setup::setup_link(&base_url, &node.node_id(), &token);
+            if let Err(error) = setup::refresh_setup_info_file(config, &node, Some(token.as_str()))
+            {
+                eprintln!("Не удалось записать --setup-info-file: {error}");
+            }
             let hint = setup::banner_hint(config, &base_url);
             setup::print_banner(&config.node_name, &node, &base_url, &link, hint);
         }
-        Ok(None) => println!("{}", setup::already_setup_message()),
+        Ok(None) => {
+            if let Err(error) = setup::refresh_setup_info_file(config, &node, None) {
+                eprintln!("Не удалось записать --setup-info-file: {error}");
+            }
+            println!("{}", setup::already_setup_message());
+        }
         Err(error) => println!("{}", setup::token_error_message(&error)),
     }
     Ok(())

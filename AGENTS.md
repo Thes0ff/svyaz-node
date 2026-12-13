@@ -32,7 +32,7 @@
 | Этап | Цель | Состояние |
 | --- | --- | --- |
 | **0** | Изоляция форка: свои идентификаторы, порты, каталоги, схема deep link; `BOOSTY_URL` одной константой; личные скрипты и домены убраны | **сделано** |
-| **1** | Установка узла одной командой: bootstrap-скрипт, TLS, systemd, первый админ, инвайты | **1A, 1B сделано**: узел, `install.sh`, Docker, QR-настройка; клиент — проверка подписи узла, TOFU, экран подключения и мастер первого админа; 1C — sidecar |
+| **1** | Установка узла одной командой: bootstrap-скрипт, TLS, systemd, первый админ, инвайты | **1A, 1B, 1C сделано**: узел, `install.sh`, Docker, QR-настройка; клиент — проверка подписи узла, TOFU, экран подключения и мастер первого админа; 1C — встроенный узел на ПК (sidecar), 3 карточки первого запуска, UPnP/LAN-статус и точки Boosty |
 | **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | **2A, 2B, 2C, 2D сделано**: S2S-транспорт, discovery, allowlist/open, админ-API и outbox; E2E-переписка `name@узел`, медиа через S2S-прокси и receipts; gossip-каталог никнеймов, папка «Запросы» и PoW против спама; постоянный BlobStore с политикой хранения и шифрованными превью |
 | **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | — |
 | **4** | Обновления: подписанные релизы, автообновление сервера и клиентов, `latest.json` на самом узле | — |
@@ -487,6 +487,80 @@ pnpm build:web      # dist-web/ для PWA
   очистка кэша → докачка превью и оригинала → удаление на сервере →
   `expired`).
 
+### 7.6 Узел на этом ПК (stage 1C)
+
+* Sidecar — `apps/client/src-tauri/src/local_server.rs` под `#[cfg(desktop)]`;
+  на Android живёт заглушка с теми же шестью командами (внятный отказ), PWA
+  команд не знает вообще. Бинарник `svyaz-server` ищется: `SVYAZ_SERVER_BIN` →
+  рядом с exe → `target/{debug,release}` среди предков (dev).
+* Конфиг `<profile>/local_server.json`: `enabled`, `autostart_with_system`,
+  `data_dir`, `port`, `node_name`, `upnp_enabled`. Дефолты: порт `8088`,
+  данные `<profile>/local-server-data`, имя «Домашний узел», UPnP включён.
+  Недостающие поля и относительный `data_dir` нормализуются при загрузке.
+* Запуск: `--data-dir`, `--bind-host 0.0.0.0`, `--port`,
+  `--setup-info-file`, env `SVYAZ_UPNP_ENABLED`, `SVYAZ_NODE_NAME`,
+  `SVYAZ_REGISTRATION_MODE=invite_only`; на Windows `CREATE_NO_WINDOW`
+  (GUI-приложение не мигает консолью). Лог — `<profile>/local-server.log`
+  с ротацией. Старт ждёт подписанный `/api/node/info` (≈10 с), иначе
+  останавливает процесс и сохраняет последние строки лога в `last_error`.
+* Стоп: Unix — `kill -TERM` и ожидание до 6 с, затем `kill`; Windows —
+  `Child::kill` (WAL восстанавливается при следующем старте).
+  `stop_on_exit` вызывается из `tray_quit` и `RunEvent::Exit`, узел не
+  переживает клиент.
+* Команды: `local_server_status|start|stop|restart|update_config|pick_data_dir`.
+  `update_config` сам вызывает `autostart::set_enabled`, пишет файл и
+  перезапускает узел, если сменились порт/каталог/имя/UPnP. В трее —
+  disabled-строка «Мой сервер: работает/остановлен/не найден»
+  (`register_tray_item`, id `tray_node_status`); tooltip остаётся за
+  unread-бейджем, чтобы два писателя его не затирали.
+* `--setup-info-file <PATH>` (env `SVYAZ_SETUP_INFO_FILE`): сервер пишет JSON
+  `{url, node_id, setup_token, setup_required, node_name, version}` при старте
+  и обновляет его на claim (`refresh_setup_info_file`), атомарно (`.part` →
+  rename), `0600` на Unix. После первого админа `setup_token = null`,
+  `setup_required = false`; клиент строит из файла
+  `svyaz-node://setup?url=…&node_id=…&token=…`, токен нигде не логируется и
+  не хранится.
+* UPnP/NAT-PMP — `crates/server/src/network.rs`, env `SVYAZ_UPNP_ENABLED`
+  (по умолчанию `false`, sidecar ставит `1`). Фоновый `spawn` с общим
+  таймаутом 5 с (поиск шлюза 3 с + 2 с на шаг): маппит TCP-порт HTTP всегда,
+  UDP `3578` при `turn_enabled`, UDP `3579` при `sfu_bind_addr`; частичный
+  отказ не отменяет остальные маппинги. Классификация: `public_upnp` только
+  для публичного внешнего IP; CGNAT `100.64.0.0/10` и приватные диапазоны
+  (`10/8`, `192.168/16`, `172.16/12`) → `cgnat_or_no_upnp`; иначе `lan_only`.
+* `GET /api/admin/node/network` (только `is_server_admin`) отдаёт
+  `NetworkStatus {lan_urls, external_url, reachability, upnp_error,
+  external_ip, port, upnp_enabled}`; `GET /api/node/local-network` — тот же
+  ответ без авторизации, но только для loopback-пира (иначе 404), чтобы
+  панель первого запуска показывала LAN/UPnP до появления аккаунта.
+* UI: `StartScreen` (3 карточки «Меня пригласили» / «Подключиться к серверу» /
+  «Создать свой сервер») показывается только в установленном клиенте
+  (`isTauri() || isNativeAndroid()`) и только когда нет сессии, пина, инвайта
+  и мастера — PWA остаётся на форме входа, ведь она уже обслуживается узлом.
+  `showStartScreen` — чистая функция в `localServerModel.ts`. «Создать» →
+  `CreateServerWizard`: «Запустить на этом ПК» (только desktop, QR первой
+  настройки и LAN-адрес), «Развернуть на своём VPS» (домен →
+  `curl -fsSL https://<домен>/install.sh | sudo bash` → подключение),
+  «Не хочу разбираться сам» → Boosty.
+* `LocalServerPanel` в настройках: статус/uptime/порт, старт/стоп/перезапуск,
+  тумблеры UPnP и «запускать с системой», выбор каталога данных и занятое
+  место, QR настройки, пока узел ждёт админа, «Срок хранения медиа» → якорь
+  `#media-storage`, «Админ-пак на Boosty». На Android/PWA карточка не
+  рендерится (`canRunLocalServer`).
+* Сборка релиза: `src-tauri/tauri.conf.json` не содержит `bundle.externalBin`;
+  `build.rs` добавляет его в `TAURI_CONFIG` только при
+  `SVYAZ_BUNDLE_SIDECAR=1`, поэтому `cargo check`/`dev` не падают на пустом
+  `src-tauri/binaries/`. `scripts/build-windows-release.ps1` собирает
+  `messeger-server`, кладёт `binaries/svyaz-server-<triple>.exe` и ставит
+  флаг.
+* Тесты: `crates/server/tests/setup_info_file.rs` (токен до/после claim,
+  рестарт пишет файл без токена, админский network-эндпоинт,
+  loopback `/api/node/local-network`), юнит-тесты `local_server.rs`
+  (дефолты, нормализация, валидация, discovery, ротация лога, размер
+  каталога) и игнорируемый smoke-тест с настоящим `svyaz-server`;
+  `apps/client/tests/localServerStart.test.mjs` — 3 карточки, десктопный
+  гейт, `showStartScreen`, нормализация домена, reachability, единственный
+  `BOOSTY_URL`.
+
 ## 8. Подсистемы
 
 **Транспорт.** Пакеты `[salt][AEAD(pad_len‖payload‖padding)]` ≤1240 байт
@@ -559,23 +633,31 @@ fixed` оверлеи сдвигают верх на `var(--titlebar-height)`.
    (единственный источник; рядом `SUPPORT_TITLE` = «Наш Boosty»,
    `SUPPORT_TEXT`, `SUPPORT_CTA`).
 2. `apps/client/src/components/SupportProject.tsx` — `SupportProjectLink`
-   (href и обработчик внешнего браузера), модалка «Наш Boosty» и карточка
-   в настройках берут URL/тексты из `support.ts`.
+   (href и обработчик внешнего браузера), модалка «Наш Boosty», карточка
+   `SupportProjectCard` и `BoostyPerksCard` («Связь на Boosty») берут
+   URL/тексты из `support.ts`.
 3. `apps/client/src/components/Sidebar.tsx` — кнопка-пилюля «Наш Boosty»
    внизу списка чатов (открывает модалку, наружу не ходит).
 4. `apps/client/src/components/SettingsScreen.tsx` — монтирует
-   `<SupportProjectCard />` в разделе настроек.
-5. `crates/server/src/download_page.rs` — `const BOOSTY_URL` на публичной
+   `<SupportProjectCard />` и `<BoostyPerksCard />` в разделе настроек
+   (девлоги, ранние беты, темы, Админ-пак).
+5. `apps/client/src/components/CreateServerWizard.tsx` — «Не хочу
+   разбираться сам» и кнопка «Настроить сервер под ключ (Boosty)»
+   (stage 1C).
+6. `apps/client/src/components/LocalServerPanel.tsx` — блок «Админ-пак на
+   Boosty» (автобэкапы и мониторинг сервера) в карточке «Мой сервер».
+7. `crates/server/src/download_page.rs` — `const BOOSTY_URL` на публичной
    странице `/download` (сервер рендерит её сам, поэтому константа есть и
    в Rust).
-6. `deploy/svyaz-server.service.example` (поле `Documentation`) и
+8. `deploy/svyaz-server.service.example` (поле `Documentation`) и
    `README.md` — операторские документы; меняются вместе с константой.
 
 Правила: кнопка называется **«Наш Boosty»**; никаких «Поддержать проект»,
 Сбера, банковских ссылок, попапов при старте и навязчивых напоминаний.
 Клиент открывает ссылку только через `openExternal` (системный браузер),
 WebView никуда не навигируется. `apps/client/tests/*` не должны содержать
-старых платёжных URL.
+старых платёжных URL, а `boosty.to` встречается только в `support.ts`
+(проверяется `tests/localServerStart.test.mjs`).
 
 ## 10. Развёртывание узла (шаблон)
 
@@ -627,8 +709,12 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
   на `127.0.0.1:8443`; UDP-порты `3578/3579` и relay-диапазон открываются
   в фаерволе.
 * Env: `SVYAZ_BIND`/`_PORT`/`_DATA_DIR` — основные (они же в шаблонах),
-  `MESSENGER_*` и `MESSEGER_*` — алиасы для совместимости. Операторские
+  `MESSENGER_*` и `MESSEGER_*` — алиасы для совместимости. CLI сервера:
+  `--bind-host`/`--bind` (= `SVYAZ_BIND_ADDR`), `--port`, `--data-dir`,
+  `--setup-info-file` (= `SVYAZ_SETUP_INFO_FILE`, stage 1C),
+  `--print-setup`, `--help`. Операторские
   имена: `SVYAZ_NODE_NAME`, `SVYAZ_REGISTRATION_MODE`,
+  `SVYAZ_UPNP_ENABLED` (дефолт `false`; desktop-sidecar ставит `1`),
   `SVYAZ_ANNOUNCEMENTS_ENABLED`, `SVYAZ_PUBLIC_URL`, `SVYAZ_WEB_DIR`
   (всегда читается первым; `MESSEGER_WEB_DIR`/`MESSENGER_WEB_DIR` — алиасы),
   `SVYAZ_FEDERATION_MODE` (`off`/`allowlist`/`open`),
@@ -681,3 +767,15 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
 * Смена `identifier` не переписывает уже сгенерированный
   `src-tauri/gen/android` — проект перегенерировать, иначе в APK останется
   старый `applicationId`.
+* Sidecar: `src-tauri/binaries/` пуст в git, `bundle.externalBin` включает
+  только релизный `build.rs` (`SVYAZ_BUNDLE_SIDECAR=1`); не добавлять его в
+  `tauri.conf.json`, иначе `cargo check`/`dev` упадут на отсутствующем файле.
+  Имя ассета должно совпадать с target triple (`svyaz-server-<triple>.exe`).
+* `--setup-info-file` — только для каталога профиля (там токен первой
+  настройки); не писать в репозиторий и не логировать содержимое. После claim
+  файл обновляет сам сервер, клиент никогда не хранит токен.
+* Трей: tooltip принадлежит unread-бейджу (`set_unread_badge`); статус узла
+  писать в отдельный пункт меню (`tray_node_status`), не в tooltip — иначе
+  два писателя затирают друг друга.
+* Новый frontend-тест добавляется в явный список `package.json` →
+  `scripts.test` (там перечислены файлы, а не глоб).

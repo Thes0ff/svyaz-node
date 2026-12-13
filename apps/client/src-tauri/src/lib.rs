@@ -36,9 +36,53 @@ use window_state::{close_action, exit_action, CloseAction, ExitAction};
 #[cfg(desktop)]
 mod afk;
 #[cfg(desktop)]
+mod local_server;
+#[cfg(desktop)]
 mod unread_indicator;
 #[cfg(desktop)]
 use unread_indicator::{BadgeRenderer, RgbaIcon};
+
+/// Android/iOS never spawn a node: the same command names exist so the shared
+/// handler list compiles, and every call answers with a clear refusal. The UI
+/// hides the desktop-only «Запустить на этом ПК» path on mobile anyway.
+#[cfg(not(desktop))]
+mod local_server {
+    use serde_json::Value;
+
+    fn unavailable() -> Result<Value, String> {
+        Err("Локальный сервер можно запустить только на компьютере".to_string())
+    }
+
+    #[tauri::command]
+    pub async fn local_server_status() -> Result<Value, String> {
+        unavailable()
+    }
+
+    #[tauri::command]
+    pub async fn local_server_start() -> Result<Value, String> {
+        unavailable()
+    }
+
+    #[tauri::command]
+    pub async fn local_server_stop() -> Result<Value, String> {
+        unavailable()
+    }
+
+    #[tauri::command]
+    pub async fn local_server_restart() -> Result<Value, String> {
+        unavailable()
+    }
+
+    #[tauri::command]
+    pub async fn local_server_update_config(_config: Value) -> Result<Value, String> {
+        unavailable()
+    }
+
+    #[tauri::command]
+    pub async fn local_server_pick_data_dir() -> Result<Option<String>, String> {
+        Err("Локальный сервер можно запустить только на компьютере".to_string())
+    }
+}
 
 struct AppState {
     engine: Arc<Engine>,
@@ -3803,9 +3847,18 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let open = MenuItem::with_id(app, "tray_open", "Открыть Связь", true, None::<&str>)?;
+    // Disabled row: a status line, not a command. `local_server` updates it.
+    let node = MenuItem::with_id(
+        app,
+        "tray_node_status",
+        "Мой сервер: —",
+        false,
+        None::<&str>,
+    )?;
+    local_server::register_tray_item(node.clone());
     let collapse = MenuItem::with_id(app, "tray_collapse", "Свернуть в трей", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "tray_quit", "Выйти", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &collapse, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &node, &collapse, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("messeger-tray")
         .menu(&menu)
@@ -3817,6 +3870,9 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             "tray_quit" => {
                 EXPLICIT_QUIT.store(true, std::sync::atomic::Ordering::SeqCst);
                 app.state::<AppState>().engine.stop_native_call();
+                // A node started by this client must not survive it: leaving an
+                // orphaned `svyaz-server` would hold port 8088 for the next run.
+                local_server::stop_on_exit(app);
                 if let Some(toast) = app.get_webview_window("toast") {
                     let _ = toast.close();
                 }
@@ -3946,7 +4002,8 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init());
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_dialog::init());
     let app_builder = builder
         .on_window_event(|window, event| {
             // `window` is only touched on desktop; mobile has no tray to hide into.
@@ -4046,6 +4103,8 @@ pub fn run() {
                 // Remember where the WebView2 profile lives so the window can be
                 // rebuilt after a cold-tray destroy without touching C:.
                 app.manage(DesktopShell::new(profile_dir.clone()));
+                // Stage 1C: supervisor for the optional embedded node.
+                app.manage(local_server::LocalServerState::new(profile_dir.clone()));
                 // Badge/AFK state lives in Rust so a cold tray (no WebView) still
                 // keeps the tray icon and tooltip current.
                 app.manage(DesktopUnread::new(base_desktop_icon(app.handle())));
@@ -4099,6 +4158,10 @@ pub fn run() {
                 // The tray was just created, so the initial badge/tooltip from the
                 // saved profile can be applied now.
                 refresh_desktop_unread(app.handle());
+                // The embedded node is a background service: start it again when
+                // the user left it on, then show its state in the tray tooltip.
+                local_server::spawn_autostart(app.handle().clone());
+                local_server::refresh_tray(app.handle());
 
                 // Clicking a system notification brings a hidden/tray window back;
                 // when the notification was about a chat, open it once the UI is
@@ -4330,6 +4393,12 @@ pub fn run() {
             install_desktop_update,
             get_autostart_enabled,
             set_autostart_enabled,
+            local_server::local_server_status,
+            local_server::local_server_start,
+            local_server::local_server_stop,
+            local_server::local_server_restart,
+            local_server::local_server_update_config,
+            local_server::local_server_pick_data_dir,
             notification_permission,
             request_notification_permission,
             show_desktop_toast,
@@ -4421,6 +4490,8 @@ pub fn run() {
                     state.engine.stop_native_call();
                     state.engine.checkpoint_db();
                 }
+                // Also covers a crash/OS log-off path that skips «Выйти».
+                local_server::stop_on_exit(app_handle);
             }
             _ => {}
         });
