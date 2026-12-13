@@ -14,6 +14,8 @@
 # What it does, in order:
 #   1. detects the CPU architecture (x86_64 / aarch64) and downloads the release
 #      binary (bare files named `svyaz-server-linux-<arch>`, see below),
+#   1b. when the release also ships `svyaz-web-dist.tar.gz`, unpacks the browser
+#      client into /opt/svyaz/web (a binary-only release still installs),
 #   2. creates the `svyaz` system user and `/var/lib/svyaz`,
 #   3. resolves the public address (interactive prompt on a TTY),
 #   4. writes `/etc/svyaz/server.env`, installs and starts the systemd unit,
@@ -25,11 +27,12 @@
 set -euo pipefail
 
 # Release assets expected at `<SVYAZ_RELEASE_URL>/<asset>` (GitHub Releases
-# "latest download" by default). The server release pipeline is not wired into
-# CI yet — the binary is built locally with `cargo zigbuild` — so this naming is
-# the contract for when it is:
-#   svyaz-server-linux-x86_64     (x86_64-unknown-linux-musl)
-#   svyaz-server-linux-aarch64    (aarch64-unknown-linux-musl)
+# "latest download" by default). These names are the contract with
+# `.github/workflows/release-server.yml`:
+#   svyaz-server-linux-x86_64     (x86_64-unknown-linux-musl, bare executable)
+#   svyaz-server-linux-aarch64    (aarch64-unknown-linux-musl, bare executable)
+#   svyaz-web-dist.tar.gz         optional PWA bundle (`pnpm build:web`)
+#   SHA256SUMS.txt                checksums of the three above
 RELEASE_URL="${SVYAZ_RELEASE_URL:-https://github.com/svyaz-node/svyaz-node/releases/latest/download}"
 NODE_NAME="${SVYAZ_NODE_NAME:-Узел Связь}"
 REGISTRATION_MODE="${SVYAZ_REGISTRATION_MODE:-invite_only}"
@@ -40,6 +43,9 @@ OPT_DIR="/opt/svyaz"
 ENV_FILE="/etc/svyaz/server.env"
 UNIT_FILE="/etc/systemd/system/svyaz-server.service"
 BINARY="${OPT_DIR}/svyaz-server"
+WEB_DIR="${OPT_DIR}/web"
+WEB_ASSET="svyaz-web-dist.tar.gz"
+WEB_INSTALLED=0
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
@@ -58,11 +64,39 @@ command -v curl >/dev/null 2>&1 || die "нужен curl (apt-get install -y curl
 
 say "Скачиваю svyaz-server для ${ARCH}…"
 install -d -m 0755 "${OPT_DIR}"
-TMP_BIN="$(mktemp)"
-trap 'rm -f "${TMP_BIN}"' EXIT
+TMP_DIR="$(mktemp -d)"
+TMP_BIN="${TMP_DIR}/${ASSET}"
+trap 'rm -rf "${TMP_DIR}"' EXIT
 curl -fL --retry 3 --retry-delay 2 -o "${TMP_BIN}" "${RELEASE_URL}/${ASSET}" \
   || die "не удалось скачать ${RELEASE_URL}/${ASSET} (проверьте SVYAZ_RELEASE_URL)"
 install -m 0755 "${TMP_BIN}" "${BINARY}"
+
+# --- 1b. browser client (PWA, optional) -------------------------------------
+# The node is fully usable without the web UI (it keeps serving the API and the
+# mobile/desktop clients), so a missing asset is not an error: an older or
+# minimal release still installs. When the tarball is there, the service gets
+# `SVYAZ_WEB_DIR` and the node serves the messenger in a browser as well.
+WEB_ARCHIVE="${TMP_DIR}/${WEB_ASSET}"
+if curl -fsSL --retry 2 --retry-delay 2 -o "${WEB_ARCHIVE}" \
+     "${RELEASE_URL}/${WEB_ASSET}" 2>/dev/null \
+   && tar -tzf "${WEB_ARCHIVE}" >/dev/null 2>&1; then
+  rm -rf "${WEB_DIR}"
+  install -d -m 0755 "${WEB_DIR}"
+  tar -xzf "${WEB_ARCHIVE}" -C "${WEB_DIR}"
+  WEB_INSTALLED=1
+  say "Веб-клиент (PWA): ${WEB_DIR}"
+else
+  say "В релизе нет веб-клиента — узел будет отдавать только API."
+fi
+
+# --- 1c. checksums (only when the release publishes them) --------------------
+# `SHA256SUMS.txt` is written by the release workflow. An older release without
+# it still installs; a published checksum that does not match aborts the run.
+if curl -fsSL --retry 2 -o "${TMP_DIR}/SHA256SUMS.txt" \
+     "${RELEASE_URL}/SHA256SUMS.txt" 2>/dev/null; then
+  ( cd "${TMP_DIR}" && sha256sum -c --ignore-missing SHA256SUMS.txt ) \
+    || die "контрольная сумма не совпала — скачивание повреждено, повторите"
+fi
 
 # --- 2. user and directories ------------------------------------------------
 if ! id svyaz >/dev/null 2>&1; then
@@ -143,15 +177,22 @@ EOF
     if [ -n "${PUBLIC_URL}" ]; then
       printf 'SVYAZ_PUBLIC_URL="%s"\n' "${PUBLIC_URL}"
     fi
+    if [ "${WEB_INSTALLED}" = "1" ]; then
+      printf 'SVYAZ_WEB_DIR=%s\n' "${WEB_DIR}"
+    fi
     printf 'RUST_LOG=info\n'
   } >"${ENV_FILE}"
   chown root:svyaz "${ENV_FILE}"
   chmod 0640 "${ENV_FILE}"
 else
   # Existing install: only persist a public URL that is still missing/entered
-  # now. Everything else in the operator's file stays untouched.
+  # now, and enable the web UI when this run actually installed it. Everything
+  # else in the operator's file stays untouched.
   if [ -n "${PUBLIC_URL}" ]; then
     set_env_var "${ENV_FILE}" SVYAZ_PUBLIC_URL "${PUBLIC_URL}"
+  fi
+  if [ "${WEB_INSTALLED}" = "1" ]; then
+    set_env_var "${ENV_FILE}" SVYAZ_WEB_DIR "${WEB_DIR}"
   fi
 fi
 
@@ -219,6 +260,11 @@ fi
 
 say ""
 say "Порты: ${HTTP_PORT}/tcp (HTTP), 3578/udp и 3579/udp (звонки)."
+if [ "${WEB_INSTALLED}" = "1" ]; then
+  say "Веб-версия: https://<ваш адрес>/ (PWA в ${WEB_DIR})."
+else
+  say "Веб-версия не установлена: узел отдаёт только API и подключения клиентов."
+fi
 say "Откройте их в фаерволе провайдера и на сервере, например:"
 say "  ufw allow ${HTTP_PORT}/tcp && ufw allow 3578/udp && ufw allow 3579/udp"
 say ""

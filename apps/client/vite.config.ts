@@ -2,6 +2,12 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
 // Thin UI only: all business logic lives in Rust (crates/client-core).
+//
+// `pnpm dev` serves the UI from Vite, so `/api` and `/ws` are proxied to the
+// dev node and the page stays same-origin: no CORS exception and no absolute
+// backend URL in the client. Override the target with SVYAZ_DEV_PROXY.
+const devBackend = process.env.SVYAZ_DEV_PROXY || "http://127.0.0.1:8088";
+
 export default defineConfig({
   plugins: [react()],
   clearScreen: false,
@@ -9,6 +15,10 @@ export default defineConfig({
     port: 5179,
     strictPort: true,
     host: "127.0.0.1",
+    proxy: {
+      "/api": { target: devBackend, changeOrigin: true },
+      "/ws": { target: devBackend, ws: true, changeOrigin: true },
+    },
     watch: {
       // `tauri dev` writes the binary and the WebView2 profile inside
       // `src-tauri/`. WebView2 keeps its Cookies/Local State files locked, and

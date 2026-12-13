@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# «Связь» node in one container: build the Rust binary, then ship it on a small
-# Debian base with the data directory as a volume.
+# «Связь» node in one container: build the Rust binary and the browser client,
+# then ship them on a small Debian base with the data directory as a volume.
 #
 #   docker build -t svyaz-server .
 #   docker run -d --name svyaz \
@@ -21,6 +21,24 @@ WORKDIR /src
 COPY . .
 RUN cargo build --release -p messeger-server
 
+# ---- web (PWA) stage -------------------------------------------------------
+# The node serves the browser client from `SVYAZ_WEB_DIR`, so building it here
+# gives `docker run` both the API and the messenger UI. The lockfile lives in
+# `apps/client` (a one-package pnpm workspace), and Corepack ships with Node.
+FROM node:22-slim AS web
+# Corepack ships with Node and pins the package manager the lockfile was written
+# with. The `npm` fallback covers old Corepack builds whose signing keys are
+# stale (it fails before installing anything, so pnpm is never half-configured).
+RUN corepack enable && corepack install --global pnpm@10 \
+ || npm install --global pnpm@10
+WORKDIR /src/apps/client
+# Install first, with only the manifests in the layer, so a source edit does not
+# re-resolve the dependency tree.
+COPY apps/client/package.json apps/client/pnpm-lock.yaml apps/client/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY apps/client/ ./
+RUN pnpm build:web
+
 # ---- runtime stage ---------------------------------------------------------
 FROM debian:bookworm-slim
 
@@ -33,10 +51,15 @@ RUN apt-get update \
  && chown -R svyaz:svyaz /var/lib/svyaz
 
 COPY --from=build /src/target/release/svyaz-server /usr/local/bin/svyaz-server
+# Browser client (PWA). `chmod` keeps it readable when the build ran with a
+# stricter umask; the service user only ever reads it.
+COPY --from=web /src/apps/client/dist-web /usr/share/svyaz/web
+RUN chmod -R a+rX /usr/share/svyaz/web
 
 ENV SVYAZ_BIND=0.0.0.0 \
     SVYAZ_PORT=8443 \
     SVYAZ_DATA_DIR=/var/lib/svyaz \
+    SVYAZ_WEB_DIR=/usr/share/svyaz/web \
     SVYAZ_REGISTRATION_MODE=invite_only \
     SVYAZ_ANNOUNCEMENTS_ENABLED=1 \
     RUST_LOG=info

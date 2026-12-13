@@ -1,0 +1,169 @@
+name: Server release
+
+# Builds the static Linux binaries the installer expects and publishes them.
+#
+# Contract with `deploy/install.sh` (do not rename without updating it):
+#   svyaz-server-linux-x86_64      x86_64-unknown-linux-musl, bare executable
+#   svyaz-server-linux-aarch64     aarch64-unknown-linux-musl, bare executable
+#   svyaz-web-dist.tar.gz          `pnpm build:web` output, unpacked to /opt/svyaz/web
+#   SHA256SUMS.txt                 checksums of the three assets above
+#
+# A tag `v*` publishes them to the GitHub Release with the same name (which is
+# what `releases/latest/download/...` resolves to). `workflow_dispatch` is a
+# dry run: the very same files are attached to the Actions run instead, so the
+# pipeline can be validated before tagging.
+#
+# Musl keeps the node dependency-free: no glibc version to match, no OpenSSL,
+# no shared libs. `cargo zigbuild` supplies the C compiler/linker that `ring`,
+# zlib and bundled SQLite still need on a foreign architecture.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # The repository's `.cargo/config.toml` points at the Windows development
+  # disk; the runner must write into the checkout instead.
+  CARGO_TARGET_DIR: target
+
+jobs:
+  server:
+    name: Build ${{ matrix.asset }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            asset: svyaz-server-linux-x86_64
+          - target: aarch64-unknown-linux-musl
+            asset: svyaz-server-linux-aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Zig (C cross compiler for musl)
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild --locked
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build static server
+        run: cargo zigbuild --release -p messeger-server --target ${{ matrix.target }}
+
+      - name: Stage asset
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/svyaz-server" "dist/${{ matrix.asset }}"
+          chmod 0755 "dist/${{ matrix.asset }}"
+          file "dist/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  web:
+    name: Build PWA bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/client/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: apps/client
+        run: pnpm install --frozen-lockfile
+
+      - name: Build browser client
+        working-directory: apps/client
+        run: pnpm build:web
+
+      - name: Pack web bundle
+        run: |
+          mkdir -p dist
+          # The archive unpacks to the web root itself (index.html at the top),
+          # which is what install.sh and SVYAZ_WEB_DIR expect.
+          tar -czf dist/svyaz-web-dist.tar.gz -C apps/client/dist-web .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: svyaz-web-dist
+          path: dist/svyaz-web-dist.tar.gz
+          if-no-files-found: error
+
+  package:
+    name: Checksums
+    needs: [server, web]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum svyaz-server-linux-x86_64 \
+                    svyaz-server-linux-aarch64 \
+                    svyaz-web-dist.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: svyaz-server-release
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: svyaz-server-release
+          path: dist
+
+      - name: Upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" \
+                 --title "Связь $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'

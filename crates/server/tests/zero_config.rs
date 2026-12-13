@@ -401,6 +401,62 @@ fn setup_banner_warns_about_a_private_address() {
     );
 }
 
+/// With `SVYAZ_WEB_DIR` set the node also serves the built PWA: `/` and a
+/// route-looking path both answer `200` with `index.html`, while API paths are
+/// never shadowed — the signed node info stays JSON and an unknown API route is
+/// a real 404, not the SPA shell.
+#[tokio::test]
+async fn web_dir_serves_the_pwa_without_shadowing_api_routes() {
+    let dir = tempfile::tempdir().expect("server dir");
+    let web = tempfile::tempdir().expect("web dir");
+    std::fs::write(
+        web.path().join("index.html"),
+        "<!doctype html><html><body>Связь</body></html>",
+    )
+    .expect("index.html");
+    let mut config = config(dir.path());
+    config.web_dir = Some(web.path().to_path_buf());
+    let (base, _handle) = spawn_server(config).await;
+    let client = reqwest::Client::new();
+
+    let root = client.get(format!("{base}/")).send().await.expect("root");
+    assert_eq!(root.status(), reqwest::StatusCode::OK);
+    assert_eq!(root.headers()[reqwest::header::CONTENT_TYPE], "text/html");
+    assert!(root.text().await.expect("root body").contains("Связь"));
+
+    // A client-side route is the SPA router's job, so the shell is returned.
+    let spa = client
+        .get(format!("{base}/chats/42"))
+        .send()
+        .await
+        .expect("spa route");
+    assert_eq!(spa.status(), reqwest::StatusCode::OK);
+    assert!(spa.text().await.expect("spa body").contains("Связь"));
+
+    // The API stays the API: node info is still signed JSON.
+    let info = fetch_node_info(&client, &base).await;
+    assert!(info.setup_required);
+    assert!(verify_signature(
+        &info.public_key,
+        &info.signing_payload(),
+        &info.signature
+    ));
+
+    // An unknown `/api` path is a real 404 — never the PWA shell, which would
+    // turn a typo into a 200 and confuse every client error path.
+    let missing = client
+        .get(format!("{base}/api/does-not-exist"))
+        .send()
+        .await
+        .expect("missing api route");
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    let body = missing.text().await.expect("missing body");
+    assert!(
+        !body.contains("Связь"),
+        "unknown API route must not return the SPA shell: {body}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------

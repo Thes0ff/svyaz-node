@@ -309,7 +309,9 @@ impl ServerConfig {
         };
         cfg.apns = apns::ApnsConfig::from_env();
         cfg.fcm = fcm::FcmConfig::from_env();
-        cfg.web_dir = env_any(&["MESSEGER_WEB_DIR", "MESSENGER_WEB_DIR"])
+        // `SVYAZ_WEB_DIR` is the operator-facing name; the two legacy spellings
+        // stay supported for existing deployments and templates.
+        cfg.web_dir = env_any(&["SVYAZ_WEB_DIR", "MESSEGER_WEB_DIR", "MESSENGER_WEB_DIR"])
             .ok()
             .map(|raw| raw.trim().to_string())
             .filter(|raw| !raw.is_empty())
@@ -630,6 +632,22 @@ pub async fn run(config: ServerConfig) -> Result<()> {
         );
     }
     info!("  data dir : {}", config.data_dir.display());
+    // The PWA is optional: a bare binary is a pure JSON relay. Say which way
+    // this node is configured, and warn (instead of 404-ing mysteriously) when
+    // the operator pointed at a directory that has no `index.html` yet.
+    match config.web_dir.as_deref() {
+        Some(dir) if dir.join("index.html").is_file() => {
+            info!("  web UI   : {}", dir.display());
+        }
+        Some(dir) => {
+            warn!(
+                "  web UI   : {} has no index.html — build it with `pnpm build:web` \
+                 and point SVYAZ_WEB_DIR at `apps/client/dist-web`",
+                dir.display()
+            );
+        }
+        None => info!("  web UI   : disabled (SVYAZ_WEB_DIR is not set)"),
+    }
     info!(
         "  node     : {} ({})",
         state.node.node_id(),

@@ -7,7 +7,9 @@ name: Docker image
 # the whole workspace fast; the first run compiles every Rust dependency.
 #
 # The `paths` filters cover what can change the image: the Dockerfile itself,
-# the dependency graph (Cargo.toml/Cargo.lock) and the crates it builds.
+# the dependency graph (Cargo.toml/Cargo.lock), the crates it builds, and the
+# browser client the web stage bundles. Native-only client files (`src-tauri`)
+# and tests do not affect the web bundle and are excluded.
 # `workflow_dispatch` allows a manual run before changing anything else.
 #
 # The image is built for the runner's own architecture (linux/amd64). The
@@ -22,6 +24,11 @@ on:
       - Cargo.toml
       - Cargo.lock
       - "crates/**"
+      - "apps/client/**"
+      - "!apps/client/src-tauri/**"
+      - "!apps/client/tests/**"
+      - "!apps/client/dist/**"
+      - "!apps/client/dist-web/**"
       - ".github/workflows/docker.yml"
   pull_request:
     paths:
@@ -30,6 +37,11 @@ on:
       - Cargo.toml
       - Cargo.lock
       - "crates/**"
+      - "apps/client/**"
+      - "!apps/client/src-tauri/**"
+      - "!apps/client/tests/**"
+      - "!apps/client/dist/**"
+      - "!apps/client/dist-web/**"
       - ".github/workflows/docker.yml"
   workflow_dispatch:
 

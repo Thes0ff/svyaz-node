@@ -197,6 +197,9 @@ pnpm build:web      # dist-web/ для PWA
 * Адрес сервера: `default_server_url()` берёт `MESSEGER_DEV_SERVER_URL`
   (только dev) → `MESSEGER_SERVER_URL` (вшит при сборке) →
   `http://127.0.0.1:8088`. Релиз с dev-адресом не собирать.
+* `pnpm dev` (Tauri-UI) и `pnpm dev:web` (PWA) проксируют `/api` и `/ws` на
+  `SVYAZ_DEV_PROXY` (по умолчанию `http://127.0.0.1:8088`), поэтому в
+  разработке страница same-origin и не требует CORS-настроек узла.
 * Первый запуск (stage 1A): `<data_dir>/node_identity.key` — постоянный
   Ed25519-ключ узла (создаётся один раз, 0600); `node_id` = `svyaz1` +
   base32(blake3(домен‖pubkey)[..16]), отпечаток `XXXX-XXXX`.
@@ -361,21 +364,31 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
   переменными, что и сервис, поэтому QR всегда на нужном порту/адресе.
 * Обновление/повторный запуск идемпотентны: env-файл не перезаписывается,
   порт и `SVYAZ_PUBLIC_URL` из него переиспользуются.
-* Формат серверных релизов (контракт `install.sh`): голые бинарники
-  `svyaz-server-linux-x86_64` и `svyaz-server-linux-aarch64` (musl). CI
-  серверные релизы пока не собирает — они делаются локально, имя фиксировано
-  в комментарии `deploy/install.sh` и здесь.
+* Формат серверных релизов (контракт `install.sh` и
+  `.github/workflows/release-server.yml`): голые musl-бинарники
+  `svyaz-server-linux-x86_64` и `svyaz-server-linux-aarch64`, архив PWA
+  `svyaz-web-dist.tar.gz` (распаковывается в корень веб-каталога) и
+  `SHA256SUMS.txt`. Workflow собирает их `cargo zigbuild`; по тегу `v*`
+  публикует в GitHub Release (`releases/latest/download`), по
+  `workflow_dispatch` — только артефакты прогона. `install.sh` не требует
+  веб-архив: без него ставится только бинарник, с ним — распаковывает в
+  `/opt/svyaz/web` и дописывает `SVYAZ_WEB_DIR` в `server.env` (идемпотентно);
+  если релиз отдаёт `SHA256SUMS.txt`, скачанные файлы проверяются по нему.
 * CI: `.github/workflows/docker.yml` собирает `Dockerfile` на Linux-раннере
   (`docker/build-push-action`, `push: false`, кэш `type=gha`) на `push`/`pr`
-  при изменениях `Dockerfile`, `.dockerignore`, `Cargo.*`, `crates/**` и по
+  при изменениях `Dockerfile`, `.dockerignore`, `Cargo.*`, `crates/**`,
+  `apps/client/**` (без `src-tauri/**`, тестов и собранных `dist*`) и по
   `workflow_dispatch`.
-* Docker: `Dockerfile` (multi-stage, `debian:bookworm-slim`, non-root
-  `svyaz`, том `/var/lib/svyaz`, порты 8443/tcp, 3578/udp, 3579/udp);
+* Docker: `Dockerfile` (три этапа: Rust → `node:22-slim` собирает
+  `dist-web` → `debian:bookworm-slim`; non-root `svyaz`, том
+  `/var/lib/svyaz`, порты 8443/tcp, 3578/udp, 3579/udp);
   `ENV SVYAZ_BIND=0.0.0.0`, `SVYAZ_PORT=8443` (строго равен `EXPOSE`),
-  `SVYAZ_DATA_DIR=/var/lib/svyaz`; публичный домен передаётся как
+  `SVYAZ_DATA_DIR=/var/lib/svyaz`, `SVYAZ_WEB_DIR=/usr/share/svyaz/web`
+  (PWA уже внутри образа); публичный домен передаётся как
   `-e SVYAZ_PUBLIC_URL=https://…`. `.dockerignore` убирает
-  `.cargo`/`target`/`node_modules`/`gen` — `.cargo` содержит Windows-путь
-  `target-dir` и ломает сборку в образе.
+  `.cargo`/`target`/`node_modules`/`dist*`/`src-tauri/{target,gen}` — `.cargo`
+  содержит Windows-путь `target-dir` и ломает сборку в образе, а локальные
+  бандлы и `gen/` не должны попадать в контекст.
 * Сборка сервера — локально, на узле Rust не ставить:
   `cargo zigbuild --release -p messeger-server --target x86_64-unknown-linux-musl`
   (бинарник `svyaz-server`).
@@ -391,10 +404,13 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
 * Env: `SVYAZ_BIND`/`_PORT`/`_DATA_DIR` — основные (они же в шаблонах),
   `MESSENGER_*` и `MESSEGER_*` — алиасы для совместимости. Операторские
   имена: `SVYAZ_NODE_NAME`, `SVYAZ_REGISTRATION_MODE`,
-  `SVYAZ_ANNOUNCEMENTS_ENABLED`, `SVYAZ_PUBLIC_URL`; алиасы `MESSEGER_*`
-  (`PUBLIC_URL`, `WEB_DIR`, `REQUIRE_INVITE`, `TURN_*`, `APNS_*`,
-  `VAPID_*`, `BOOTSTRAP_INVITE`, `SUPER_ADMIN_USERNAMES`). Секреты — только
-  в `server.env` на узле.
+  `SVYAZ_ANNOUNCEMENTS_ENABLED`, `SVYAZ_PUBLIC_URL`, `SVYAZ_WEB_DIR`
+  (всегда первым читается; `MESSEGER_WEB_DIR`/`MESSENGER_WEB_DIR` — алиасы);
+  алиасы `MESSEGER_*` (`PUBLIC_URL`, `WEB_DIR`, `REQUIRE_INVITE`, `TURN_*`,
+  `APNS_*`, `VAPID_*`, `BOOTSTRAP_INVITE`, `SUPER_ADMIN_USERNAMES`). Секреты —
+  только в `server.env` на узле. При старте сервер пишет `web UI : <path>`
+  либо `WARN`, если в указанном каталоге нет `index.html`, и `web UI :
+  disabled`, если переменная не задана.
 * Пустая БД: первый пользователь без инвайта становится админом.
 
 ## 11. Версии и релизы

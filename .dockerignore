@@ -11,8 +11,14 @@ target
 **/target
 node_modules
 **/node_modules
+
+# The web stage needs `apps/client` sources, manifests and the lockfile, but it
+# must not inherit a locally built bundle or a generated Tauri/Android project:
+# those are platform-specific and larger than the whole dependency graph.
 apps/client/dist
 apps/client/dist-web
+apps/client/src-tauri/target
 apps/client/src-tauri/gen
+
 assets
 *.log

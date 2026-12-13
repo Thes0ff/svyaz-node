@@ -13,6 +13,7 @@
 #                                APNS_*, SUPER_ADMIN_USERNAMES, PUBLIC_URL, ...
 #   /var/lib/svyaz/              SQLite, tmp_relay/, releases/, search data
 #   /opt/svyaz/web/              `pnpm build:web` output served as the PWA
+#                                (optional; enable with SVYAZ_WEB_DIR below)
 #
 # The first start creates `<data_dir>/node_identity.key`, issues a one-time
 # administrator token and prints the `svyaz-node://setup?…` link with a QR code
@@ -48,6 +49,10 @@ Environment=SVYAZ_DATA_DIR=/var/lib/svyaz
 Environment=SVYAZ_REGISTRATION_MODE=invite_only
 # Built-in «Объявления узла» channel for every account of this node.
 Environment=SVYAZ_ANNOUNCEMENTS_ENABLED=1
+# Optional built PWA (`pnpm build:web` output, or `svyaz-web-dist.tar.gz`
+# unpacked here). Without it the node serves the API only and the browser gets
+# a plain 404 instead of the messenger UI. Legacy MESSEGER_WEB_DIR still works.
+# Environment=SVYAZ_WEB_DIR=/opt/svyaz/web
 # Public origin of this node. Without it the first-run QR advertises the local
 # address and the banner asks the operator to pin it:
 # Environment=SVYAZ_PUBLIC_URL=https://chat.example.com
