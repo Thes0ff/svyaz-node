@@ -1507,6 +1507,40 @@ impl ClientDb {
 
     /// Store the avatar pointer returned by the relay. The bytes stay on the
     /// server; the client only keeps the content-addressed `(id, hash)` pair.
+    /// Stage 4A: a verified `ContactMigrated` moved a direct peer to a new home
+    /// node. Keep the local chat id and history, only refresh the badge and the
+    /// display title when it still looked like the old handle.
+    pub fn apply_contact_migrated(
+        &self,
+        chat_id: &str,
+        new_node_id: &str,
+        new_node_name: &str,
+        new_title: &str,
+        old_handle: &str,
+        old_username: &str,
+    ) -> ClientDbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE chats
+                SET peer_node_id = ?2,
+                    peer_node_name = CASE WHEN ?3 <> '' THEN ?3 ELSE peer_node_name END,
+                    title = CASE
+                        WHEN title = ?5 OR title = ?6 OR title = '' THEN ?4
+                        ELSE title
+                    END
+              WHERE id = ?1 AND kind = 'direct'",
+            params![
+                chat_id,
+                new_node_id,
+                new_node_name,
+                new_title,
+                old_handle,
+                old_username
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn set_chat_avatar(
         &self,
         chat_id: &str,

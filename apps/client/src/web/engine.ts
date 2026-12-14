@@ -6,6 +6,7 @@
 // instead of SQLite) and transport plumbing (fetch/WebSocket instead of reqwest).
 
 import type {
+  AccountSnapshotData,
   AdminRecoveryCodeResponse,
   AdminUserDto,
   FeedbackReportDto,
@@ -29,18 +30,24 @@ import type {
   GroupInviteInfo,
   GroupInviteStatus,
   IceConfigResponse,
+  IdentityStatus,
   IceServerConfig,
   InviteCodeInfo,
   MediaCategoryCount,
   MediaPayload,
   MediaState,
   MessageLocation,
+  MigrateInResponse,
+  MigrateOutResponse,
+  MigrationCert,
+  MigrationPeerHint,
   MessageView,
   DirectorySearchResult,
   DownloadedFile,
   NodeSettings,
   AdminStorageStats,
   StoragePruneResult,
+  PortableIdentityRoot,
   PowParams,
   PowStamp,
   PresenceStatus,
@@ -51,6 +58,9 @@ import type {
   ReleaseInfo,
   SearchHit,
   SecurityStatus,
+  SnapshotChat,
+  SnapshotContact,
+  SnapshotGroup,
   ServerInfoResponse,
   SessionInfo,
   StorageStats,
@@ -227,6 +237,7 @@ export class WebEngine {
   readonly store = new WebStore();
 
   private identity: Identity | null = null;
+  private identityRoot: Identity | null = null;
   private deviceId = "";
   private deviceName = detectDeviceName();
   private me: UserDto | null = null;
@@ -265,6 +276,32 @@ export class WebEngine {
       await this.store.setSetting("identity_secret", secret);
     }
     this.identity = { secret_b64: secret, public_b64: await crypto.derivePublic(secret) };
+
+    // Stage 4A: permanent portable Ed25519 identity root key. Older profiles
+    // get their root created lazily; a corrupted pair is replaced atomically.
+    let rootSecret = this.store.getSetting("identity_root_secret");
+    let rootPublic = this.store.getSetting("identity_root_public");
+    let rootValid = false;
+    if (rootSecret && rootPublic) {
+      try {
+        const derived = await crypto.deriveIdentityRootPublic(rootSecret);
+        if (derived.trim() === rootPublic.trim()) {
+          this.identityRoot = { secret_b64: rootSecret, public_b64: derived.trim() };
+          rootValid = true;
+        }
+      } catch {
+        /* regenerate below */
+      }
+    }
+    if (!rootValid) {
+      const freshRoot = await crypto.generateIdentityRoot();
+      await this.store.setSetting("identity_root_secret", freshRoot.secret_b64);
+      await this.store.setSetting("identity_root_public", freshRoot.public_b64);
+      this.identityRoot = {
+        secret_b64: freshRoot.secret_b64,
+        public_b64: freshRoot.public_b64,
+      };
+    }
 
     let deviceId = this.store.getSetting("device_id");
     if (!deviceId) {
@@ -329,6 +366,11 @@ export class WebEngine {
     return this.identity;
   }
 
+  private requireIdentityRoot(): Identity {
+    if (!this.identityRoot) throw new Error("корневой ключ личности ещё не готов");
+    return this.identityRoot;
+  }
+
   async serverInfo(): Promise<ServerInfoResponse> {
     return this.api.get<ServerInfoResponse>("/api/server-info");
   }
@@ -338,21 +380,67 @@ export class WebEngine {
     return this.api.get(`/api/invites/validate/${encodeURIComponent(trimmed)}`);
   }
 
+  /** Stage 4A: best-effort proof of portable root key possession for auth. */
+  private async identityBindFields(username: string): Promise<Record<string, unknown>> {
+    const root = this.identityRoot;
+    if (!root) return {};
+    try {
+      const node = await this.api.get<{ node_id?: string }>("/api/node/info");
+      const nodeId = String(node.node_id ?? "").trim();
+      if (!nodeId) return {};
+      const timestamp = nowMs();
+      const signature = await crypto.signIdentityBind(
+        root.secret_b64,
+        username,
+        nodeId,
+        timestamp,
+      );
+      return {
+        identity_pubkey: root.public_b64,
+        identity_bind_timestamp: timestamp,
+        identity_bind_signature: signature,
+      };
+    } catch {
+      return {};
+    }
+  }
+
   async login(username: string, password: string): Promise<{ status: "done"; user: UserDto } | { status: "two_factor"; challenge_token: string }> {
     await this.init();
     const identity = this.requireIdentity();
+    const trimmed = username.trim();
+    const bind = await this.identityBindFields(trimmed);
     const body = {
-      username: username.trim(),
+      username: trimmed,
       password,
       public_key: identity.public_b64,
       device_name: this.deviceName,
       device_id: this.deviceId,
+      ...bind,
     };
-    const response = await this.api.post<LoginResponseDto | { requires_2fa: boolean; challenge_token: string }>(
-      "/api/auth/login",
-      body,
-    );
+    let response: LoginResponseDto | { requires_2fa: boolean; challenge_token: string };
+    try {
+      response = await this.api.post<LoginResponseDto | { requires_2fa: boolean; challenge_token: string }>(
+        "/api/auth/login",
+        body,
+      );
+    } catch (error) {
+      if (!isApiFailure(error) || error.code !== "identity_already_bound") throw error;
+      // The account is bound to its permanent identity: log in normally and
+      // leave the existing binding untouched.
+      response = await this.api.post<LoginResponseDto | { requires_2fa: boolean; challenge_token: string }>(
+        "/api/auth/login",
+        {
+          username: trimmed,
+          password,
+          public_key: identity.public_b64,
+          device_name: this.deviceName,
+          device_id: this.deviceId,
+        },
+      );
+    }
     if ("requires_2fa" in response && response.requires_2fa) {
+      await this.store.setSetting("pending_login_username", trimmed);
       return { status: "two_factor", challenge_token: response.challenge_token };
     }
     const data = response as LoginResponseDto;
@@ -362,13 +450,29 @@ export class WebEngine {
 
   async loginTwoFactor(challengeToken: string, code: string): Promise<UserDto> {
     const identity = this.requireIdentity();
-    const data = await this.api.post<LoginResponseDto>("/api/auth/login/2fa", {
+    const username = (this.store.getSetting("pending_login_username") ?? "").trim();
+    const bind = username ? await this.identityBindFields(username) : {};
+    const body = {
       challenge_token: challengeToken,
       code: code.trim(),
       public_key: identity.public_b64,
       device_name: this.deviceName,
       device_id: this.deviceId,
-    });
+      ...bind,
+    };
+    let data: LoginResponseDto;
+    try {
+      data = await this.api.post<LoginResponseDto>("/api/auth/login/2fa", body);
+    } catch (error) {
+      if (!isApiFailure(error) || error.code !== "identity_already_bound") throw error;
+      data = await this.api.post<LoginResponseDto>("/api/auth/login/2fa", {
+        challenge_token: challengeToken,
+        code: code.trim(),
+        public_key: identity.public_b64,
+        device_name: this.deviceName,
+        device_id: this.deviceId,
+      });
+    }
     return this.finishAuth(data);
   }
 
@@ -380,14 +484,17 @@ export class WebEngine {
   ): Promise<UserDto> {
     await this.init();
     const identity = this.requireIdentity();
+    const trimmed = username.trim();
+    const bind = await this.identityBindFields(trimmed);
     const data = await this.api.post<LoginResponseDto>("/api/auth/register", {
-      username: username.trim(),
+      username: trimmed,
       password,
       display_name: displayName?.trim() || null,
       public_key: identity.public_b64,
       invite_code: inviteCode?.trim() || null,
       device_name: this.deviceName,
       device_id: this.deviceId,
+      ...bind,
     });
     return this.finishAuth(data);
   }
@@ -415,6 +522,7 @@ export class WebEngine {
 
   private async finishAuth(data: LoginResponseDto): Promise<UserDto> {
     await this.store.setSetting("token", data.token);
+    await this.store.setSetting("pending_login_username", null);
     await this.store.setSetting("user", JSON.stringify(data.user));
     this.api.token = data.token;
     if (data.device_id && !this.store.getSetting("device_id")) {
@@ -422,6 +530,11 @@ export class WebEngine {
       await this.store.setSetting("device_id", data.device_id);
     }
     this.me = data.user;
+    // Stage 4A: lazily bind the portable identity root for older accounts;
+    // an account already bound to another root is left untouched.
+    await this.ensureIdentityBound().catch((error) => {
+      this.emit({ type: "log", data: { message: `identity bind: ${errorText(error)}` } });
+    });
     this.emit({ type: "auth", data: { user: data.user } });
     // Repair a lost device-key publication before peers ask for it.
     await this.ensureDeviceKeyPublished();
@@ -456,6 +569,9 @@ export class WebEngine {
       const user = await this.api.get<UserDto>("/api/me");
       this.me = user;
       await this.store.setSetting("user", JSON.stringify(user));
+      await this.ensureIdentityBound().catch((error) => {
+        this.emit({ type: "log", data: { message: `identity bind: ${errorText(error)}` } });
+      });
       this.emit({ type: "auth", data: { user } });
       // Restore is where a missed key publication gets noticed.
       await this.ensureDeviceKeyPublished();
@@ -724,6 +840,42 @@ export class WebEngine {
           if (this.activeChatId === chatId) this.activeChatId = null;
           this.emit({ type: "chat_removed", data: { chat_id: chatId } });
           this.emitChats();
+          break;
+        }
+        case "contact_migrated": {
+          const chatId = String(data.chat_id ?? "");
+          const contactId = String(data.contact_id ?? "");
+          const oldHandle = String(data.old_handle ?? "");
+          const newHandle = String(data.new_handle ?? "");
+          const oldNodeId = String(data.old_node_id ?? "");
+          const newNodeId = String(data.new_node_id ?? "");
+          const oldNodeName = String(data.old_node_name ?? "");
+          const newNodeName = String(data.new_node_name ?? "");
+          const migrationSeq = Number(data.migration_seq ?? 0);
+          const oldUsername = oldHandle.split("@")[0] || oldHandle;
+          await this.store.applyContactMigrated(
+            chatId,
+            newNodeId,
+            newNodeName,
+            newHandle,
+            oldHandle,
+            oldUsername,
+          );
+          this.emitChats();
+          this.emit({
+            type: "contact_migrated",
+            data: {
+              chat_id: chatId,
+              contact_id: contactId,
+              old_handle: oldHandle,
+              new_handle: newHandle,
+              old_node_id: oldNodeId,
+              new_node_id: newNodeId,
+              old_node_name: oldNodeName,
+              new_node_name: newNodeName,
+              migration_seq: migrationSeq,
+            },
+          });
           break;
         }
         case "group_invite_received":
@@ -3539,7 +3691,13 @@ export class WebEngine {
     const key = await crypto.createRecoveryKey();
     const verifier = await crypto.recoveryVerifier(key);
     const identity = this.requireIdentity();
-    const wrapped = await crypto.wrapIdentityForRecovery(key, this.deviceId, identity.secret_b64);
+    const root = this.requireIdentityRoot();
+    const wrapped = await crypto.wrapIdentityForRecoveryWithRoot(
+      key,
+      this.deviceId,
+      identity.secret_b64,
+      root.secret_b64,
+    );
     await this.api.put("/api/account/recovery-key", {
       current_password: currentPassword,
       auth_verifier: verifier,
@@ -3561,13 +3719,24 @@ export class WebEngine {
     return status;
   }
 
-  private async installIdentity(deviceId: string, secretB64: string): Promise<void> {
+  private async installIdentity(
+    deviceId: string,
+    secretB64: string,
+    rootSecretB64: string | null = null,
+  ): Promise<void> {
     if (!deviceId.trim()) throw new Error("пустой идентификатор устройства");
     const publicB64 = await crypto.derivePublic(secretB64);
     await this.store.setSetting("identity_secret", secretB64);
+    await this.store.setSetting("identity_public", publicB64);
     await this.store.setSetting("device_id", deviceId);
     this.identity = { secret_b64: secretB64, public_b64: publicB64 };
     this.deviceId = deviceId;
+    if (rootSecretB64 !== null) {
+      const rootPublic = await crypto.deriveIdentityRootPublic(rootSecretB64);
+      await this.store.setSetting("identity_root_secret", rootSecretB64);
+      await this.store.setSetting("identity_root_public", rootPublic);
+      this.identityRoot = { secret_b64: rootSecretB64, public_b64: rootPublic };
+    }
   }
 
   private async rebindCurrentSession(): Promise<void> {
@@ -3605,7 +3774,10 @@ export class WebEngine {
     this.api.token = result.session.token;
     let restored = false;
     if (result.identity_backup) {
-      await this.installIdentity(result.identity_backup.device_id, result.identity_backup.identity_secret);
+      await this.installIdentity(
+        result.identity_backup.device_id,
+        result.identity_backup.identity_secret,
+      );
       await this.rebindCurrentSession();
       restored = true;
     }
@@ -3631,7 +3803,11 @@ export class WebEngine {
     let restored = false;
     if (result.wrapped_backup) {
       const backup = await crypto.unwrapIdentityWithRecovery(recoveryKey.trim(), result.wrapped_backup);
-      await this.installIdentity(backup.device_id, backup.secret_b64);
+      await this.installIdentity(
+        backup.device_id,
+        backup.secret_b64,
+        backup.identity_root_secret ?? null,
+      );
       await this.rebindCurrentSession();
       restored = true;
     }
@@ -3644,7 +3820,13 @@ export class WebEngine {
 
   async exportIdentityBackup(password: string): Promise<string> {
     const identity = this.requireIdentity();
-    return crypto.exportBackup(password, this.deviceId, identity.secret_b64);
+    const root = this.requireIdentityRoot();
+    return crypto.exportBackupWithRoot(
+      password,
+      this.deviceId,
+      identity.secret_b64,
+      root.secret_b64,
+    );
   }
 
   async importIdentityBackup(backup: string, password: string): Promise<string> {
@@ -3656,7 +3838,342 @@ export class WebEngine {
       public_b64: await crypto.derivePublic(imported.secret_b64),
     };
     this.deviceId = imported.device_id;
+    if (imported.identity_root_secret) {
+      const rootPublic = await crypto.deriveIdentityRootPublic(imported.identity_root_secret);
+      await this.store.setSetting("identity_root_secret", imported.identity_root_secret);
+      await this.store.setSetting("identity_root_public", rootPublic);
+      this.identityRoot = { secret_b64: imported.identity_root_secret, public_b64: rootPublic };
+    }
     return imported.device_id;
+  }
+
+  // -- stage 4A: portable identity and migration ---------------------------
+
+  async portableIdentityRoot(): Promise<PortableIdentityRoot> {
+    await this.init();
+    const root = this.requireIdentityRoot();
+    return {
+      public_key: root.public_b64,
+      fingerprint: await crypto.identityRootFingerprint(root.public_b64),
+      identity_id: await crypto.identityRootId(root.public_b64),
+    };
+  }
+
+  async identityStatus(): Promise<IdentityStatus> {
+    return this.api.get<IdentityStatus>("/api/account/identity/status");
+  }
+
+  private async nodeId(): Promise<string> {
+    const node = await this.api.get<{ node_id?: string }>("/api/node/info");
+    return String(node.node_id ?? "").trim();
+  }
+
+  async bindIdentity(): Promise<IdentityStatus> {
+    const me = this.requireMe();
+    const nodeId = await this.nodeId();
+    if (!nodeId) throw new Error("узел не сообщил свой идентификатор");
+    const root = this.requireIdentityRoot();
+    const timestamp = nowMs();
+    const signature = await crypto.signIdentityBind(
+      root.secret_b64,
+      me.username,
+      nodeId,
+      timestamp,
+    );
+    return this.api.post<IdentityStatus>("/api/account/identity/bind", {
+      identity_pubkey: root.public_b64,
+      timestamp,
+      signature,
+    });
+  }
+
+  private async ensureIdentityBound(): Promise<void> {
+    if (!this.api.token || !this.identityRoot) return;
+    const status = await this.identityStatus();
+    const bound = (status.identity_pubkey ?? "").trim();
+    if (bound) {
+      if (bound !== this.identityRoot.public_b64) {
+        this.emit({
+          type: "log",
+          data: { message: "аккаунт уже привязан к другой переносимой личности" },
+        });
+      }
+      return;
+    }
+    await this.bindIdentity();
+  }
+
+  private static directChatHandle(chat: ChatView): string | null {
+    if (chat.kind !== "direct") return null;
+    const title = chat.title.trim();
+    if (!title) return null;
+    const node = (chat.peer_node_id ?? "").trim();
+    if (node) {
+      return title.includes("@") ? title : `${title}@${node}`;
+    }
+    return title;
+  }
+
+  /** Build the plaintext portable account snapshot; callers encrypt it. */
+  async buildAccountSnapshot(): Promise<AccountSnapshotData> {
+    await this.init();
+    const me = this.me;
+    const node = await this.api
+      .get<{ node_id?: string }>("/api/node/info")
+      .catch(() => null);
+    let status: IdentityStatus | null = null;
+    try {
+      status = await this.identityStatus();
+    } catch {
+      status = null;
+    }
+    const root = this.requireIdentityRoot();
+    const identity = this.requireIdentity();
+    const chats = this.store.listChats();
+    const contacts: SnapshotContact[] = [];
+    const snapshotChats: SnapshotChat[] = [];
+    const groups: SnapshotGroup[] = [];
+    for (const chat of chats) {
+      if (chat.kind === "direct") {
+        const derived = WebEngine.directChatHandle(chat);
+        let canonical = derived ?? "";
+        let displayName = chat.title;
+        let identityPubkey: string | null = null;
+        let nodeUrl: string | null = null;
+        if (derived) {
+          try {
+            const info = await this.resolveFederatedUser(derived);
+            canonical = info.canonical_handle;
+            if (info.user.display_name.trim()) displayName = info.user.display_name;
+            identityPubkey = info.identity_pubkey ?? null;
+            if (info.base_url.trim()) nodeUrl = info.base_url;
+          } catch {
+            /* offline: keep derived handle */
+          }
+        }
+        const accepted = chat.request_state === "none";
+        const peerHandle = canonical.trim() ? canonical : null;
+        snapshotChats.push({
+          chat_id: chat.id,
+          kind: chat.kind,
+          title: chat.title,
+          peer_handle: peerHandle,
+          peer_identity_pubkey: identityPubkey,
+          accepted,
+          local_alias: null,
+        });
+        if (accepted && peerHandle) {
+          contacts.push({
+            handle: canonical,
+            display_name: displayName,
+            identity_pubkey: identityPubkey,
+            node_url: nodeUrl,
+            local_alias: null,
+          });
+        }
+      } else {
+        if (chat.owner_node_id) {
+          let ownerNodeUrl = "";
+          try {
+            const groupStatus = await this.chatFederationStatus(chat.id);
+            ownerNodeUrl = groupStatus.owner_node_url ?? "";
+          } catch {
+            ownerNodeUrl = "";
+          }
+          groups.push({
+            chat_id: chat.id,
+            owner_node_id: chat.owner_node_id,
+            owner_node_url: ownerNodeUrl,
+            title: chat.title,
+            key_epoch: 0,
+          });
+        }
+        snapshotChats.push({
+          chat_id: chat.id,
+          kind: chat.kind,
+          title: chat.title,
+          peer_handle: null,
+          peer_identity_pubkey: null,
+          accepted: chat.request_state === "none",
+          local_alias: null,
+        });
+      }
+    }
+    return {
+      version: 1,
+      identity_pubkey: root.public_b64,
+      identity_root_secret: root.secret_b64,
+      old_username: me?.username ?? "",
+      old_node_id: node?.node_id?.trim() ?? "",
+      old_node_url: this.api.base,
+      device_id: this.deviceId,
+      identity_secret: identity.secret_b64,
+      migration_seq: Math.max(status?.migration_seq ?? 0, 0),
+      exported_at: nowMs(),
+      contacts,
+      chats: snapshotChats,
+      groups,
+    };
+  }
+
+  async exportAccountSnapshot(password: string): Promise<string> {
+    const snapshot = await this.buildAccountSnapshot();
+    return crypto.encryptAccountSnapshot(password, snapshot as unknown as Record<string, unknown>);
+  }
+
+  async exportAccountSnapshotWithRecoveryKey(recoveryKey: string): Promise<string> {
+    const snapshot = await this.buildAccountSnapshot();
+    return crypto.encryptAccountSnapshotWithRecovery(
+      recoveryKey,
+      snapshot as unknown as Record<string, unknown>,
+    );
+  }
+
+  async applyAccountSnapshot(snapshot: AccountSnapshotData): Promise<AccountSnapshotData> {
+    if (!snapshot.identity_root_secret || !snapshot.identity_root_secret.trim()) {
+      throw new Error("в снимке нет корневого ключа личности");
+    }
+    const rootPublic = await crypto.deriveIdentityRootPublic(snapshot.identity_root_secret);
+    if (!snapshot.identity_pubkey || !snapshot.identity_pubkey.trim()) {
+      snapshot.identity_pubkey = rootPublic;
+    } else if (snapshot.identity_pubkey.trim() !== rootPublic) {
+      throw new Error("корневой ключ снимка не совпадает с публичным ключом");
+    }
+    if (snapshot.identity_secret?.trim() && snapshot.device_id?.trim()) {
+      await this.installIdentity(
+        snapshot.device_id,
+        snapshot.identity_secret,
+        snapshot.identity_root_secret,
+      );
+    } else {
+      await this.store.setSetting("identity_root_secret", snapshot.identity_root_secret);
+      await this.store.setSetting("identity_root_public", rootPublic);
+      this.identityRoot = { secret_b64: snapshot.identity_root_secret, public_b64: rootPublic };
+    }
+    if (snapshot.old_username?.trim()) {
+      await this.store.setSetting("migration_old_username", snapshot.old_username);
+    }
+    if (snapshot.old_node_id?.trim()) {
+      await this.store.setSetting("migration_old_node_id", snapshot.old_node_id);
+    }
+    if (snapshot.old_node_url?.trim()) {
+      await this.store.setSetting("migration_old_node_url", snapshot.old_node_url);
+    }
+    await this.store.setSetting("migration_old_migration_seq", String(snapshot.migration_seq ?? 0));
+    const hints: MigrationPeerHint[] = [];
+    for (const contact of snapshot.contacts ?? []) {
+      const handle = contact.handle ?? "";
+      const at = handle.lastIndexOf("@");
+      if (at < 0) continue;
+      const nodeId = handle.slice(at + 1).trim();
+      if (!nodeId || hints.some((hint) => hint.node_id === nodeId)) continue;
+      hints.push({ node_id: nodeId, base_url: contact.node_url ?? "" });
+    }
+    for (const group of snapshot.groups ?? []) {
+      const nodeId = (group.owner_node_id ?? "").trim();
+      if (!nodeId || hints.some((hint) => hint.node_id === nodeId)) continue;
+      hints.push({ node_id: nodeId, base_url: group.owner_node_url ?? "" });
+    }
+    await this.store.setSetting("migration_peer_hints", JSON.stringify(hints));
+    return snapshot;
+  }
+
+  async importAccountSnapshot(file: string, password: string): Promise<AccountSnapshotData> {
+    const snapshot = (await crypto.decryptAccountSnapshot(file, password)) as unknown as AccountSnapshotData;
+    return this.applyAccountSnapshot(snapshot);
+  }
+
+  async importAccountSnapshotWithRecoveryKey(
+    file: string,
+    recoveryKey: string,
+  ): Promise<AccountSnapshotData> {
+    const snapshot = (await crypto.decryptAccountSnapshotWithRecovery(
+      file,
+      recoveryKey,
+    )) as unknown as AccountSnapshotData;
+    return this.applyAccountSnapshot(snapshot);
+  }
+
+  migrationPeerHints(): MigrationPeerHint[] {
+    const raw = this.store.getSetting("migration_peer_hints");
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as MigrationPeerHint[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async issueMigrationCert(
+    newUsername: string,
+    newNodeId: string,
+    newNodeUrl: string,
+  ): Promise<MigrationCert> {
+    const me = this.requireMe();
+    const currentNodeId = await this.nodeId();
+    if (!currentNodeId) throw new Error("узел не сообщил свой идентификатор");
+    const targetUser = newUsername.trim();
+    const targetNode = newNodeId.trim();
+    if (!targetUser || !targetNode) throw new Error("укажите никнейм и узел назначения");
+    let oldUsername: string;
+    let oldNodeId: string;
+    let baseSeq: number;
+    if (targetNode === currentNodeId) {
+      const storedUser = (this.store.getSetting("migration_old_username") ?? "").trim();
+      const storedNode = (this.store.getSetting("migration_old_node_id") ?? "").trim();
+      const storedSeq =
+        parseInt(this.store.getSetting("migration_old_migration_seq") ?? "0", 10) || 0;
+      if (!storedUser || !storedNode) {
+        throw new Error(
+          "на этом устройстве нет данных о прежнем аккаунте — сначала импортируйте снимок",
+        );
+      }
+      oldUsername = storedUser;
+      oldNodeId = storedNode;
+      baseSeq = Math.max(storedSeq, 0);
+    } else {
+      let seq = 0;
+      try {
+        const status = await this.identityStatus();
+        seq = Math.max(status.migration_seq ?? 0, 0);
+      } catch {
+        seq = 0;
+      }
+      oldUsername = me.username;
+      oldNodeId = currentNodeId;
+      baseSeq = seq;
+    }
+    const root = this.requireIdentityRoot();
+    const cert: MigrationCert = {
+      version: 1,
+      identity_pubkey: root.public_b64,
+      old_username: oldUsername,
+      old_node_id: oldNodeId,
+      new_username: targetUser,
+      new_node_id: targetNode,
+      new_node_url: newNodeUrl.trim().replace(/\/+$/, ""),
+      migration_seq: baseSeq + 1,
+      issued_at: nowMs(),
+      signature: "",
+    };
+    const signed = await crypto.signMigrationCert(
+      root.secret_b64,
+      cert as unknown as Record<string, unknown>,
+    );
+    return signed as unknown as MigrationCert;
+  }
+
+  async migrateOut(cert: MigrationCert): Promise<MigrateOutResponse> {
+    return this.api.post<MigrateOutResponse>("/api/account/migrate-out", { cert });
+  }
+
+  async migrateIn(cert: MigrationCert, peers: MigrationPeerHint[]): Promise<MigrateInResponse> {
+    return this.api.post<MigrateInResponse>("/api/account/migrate-in", { cert, peers });
+  }
+
+  async migrateInWithHints(cert: MigrationCert): Promise<MigrateInResponse> {
+    return this.migrateIn(cert, this.migrationPeerHints());
   }
 
   // -- admin / sessions ----------------------------------------------------

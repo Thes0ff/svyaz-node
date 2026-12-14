@@ -36,6 +36,9 @@ async fn start(config: messeger_server::ServerConfig) -> (String, tokio::task::J
 
 fn register_body(username: &str, password: &str, device_id: Option<&str>) -> RegisterRequest {
     RegisterRequest {
+        identity_pubkey: None,
+        identity_bind_timestamp: None,
+        identity_bind_signature: None,
         username: username.to_string(),
         password: password.to_string(),
         display_name: None,
@@ -71,6 +74,9 @@ async fn login_raw(
     let mut req = client
         .post(format!("{base}/api/auth/login"))
         .json(&LoginRequest {
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
             username: username.to_string(),
             password: password.to_string(),
             public_key: None,

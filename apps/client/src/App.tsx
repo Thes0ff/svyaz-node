@@ -246,6 +246,10 @@ export default function App() {
   // «Меня пригласили» explains where the invite code will be asked for.
   const [nodeConnectIntro, setNodeConnectIntro] = useState<string | null>(null);
   const [createServerOpen, setCreateServerOpen] = useState(false);
+  const [migrationNotice, setMigrationNotice] = useState<{
+    chatId: string;
+    newNodeName: string;
+  } | null>(null);
   const [setupLink, setSetupLink] = useState<SetupLink | null>(null);
   const [setupWizard, setSetupWizard] = useState<{
     url: string;
@@ -989,6 +993,28 @@ export default function App() {
               return next;
             });
           }, 4500);
+          break;
+        }
+        case "contact_migrated": {
+          const { chat_id, new_node_id, new_node_name } = event.data;
+          setMigrationNotice({
+            chatId: chat_id,
+            newNodeName: new_node_name || new_node_id,
+          });
+          // The verified migration rebinds the peer in place: keep local chat
+          // history and only refresh the chat list/badge.
+          setChats((current) =>
+            current.map((chat) =>
+              chat.id === chat_id && chat.kind === "direct"
+                ? {
+                    ...chat,
+                    peer_node_id: new_node_id,
+                    peer_node_name: new_node_name || chat.peer_node_name,
+                  }
+                : chat,
+            ),
+          );
+          void refreshChats();
           break;
         }
         case "chat_removed": {
@@ -3542,6 +3568,11 @@ export default function App() {
             <>
               <ChatView
               chat={activeChat}
+              migrationNotice={
+                migrationNotice?.chatId === activeChat.id
+                  ? migrationNotice.newNodeName
+                  : null
+              }
               detachedFromTail={feedDetached}
               onReloadTail={reloadTail}
               meId={me.id}

@@ -35,7 +35,7 @@
 | **1** | Установка узла одной командой: bootstrap-скрипт, TLS, systemd, первый админ, инвайты | **1A, 1B, 1C сделано**: узел, `install.sh`, Docker, QR-настройка; клиент — проверка подписи узла, TOFU, экран подключения и мастер первого админа; 1C — встроенный узел на ПК (sidecar), 3 карточки первого запуска, UPnP/LAN-статус и точки Boosty |
 | **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | **2A, 2B, 2C, 2D сделано**: S2S-транспорт, discovery, allowlist/open, админ-API и outbox; E2E-переписка `name@узел`, медиа через S2S-прокси и receipts; gossip-каталог никнеймов, папка «Запросы» и PoW против спама; постоянный BlobStore с политикой хранения и шифрованными превью |
 | **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | **3A, 3B сделано**: федеративные E2EE-группы по модели Owner-Node (`group.*`, ротация ключей, медиа между узлами); федеративные звонки 1-на-1 через быстрый S2S-канал и групповые звонки на SFU узла-владельца; админ-панель — далее |
-| **4** | Обновления: подписанные релизы, автообновление сервера и клиентов, `latest.json` на самом узле | — |
+| **4** | Обновления и переносимая личность: подписанные релизы, автообновление сервера и клиентов, `latest.json` на самом узле; перенос аккаунта между узлами | **4A сделано**: постоянный Ed25519 `IdentityRootKey`, привязка к аккаунту, подписанный `MigrationCert`, зашифрованный снимок аккаунта, штатный и аварийный переезд, проверка и перепривязка на пирах, обновление федеративных групп; подписанные релизы и автообновление — далее |
 | **5** | Мобильный паритет и звонки: настройка SFU/TURN, пуши iOS/Android, групповые звонки | — |
 | **6** | Публичный релиз: сайт и документация, миграция с чужих серверов, аудит безопасности | — |
 
@@ -719,6 +719,144 @@ pnpm build:web      # dist-web/ для PWA
   (4) C не может прислать `group_call.state` как владелец A, исключённый не
   входит в SFU; (5) выключенный узел → быстрый `remote_node_unreachable` и
   ни одной записи `call.*`/`group_call.*` в `federation_outbox`.
+
+### 7.9 Переносимая личность и переезд узлов (stage 4A)
+
+* **`IdentityRootKey`** — постоянный Ed25519-корневой ключ клиента
+  (`crates/crypto`): `identity_pubkey` (base64), детерминированные
+  `identity_id` и короткий отпечаток. Хранится только на устройствах
+  пользователя и оборачивается мастер-ключом/кодом восстановления. Старые
+  аккаунты, бэкапы и `recovery.rs`/`key_backup.rs` совместимы:
+  `BackupPayload` получил опциональный `identity_root_secret`,
+  `export_backup_with_root`/`wrap_identity_for_recovery_with_root` сохраняют
+  прежние сигнатуры. Вход/restore лениво привязывает корень существующего
+  аккаунта (`ensure_identity_bound`); аккаунт, привязанный к другому корню,
+  не перезаписывается (предупреждение в лог).
+* **Привязка к аккаунту.** Клиент подписывает корнем строку
+  `svyaz-identity-bind-v1|<username>|<node_id>|<timestamp>` и передаёт
+  `identity_pubkey`/`identity_bind_timestamp`/`identity_bind_signature` в
+  `RegisterRequest`, `LoginRequest`, `LoginTwoFactorRequest`; отдельный путь —
+  `POST /api/account/identity/bind` (`BindIdentityRequest`),
+  `GET /api/account/identity/status` (`IdentityStatus`). Повторная привязка к
+  другому ключу → `identity_already_bound` (клиент повторяет login/2FA без
+  полей). `GET /api/federation/v1/users/:username/keys` и `DirectoryEntry`
+  (v2 `svyaz-directory-entry-v2`, старый v1 читается) отдают
+  `identity_pubkey` и `migration_cert`. Пиры закрепляют `identity_pubkey` в
+  `remote_users` при первом resolve (`ensure_remote_user_with_identity`), а
+  `DmMessagePayload.sender_identity_pubkey` позволяет закрепить ключ и по
+  сообщению.
+* **`MigrationCert`** (`svyaz-identity-migrate-v1`): `version`,
+  `identity_pubkey`, `old_username`, `old_node_id`, `new_username`,
+  `new_node_id`, `new_node_url` (без хвостового `/`), `migration_seq`
+  (u64 ≥ 1, строго растёт), `issued_at`, `signature`. Канонический payload —
+  `svyaz-identity-migrate-v1\n<version>\n<identity_pubkey>\n<old_username>\n<old_node_id>\n<new_username>\n<new_node_id>\n<new_node_url>\n<migration_seq>\n<issued_at>`.
+  Подпись — только приватным корнем пользователя; ни старый, ни новый узел
+  подделать её не могут.
+* **Схема (аддитивно).** `users`: `identity_pubkey`, `migration_seq`,
+  `migrated_to`, `migration_cert_json`; `remote_users`:
+  `identity_pubkey`, `migration_seq`; `federation_directory_cache`:
+  `identity_pubkey`, `migration_cert`; таблица
+  `federated_chat_aliases(canonical_chat_id PK, local_chat_id, created_at)`.
+* **Зашифрованный снимок аккаунта.** `AccountSnapshotData` несёт корневой
+  ключ, X25519-идентичность/`device_id`, старый `username`/`node_id`/`node_url`,
+  `migration_seq`, контакты (canonical `user@node_id`, закреплённый
+  `identity_pubkey`, `node_url`, локальный alias), принятые direct-чаты и
+  федеративные группы (`chat_id`, `owner_node_id`, `owner_node_url`,
+  `key_epoch`). Шифрование — Argon2id + XChaCha20-Poly1305
+  (`encrypt_account_snapshot`/`decrypt_account_snapshot`,
+  `encrypt_account_snapshot_with_recovery_key`/`..._with_recovery_key`,
+  `derive_snapshot_key`); экспорт требует пароль не короче
+  `BACKUP_MIN_PASSWORD` (8), неверный пароль при импорте ничего не меняет в
+  профиле. Импорт восстанавливает корень и устройство, метаданные прежнего
+  аккаунта и собирает `migration_peer_hints` из узлов контактов и владельцев
+  групп.
+* **Сценарий A (штатный переезд).** На новом узле создаётся аккаунт с тем же
+  корнем и bind-подписью; затем старый узел получает
+  `POST /api/account/migrate-out` (`MigrateOutRequest`): проверяются подпись
+  сертификата, привязка `identity_pubkey`, совпадение `old_username` и
+  `old_node_id` с вызывающим/текущим узлом, `new_node_id != old_node_id` и
+  `migration_seq >` текущего; узел ставит `migrated_to`, сохраняет сертификат
+  и рассылает `identity.migrated` через `federation_outbox` (плюс быстрая
+  попытка доставки; `MigrationNodeStatus.status` — `confirmed` или
+  `queued`). `POST /api/account/migrate-in` на новом узле проверяет
+  `new_username`/`new_node_id` и монотонный `migration_seq`, сохраняет
+  сертификат и уведомляет подсказки `peers` и целевые узлы; неизвестные пиры
+  резолвятся через `resolve_migration_peer`.
+* **Сценарий B (аварийное восстановление).** Старый узел недоступен: снимок
+  импортируется на чистом профиле (или восстанавливается по ключу/фразе),
+  аккаунт регистрируется/входит на новом узле с тем же корнем;
+  `issue_migration_cert` при `new_node_id == current_node_id` берёт старые
+  `migration_old_*` из снимка и `seq = old_seq + 1`, после чего
+  `migrate-in` с `migration_peer_hints` рассылает `identity.migrated`
+  напрямую, без участия старого узла.
+* **Проверка на пире (`identity.migrated`).** S2S-отправитель подписи должен
+  быть `old_node_id` или `new_node_id`; `old_node_id != new_node_id`; подпись
+  сертификата проверяется (`BadSignature` → `403 federation_bad_signature`);
+  повтор `event_id` через `federation_event_seen` → `200 duplicate`; теневой
+  пользователь ищется по `identity_pubkey`/старому/новому handle. Нет
+  закреплённого ключа → `409 identity_not_pinned` (автопереключения нет);
+  ключ или handle не совпадает → `403 identity_mismatch`;
+  `cert.migration_seq <= shadow.migration_seq` → `409 migration_replayed`.
+  До `accept_event` подтверждается принадлежность нового узла
+  (`confirm_migration_new_owner`: подписанный S2S-ответ или свежие ключи;
+  недоступность → `IdentityUnconfirmed`). После проверки —
+  `handle_identity_migrated`: тот же `user_id`, новый canonical
+  `new_username@new_node_id`, новые устройства/аватар, история и локальный
+  `chat_id` прежнего DM сохраняются (канонический `fed-` id и старый id
+  алиасятся в `federated_chat_aliases`), новый PoW/«Запросы» не нужны,
+  E2EE продолжается с новыми устройствами, старая история читается. Пиру
+  отправляется WS `ContactMigrated` (`chat_id`, `contact_id`, `old_handle`,
+  `new_handle`, `old/new_node_id`, `old/new_node_name`, `migration_seq`).
+  Событие `identity.chat_rebind` переносит сведения о DM-контакте новому
+  владельцу (проверка сертификата и привязки, создание direct-чата без
+  «Запросов»/PoW).
+* **Федеративные группы.** Валидный `identity.migrated` о переезде
+  не-владельца обновляет адрес участника на Owner-Node, поднимает
+  `key_epoch`, рассылает `group.member_updated`/новое состояние и доставляет
+  ключи новым устройствам; группа остаётся доступной на новом узле.
+* **Клиент и PWA.** `Engine`: `identity_root_public_key`,
+  `identity_root_fingerprint`, `identity_root_id`, `identity_root`,
+  `identity_status`, `bind_identity`, `build_account_snapshot`,
+  `export_account_snapshot[_with_recovery_key]`,
+  `apply_account_snapshot`, `import_account_snapshot[_with_recovery_key]`,
+  `migration_peer_hints`, `issue_migration_cert`, `migrate_out`,
+  `migrate_in[_with_hints]`. Tauri-команды: `portable_identity_root`,
+  `identity_status`, `bind_identity`, `export_account_snapshot`,
+  `export_account_snapshot_with_recovery_key`, `import_account_snapshot`,
+  `import_account_snapshot_with_recovery_key`, `migration_peer_hints`,
+  `issue_migration_cert`, `account_migrate_out`, `account_migrate_in` (все
+  тяжёлые — `async` + `blocking`). PWA повторяет через `WebEngine`,
+  `commands.ts`, `crypto.ts` и WASM (`generateIdentityRoot`,
+  `deriveIdentityRootPublic`, `identityRootFingerprint`, `identityRootId`,
+  `signIdentityBind`, `signMigrationCert`, `verifyMigrationCert`,
+  `encrypt/decryptAccountSnapshot*`, `exportBackupWithRoot`,
+  `wrapIdentityForRecoveryWithRoot`). `ContactMigrated` обновляет чат в
+  SQLite/IndexedDB (`peer_node_id`, `peer_node_name`, title, только
+  `kind='direct'`) и эмитит `chats` + `contact_migrated`.
+* **UI.** `SecuritySettings.tsx` — блок «Переносимая личность и переезд»:
+  отпечаток и копирование, статус привязки, экспорт/импорт зашифрованного
+  снимка паролем или ключом восстановления, мастер переезда «Снимок →
+  Старый узел → Новый узел → Импорт → Подтверждение» со статусами узлов
+  `confirmed`/`queued`; `SettingsScreen` прокидывает `onChangeNode`.
+  `ChatView.tsx` показывает компактную системную плашку «Собеседник
+  переехал на узел `<new_node_name>` — криптографическая подпись личности
+  подтверждена» без сброса истории и нового запроса.
+* **Тесты.** `crates/server/tests/portable_identity.rs` — 5 сценариев:
+  (1) штатный A→C с Бобом на B (перепривязка E2EE без «Запросов»/PoW);
+  (2) DR при выключенном A; (3) старый узел без приватного корня не может
+  подделать переезд (`403`), незакреплённый контакт не переключается;
+  (4) replay/rollback `migration_seq` отвергаются на API и на пире;
+  (5) переезд участника федеративной группы B→C (Owner-Node меняет
+  `key_epoch`, рассылает состояние и доставляет ключи новым устройствам).
+  `crates/client-core/tests/portable_identity.rs` — снимок туда-обратно,
+  неверный пароль, ключ восстановления, peer hints, graceful-переезд через
+  `Engine`. `apps/client/tests/portableIdentity.test.mjs` — UI, типы, PWA
+  parity и WASM-фасад; файл добавлен в `package.json` → `scripts.test`.
+* **Инварианты.** Приватный корень и пароль/ключ снимка никогда не уходят на
+  сервер и не логируются; сервер лишь проверяет подписи и хранит
+  сертификат. Пиры не переключают незакреплённую личность автоматически,
+  `migration_seq` монотонен, старые аккаунты/бэкапы читаются, локальная
+  история чата при переезде не сбрасывается.
 
 ## 8. Подсистемы
 

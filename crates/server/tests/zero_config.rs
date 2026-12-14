@@ -297,6 +297,9 @@ async fn invite_only_rejects_strangers_and_accepts_invites() {
     let blocked = client
         .post(format!("{base}/api/auth/register"))
         .json(&RegisterRequest {
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
             username: "stranger".to_string(),
             password: PASSWORD.to_string(),
             display_name: None,
@@ -328,6 +331,9 @@ async fn invite_only_rejects_strangers_and_accepts_invites() {
     let joined: LoginResponse = client
         .post(format!("{base}/api/auth/register"))
         .json(&RegisterRequest {
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
             username: "guest".to_string(),
             password: PASSWORD.to_string(),
             display_name: None,

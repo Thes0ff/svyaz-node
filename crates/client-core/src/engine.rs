@@ -27,28 +27,30 @@ use messeger_native_call::{
     NativeCallSession, SdpKind,
 };
 use messeger_shared::{
-    now_ms, AddMemberRequest, AdminRecoveryCodeResponse, AdminUserDto, ApiErrorBody,
-    BackupCodesResponse, BlockedUserDto, CallDto, CallKind, CallSignal, ChangePasswordRequest,
-    ChannelViewCount, ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatMemberDevice,
-    ChatMemberKey, ChatMemberRole, ClientEvent, CreateChatRequest, CreateGroupChatRequest,
-    CreateInviteRequest, CreateInvitesRequest, DeclineRequest, DirectorySearchResult,
-    EditMessageRequest, FederatedUserInfo, FeedbackCreated, FeedbackReportDto, FeedbackRequest,
-    FeedbackStatusRequest, GroupCallInfo, GroupCallParticipant, GroupFederationStatus,
-    GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse, IceServerConfig,
-    IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation, LoginChallenge,
-    LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
-    MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto,
-    MessageDto, MessageKind, NodeSettings, PasswordConfirmRequest, PowParamsResponse, PowStamp,
-    PresenceStatus, PreviewUploadResponse, PrivacySettings, PublishDeviceKeyRequest,
-    PushTokenRequest, ReactionDto, RebindDeviceRequest, RecoverWithAdminCodeRequest,
-    RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
-    RegisterRequest, ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest,
-    SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest,
-    SetRoleRequest, SetupClaimRequest, StoragePruneResult, StorageStats as ServerStorageStats,
-    SyncBundleDto, SyncBundleRequest, TotpEnableRequest, TotpEnableResponse, TotpSetupResponse,
-    UpdateChannelSettingsRequest, UpdateChatRequest, UpdateNodeSettingsRequest,
-    UpdatePrivacyRequest, UpdateProfileRequest, UserDto, UserSearchResult,
-    DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES, E2E_VERSION,
+    now_ms, AccountSnapshotData, AddMemberRequest, AdminRecoveryCodeResponse, AdminUserDto,
+    ApiErrorBody, BackupCodesResponse, BindIdentityRequest, BlockedUserDto, CallDto, CallKind,
+    CallSignal, ChangePasswordRequest, ChannelViewCount, ChannelViewsRequest, ChannelViewsResponse,
+    ChatDto, ChatMemberDevice, ChatMemberKey, ChatMemberRole, ClientEvent, CreateChatRequest,
+    CreateGroupChatRequest, CreateInviteRequest, CreateInvitesRequest, DeclineRequest,
+    DirectorySearchResult, EditMessageRequest, FederatedUserInfo, FeedbackCreated,
+    FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo, GroupCallParticipant,
+    GroupFederationStatus, GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse,
+    IceServerConfig, IdentityBackupDto, IdentityBackupRequest, IdentityStatus, InviteCodeInfo,
+    InviteValidation, LoginChallenge, LoginRequest, LoginResponse, LoginTwoFactorRequest,
+    MediaInfo, MediaKind, MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus,
+    MessageDeletionDto, MessageDto, MessageKind, MigrateInRequest, MigrateInResponse,
+    MigrateOutRequest, MigrateOutResponse, MigrationCert, MigrationPeerHint, NodeInfoResponse,
+    NodeSettings, PasswordConfirmRequest, PowParamsResponse, PowStamp, PresenceStatus,
+    PreviewUploadResponse, PrivacySettings, PublishDeviceKeyRequest, PushTokenRequest, ReactionDto,
+    RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo,
+    RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo,
+    ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
+    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
+    SnapshotChat, SnapshotContact, SnapshotGroup, StoragePruneResult,
+    StorageStats as ServerStorageStats, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
+    TotpEnableResponse, TotpSetupResponse, UpdateChannelSettingsRequest, UpdateChatRequest,
+    UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest, UserDto,
+    UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES, E2E_VERSION,
     MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -468,6 +470,21 @@ pub enum EngineEvent {
         code: String,
         message: String,
     },
+    /// Stage 4A: a verified migration certificate rebound a contact to a new
+    /// home node. History stays intact and the chat is not a new request.
+    ContactMigrated {
+        chat_id: String,
+        contact_id: String,
+        old_handle: String,
+        new_handle: String,
+        old_node_id: String,
+        new_node_id: String,
+        #[serde(default)]
+        old_node_name: String,
+        #[serde(default)]
+        new_node_name: String,
+        migration_seq: u64,
+    },
 }
 
 /// Live WebSocket state. Kept in the engine (not only in the UI) so a window
@@ -587,6 +604,9 @@ pub struct Engine {
     /// Local plaintext chunk store used to deduplicate outbound media.
     cas: Arc<crate::chunk_cas::ChunkCas>,
     identity: RwLock<Arc<crate::crypto::IdentityKeys>>,
+    /// Stage 4A: permanent portable Ed25519 identity root key. Independent of
+    /// the device's X25519 key and of any node.
+    identity_root: RwLock<crate::crypto::IdentityRootKey>,
     http: HttpClient,
     server_url: RwLock<String>,
     token: RwLock<Option<String>>,
@@ -688,6 +708,7 @@ impl Engine {
             cfg.profile_dir.join("chunks"),
         )?);
         let identity = Arc::new(crate::crypto::load_or_create_identity(&db)?);
+        let identity_root = crate::crypto::load_or_create_identity_root(&db)?;
         let raw_http = reqwest::Client::builder()
             .timeout(Duration::from_secs(180))
             .build()?;
@@ -705,6 +726,7 @@ impl Engine {
             cache,
             cas,
             identity: RwLock::new(identity),
+            identity_root: RwLock::new(identity_root),
             http,
             server_url: RwLock::new(server_url),
             token: RwLock::new(None),
@@ -947,6 +969,467 @@ impl Engine {
         self.identity().fingerprint()
     }
 
+    /// Stage 4A: permanent portable Ed25519 identity root public key.
+    pub fn identity_root_public_key(&self) -> String {
+        self.identity_root().public_b64()
+    }
+
+    pub fn identity_root_fingerprint(&self) -> String {
+        self.identity_root().fingerprint()
+    }
+
+    pub fn identity_root_id(&self) -> String {
+        self.identity_root().identity_id()
+    }
+
+    pub fn identity_root(&self) -> crate::crypto::IdentityRootKey {
+        self.identity_root
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn install_identity_root(
+        &self,
+        root: crate::crypto::IdentityRootKey,
+    ) -> Result<(), EngineError> {
+        crate::crypto::persist_identity_root(&self.db, &root)?;
+        *self
+            .identity_root
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = root;
+        Ok(())
+    }
+
+    /// Stage 4A: portable identity binding and migration (see AGENTS.md §7.9).
+    pub async fn identity_status(&self) -> Result<IdentityStatus, EngineError> {
+        let resp = self
+            .authed(self.http.get(self.url("/api/account/identity/status")))?
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Bind the permanent identity root key to the current local account by
+    /// signing the canonical node-bound proof with the private root key.
+    pub async fn bind_identity(&self) -> Result<IdentityStatus, EngineError> {
+        let me = self.require_me()?;
+        let node = self.node_identity_info().await?;
+        let root = self.identity_root();
+        let timestamp = now_ms();
+        let req = BindIdentityRequest {
+            identity_pubkey: root.public_b64(),
+            timestamp,
+            signature: root.sign_identity_bind(&me.username, &node.node_id, timestamp),
+        };
+        let resp = self
+            .authed(self.http.post(self.url("/api/account/identity/bind")))?
+            .json(&req)
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    async fn ensure_identity_bound(&self) -> Result<(), EngineError> {
+        let status = self.identity_status().await?;
+        let root_pub = self.identity_root().public_b64();
+        if let Some(bound) = status
+            .identity_pubkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if bound != root_pub {
+                warn!("account is already bound to another portable identity");
+            }
+            return Ok(());
+        }
+        let _ = self.bind_identity().await?;
+        Ok(())
+    }
+
+    fn direct_chat_handle(chat: &ChatView) -> Option<String> {
+        if chat.kind != "direct" {
+            return None;
+        }
+        let title = chat.title.trim();
+        if title.is_empty() {
+            return None;
+        }
+        if let Some(node) = chat
+            .peer_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if title.contains('@') {
+                Some(title.to_string())
+            } else {
+                Some(format!("{title}@{node}"))
+            }
+        } else {
+            Some(title.to_string())
+        }
+    }
+
+    /// Build the plaintext portable account snapshot: permanent root + device
+    /// keys, accepted contacts (with pinned peer identity keys), chats and
+    /// federated groups. Callers encrypt it before it leaves the device.
+    pub async fn build_account_snapshot(&self) -> Result<AccountSnapshotData, EngineError> {
+        let me = self.current_user();
+        let node = self.node_identity_info().await.ok();
+        let status = self.identity_status().await.ok();
+        let root = self.identity_root();
+        let identity = self.identity();
+        let mut root_secret = root.secret_b64();
+        let mut identity_secret = identity.secret_b64();
+        let old_username = me
+            .as_ref()
+            .map(|user| user.username.clone())
+            .unwrap_or_default();
+        let old_node_id = node
+            .as_ref()
+            .map(|info| info.node_id.clone())
+            .unwrap_or_default();
+        let old_node_url = self.server_url();
+        let migration_seq = status
+            .as_ref()
+            .map(|value| value.migration_seq.max(0) as u64)
+            .unwrap_or(0);
+
+        let chats = self.db.list_chats()?;
+        let mut contacts: Vec<SnapshotContact> = Vec::new();
+        let mut snapshot_chats: Vec<SnapshotChat> = Vec::new();
+        let mut groups: Vec<SnapshotGroup> = Vec::new();
+        for chat in &chats {
+            if chat.kind == "direct" {
+                let derived = Self::direct_chat_handle(chat);
+                let mut canonical = derived.clone().unwrap_or_default();
+                let mut display_name = chat.title.clone();
+                let mut identity_pubkey = None;
+                let mut node_url = None;
+                if let Some(handle) = derived.as_deref() {
+                    if let Ok(info) = self.resolve_federated_user(handle).await {
+                        canonical = info.canonical_handle.clone();
+                        if !info.user.display_name.trim().is_empty() {
+                            display_name = info.user.display_name.clone();
+                        }
+                        identity_pubkey = info.identity_pubkey.clone();
+                        if !info.base_url.trim().is_empty() {
+                            node_url = Some(info.base_url.clone());
+                        }
+                    }
+                }
+                let accepted = chat.request_state == "none";
+                let peer_handle = if canonical.trim().is_empty() {
+                    None
+                } else {
+                    Some(canonical.clone())
+                };
+                snapshot_chats.push(SnapshotChat {
+                    chat_id: chat.id.clone(),
+                    kind: chat.kind.clone(),
+                    title: chat.title.clone(),
+                    peer_handle: peer_handle.clone(),
+                    peer_identity_pubkey: identity_pubkey.clone(),
+                    accepted,
+                    local_alias: None,
+                });
+                if accepted && peer_handle.is_some() {
+                    contacts.push(SnapshotContact {
+                        handle: canonical,
+                        display_name,
+                        identity_pubkey,
+                        node_url,
+                        local_alias: None,
+                    });
+                }
+            } else {
+                if let Some(owner) = chat.owner_node_id.as_deref() {
+                    let owner_node_url = self
+                        .chat_federation_status(&chat.id)
+                        .await
+                        .ok()
+                        .and_then(|value| value.owner_node_url)
+                        .unwrap_or_default();
+                    groups.push(SnapshotGroup {
+                        chat_id: chat.id.clone(),
+                        owner_node_id: owner.to_string(),
+                        owner_node_url,
+                        title: chat.title.clone(),
+                        key_epoch: 0,
+                    });
+                }
+                snapshot_chats.push(SnapshotChat {
+                    chat_id: chat.id.clone(),
+                    kind: chat.kind.clone(),
+                    title: chat.title.clone(),
+                    peer_handle: None,
+                    peer_identity_pubkey: None,
+                    accepted: chat.request_state == "none",
+                    local_alias: None,
+                });
+            }
+        }
+        let snapshot = AccountSnapshotData {
+            version: 1,
+            identity_pubkey: root.public_b64(),
+            identity_root_secret: root_secret.clone(),
+            old_username,
+            old_node_id,
+            old_node_url,
+            device_id: self.device_id(),
+            identity_secret: identity_secret.clone(),
+            migration_seq,
+            exported_at: now_ms(),
+            contacts,
+            chats: snapshot_chats,
+            groups,
+        };
+        root_secret.zeroize();
+        identity_secret.zeroize();
+        Ok(snapshot)
+    }
+
+    /// Password-protected portable account snapshot (Argon2id + XChaCha20).
+    pub async fn export_account_snapshot(&self, password: &str) -> Result<String, EngineError> {
+        let snapshot = self.build_account_snapshot().await?;
+        Ok(crate::crypto::encrypt_account_snapshot(
+            password, &snapshot,
+        )?)
+    }
+
+    /// Snapshot encrypted under the personal recovery key (no password prompt).
+    pub async fn export_account_snapshot_with_recovery_key(
+        &self,
+        recovery_key: &str,
+    ) -> Result<String, EngineError> {
+        let snapshot = self.build_account_snapshot().await?;
+        Ok(crate::crypto::encrypt_account_snapshot_with_recovery_key(
+            recovery_key,
+            &snapshot,
+        )?)
+    }
+
+    /// Decrypt and apply a portable account snapshot: installs the permanent
+    /// root + device identity and remembers old-node hints for migration.
+    pub fn apply_account_snapshot(
+        &self,
+        mut snapshot: AccountSnapshotData,
+    ) -> Result<AccountSnapshotData, EngineError> {
+        if snapshot.identity_root_secret.trim().is_empty() {
+            return Err(EngineError::Crypto(CryptoError::Format(
+                "в снимке нет корневого ключа личности".into(),
+            )));
+        }
+        let mut root_secret_raw = snapshot.identity_root_secret.clone();
+        let root = crate::crypto::IdentityRootKey::from_secret_b64(&root_secret_raw);
+        root_secret_raw.zeroize();
+        let root = root?;
+        if snapshot.identity_pubkey.trim().is_empty() {
+            snapshot.identity_pubkey = root.public_b64();
+        } else if snapshot.identity_pubkey.trim() != root.public_b64() {
+            return Err(EngineError::Crypto(CryptoError::BadKey(
+                "корневой ключ снимка не совпадает с публичным ключом".into(),
+            )));
+        }
+        if !snapshot.identity_secret.trim().is_empty() && !snapshot.device_id.trim().is_empty() {
+            let root_secret = root.secret_bytes();
+            self.install_identity(
+                &snapshot.device_id,
+                &snapshot.identity_secret,
+                Some(root_secret),
+            )?;
+        } else {
+            self.install_identity_root(root)?;
+        }
+        if !snapshot.old_username.trim().is_empty() {
+            self.db
+                .set_setting("migration_old_username", &snapshot.old_username)?;
+        }
+        if !snapshot.old_node_id.trim().is_empty() {
+            self.db
+                .set_setting("migration_old_node_id", &snapshot.old_node_id)?;
+        }
+        if !snapshot.old_node_url.trim().is_empty() {
+            self.db
+                .set_setting("migration_old_node_url", &snapshot.old_node_url)?;
+        }
+        self.db.set_setting(
+            "migration_old_migration_seq",
+            &snapshot.migration_seq.to_string(),
+        )?;
+        let mut hints: Vec<MigrationPeerHint> = Vec::new();
+        for contact in &snapshot.contacts {
+            if let Some((_, node_id)) = contact.handle.rsplit_once('@') {
+                let node_id = node_id.trim();
+                if !node_id.is_empty() && !hints.iter().any(|hint| hint.node_id == node_id) {
+                    hints.push(MigrationPeerHint {
+                        node_id: node_id.to_string(),
+                        base_url: contact.node_url.clone().unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        for group in &snapshot.groups {
+            let node_id = group.owner_node_id.trim();
+            if !node_id.is_empty() && !hints.iter().any(|hint| hint.node_id == node_id) {
+                hints.push(MigrationPeerHint {
+                    node_id: node_id.to_string(),
+                    base_url: group.owner_node_url.clone(),
+                });
+            }
+        }
+        if let Ok(json) = serde_json::to_string(&hints) {
+            let _ = self.db.set_setting("migration_peer_hints", &json);
+        }
+        Ok(snapshot)
+    }
+
+    pub fn import_account_snapshot(
+        &self,
+        file: &str,
+        password: &str,
+    ) -> Result<AccountSnapshotData, EngineError> {
+        let snapshot = crate::crypto::decrypt_account_snapshot(file, password)?;
+        self.apply_account_snapshot(snapshot)
+    }
+
+    pub fn import_account_snapshot_with_recovery_key(
+        &self,
+        file: &str,
+        recovery_key: &str,
+    ) -> Result<AccountSnapshotData, EngineError> {
+        let snapshot =
+            crate::crypto::decrypt_account_snapshot_with_recovery_key(file, recovery_key)?;
+        self.apply_account_snapshot(snapshot)
+    }
+
+    /// Peer node hints remembered from the imported snapshot (contacts and
+    /// federated group owners).
+    pub fn migration_peer_hints(&self) -> Vec<MigrationPeerHint> {
+        self.db
+            .get_setting("migration_peer_hints")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<MigrationPeerHint>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Sign a self-certifying migration certificate with the permanent root key.
+    /// On the old node the old address is the current account; after importing a
+    /// snapshot and registering on the new node the old address comes from the
+    /// snapshot and `migration_seq` strictly increases.
+    pub async fn issue_migration_cert(
+        &self,
+        new_username: &str,
+        new_node_id: &str,
+        new_node_url: &str,
+    ) -> Result<MigrationCert, EngineError> {
+        let me = self.require_me()?;
+        let node = self.node_identity_info().await?;
+        let current_node_id = node.node_id;
+        let new_username = new_username.trim();
+        let new_node_id = new_node_id.trim();
+        if new_username.is_empty() || new_node_id.is_empty() {
+            return Err(EngineError::Other(
+                "укажите никнейм и узел назначения".into(),
+            ));
+        }
+        let (old_username, old_node_id, _old_node_url, base_seq) = if new_node_id == current_node_id
+        {
+            let stored_user = self
+                .db
+                .get_setting("migration_old_username")?
+                .unwrap_or_default();
+            let stored_node = self
+                .db
+                .get_setting("migration_old_node_id")?
+                .unwrap_or_default();
+            let stored_url = self
+                .db
+                .get_setting("migration_old_node_url")?
+                .unwrap_or_default();
+            let stored_seq = self
+                .db
+                .get_setting("migration_old_migration_seq")?
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            if stored_user.trim().is_empty() || stored_node.trim().is_empty() {
+                return Err(EngineError::Other(
+                        "на этом устройстве нет данных о прежнем аккаунте — сначала импортируйте снимок"
+                            .into(),
+                    ));
+            }
+            (stored_user, stored_node, stored_url, stored_seq)
+        } else {
+            let status = self.identity_status().await.ok();
+            let seq = status
+                .map(|value| value.migration_seq.max(0) as u64)
+                .unwrap_or(0);
+            (
+                me.username.clone(),
+                current_node_id.clone(),
+                self.server_url(),
+                seq,
+            )
+        };
+        let root = self.identity_root();
+        let mut cert = MigrationCert {
+            version: 1,
+            identity_pubkey: root.public_b64(),
+            old_username,
+            old_node_id,
+            new_username: new_username.to_string(),
+            new_node_id: new_node_id.to_string(),
+            new_node_url: new_node_url.trim().trim_end_matches('/').to_string(),
+            migration_seq: base_seq.saturating_add(1),
+            issued_at: now_ms(),
+            signature: String::new(),
+        };
+        root.sign_migration_cert(&mut cert)?;
+        Ok(cert)
+    }
+
+    /// Graceful migration (scenario A): tell the old node this identity moved.
+    pub async fn migrate_out(
+        &self,
+        cert: &MigrationCert,
+    ) -> Result<MigrateOutResponse, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/account/migrate-out")))?
+            .json(&MigrateOutRequest { cert: cert.clone() })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    /// Disaster recovery / direct announcement (scenario B): the new node stores
+    /// the certificate and notifies the peer hints directly.
+    pub async fn migrate_in(
+        &self,
+        cert: &MigrationCert,
+        peers: Vec<MigrationPeerHint>,
+    ) -> Result<MigrateInResponse, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/account/migrate-in")))?
+            .json(&MigrateInRequest {
+                cert: cert.clone(),
+                peers,
+            })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn migrate_in_with_hints(
+        &self,
+        cert: &MigrationCert,
+    ) -> Result<MigrateInResponse, EngineError> {
+        let peers = self.migration_peer_hints();
+        self.migrate_in(cert, peers).await
+    }
+
     /// The current identity key. Read through a guard so a restored backup can
     /// swap the key without restarting the process.
     pub fn identity(&self) -> Arc<crate::crypto::IdentityKeys> {
@@ -956,17 +1439,27 @@ impl Engine {
             .clone()
     }
 
-    /// Export the identity key under a password phrase.
+    /// Export the identity key under a password phrase. Stage 4A also embeds
+    /// the permanent portable identity root key so a backup can restore it.
     pub fn export_identity_backup(&self, password: &str) -> Result<String, EngineError> {
         let identity = self.identity();
+        let root = self.identity_root();
         let mut secret = identity.secret_bytes();
-        let backup = crate::crypto::export_backup(password, &self.device_id(), &secret);
+        let mut root_secret = root.secret_bytes();
+        let backup = crate::crypto::export_backup_with_root(
+            password,
+            &self.device_id(),
+            &secret,
+            Some(&root_secret),
+        );
         secret.zeroize();
+        root_secret.zeroize();
         Ok(backup?)
     }
 
-    /// Restore `device_id` + identity secret from a backup. The active key is
-    /// swapped in memory so a fresh login publishes the restored key.
+    /// Restore `device_id` + identity secret (and the root key when the backup
+    /// carries one) from a backup. The active keys are swapped in memory so a
+    /// fresh login publishes the restored device key.
     pub fn import_identity_backup(
         &self,
         backup: &str,
@@ -979,6 +1472,11 @@ impl Engine {
         crate::crypto::persist_identity(&self.db, &identity)?;
         self.db.set_setting("device_id", &imported.device_id)?;
         *self.identity.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(identity);
+        if let Some(mut root_secret) = imported.identity_root_secret {
+            let root = crate::crypto::IdentityRootKey::from_secret_bytes(root_secret);
+            root_secret.zeroize();
+            self.install_identity_root(root)?;
+        }
         Ok(imported.device_id)
     }
 
@@ -1089,6 +1587,7 @@ impl Engine {
 
     async fn finish_auth(&self, data: LoginResponse) -> Result<UserDto, EngineError> {
         self.db.set_setting("token", &data.token)?;
+        let _ = self.db.delete_setting("pending_login_username");
         self.db.set_setting("username", &data.user.username)?;
         self.db.set_setting("user_id", &data.user.id)?;
         *self.token.write().unwrap_or_else(|p| p.into_inner()) = Some(data.token);
@@ -1105,6 +1604,12 @@ impl Engine {
             self.db.set_setting("device_id", &data.device_id)?;
         }
         *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(data.user.clone());
+        // Stage 4A: make sure the account's portable identity root is bound.
+        // Old accounts are bound lazily on the first login; accounts already
+        // bound to another root keep working untouched.
+        if let Err(e) = self.ensure_identity_bound().await {
+            debug!("identity bind deferred: {e}");
+        }
         // After a logout the index directory is gone; rebuild it from the
         // local history on the next login without blocking the UI.
         self.db.ensure_search_index();
@@ -1202,11 +1707,42 @@ impl Engine {
         });
     }
 
+    async fn node_identity_info(&self) -> Result<NodeInfoResponse, EngineError> {
+        let resp = self.http.get(self.url("/api/node/info")).send().await?;
+        parse_json(resp).await
+    }
+
+    /// Stage 4A: optional proof-of-possession of the portable identity root key
+    /// for register/login/2FA. Missing node info is tolerated: `finish_auth`
+    /// binds explicitly via `POST /api/account/identity/bind` when needed.
+    async fn identity_bind_fields(
+        &self,
+        username: &str,
+    ) -> (Option<String>, Option<i64>, Option<String>) {
+        let Ok(node) = self.node_identity_info().await else {
+            return (None, None, None);
+        };
+        let root = self.identity_root();
+        let timestamp = now_ms();
+        let signature = root.sign_identity_bind(username, &node.node_id, timestamp);
+        (Some(root.public_b64()), Some(timestamp), Some(signature))
+    }
+
+    fn is_identity_already_bound(bytes: &[u8]) -> bool {
+        serde_json::from_slice::<ApiErrorBody>(bytes)
+            .map(|body| body.code == "identity_already_bound")
+            .unwrap_or(false)
+    }
+
     pub async fn login(&self, username: &str, password: &str) -> Result<LoginOutcome, EngineError> {
+        let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
         let resp = self
             .http
             .post(self.url("/api/auth/login"))
             .json(&LoginRequest {
+                identity_pubkey: pubkey,
+                identity_bind_timestamp: timestamp,
+                identity_bind_signature: signature,
                 username: username.to_string(),
                 password: password.to_string(),
                 public_key: Some(self.identity().public_b64()),
@@ -1216,7 +1752,29 @@ impl Engine {
             })
             .send()
             .await?;
-        let (status, bytes) = read_json_bytes(resp).await?;
+        let (mut status, mut bytes) = read_json_bytes(resp).await?;
+        if !status.is_success() && Self::is_identity_already_bound(&bytes) {
+            // This device has a fresh root key, while the account is already
+            // bound to its permanent one: log in normally, `finish_auth` then
+            // leaves the existing binding untouched.
+            let resp = self
+                .http
+                .post(self.url("/api/auth/login"))
+                .json(&LoginRequest {
+                    identity_pubkey: None,
+                    identity_bind_timestamp: None,
+                    identity_bind_signature: None,
+                    username: username.to_string(),
+                    password: password.to_string(),
+                    public_key: Some(self.identity().public_b64()),
+                    device_name: Some(self.device_name()),
+                    device_id: Some(self.device_id()),
+                    no_device: false,
+                })
+                .send()
+                .await?;
+            (status, bytes) = read_json_bytes(resp).await?;
+        }
         if !status.is_success() {
             return Err(api_error_from(bytes, status));
         }
@@ -1224,6 +1782,7 @@ impl Engine {
         // `LoginChallenge` instead.
         if let Ok(challenge) = serde_json::from_slice::<LoginChallenge>(&bytes) {
             if challenge.requires_2fa {
+                let _ = self.db.set_setting("pending_login_username", username);
                 return Ok(LoginOutcome::TwoFactor {
                     challenge_token: challenge.challenge_token,
                 });
@@ -1240,10 +1799,22 @@ impl Engine {
         challenge_token: &str,
         code: &str,
     ) -> Result<UserDto, EngineError> {
+        let username = self
+            .db
+            .get_setting("pending_login_username")?
+            .unwrap_or_default();
+        let (pubkey, timestamp, signature) = if username.trim().is_empty() {
+            (None, None, None)
+        } else {
+            self.identity_bind_fields(&username).await
+        };
         let resp = self
             .http
             .post(self.url("/api/auth/login/2fa"))
             .json(&LoginTwoFactorRequest {
+                identity_pubkey: pubkey,
+                identity_bind_timestamp: timestamp,
+                identity_bind_signature: signature,
                 challenge_token: challenge_token.to_string(),
                 code: code.trim().to_string(),
                 public_key: Some(self.identity().public_b64()),
@@ -1253,7 +1824,32 @@ impl Engine {
             })
             .send()
             .await?;
-        let data: LoginResponse = parse_json(resp).await?;
+        let (status, bytes) = read_json_bytes(resp).await?;
+        if !status.is_success() {
+            if Self::is_identity_already_bound(&bytes) {
+                let resp = self
+                    .http
+                    .post(self.url("/api/auth/login/2fa"))
+                    .json(&LoginTwoFactorRequest {
+                        identity_pubkey: None,
+                        identity_bind_timestamp: None,
+                        identity_bind_signature: None,
+                        challenge_token: challenge_token.to_string(),
+                        code: code.trim().to_string(),
+                        public_key: Some(self.identity().public_b64()),
+                        device_name: Some(self.device_name()),
+                        device_id: Some(self.device_id()),
+                        no_device: false,
+                    })
+                    .send()
+                    .await?;
+                let data: LoginResponse = parse_json(resp).await?;
+                return self.finish_auth(data).await;
+            }
+            return Err(api_error_from(bytes, status));
+        }
+        let data: LoginResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| EngineError::Other(format!("ответ сервера: {e}")))?;
         self.finish_auth(data).await
     }
 
@@ -1264,10 +1860,14 @@ impl Engine {
         display_name: Option<&str>,
         invite_code: Option<&str>,
     ) -> Result<UserDto, EngineError> {
+        let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
         let resp = self
             .http
             .post(self.url("/api/auth/register"))
             .json(&RegisterRequest {
+                identity_pubkey: pubkey,
+                identity_bind_timestamp: timestamp,
+                identity_bind_signature: signature,
                 username: username.to_string(),
                 password: password.to_string(),
                 display_name: display_name
@@ -1348,6 +1948,9 @@ impl Engine {
         }
         let user: UserDto = parse_json(resp).await?;
         *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(user.clone());
+        if let Err(e) = self.ensure_identity_bound().await {
+            debug!("identity bind deferred: {e}");
+        }
         // Restore is the point where a missed key publication is noticed: the
         // server may have a session but no usable E2E key for this device.
         // An offline start must still work, so a failure only clears the flag —
@@ -1473,9 +2076,17 @@ impl Engine {
         let key = crate::crypto::generate_recovery_key();
         let verifier = crate::crypto::recovery_auth_verifier(&key)?;
         let identity = self.identity();
+        let root = self.identity_root();
         let mut secret = identity.secret_bytes();
-        let wrapped = crate::crypto::wrap_identity_for_recovery(&key, &self.device_id(), &secret);
+        let mut root_secret = root.secret_bytes();
+        let wrapped = crate::crypto::wrap_identity_for_recovery_with_root(
+            &key,
+            &self.device_id(),
+            &secret,
+            Some(&root_secret),
+        );
         secret.zeroize();
+        root_secret.zeroize();
         let wrapped = wrapped?;
         let resp = self
             .authed(self.http.put(self.url("/api/account/recovery-key")))?
@@ -1534,14 +2145,19 @@ impl Engine {
         let Some(mut backup) = backup else {
             return Ok(false);
         };
-        let installed = self.install_identity(&backup.device_id, &backup.identity_secret);
+        let installed = self.install_identity(&backup.device_id, &backup.identity_secret, None);
         backup.identity_secret.zeroize();
         installed?;
         self.rebind_current_session().await?;
         Ok(true)
     }
 
-    fn install_identity(&self, device_id: &str, secret_b64: &str) -> Result<(), EngineError> {
+    fn install_identity(
+        &self,
+        device_id: &str,
+        secret_b64: &str,
+        root_secret: Option<[u8; 32]>,
+    ) -> Result<(), EngineError> {
         if device_id.trim().is_empty() {
             return Err(EngineError::Other("пустой идентификатор устройства".into()));
         }
@@ -1549,6 +2165,11 @@ impl Engine {
         crate::crypto::persist_identity(&self.db, &identity)?;
         self.db.set_setting("device_id", device_id)?;
         *self.identity.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(identity);
+        if let Some(mut seed) = root_secret {
+            let root = crate::crypto::IdentityRootKey::from_secret_bytes(seed);
+            seed.zeroize();
+            self.install_identity_root(root)?;
+        }
         Ok(())
     }
 
@@ -1600,7 +2221,7 @@ impl Engine {
         self.adopt_session_token(&result.session.token).await?;
         let mut restored = false;
         if let Some(mut backup) = result.identity_backup {
-            let installed = self.install_identity(&backup.device_id, &backup.identity_secret);
+            let installed = self.install_identity(&backup.device_id, &backup.identity_secret, None);
             backup.identity_secret.zeroize();
             installed?;
             self.rebind_current_session().await?;
@@ -1643,7 +2264,8 @@ impl Engine {
         if let Some(wrapped) = result.wrapped_backup.as_deref() {
             let mut backup = crate::crypto::unwrap_identity_with_recovery(recovery_key, wrapped)?;
             let mut secret = crate::crypto::secret_b64(&backup.secret_bytes);
-            let installed = self.install_identity(&backup.device_id, &secret);
+            let installed =
+                self.install_identity(&backup.device_id, &secret, backup.identity_root_secret);
             secret.zeroize();
             backup.secret_bytes.zeroize();
             installed?;
@@ -8459,6 +9081,45 @@ impl WsWorker {
                 }
                 ServerEvent::GroupCallEnded { chat_id } => {
                     let _ = self.events.send(EngineEvent::GroupCallEnded { chat_id });
+                }
+                ServerEvent::ContactMigrated {
+                    chat_id,
+                    contact_id,
+                    old_handle,
+                    new_handle,
+                    old_node_id,
+                    new_node_id,
+                    old_node_name,
+                    new_node_name,
+                    migration_seq,
+                } => {
+                    let old_username = old_handle
+                        .split('@')
+                        .next()
+                        .unwrap_or(&old_handle)
+                        .to_string();
+                    let _ = self.db.apply_contact_migrated(
+                        &chat_id,
+                        &new_node_id,
+                        &new_node_name,
+                        &new_handle,
+                        &old_handle,
+                        &old_username,
+                    );
+                    if let Ok(chats) = self.db.list_chats() {
+                        let _ = self.events.send(EngineEvent::Chats(chats));
+                    }
+                    let _ = self.events.send(EngineEvent::ContactMigrated {
+                        chat_id,
+                        contact_id,
+                        old_handle,
+                        new_handle,
+                        old_node_id,
+                        new_node_id,
+                        old_node_name,
+                        new_node_name,
+                        migration_seq,
+                    });
                 }
                 // A frame from a newer server: keep the socket alive and let the
                 // UI simply not offer the feature.

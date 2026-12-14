@@ -18,6 +18,9 @@ const PUBLIC_URL: &str = "https://chat.example";
 
 fn register_body(username: &str) -> RegisterRequest {
     RegisterRequest {
+        identity_pubkey: None,
+        identity_bind_timestamp: None,
+        identity_bind_signature: None,
         username: username.to_string(),
         password: PASSWORD.to_string(),
         display_name: None,

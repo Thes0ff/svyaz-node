@@ -387,6 +387,9 @@ async fn register(client: &reqwest::Client, base: &str, username: &str, device: 
     let resp = client
         .post(format!("{base}/api/auth/register"))
         .json(&RegisterRequest {
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
             username: username.to_string(),
             password: "password-123".to_string(),
             display_name: None,

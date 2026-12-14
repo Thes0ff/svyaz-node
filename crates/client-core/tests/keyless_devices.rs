@@ -38,6 +38,9 @@ async fn raw_login(
     let resp = client
         .post(format!("{base}/api/auth/login"))
         .json(&LoginRequest {
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
             username: username.to_string(),
             password: "password-123".to_string(),
             public_key: public_key.map(str::to_string),

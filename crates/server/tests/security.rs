@@ -27,6 +27,9 @@ const NEW_PASSWORD: &str = "new-password-456";
 
 fn register_body(username: &str, password: &str, public_key: Option<&str>) -> RegisterRequest {
     RegisterRequest {
+        identity_pubkey: None,
+        identity_bind_timestamp: None,
+        identity_bind_signature: None,
         username: username.to_string(),
         password: password.to_string(),
         display_name: None,
@@ -78,6 +81,9 @@ async fn login_response(
     client
         .post(format!("{base}/api/auth/login"))
         .json(&LoginRequest {
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
             username: username.to_string(),
             password: password.to_string(),
             public_key: public_key.map(str::to_string),

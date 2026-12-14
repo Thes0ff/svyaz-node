@@ -8,12 +8,15 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use messeger_crypto::{
-    b64_encode, decrypt_media, encrypt_media, encrypt_message, export_backup, fingerprint,
-    generate_recovery_key, hash_pin, import_backup, parse_public_key, recovery_auth_verifier,
-    seal_for_device, unwrap_identity_with_recovery, verify_pin, wrap_identity_for_recovery,
-    IdentityKeys, MessagePayload, RecipientKey,
+    b64_encode, decrypt_account_snapshot, decrypt_account_snapshot_with_recovery_key,
+    decrypt_media, encrypt_account_snapshot, encrypt_account_snapshot_with_recovery_key,
+    encrypt_media, encrypt_message, export_backup, export_backup_with_root, fingerprint,
+    generate_recovery_key, hash_pin, identity_id_for_public, import_backup, parse_public_key,
+    recovery_auth_verifier, seal_for_device, unwrap_identity_with_recovery, verify_migration_cert,
+    verify_pin, wrap_identity_for_recovery, wrap_identity_for_recovery_with_root, IdentityKeys,
+    IdentityRootKey, MessagePayload, RecipientKey,
 };
-use messeger_shared::E2eEnvelope;
+use messeger_shared::{AccountSnapshotData, E2eEnvelope, MigrationCert};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroize;
@@ -39,6 +42,29 @@ struct IdentityJson {
 struct BackupJson {
     device_id: String,
     secret_b64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity_root_secret: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct IdentityRootJson {
+    secret_b64: String,
+    public_b64: String,
+    fingerprint: String,
+    identity_id: String,
+}
+
+fn decode_secret32(secret_b64: &str) -> Result<[u8; 32], JsValue> {
+    let mut bytes = B64.decode(secret_b64.trim()).map_err(js_err)?;
+    let secret: [u8; 32] = match bytes.as_slice().try_into() {
+        Ok(secret) => secret,
+        Err(_) => {
+            bytes.zeroize();
+            return Err(js_err("identity_secret должен быть 32 байта"));
+        }
+    };
+    bytes.zeroize();
+    Ok(secret)
 }
 
 /// Generate a new X25519 identity. Returns `{ secret_b64, public_b64 }`.
@@ -201,17 +227,25 @@ pub fn export_backup_json(
     device_id: &str,
     secret_b64: &str,
 ) -> Result<String, JsValue> {
-    let mut bytes = B64.decode(secret_b64.trim()).map_err(js_err)?;
-    let mut secret: [u8; 32] = match bytes.as_slice().try_into() {
-        Ok(secret) => secret,
-        Err(_) => {
-            bytes.zeroize();
-            return Err(js_err("identity_secret должен быть 32 байта"));
-        }
-    };
-    bytes.zeroize();
+    let mut secret = decode_secret32(secret_b64)?;
     let exported = export_backup(password, device_id, &secret);
     secret.zeroize();
+    exported.map_err(js_err)
+}
+
+/// Stage 4A: backup that also embeds the permanent portable identity root.
+#[wasm_bindgen]
+pub fn export_backup_with_root_json(
+    password: &str,
+    device_id: &str,
+    secret_b64: &str,
+    root_secret_b64: &str,
+) -> Result<String, JsValue> {
+    let mut secret = decode_secret32(secret_b64)?;
+    let mut root = decode_secret32(root_secret_b64)?;
+    let exported = export_backup_with_root(password, device_id, &secret, Some(&root));
+    secret.zeroize();
+    root.zeroize();
     exported.map_err(js_err)
 }
 
@@ -219,12 +253,139 @@ pub fn export_backup_json(
 pub fn import_backup_json(backup: &str, password: &str) -> Result<String, JsValue> {
     let imported = import_backup(backup, password).map_err(js_err)?;
     let mut secret = imported.secret_bytes;
+    let mut root = imported.identity_root_secret;
     let encoded = serde_json::to_string(&BackupJson {
         device_id: imported.device_id,
         secret_b64: b64_encode(&secret),
+        identity_root_secret: root.as_ref().map(|value| b64_encode(value)),
     });
     secret.zeroize();
+    if let Some(value) = root.as_mut() {
+        value.zeroize();
+    }
     encoded.map_err(js_err)
+}
+
+// -- stage 4A: portable identity root, snapshot and migration cert ----------
+
+#[wasm_bindgen]
+pub fn identity_root_generate() -> String {
+    let root = IdentityRootKey::generate();
+    let mut secret = root.secret_bytes();
+    let encoded = serde_json::to_string(&IdentityRootJson {
+        secret_b64: b64_encode(&secret),
+        public_b64: root.public_b64(),
+        fingerprint: root.fingerprint(),
+        identity_id: root.identity_id(),
+    })
+    .unwrap_or_default();
+    secret.zeroize();
+    encoded
+}
+
+#[wasm_bindgen]
+pub fn identity_root_public(secret_b64: &str) -> Result<String, JsValue> {
+    let mut secret = decode_secret32(secret_b64)?;
+    let root = IdentityRootKey::from_secret_bytes(secret);
+    secret.zeroize();
+    Ok(root.public_b64())
+}
+
+#[wasm_bindgen]
+pub fn identity_root_fingerprint(public_b64: &str) -> String {
+    fingerprint(public_b64)
+}
+
+#[wasm_bindgen]
+pub fn identity_root_id(public_b64: &str) -> String {
+    identity_id_for_public(public_b64).unwrap_or_default()
+}
+
+#[wasm_bindgen]
+pub fn identity_root_signed_bind(
+    secret_b64: &str,
+    username: &str,
+    node_id: &str,
+    timestamp: f64,
+) -> Result<String, JsValue> {
+    let mut secret = decode_secret32(secret_b64)?;
+    let root = IdentityRootKey::from_secret_bytes(secret);
+    secret.zeroize();
+    Ok(root.sign_identity_bind(username, node_id, timestamp.round() as i64))
+}
+
+/// Sign a migration certificate JSON with the permanent root key. The cert
+/// must name the same `identity_pubkey` as the key generated from `secret_b64`.
+#[wasm_bindgen]
+pub fn identity_root_sign_migration_cert(
+    secret_b64: &str,
+    cert_json: &str,
+) -> Result<String, JsValue> {
+    let mut secret = decode_secret32(secret_b64)?;
+    let root = IdentityRootKey::from_secret_bytes(secret);
+    secret.zeroize();
+    let mut cert: MigrationCert = serde_json::from_str(cert_json).map_err(js_err)?;
+    root.sign_migration_cert(&mut cert).map_err(js_err)?;
+    serde_json::to_string(&cert).map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn verify_migration_cert_json(cert_json: &str) -> Result<(), JsValue> {
+    let cert: MigrationCert = serde_json::from_str(cert_json).map_err(js_err)?;
+    verify_migration_cert(&cert).map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn encrypt_account_snapshot_json(
+    password: &str,
+    snapshot_json: &str,
+) -> Result<String, JsValue> {
+    let snapshot: AccountSnapshotData = serde_json::from_str(snapshot_json).map_err(js_err)?;
+    encrypt_account_snapshot(password, &snapshot).map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn decrypt_account_snapshot_json(file: &str, password: &str) -> Result<String, JsValue> {
+    let snapshot = decrypt_account_snapshot(file, password).map_err(js_err)?;
+    serde_json::to_string(&snapshot).map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn encrypt_account_snapshot_with_recovery_json(
+    recovery_key: &str,
+    snapshot_json: &str,
+) -> Result<String, JsValue> {
+    let snapshot: AccountSnapshotData = serde_json::from_str(snapshot_json).map_err(js_err)?;
+    encrypt_account_snapshot_with_recovery_key(recovery_key, &snapshot).map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn decrypt_account_snapshot_with_recovery_json(
+    file: &str,
+    recovery_key: &str,
+) -> Result<String, JsValue> {
+    let snapshot = decrypt_account_snapshot_with_recovery_key(file, recovery_key).map_err(js_err)?;
+    serde_json::to_string(&snapshot).map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn wrap_identity_for_recovery_with_root_json(
+    recovery_key: &str,
+    device_id: &str,
+    secret_b64: &str,
+    root_secret_b64: &str,
+) -> Result<String, JsValue> {
+    let mut secret = decode_secret32(secret_b64)?;
+    let mut root = decode_secret32(root_secret_b64)?;
+    let wrapped = wrap_identity_for_recovery_with_root(
+        recovery_key,
+        device_id,
+        &secret,
+        Some(&root),
+    );
+    secret.zeroize();
+    root.zeroize();
+    wrapped.map_err(js_err)
 }
 
 // -- personal recovery key (strict privacy mode) ----------------------------
@@ -245,15 +406,7 @@ pub fn wrap_identity_for_recovery_json(
     device_id: &str,
     secret_b64: &str,
 ) -> Result<String, JsValue> {
-    let mut bytes = B64.decode(secret_b64.trim()).map_err(js_err)?;
-    let mut secret: [u8; 32] = match bytes.as_slice().try_into() {
-        Ok(secret) => secret,
-        Err(_) => {
-            bytes.zeroize();
-            return Err(js_err("identity_secret должен быть 32 байта"));
-        }
-    };
-    bytes.zeroize();
+    let mut secret = decode_secret32(secret_b64)?;
     let wrapped = wrap_identity_for_recovery(recovery_key, device_id, &secret);
     secret.zeroize();
     wrapped.map_err(js_err)
@@ -266,11 +419,16 @@ pub fn unwrap_identity_with_recovery_json(
 ) -> Result<String, JsValue> {
     let imported = unwrap_identity_with_recovery(recovery_key, wrapped).map_err(js_err)?;
     let mut secret = imported.secret_bytes;
+    let mut root = imported.identity_root_secret;
     let encoded = serde_json::to_string(&BackupJson {
         device_id: imported.device_id,
         secret_b64: b64_encode(&secret),
+        identity_root_secret: root.as_ref().map(|value| b64_encode(value)),
     });
     secret.zeroize();
+    if let Some(value) = root.as_mut() {
+        value.zeroize();
+    }
     encoded.map_err(js_err)
 }
 

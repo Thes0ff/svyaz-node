@@ -30,6 +30,9 @@ async fn admin_token(base: &str, username: &str) -> String {
     let resp = reqwest::Client::new()
         .post(format!("{base}/api/auth/login"))
         .json(&LoginRequest {
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
             username: username.to_string(),
             password: "password-123".to_string(),
             public_key: None,

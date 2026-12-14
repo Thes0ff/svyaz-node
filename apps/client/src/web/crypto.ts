@@ -10,14 +10,25 @@ import init, {
   chunk_frame_ranges_json,
   decrypt_media_bytes,
   decrypt_message_json,
+  decrypt_account_snapshot_json,
+  decrypt_account_snapshot_with_recovery_json,
+  encrypt_account_snapshot_json,
+  encrypt_account_snapshot_with_recovery_json,
   encrypt_media_bytes,
   encrypt_media_chunked_bytes,
   encrypt_message_json,
   export_backup_json,
+  export_backup_with_root_json,
   export_sync_bundle_json,
   hash_pin_json,
   identity_generate,
   identity_public,
+  identity_root_fingerprint,
+  identity_root_generate,
+  identity_root_id,
+  identity_root_public,
+  identity_root_sign_migration_cert,
+  identity_root_signed_bind,
   import_backup_json,
   import_sync_bundle_json,
   is_chunked_media,
@@ -25,6 +36,7 @@ import init, {
   open_sealed_history,
   public_fingerprint,
   recovery_verifier,
+  verify_migration_cert_json,
   sanitize_avatar,
   sanitize_image,
   seal_history_for_device,
@@ -32,6 +44,7 @@ import init, {
   unwrap_identity_with_recovery_json,
   verify_pin_json,
   wrap_identity_for_recovery_json,
+  wrap_identity_for_recovery_with_root_json,
 } from "./wasm/messeger_crypto.js";
 import type { E2eEnvelope } from "./envelope";
 import type { SanitizedImageJs } from "./wasm/messeger_crypto.js";
@@ -180,15 +193,123 @@ export async function exportBackup(
   return export_backup_json(password, deviceId, secretB64);
 }
 
-export async function importBackup(
-  backup: string,
-  password: string,
-): Promise<{ device_id: string; secret_b64: string }> {
+export interface ImportedBackup {
+  device_id: string;
+  secret_b64: string;
+  identity_root_secret?: string;
+}
+
+export async function importBackup(backup: string, password: string): Promise<ImportedBackup> {
   await initCrypto();
-  return JSON.parse(import_backup_json(backup, password)) as {
-    device_id: string;
-    secret_b64: string;
-  };
+  return JSON.parse(import_backup_json(backup, password)) as ImportedBackup;
+}
+
+// -- stage 4A: portable identity root, encrypted snapshot, migration cert ----
+
+export interface GeneratedIdentityRoot {
+  secret_b64: string;
+  public_b64: string;
+  fingerprint: string;
+  identity_id: string;
+}
+
+export async function generateIdentityRoot(): Promise<GeneratedIdentityRoot> {
+  await initCrypto();
+  return JSON.parse(identity_root_generate()) as GeneratedIdentityRoot;
+}
+
+export async function deriveIdentityRootPublic(secretB64: string): Promise<string> {
+  await initCrypto();
+  return identity_root_public(secretB64);
+}
+
+export async function identityRootFingerprint(publicB64: string): Promise<string> {
+  await initCrypto();
+  return identity_root_fingerprint(publicB64);
+}
+
+export async function identityRootId(publicB64: string): Promise<string> {
+  await initCrypto();
+  return identity_root_id(publicB64);
+}
+
+export async function signIdentityBind(
+  secretB64: string,
+  username: string,
+  nodeId: string,
+  timestamp: number,
+): Promise<string> {
+  await initCrypto();
+  return identity_root_signed_bind(secretB64, username, nodeId, timestamp);
+}
+
+export async function signMigrationCert(
+  secretB64: string,
+  cert: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  await initCrypto();
+  return JSON.parse(
+    identity_root_sign_migration_cert(secretB64, JSON.stringify(cert)),
+  ) as Record<string, unknown>;
+}
+
+export async function verifyMigrationCert(cert: Record<string, unknown>): Promise<void> {
+  await initCrypto();
+  verify_migration_cert_json(JSON.stringify(cert));
+}
+
+export async function encryptAccountSnapshot(
+  password: string,
+  snapshot: Record<string, unknown>,
+): Promise<string> {
+  await initCrypto();
+  return encrypt_account_snapshot_json(password, JSON.stringify(snapshot));
+}
+
+export async function decryptAccountSnapshot(
+  file: string,
+  password: string,
+): Promise<Record<string, unknown>> {
+  await initCrypto();
+  return JSON.parse(decrypt_account_snapshot_json(file, password)) as Record<string, unknown>;
+}
+
+export async function encryptAccountSnapshotWithRecovery(
+  recoveryKey: string,
+  snapshot: Record<string, unknown>,
+): Promise<string> {
+  await initCrypto();
+  return encrypt_account_snapshot_with_recovery_json(recoveryKey, JSON.stringify(snapshot));
+}
+
+export async function decryptAccountSnapshotWithRecovery(
+  file: string,
+  recoveryKey: string,
+): Promise<Record<string, unknown>> {
+  await initCrypto();
+  return JSON.parse(
+    decrypt_account_snapshot_with_recovery_json(file, recoveryKey),
+  ) as Record<string, unknown>;
+}
+
+export async function exportBackupWithRoot(
+  password: string,
+  deviceId: string,
+  secretB64: string,
+  rootSecretB64: string,
+): Promise<string> {
+  await initCrypto();
+  return export_backup_with_root_json(password, deviceId, secretB64, rootSecretB64);
+}
+
+export async function wrapIdentityForRecoveryWithRoot(
+  key: string,
+  deviceId: string,
+  secretB64: string,
+  rootSecretB64: string,
+): Promise<string> {
+  await initCrypto();
+  return wrap_identity_for_recovery_with_root_json(key, deviceId, secretB64, rootSecretB64);
 }
 
 export async function createRecoveryKey(): Promise<string> {
@@ -213,12 +334,9 @@ export async function wrapIdentityForRecovery(
 export async function unwrapIdentityWithRecovery(
   key: string,
   wrapped: string,
-): Promise<{ device_id: string; secret_b64: string }> {
+): Promise<ImportedBackup> {
   await initCrypto();
-  return JSON.parse(unwrap_identity_with_recovery_json(key, wrapped)) as {
-    device_id: string;
-    secret_b64: string;
-  };
+  return JSON.parse(unwrap_identity_with_recovery_json(key, wrapped)) as ImportedBackup;
 }
 
 export async function sealHistory(publicKey: string, payload: string): Promise<string> {

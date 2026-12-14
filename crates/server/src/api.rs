@@ -12,7 +12,8 @@ use crate::federation::{
     FederationMode, GroupActionPayload, GroupCallConfigPayload, GroupCallEvictPayload,
     GroupCallIcePayload, GroupCallJoinPayload, GroupCallLeavePayload, GroupCallSdpPayload,
     GroupCallSnapshotPayload, GroupCallStatePayload, GroupFanoutPayload, GroupLeavePayload,
-    GroupMemberUpdatedPayload, GroupStatePayload, GroupSubmitPayload,
+    GroupMemberUpdatedPayload, GroupStatePayload, GroupSubmitPayload, IdentityChatRebindPayload,
+    IdentityMigratedPayload,
 };
 use crate::relay::{AcceptMedia, AcceptPreview, ByteRange, RetentionMode};
 use crate::security;
@@ -30,34 +31,35 @@ use hmac::{Hmac, Mac};
 use messeger_media_sfu::sfu::{SdpKind, SfuCommand, SfuHandle};
 use messeger_shared::{
     now_ms, AddMemberRequest, AdminRecoveryCodeResponse, AdminUserDto, ApiErrorBody,
-    AvatarUploadResponse, BackupCodesResponse, BlockedUserDto, CallKind, CallParticipantDto,
-    CallParticipantState, CallSignal, ChangePasswordRequest, ChannelViewCount, ChannelViewsRequest,
-    ChannelViewsResponse, ChatDto, ChatKind, ChatMemberKey, ChatMemberRole,
-    ClearChatHistoryRequest, ClientEvent, CreateChatRequest, CreateGroupChatRequest,
-    CreateInviteRequest, CreateInvitesRequest, DeclineRequest, DeliveredResponse, DirectoryEntry,
-    DirectorySearchResult, DirectoryStatus, E2eEnvelope, EditMessageRequest,
-    EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys, FeedbackCreated,
-    FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
+    AvatarUploadResponse, BackupCodesResponse, BindIdentityRequest, BlockedUserDto, CallKind,
+    CallParticipantDto, CallParticipantState, CallSignal, ChangePasswordRequest, ChannelViewCount,
+    ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatKind, ChatMemberDevice, ChatMemberKey,
+    ChatMemberRole, ClearChatHistoryRequest, ClientEvent, CreateChatRequest,
+    CreateGroupChatRequest, CreateInviteRequest, CreateInvitesRequest, DeclineRequest,
+    DeliveredResponse, DirectoryEntry, DirectorySearchResult, DirectoryStatus, E2eEnvelope,
+    EditMessageRequest, EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys,
+    FeedbackCreated, FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
     GroupFederationStatus, GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse,
-    IceServerConfig, IdentityBackupDto, IdentityBackupRequest, InviteCodeInfo, InviteValidation,
-    LoginChallenge, LoginRequest, LoginResponse, LoginTwoFactorRequest, MediaInfo, MediaKind,
-    MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus, MessageDeletionDto,
-    MessageDto, MessageKind, NodeCapabilities, NodeInfoResponse, NodeSettings, OfficialNewsRequest,
-    OfficialNewsResponse, PasswordConfirmRequest, PinMessageRequest, PowParamsResponse, PowStamp,
-    PresenceStatus, PreviewUploadResponse, PrivacySettings, PublishDeviceKeyRequest,
-    PushTokenRequest, RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest,
-    RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest,
-    ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest,
-    ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest,
-    SetupClaimRequest, StoragePruneResult, StorageStats, SyncBundleDto, SyncBundleRequest,
-    TotpEnableRequest, TotpEnableResponse, TotpSetupResponse, TransportInfo,
-    UpdateChannelSettingsRequest, UpdateChatRequest, UpdateNodeSettingsRequest,
-    UpdatePrivacyRequest, UpdateProfileRequest, UserDto, UserSearchResult, VapidPublicKeyResponse,
-    WebPushSubscribeRequest, WebPushSubscribeResponse, DM_PRIVACY_CONTACTS_ONLY,
-    DM_PRIVACY_TRUSTED_NODES, E2E_VERSION, FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS,
-    FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS,
-    REQUEST_STATE_INCOMING, REQUEST_STATE_NONE, REQUEST_STATE_OUTGOING, SERVER_VERSION,
-    TURN_TTL_SECS,
+    IceServerConfig, IdentityBackupDto, IdentityBackupRequest, IdentityStatus, InviteCodeInfo,
+    InviteValidation, LoginChallenge, LoginRequest, LoginResponse, LoginTwoFactorRequest,
+    MediaInfo, MediaKind, MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus,
+    MessageDeletionDto, MessageDto, MessageKind, MigrateInRequest, MigrateInResponse,
+    MigrateOutRequest, MigrateOutResponse, MigrationCert, MigrationNodeStatus, NodeCapabilities,
+    NodeInfoResponse, NodeSettings, OfficialNewsRequest, OfficialNewsResponse,
+    PasswordConfirmRequest, PinMessageRequest, PowParamsResponse, PowStamp, PresenceStatus,
+    PreviewUploadResponse, PrivacySettings, PublishDeviceKeyRequest, PushTokenRequest,
+    RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo,
+    RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo,
+    ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
+    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
+    StoragePruneResult, StorageStats, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
+    TotpEnableResponse, TotpSetupResponse, TransportInfo, UpdateChannelSettingsRequest,
+    UpdateChatRequest, UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest,
+    UserDto, UserSearchResult, VapidPublicKeyResponse, WebPushSubscribeRequest,
+    WebPushSubscribeResponse, DM_PRIVACY_CONTACTS_ONLY, DM_PRIVACY_TRUSTED_NODES, E2E_VERSION,
+    FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES,
+    MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS, REQUEST_STATE_INCOMING, REQUEST_STATE_NONE,
+    REQUEST_STATE_OUTGOING, SERVER_VERSION, TURN_TTL_SECS,
 };
 use serde::Deserialize;
 use sha1::Sha1;
@@ -159,6 +161,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/account/identity-backup",
             get(get_identity_backup).put(put_identity_backup),
         )
+        .route("/api/account/identity/status", get(account_identity_status))
+        .route("/api/account/identity/bind", post(bind_account_identity))
+        .route("/api/account/migrate-out", post(account_migrate_out))
+        .route("/api/account/migrate-in", post(account_migrate_in))
         .route("/api/account/recovery-mode", post(set_recovery_mode))
         .route(
             "/api/account/recovery-key",
@@ -1056,6 +1062,11 @@ fn federation_api_error(error: federation::FederationError) -> ApiError {
         F::BadSignature | F::NodeIdMismatch | F::KeyChanged { .. } => {
             (StatusCode::FORBIDDEN, "federation_bad_signature")
         }
+        F::IdentityMismatch | F::IdentityUnconfirmed => {
+            (StatusCode::FORBIDDEN, "identity_mismatch")
+        }
+        F::IdentityNotPinned => (StatusCode::CONFLICT, "identity_not_pinned"),
+        F::MigrationReplayed => (StatusCode::CONFLICT, "migration_replayed"),
         F::SpoofedSender(_) => (StatusCode::FORBIDDEN, "federation_spoofed_sender"),
         F::SpoofedOwner(_) => (StatusCode::FORBIDDEN, "federation_spoofed_owner"),
         F::GroupOwnerRequired => (StatusCode::FORBIDDEN, "group_owner_required"),
@@ -1107,6 +1118,21 @@ fn federation_resolve_error(error: federation::FederationError) -> ApiError {
         F::KeyChanged { .. } => ApiError::new(
             StatusCode::CONFLICT,
             "federation_key_changed",
+            error.to_string(),
+        ),
+        F::IdentityMismatch | F::IdentityUnconfirmed => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "identity_mismatch",
+            error.to_string(),
+        ),
+        F::IdentityNotPinned => ApiError::new(
+            StatusCode::CONFLICT,
+            "identity_not_pinned",
+            error.to_string(),
+        ),
+        F::MigrationReplayed => ApiError::new(
+            StatusCode::CONFLICT,
+            "migration_replayed",
             error.to_string(),
         ),
         F::UserNotFound(_) => ApiError::new(
@@ -1467,10 +1493,919 @@ async fn federation_events(
                 "status": if inserted { "accepted" } else { "duplicate" },
             })))
         }
+        federation::EVENT_IDENTITY_MIGRATED => {
+            let payload: IdentityMigratedPayload = serde_json::from_value(envelope.payload.clone())
+                .map_err(|e| ApiError::bad_request(format!("identity.migrated: {e}")))?;
+            if payload.sender_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedSender(payload.sender_node_id),
+                ));
+            }
+            // Outbox retries reuse the same event_id; a replay with a fresh id
+            // must still pass every certificate check below.
+            if state
+                .db
+                .federation_event_seen(&sender.node_id, &envelope.event_id)?
+            {
+                return Ok(Json(serde_json::json!({
+                    "ok": true,
+                    "status": "duplicate",
+                })));
+            }
+            let cert = &payload.cert;
+            // Only the old home node or the new home node may announce a
+            // migration; an unrelated peer cannot relay a certificate.
+            if cert.old_node_id != sender.node_id && cert.new_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::IdentityMismatch,
+                ));
+            }
+            if cert.old_node_id == cert.new_node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::BadSignature,
+                ));
+            }
+            federation::verify_migration_cert(cert).map_err(federation_api_error)?;
+            let shadow = match state.db.remote_user_by_identity(&cert.identity_pubkey)? {
+                Some(row) => Some(row),
+                None => match state
+                    .db
+                    .remote_user_by_handle(&cert.old_node_id, &cert.old_username)?
+                {
+                    Some(row) => Some(row),
+                    None => state
+                        .db
+                        .remote_user_by_handle(&cert.new_node_id, &cert.new_username)?,
+                },
+            };
+            let Some(shadow) = shadow else {
+                return Err(federation_api_error(
+                    federation::FederationError::IdentityNotPinned,
+                ));
+            };
+            let Some(pinned) = shadow
+                .identity_pubkey
+                .as_deref()
+                .filter(|value| !value.is_empty())
+            else {
+                // No previously pinned identity: never auto-switch a contact,
+                // the user must confirm the new address explicitly.
+                return Err(federation_api_error(
+                    federation::FederationError::IdentityNotPinned,
+                ));
+            };
+            if pinned != cert.identity_pubkey {
+                return Err(federation_api_error(
+                    federation::FederationError::IdentityMismatch,
+                ));
+            }
+            let matches_old =
+                shadow.node_id == cert.old_node_id && shadow.username == cert.old_username;
+            let matches_new =
+                shadow.node_id == cert.new_node_id && shadow.username == cert.new_username;
+            if !matches_old && !matches_new {
+                return Err(federation_api_error(
+                    federation::FederationError::IdentityMismatch,
+                ));
+            }
+            if cert.migration_seq as i64 <= shadow.migration_seq {
+                return Err(federation_api_error(
+                    federation::FederationError::MigrationReplayed,
+                ));
+            }
+            let owner = confirm_migration_new_owner(&state, cert).await?;
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            if inserted {
+                if let Err(e) = handle_identity_migrated(&state, cert, &shadow, owner) {
+                    tracing::warn!(
+                        "[federation] identity.migrated {} dropped: {} ({})",
+                        envelope.event_id,
+                        e.message,
+                        e.code
+                    );
+                }
+            }
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
+        federation::EVENT_IDENTITY_CHAT_REBIND => {
+            let payload: IdentityChatRebindPayload =
+                serde_json::from_value(envelope.payload.clone())
+                    .map_err(|e| ApiError::bad_request(format!("identity.chat_rebind: {e}")))?;
+            if payload.sender_node_id != sender.node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::SpoofedSender(payload.sender_node_id),
+                ));
+            }
+            let cert = &payload.cert;
+            if cert.new_node_id != state.node.node_id() || cert.old_node_id == cert.new_node_id {
+                return Err(federation_api_error(
+                    federation::FederationError::IdentityMismatch,
+                ));
+            }
+            federation::verify_migration_cert(cert).map_err(federation_api_error)?;
+            if valid_username(&payload.contact_username).is_none() {
+                return Err(ApiError::bad_request("некорректный никнейм контакта"));
+            }
+            let migrated = local_user_by_username(&state, &cert.new_username).map_err(|_| {
+                federation_api_error(federation::FederationError::IdentityUnconfirmed)
+            })?;
+            let bound = state
+                .db
+                .user_identity(&migrated.id)?
+                .and_then(|row| row.identity_pubkey);
+            if bound.as_deref() != Some(cert.identity_pubkey.as_str()) {
+                return Err(federation_api_error(
+                    federation::FederationError::IdentityUnconfirmed,
+                ));
+            }
+            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
+                .map_err(federation_api_error)?;
+            if inserted {
+                if let Err(e) =
+                    handle_identity_chat_rebind(&state, &sender.node_id, &payload, &migrated)
+                {
+                    tracing::warn!(
+                        "[federation] identity.chat_rebind {} dropped: {} ({})",
+                        envelope.event_id,
+                        e.message,
+                        e.code
+                    );
+                }
+            }
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": if inserted { "accepted" } else { "duplicate" },
+            })))
+        }
         other => Err(federation_api_error(
             federation::FederationError::UnsupportedEvent(other.to_string()),
         )),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4A — portable identity, encrypted account export and node migration
+// ---------------------------------------------------------------------------
+
+/// Clock-skew window for a client-signed identity-bind proof.
+const IDENTITY_BIND_WINDOW_MS: i64 = 10 * 60 * 1000;
+
+fn identity_bind_invalid() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "identity_bind_invalid",
+        "подпись ключа личности недействительна или устарела".to_string(),
+    )
+}
+
+/// Verify a client-signed identity-bind proof before any account is created or
+/// loaded, so garbage is rejected cheaply and with a clear 403.
+fn precheck_identity_bind(
+    state: &AppState,
+    username: &str,
+    public_key: Option<&str>,
+    timestamp: Option<i64>,
+    signature: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(pubkey) = public_key.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let timestamp = timestamp.ok_or_else(identity_bind_invalid)?;
+    let signature = signature
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(identity_bind_invalid)?;
+    if (now_ms() - timestamp).abs() > IDENTITY_BIND_WINDOW_MS {
+        return Err(identity_bind_invalid());
+    }
+    if !federation::verify_identity_bind_signature(
+        pubkey,
+        username,
+        &state.node.node_id(),
+        timestamp,
+        signature,
+    ) {
+        return Err(identity_bind_invalid());
+    }
+    Ok(())
+}
+
+/// Verify and apply an optional portable-identity binding sent with register,
+/// login or 2FA. A missing block is fine (old clients); a forged one is a 403.
+fn apply_identity_bind(
+    state: &AppState,
+    user: &UserDto,
+    username: &str,
+    public_key: Option<&str>,
+    timestamp: Option<i64>,
+    signature: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(pubkey) = public_key.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    precheck_identity_bind(state, username, Some(pubkey), timestamp, signature)?;
+    state
+        .db
+        .bind_user_identity(&user.id, pubkey)
+        .map_err(|e| match e {
+            DbError::Invalid(ref code) if code == "identity_already_bound" => ApiError::new(
+                StatusCode::CONFLICT,
+                "identity_already_bound",
+                "к аккаунту уже привязан другой ключ личности".to_string(),
+            ),
+            other => ApiError::from(other),
+        })?;
+    Ok(())
+}
+
+fn identity_status_for(state: &AppState, user_id: &str) -> Result<IdentityStatus, ApiError> {
+    let row = state.db.user_identity(user_id)?;
+    let Some(row) = row else {
+        return Ok(IdentityStatus {
+            identity_pubkey: None,
+            migration_seq: 0,
+            migrated_to: None,
+            migration_cert: None,
+        });
+    };
+    let migration_cert = row
+        .migration_cert_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<MigrationCert>(raw).ok());
+    Ok(IdentityStatus {
+        identity_pubkey: row.identity_pubkey,
+        migration_seq: row.migration_seq,
+        migrated_to: row.migrated_to,
+        migration_cert,
+    })
+}
+
+/// `GET /api/account/identity/status` — the account's bound portable identity.
+async fn account_identity_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<IdentityStatus>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    Ok(Json(identity_status_for(&state, &me.id)?))
+}
+
+/// `POST /api/account/identity/bind` — bind a portable identity root key to the
+/// authenticated account, proving possession with an Ed25519 signature.
+async fn bind_account_identity(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BindIdentityRequest>,
+) -> Result<Json<IdentityStatus>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    apply_identity_bind(
+        &state,
+        &me,
+        &me.username,
+        Some(&req.identity_pubkey),
+        Some(req.timestamp),
+        Some(&req.signature),
+    )?;
+    Ok(Json(identity_status_for(&state, &me.id)?))
+}
+
+/// Map a `federation_identity_changed` DB error to the stable resolve code and
+/// keep other database failures as internal errors.
+fn map_remote_identity_error(error: DbError) -> ApiError {
+    match error {
+        DbError::Invalid(ref code) if code == "federation_identity_changed" => ApiError::new(
+            StatusCode::CONFLICT,
+            "federation_identity_changed",
+            "ключ личности собеседника изменился — требуется подтверждение".to_string(),
+        ),
+        other => ApiError::from(other),
+    }
+}
+
+/// Resolve a migration peer hint: an already pinned peer wins; otherwise an
+/// advertised base URL may be discovered under the current federation policy.
+async fn resolve_migration_peer(
+    state: &Arc<AppState>,
+    node_id: &str,
+    base_url: &str,
+) -> Option<FederationPeer> {
+    if node_id == state.node.node_id() {
+        return None;
+    }
+    if let Ok(Some(peer)) = state.db.federation_peer_by_node_id(node_id) {
+        if peer.trust_state != federation::TRUST_BLOCKED {
+            return Some(peer);
+        }
+        return None;
+    }
+    if base_url.trim().is_empty() {
+        return None;
+    }
+    match resolve_peer(state, base_url).await {
+        Ok(peer) if peer.node_id == node_id => Some(peer),
+        _ => None,
+    }
+}
+
+/// Peer nodes that must hear about a user's migration: every remote member of
+/// a direct chat plus every foreign owner of a federated group.
+fn migration_target_nodes(state: &AppState, user_id: &str) -> Result<Vec<String>, ApiError> {
+    let own = state.node.node_id();
+    let mut out: Vec<String> = Vec::new();
+    for chat in state.db.chats_for_user(user_id)? {
+        if let Some((_, node_id)) = state.db.chat_remote_member(&chat.id)? {
+            if node_id != own && !out.contains(&node_id) {
+                out.push(node_id);
+            }
+        }
+        if let Some(owner) = state.db.chat_owner_node(&chat.id)? {
+            if owner != own && !out.contains(&owner) {
+                out.push(owner);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Queue one `identity.migrated` event and try to deliver it immediately so the
+/// migration wizard can report `confirmed` versus `queued` accurately.
+async fn notify_identity_migrated(
+    state: &Arc<AppState>,
+    target_node_id: &str,
+    cert: &MigrationCert,
+) -> Result<MigrationNodeStatus, ApiError> {
+    let peer = state.db.federation_peer_by_node_id(target_node_id)?;
+    let node_name = peer
+        .as_ref()
+        .map(|peer| peer.node_name.clone())
+        .unwrap_or_default();
+    let payload = IdentityMigratedPayload {
+        sender_node_id: state.node.node_id(),
+        cert: cert.clone(),
+    };
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|e| ApiError::internal(format!("identity.migrated: {e}")))?;
+    let event_id = uuid::Uuid::new_v4().to_string();
+    let now = now_ms();
+    state.db.enqueue_federation_event(
+        &event_id,
+        target_node_id,
+        federation::EVENT_IDENTITY_MIGRATED,
+        &payload_json,
+        now,
+        now,
+    )?;
+    let mut status = "queued".to_string();
+    if peer.is_some() {
+        let row = crate::db::FederationOutboxRow {
+            event_id: event_id.clone(),
+            target_node_id: target_node_id.to_string(),
+            event_type: federation::EVENT_IDENTITY_MIGRATED.to_string(),
+            payload_json,
+            status: "pending".to_string(),
+            attempts: 0,
+            next_retry_at: now,
+            last_error: None,
+            created_at: now,
+            delivered_at: None,
+        };
+        match federation::deliver_outbox_event(state, &row).await {
+            Ok(()) => {
+                let at = now_ms();
+                state
+                    .db
+                    .mark_federation_outbox_delivered(&event_id, target_node_id, at)?;
+                let _ = state.db.touch_federation_peer(target_node_id, at, None);
+                status = "confirmed".to_string();
+            }
+            Err(federation::FederationError::BadStatus { status: code, .. })
+                if code == 409 || code == 200 =>
+            {
+                // The peer already knows this migration (its state is equal or
+                // newer): the notification is effectively confirmed.
+                let at = now_ms();
+                state
+                    .db
+                    .mark_federation_outbox_delivered(&event_id, target_node_id, at)?;
+                status = "confirmed".to_string();
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let next_retry =
+                    now_ms() + state.config.federation_outbox_retry_base_ms.max(100) as i64;
+                let _ = state.db.mark_federation_outbox_failed(
+                    &event_id,
+                    target_node_id,
+                    1,
+                    next_retry,
+                    &message,
+                );
+                let _ = state
+                    .db
+                    .touch_federation_peer(target_node_id, now_ms(), Some(&message));
+            }
+        }
+    }
+    Ok(MigrationNodeStatus {
+        node_id: target_node_id.to_string(),
+        node_name,
+        status,
+    })
+}
+
+/// `POST /api/account/migrate-out` — old node verifies the user's signed
+/// certificate, records `migrated_to` and broadcasts the proof to contacts.
+async fn account_migrate_out(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MigrateOutRequest>,
+) -> Result<Json<MigrateOutResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let cert = &req.cert;
+    if cert.old_username != me.username
+        || cert.old_node_id != state.node.node_id()
+        || cert.new_node_id == state.node.node_id()
+    {
+        return Err(ApiError::bad_request(
+            "сертификат миграции не относится к этому аккаунту или узлу".to_string(),
+        ));
+    }
+    federation::verify_migration_cert(cert).map_err(federation_api_error)?;
+    let identity = state.db.user_identity(&me.id)?;
+    let Some(bound) = identity
+        .as_ref()
+        .and_then(|row| row.identity_pubkey.as_deref())
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(federation_api_error(
+            federation::FederationError::IdentityNotPinned,
+        ));
+    };
+    if bound != cert.identity_pubkey {
+        return Err(federation_api_error(
+            federation::FederationError::IdentityMismatch,
+        ));
+    }
+    let current_seq = identity.map(|row| row.migration_seq).unwrap_or(0);
+    if cert.migration_seq as i64 <= current_seq {
+        return Err(federation_api_error(
+            federation::FederationError::MigrationReplayed,
+        ));
+    }
+    let cert_json = serde_json::to_string(cert)
+        .map_err(|e| ApiError::internal(format!("migration cert: {e}")))?;
+    state.db.set_user_migrated_out(
+        &me.id,
+        &cert.canonical_new_handle(),
+        cert.migration_seq as i64,
+        &cert_json,
+    )?;
+    let target_ids = migration_target_nodes(&state, &me.id)?;
+    let mut notified_nodes = Vec::new();
+    for target in target_ids {
+        match state.db.federation_peer_by_node_id(&target)? {
+            Some(peer) if peer.trust_state != federation::TRUST_BLOCKED => {
+                let status = notify_identity_migrated(&state, &target, cert).await?;
+                notified_nodes.push(status);
+            }
+            _ => {}
+        }
+    }
+    Ok(Json(MigrateOutResponse {
+        migrated_to: cert.canonical_new_handle(),
+        migration_seq: cert.migration_seq as i64,
+        notified_nodes,
+    }))
+}
+
+/// `POST /api/account/migrate-in` — new node verifies the certificate against
+/// the account's already bound identity key, stores it and broadcasts directly
+/// to the hinted peers. The old node does not need to be online.
+async fn account_migrate_in(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MigrateInRequest>,
+) -> Result<Json<MigrateInResponse>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let cert = &req.cert;
+    if cert.new_username != me.username || cert.new_node_id != state.node.node_id() {
+        return Err(ApiError::bad_request(
+            "сертификат миграции не относится к этому аккаунту или узлу".to_string(),
+        ));
+    }
+    federation::verify_migration_cert(cert).map_err(federation_api_error)?;
+    let identity = state.db.user_identity(&me.id)?;
+    let Some(bound) = identity
+        .as_ref()
+        .and_then(|row| row.identity_pubkey.as_deref())
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(federation_api_error(
+            federation::FederationError::IdentityNotPinned,
+        ));
+    };
+    if bound != cert.identity_pubkey {
+        return Err(federation_api_error(
+            federation::FederationError::IdentityMismatch,
+        ));
+    }
+    let current_seq = identity.map(|row| row.migration_seq).unwrap_or(0);
+    if cert.migration_seq as i64 <= current_seq {
+        return Err(federation_api_error(
+            federation::FederationError::MigrationReplayed,
+        ));
+    }
+    let cert_json = serde_json::to_string(cert)
+        .map_err(|e| ApiError::internal(format!("migration cert: {e}")))?;
+    state.db.record_migration_in(
+        &me.id,
+        &cert.identity_pubkey,
+        cert.migration_seq as i64,
+        &cert_json,
+    )?;
+    let own = state.node.node_id();
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for hint in &req.peers {
+        let id = hint.node_id.trim();
+        if id.is_empty() || id == own {
+            continue;
+        }
+        if !targets.iter().any(|(existing, _)| existing == id) {
+            targets.push((id.to_string(), hint.base_url.clone()));
+        }
+    }
+    for id in migration_target_nodes(&state, &me.id)? {
+        if id != own && !targets.iter().any(|(existing, _)| existing == &id) {
+            targets.push((id, String::new()));
+        }
+    }
+    let mut notified_nodes = Vec::new();
+    for (target, base_url) in targets {
+        if resolve_migration_peer(&state, &target, &base_url)
+            .await
+            .is_some()
+        {
+            let status = notify_identity_migrated(&state, &target, cert).await?;
+            notified_nodes.push(status);
+        }
+    }
+    Ok(Json(MigrateInResponse {
+        migration_seq: cert.migration_seq as i64,
+        notified_nodes,
+    }))
+}
+
+/// What a verified migration certificate says about the new owner account.
+struct ConfirmedMigrationOwner {
+    display_name: String,
+    avatar_hash: Option<String>,
+    node_name: String,
+    base_url: String,
+    devices: Vec<ChatMemberDevice>,
+}
+
+/// Confirm that the new node really hosts `new_username` with the very same
+/// `identity_pubkey`. A local account is checked directly; a remote one is
+/// re-fetched over S2S via its signed `/users/:username/keys` endpoint.
+async fn confirm_migration_new_owner(
+    state: &Arc<AppState>,
+    cert: &MigrationCert,
+) -> Result<ConfirmedMigrationOwner, ApiError> {
+    let unconfirmed = || federation_api_error(federation::FederationError::IdentityUnconfirmed);
+    if cert.new_node_id == state.node.node_id() {
+        let user = local_user_by_username(state, &cert.new_username).map_err(|_| unconfirmed())?;
+        let bound = state
+            .db
+            .user_identity(&user.id)?
+            .and_then(|row| row.identity_pubkey);
+        if bound.as_deref() != Some(cert.identity_pubkey.as_str()) {
+            return Err(unconfirmed());
+        }
+        let devices = state
+            .db
+            .devices_for_user(&user.id)?
+            .into_iter()
+            .filter(|device| {
+                device
+                    .public_key
+                    .as_deref()
+                    .is_some_and(|key| !key.trim().is_empty())
+            })
+            .collect();
+        return Ok(ConfirmedMigrationOwner {
+            display_name: user.display_name,
+            avatar_hash: user.avatar_hash,
+            node_name: state.config.node_name.clone(),
+            base_url: state.config.public_url.trim_end_matches('/').to_string(),
+            devices,
+        });
+    }
+    let peer = match state.db.federation_peer_by_node_id(&cert.new_node_id)? {
+        Some(peer) => peer,
+        None => resolve_migration_peer(state, &cert.new_node_id, &cert.new_node_url)
+            .await
+            .ok_or_else(unconfirmed)?,
+    };
+    if peer.trust_state == federation::TRUST_BLOCKED {
+        return Err(unconfirmed());
+    }
+    let keys = federation::fetch_user_keys(state, &peer, &cert.new_username)
+        .await
+        .map_err(|_| unconfirmed())?;
+    if keys.identity_pubkey.as_deref() != Some(cert.identity_pubkey.as_str()) {
+        return Err(unconfirmed());
+    }
+    let devices = keys
+        .devices
+        .iter()
+        .filter(|device| {
+            device
+                .public_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+        })
+        .cloned()
+        .collect();
+    Ok(ConfirmedMigrationOwner {
+        display_name: keys.display_name,
+        avatar_hash: keys.avatar_hash,
+        node_name: peer.node_name,
+        base_url: peer.base_url,
+        devices,
+    })
+}
+
+/// Apply a verified `identity.migrated` certificate to the local shadow row:
+/// preserves history and E2EE chat ids via aliases, swaps device keys, emits
+/// `ContactMigrated` and updates owned federated groups.
+fn handle_identity_migrated(
+    state: &Arc<AppState>,
+    cert: &MigrationCert,
+    shadow: &crate::db::RemoteUserRow,
+    owner: ConfirmedMigrationOwner,
+) -> Result<(), ApiError> {
+    let now = now_ms();
+    let old_node_name = state
+        .db
+        .federation_peer_by_node_id(&cert.old_node_id)?
+        .map(|peer| peer.node_name)
+        .unwrap_or_default();
+    state.db.rebind_remote_identity(
+        &shadow.user_id,
+        &cert.new_node_id,
+        &cert.new_username,
+        Some(&owner.display_name),
+        owner.avatar_hash.as_deref(),
+        &owner.node_name,
+        &owner.base_url,
+        &cert.identity_pubkey,
+        cert.migration_seq as i64,
+        now,
+    )?;
+    state.db.clear_devices_for_user(&shadow.user_id)?;
+    for device in &owner.devices {
+        if let Some(key) = device.public_key.as_deref() {
+            state.db.upsert_remote_device(
+                &shadow.user_id,
+                &cert.new_node_id,
+                &device.device_id,
+                &device.device_name,
+                key,
+            )?;
+        }
+    }
+    let own_node = state.node.node_id();
+    let updated = state.db.user_by_id(&shadow.user_id)?;
+    let chats = state.db.chats_for_user(&shadow.user_id)?;
+    for chat in &chats {
+        let members = state.db.chat_member_ids(&chat.id)?;
+        if !members.iter().any(|member| member == &shadow.user_id) {
+            continue;
+        }
+        if chat.kind == ChatKind::Direct {
+            let local_member = members.iter().find(|member| {
+                state
+                    .db
+                    .remote_node_id_for_user(member)
+                    .ok()
+                    .flatten()
+                    .is_none()
+            });
+            if let Some(local_member) = local_member {
+                if let Some(local_handle) =
+                    state.db.canonical_user_handle(local_member, &own_node)?
+                {
+                    let canonical =
+                        federation::federated_chat_id(&local_handle, &cert.canonical_new_handle());
+                    state
+                        .db
+                        .set_federated_chat_alias(&canonical, &chat.id, now)?;
+                }
+                state
+                    .db
+                    .set_request_state(&chat.id, local_member, REQUEST_STATE_NONE)?;
+                state.db.set_chat_request_pow(&chat.id, None)?;
+            }
+            for member in &members {
+                if state.db.remote_node_id_for_user(member)?.is_some() {
+                    continue;
+                }
+                state.hub.send(
+                    member,
+                    &ServerEvent::ContactMigrated {
+                        chat_id: chat.id.clone(),
+                        contact_id: shadow.user_id.clone(),
+                        old_handle: cert.canonical_old_handle(),
+                        new_handle: cert.canonical_new_handle(),
+                        old_node_id: cert.old_node_id.clone(),
+                        new_node_id: cert.new_node_id.clone(),
+                        old_node_name: old_node_name.clone(),
+                        new_node_name: owner.node_name.clone(),
+                        migration_seq: cert.migration_seq,
+                    },
+                );
+            }
+            broadcast_chat_state(state, &chat.id);
+            // Carry the established chat over to the new home node so it
+            // accepts messages without «Запросы» or PoW.
+            if cert.new_node_id != own_node {
+                if let Some(local_member) = members.iter().find(|member| {
+                    state
+                        .db
+                        .remote_node_id_for_user(member)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                }) {
+                    if let Some(local_user) = state.db.user_by_id(local_member)? {
+                        let payload = IdentityChatRebindPayload {
+                            sender_node_id: own_node.clone(),
+                            cert: cert.clone(),
+                            contact_username: local_user.username.clone(),
+                            contact_display_name: local_user.display_name.clone(),
+                            contact_avatar_hash: local_user.avatar_hash.clone(),
+                            contact_identity_pubkey: state
+                                .db
+                                .user_identity(&local_user.id)?
+                                .and_then(|row| row.identity_pubkey),
+                            contact_devices: state.db.devices_for_user(&local_user.id)?,
+                        };
+                        if let Ok(payload_json) = serde_json::to_string(&payload) {
+                            let event_id = uuid::Uuid::new_v4().to_string();
+                            if let Err(error) = state.db.enqueue_federation_event(
+                                &event_id,
+                                &cert.new_node_id,
+                                federation::EVENT_IDENTITY_CHAT_REBIND,
+                                &payload_json,
+                                now,
+                                now,
+                            ) {
+                                tracing::warn!(
+                                    "[federation] chat rebind enqueue for {} failed: {}",
+                                    cert.new_node_id,
+                                    error
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } else if chat.owner_node_id.as_deref() == Some(own_node.as_str()) {
+            if let Ok(epoch) = state.db.bump_chat_key_epoch(&chat.id) {
+                let _ = epoch;
+            }
+            if let Some(user) = updated.as_ref() {
+                let member = member_payload_for_user(state, &chat.id, user).ok();
+                let mut extra_nodes = Vec::new();
+                if cert.old_node_id != own_node {
+                    extra_nodes.push(cert.old_node_id.clone());
+                }
+                if let Err(error) = broadcast_group_state(
+                    state,
+                    &chat.id,
+                    &cert.new_username,
+                    "member_migrated",
+                    member,
+                    &extra_nodes,
+                ) {
+                    tracing::warn!(
+                        "[federation] group member migration {} failed: {}",
+                        chat.id,
+                        error.message
+                    );
+                }
+            }
+            let keys = state.db.chat_member_keys(&chat.id).unwrap_or_default();
+            for member in &members {
+                if state.db.remote_node_id_for_user(member)?.is_some() {
+                    continue;
+                }
+                state.hub.send(
+                    member,
+                    &ServerEvent::ChatMembersUpdated {
+                        chat_id: chat.id.clone(),
+                        members: keys.clone(),
+                    },
+                );
+                state.hub.send(
+                    member,
+                    &ServerEvent::DeviceKeysUpdated {
+                        chat_id: chat.id.clone(),
+                        members: keys.clone(),
+                    },
+                );
+            }
+            broadcast_chat_state(state, &chat.id);
+        }
+    }
+    Ok(())
+}
+
+/// Move an established direct chat onto the migrated user's new home node.
+/// Idempotent: repeated deliveries reuse the canonical chat and aliases.
+fn handle_identity_chat_rebind(
+    state: &Arc<AppState>,
+    contact_node_id: &str,
+    payload: &IdentityChatRebindPayload,
+    migrated: &UserDto,
+) -> Result<(), ApiError> {
+    let now = now_ms();
+    let peer = state.db.federation_peer_by_node_id(contact_node_id)?;
+    let (node_name, base_url) = match peer {
+        Some(peer) => (peer.node_name, peer.base_url),
+        None => (String::new(), String::new()),
+    };
+    let shadow = state
+        .db
+        .ensure_remote_user_with_identity(
+            contact_node_id,
+            &payload.contact_username,
+            &payload.contact_display_name,
+            payload.contact_avatar_hash.as_deref(),
+            &node_name,
+            &base_url,
+            now,
+            payload.contact_identity_pubkey.as_deref(),
+            0,
+        )
+        .map_err(map_remote_identity_error)?;
+    for device in &payload.contact_devices {
+        if let Some(key) = device.public_key.as_deref() {
+            state.db.upsert_remote_device(
+                &shadow.id,
+                contact_node_id,
+                &device.device_id,
+                &device.device_name,
+                key,
+            )?;
+        }
+    }
+    let own_node = state.node.node_id();
+    let contact_handle = format!("{}@{}", payload.contact_username, contact_node_id);
+    let migrated_handle = format!("{}@{}", migrated.username, own_node);
+    let canonical = federation::federated_chat_id(&contact_handle, &migrated_handle);
+    let old_canonical =
+        federation::federated_chat_id(&contact_handle, &payload.cert.canonical_old_handle());
+    // E2EE binds the message key to the chat id. The peer keeps the original
+    // chat row (and therefore the original chat id) after migration, so the
+    // new home node adopts that very id and maps the new canonical id to it.
+    let preferred = state
+        .db
+        .local_chat_for_alias(&canonical)?
+        .or(state.db.local_chat_for_alias(&old_canonical)?)
+        .unwrap_or_else(|| old_canonical.clone());
+    let existed = state.db.chat_kind(&preferred)?.is_some();
+    let chat_id =
+        state
+            .db
+            .get_or_create_direct_chat_with_id(&preferred, &shadow.id, &migrated.id)?;
+    let existed = existed || state.db.chat_kind(&chat_id)?.is_some() && chat_id != preferred;
+    state
+        .db
+        .set_request_state(&chat_id, &migrated.id, REQUEST_STATE_NONE)?;
+    state
+        .db
+        .set_request_state(&chat_id, &shadow.id, REQUEST_STATE_NONE)?;
+    state.db.set_chat_request_pow(&chat_id, None)?;
+    state
+        .db
+        .set_federated_chat_alias(&canonical, &chat_id, now)?;
+    state
+        .db
+        .set_federated_chat_alias(&old_canonical, &chat_id, now)?;
+    if !existed {
+        if let Some(chat) = chat_snapshot_for(state, &chat_id, &migrated.id) {
+            state
+                .hub
+                .send(&migrated.id, &ServerEvent::ChatCreated { chat });
+        }
+    } else {
+        broadcast_chat_state(state, &chat_id);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,6 +2469,29 @@ fn ensure_remote_caller(
     )?)
 }
 
+/// Resolve a canonical federated direct-chat id to the local chat row that
+/// carries its history. After a contact migration the canonical id changes
+/// while the old chat row (and its history) stays in place under an alias.
+fn local_federated_chat_id(state: &AppState, canonical_chat_id: &str) -> Result<String, ApiError> {
+    Ok(state
+        .db
+        .local_chat_for_alias(canonical_chat_id)?
+        .unwrap_or_else(|| canonical_chat_id.to_string()))
+}
+
+/// Canonical wire id of a federated direct chat between a local account and a
+/// shadow peer, derived from their current canonical handles.
+fn canonical_dm_chat_id(
+    state: &AppState,
+    local_username: &str,
+    remote: &crate::db::RemoteUserRow,
+) -> String {
+    federation::federated_chat_id(
+        &format!("{local_username}@{}", state.node.node_id()),
+        &format!("{}@{}", remote.username, remote.node_id),
+    )
+}
+
 /// The chat must be the canonical federated DM between these two identities.
 fn check_federated_dm_chat(
     state: &AppState,
@@ -1551,10 +2509,11 @@ fn check_federated_dm_chat(
             "chat_id не совпадает с каноническим id переписки".to_string(),
         ));
     }
-    if state.db.chat_kind(chat_id)?.is_none() {
+    let local = local_federated_chat_id(state, chat_id)?;
+    if state.db.chat_kind(&local)?.is_none() {
         return Err(ApiError::not_found("chat not found"));
     }
-    if state.db.chat_remote_node(chat_id)?.as_deref() != Some(remote_node) {
+    if state.db.chat_remote_node(&local)?.as_deref() != Some(remote_node) {
         return Err(ApiError::forbidden("переписка принадлежит другому узлу"));
     }
     Ok(())
@@ -2536,6 +3495,13 @@ fn group_member_payloads(
                 key.avatar_hash,
             ),
         };
+        let identity_pubkey = match state.db.remote_user_row(&key.user_id)? {
+            Some(row) => row.identity_pubkey,
+            None => state
+                .db
+                .user_identity(&key.user_id)?
+                .and_then(|row| row.identity_pubkey),
+        };
         out.push(federation::GroupMemberPayload {
             node_id,
             username,
@@ -2543,6 +3509,7 @@ fn group_member_payloads(
             avatar_hash,
             role: key.role.as_str().to_string(),
             devices: key.devices,
+            identity_pubkey,
         });
     }
     Ok(out)
@@ -2640,15 +3607,25 @@ async fn resolve_remote_group_member(
         }
         _ => {}
     }
-    let shadow = state.db.ensure_remote_user(
-        &peer.node_id,
-        name,
-        &keys.display_name,
-        keys.avatar_hash.as_deref(),
-        &peer.node_name,
-        &peer.base_url,
-        now_ms(),
-    )?;
+    let remote_seq = keys
+        .migration_cert
+        .as_ref()
+        .map(|cert| cert.migration_seq as i64)
+        .unwrap_or(0);
+    let shadow = state
+        .db
+        .ensure_remote_user_with_identity(
+            &peer.node_id,
+            name,
+            &keys.display_name,
+            keys.avatar_hash.as_deref(),
+            &peer.node_name,
+            &peer.base_url,
+            now_ms(),
+            keys.identity_pubkey.as_deref(),
+            remote_seq,
+        )
+        .map_err(map_remote_identity_error)?;
     for device in &keys.devices {
         if let Some(key) = device.public_key.as_deref() {
             state.db.upsert_remote_device(
@@ -2692,15 +3669,20 @@ fn ensure_group_member(
             Some(peer) => (peer.node_name, peer.base_url),
             None => (String::new(), String::new()),
         };
-        let shadow = state.db.ensure_remote_user(
-            &member.node_id,
-            &member.username,
-            &member.display_name,
-            member.avatar_hash.as_deref(),
-            &node_name,
-            &base_url,
-            now_ms(),
-        )?;
+        let shadow = state
+            .db
+            .ensure_remote_user_with_identity(
+                &member.node_id,
+                &member.username,
+                &member.display_name,
+                member.avatar_hash.as_deref(),
+                &node_name,
+                &base_url,
+                now_ms(),
+                member.identity_pubkey.as_deref(),
+                0,
+            )
+            .map_err(map_remote_identity_error)?;
         for device in &member.devices {
             if let Some(key) = device.public_key.as_deref() {
                 state.db.upsert_remote_device(
@@ -3761,9 +4743,16 @@ fn member_payload_for_user(
     chat_id: &str,
     user: &UserDto,
 ) -> Result<federation::GroupMemberPayload, ApiError> {
-    let (node_id, username) = match state.db.remote_user_row(&user.id)? {
-        Some(row) => (row.node_id, row.username),
-        None => (state.node.node_id(), user.username.clone()),
+    let (node_id, username, identity_pubkey) = match state.db.remote_user_row(&user.id)? {
+        Some(row) => (row.node_id, row.username, row.identity_pubkey),
+        None => (
+            state.node.node_id(),
+            user.username.clone(),
+            state
+                .db
+                .user_identity(&user.id)?
+                .and_then(|row| row.identity_pubkey),
+        ),
     };
     let role = state
         .db
@@ -3776,6 +4765,7 @@ fn member_payload_for_user(
         avatar_hash: user.avatar_hash.clone(),
         role: role.as_str().to_string(),
         devices: state.db.devices_for_user(&user.id)?,
+        identity_pubkey,
     })
 }
 
@@ -4009,6 +4999,14 @@ async fn federation_user_keys(
                 .is_some_and(|key| !key.trim().is_empty())
         })
         .collect();
+    let identity = state.db.user_identity(&user.id)?;
+    let identity_pubkey = identity
+        .as_ref()
+        .and_then(|row| row.identity_pubkey.clone());
+    let migration_cert = identity
+        .as_ref()
+        .and_then(|row| row.migration_cert_json.as_deref())
+        .and_then(|raw| serde_json::from_str::<MigrationCert>(raw).ok());
     Ok(Json(FederatedUserKeys {
         node_id: state.node.node_id(),
         node_name: state.config.node_name.clone(),
@@ -4018,6 +5016,8 @@ async fn federation_user_keys(
         public_key: user.public_key,
         dm_privacy: user.dm_privacy,
         devices,
+        identity_pubkey,
+        migration_cert,
     }))
 }
 
@@ -4099,15 +5099,25 @@ async fn federation_resolve_user(
             let keys = federation::fetch_user_keys(&state, &peer, &name)
                 .await
                 .map_err(federation_resolve_error)?;
-            let user = state.db.ensure_remote_user(
-                &peer.node_id,
-                &name,
-                &keys.display_name,
-                keys.avatar_hash.as_deref(),
-                &peer.node_name,
-                &peer.base_url,
-                now_ms(),
-            )?;
+            let remote_seq = keys
+                .migration_cert
+                .as_ref()
+                .map(|cert| cert.migration_seq as i64)
+                .unwrap_or(0);
+            let user = state
+                .db
+                .ensure_remote_user_with_identity(
+                    &peer.node_id,
+                    &name,
+                    &keys.display_name,
+                    keys.avatar_hash.as_deref(),
+                    &peer.node_name,
+                    &peer.base_url,
+                    now_ms(),
+                    keys.identity_pubkey.as_deref(),
+                    remote_seq,
+                )
+                .map_err(map_remote_identity_error)?;
             for device in &keys.devices {
                 if let Some(key) = device.public_key.as_deref() {
                     state.db.upsert_remote_device(
@@ -4120,6 +5130,9 @@ async fn federation_resolve_user(
                 }
             }
             let canonical = format!("{name}@{}", peer.node_id);
+            let remote = state.db.remote_user_by_handle(&peer.node_id, &name)?;
+            let pinned = remote.as_ref().and_then(|row| row.identity_pubkey.clone());
+            let remote_seq = remote.map(|row| row.migration_seq).unwrap_or(0);
             return Ok(Json(FederatedUserInfo {
                 local: false,
                 user,
@@ -4128,6 +5141,9 @@ async fn federation_resolve_user(
                 base_url: peer.base_url,
                 canonical_handle: canonical,
                 devices: keys.devices,
+                identity_pubkey: pinned.or(keys.identity_pubkey),
+                migration_cert: keys.migration_cert,
+                migration_seq: remote_seq,
             }));
         }
     }
@@ -4148,6 +5164,15 @@ async fn federation_resolve_user(
     let devices = state.db.devices_for_user(&user.id)?;
     let node_id = state.node.node_id();
     let canonical = format!("{}@{node_id}", user.username);
+    let identity = state.db.user_identity(&user.id)?;
+    let identity_pubkey = identity
+        .as_ref()
+        .and_then(|row| row.identity_pubkey.clone());
+    let migration_seq = identity.as_ref().map(|row| row.migration_seq).unwrap_or(0);
+    let migration_cert = identity
+        .as_ref()
+        .and_then(|row| row.migration_cert_json.as_deref())
+        .and_then(|raw| serde_json::from_str::<MigrationCert>(raw).ok());
     Ok(Json(FederatedUserInfo {
         local: true,
         user,
@@ -4156,6 +5181,9 @@ async fn federation_resolve_user(
         base_url: state.config.public_url.clone(),
         canonical_handle: canonical,
         devices,
+        identity_pubkey,
+        migration_cert,
+        migration_seq,
     }))
 }
 
@@ -4316,7 +5344,8 @@ fn validate_incoming_dm(
     let kind = MessageKind::from_str_opt(&payload.kind).unwrap_or(MessageKind::Text);
     let sender_handle = format!("{}@{}", payload.sender_username, sender.node_id);
     let recipient_handle = format!("{}@{}", recipient.username, state.node.node_id());
-    let chat_id = federation::federated_chat_id(&sender_handle, &recipient_handle);
+    let canonical_chat_id = federation::federated_chat_id(&sender_handle, &recipient_handle);
+    let chat_id = local_federated_chat_id(state, &canonical_chat_id)?;
     let exists = state.db.chat_kind(&chat_id)?.is_some();
     if !exists {
         incoming_privacy_allows(state, recipient, &sender.node_id, &payload.sender_username)?;
@@ -4390,6 +5419,10 @@ async fn federation_directory(
         .db
         .directory_entries(now, state.config.directory_cache_max.max(1))?
     {
+        let migration_cert = row
+            .migration_cert
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<MigrationCert>(raw).ok());
         entries.push(DirectoryEntry {
             node_id: row.node_id,
             node_name: row.node_name,
@@ -4401,6 +5434,8 @@ async fn federation_directory(
             updated_at: row.updated_at,
             expires_at: row.expires_at,
             signature: row.signature,
+            identity_pubkey: row.identity_pubkey,
+            migration_cert,
         });
     }
     Ok(Json(messeger_shared::DirectoryResponse {
@@ -4829,11 +5864,15 @@ fn handle_incoming_decision(
     {
         return Ok(());
     }
-    let chat_id = federation::federated_chat_id(
+    let canonical_chat_id = federation::federated_chat_id(
         &format!("{}@{sender_node_id}", payload.sender_username),
         &format!("{}@{}", payload.recipient_username, state.node.node_id()),
     );
-    if payload.chat_id != chat_id || state.db.chat_kind(&chat_id)?.is_none() {
+    if payload.chat_id != canonical_chat_id {
+        return Ok(());
+    }
+    let chat_id = local_federated_chat_id(state, &canonical_chat_id)?;
+    if state.db.chat_kind(&chat_id)?.is_none() {
         return Ok(());
     }
     match payload.decision.as_str() {
@@ -4883,15 +5922,20 @@ fn handle_incoming_dm(
         .as_ref()
         .map(|peer| peer.base_url.clone())
         .unwrap_or_default();
-    let shadow = state.db.ensure_remote_user(
-        &sender.node_id,
-        &payload.sender_username,
-        &payload.sender_display_name,
-        payload.sender_avatar_hash.as_deref(),
-        &node_name,
-        &base_url,
-        now,
-    )?;
+    let shadow = state
+        .db
+        .ensure_remote_user_with_identity(
+            &sender.node_id,
+            &payload.sender_username,
+            &payload.sender_display_name,
+            payload.sender_avatar_hash.as_deref(),
+            &node_name,
+            &base_url,
+            now,
+            payload.sender_identity_pubkey.as_deref(),
+            0,
+        )
+        .map_err(map_remote_identity_error)?;
     for device in &payload.devices {
         if let Some(key) = device.public_key.as_deref() {
             state.db.upsert_remote_device(
@@ -4903,10 +5947,11 @@ fn handle_incoming_dm(
             )?;
         }
     }
-    let chat_id = federation::federated_chat_id(
+    let canonical_chat_id = federation::federated_chat_id(
         &format!("{}@{}", payload.sender_username, sender.node_id),
         &format!("{}@{}", recipient.username, state.node.node_id()),
     );
+    let chat_id = local_federated_chat_id(state, &canonical_chat_id)?;
     let chat_existed = state.db.chat_kind(&chat_id)?.is_some();
     state
         .db
@@ -5023,7 +6068,7 @@ fn handle_incoming_dm(
         &sender.node_id,
         &recipient.username,
         &payload.sender_username,
-        &chat_id,
+        &canonical_chat_id,
         "delivered",
         Some(&payload.message_id),
         None,
@@ -5059,13 +6104,14 @@ fn handle_incoming_receipt(
     if state.db.remote_node_id_for_user(&recipient.id)?.is_some() {
         return Ok(());
     }
-    let chat_id = federation::federated_chat_id(
+    let canonical_chat_id = federation::federated_chat_id(
         &format!("{}@{sender_node_id}", payload.sender_username),
         &format!("{}@{}", recipient.username, state.node.node_id()),
     );
-    if payload.chat_id != chat_id {
+    if payload.chat_id != canonical_chat_id {
         return Ok(());
     }
+    let chat_id = local_federated_chat_id(state, &canonical_chat_id)?;
     let Some(seq) = state.db.message_seq(&chat_id, message_id)? else {
         return Ok(());
     };
@@ -5160,13 +6206,19 @@ fn enqueue_dm_message(
         .db
         .chat_request_pow(chat_id)?
         .and_then(|raw| serde_json::from_str::<PowStamp>(&raw).ok());
+    let canonical_chat_id = canonical_dm_chat_id(state, &me.username, remote);
+    let sender_identity_pubkey = state
+        .db
+        .user_identity(&me.id)?
+        .and_then(|row| row.identity_pubkey);
     let payload = DmMessagePayload {
         sender_node_id: state.node.node_id(),
         sender_username: me.username.clone(),
         sender_display_name: me.display_name.clone(),
         sender_avatar_hash: me.avatar_hash.clone(),
+        sender_identity_pubkey,
         recipient_username: remote.username.clone(),
-        chat_id: chat_id.to_string(),
+        chat_id: canonical_chat_id,
         message_id: message.id.clone(),
         kind: message.kind.as_str().to_string(),
         created_at: message.created_at,
@@ -5447,6 +6499,13 @@ async fn register(
         .ok_or_else(|| ApiError::bad_request("никнейм: 3–32 символа, латиница/цифры/_-."))?;
     validate_password(&req.password)
         .ok_or_else(|| ApiError::bad_request("пароль должен содержать минимум 8 символов"))?;
+    precheck_identity_bind(
+        &state,
+        &username,
+        req.identity_pubkey.as_deref(),
+        req.identity_bind_timestamp,
+        req.identity_bind_signature.as_deref(),
+    )?;
     let now = now_ms();
     for key in [
         format!("register:user:{}", username.to_ascii_lowercase()),
@@ -5507,6 +6566,14 @@ async fn register(
             }
             other => ApiError::internal(other.to_string()),
         })?;
+    apply_identity_bind(
+        &state,
+        &user,
+        &username,
+        req.identity_pubkey.as_deref(),
+        req.identity_bind_timestamp,
+        req.identity_bind_signature.as_deref(),
+    )?;
     let device_name = req.device_name.as_deref().unwrap_or_default();
     let login = start_session(
         &state,
@@ -5660,6 +6727,13 @@ async fn login(
     }
     state.attempts.success(&ip_key);
     state.attempts.success(&user_key);
+    precheck_identity_bind(
+        &state,
+        &username,
+        req.identity_pubkey.as_deref(),
+        req.identity_bind_timestamp,
+        req.identity_bind_signature.as_deref(),
+    )?;
 
     let security = state.db.security_row(&user.id)?;
     if security.totp_enabled {
@@ -5687,6 +6761,14 @@ async fn login(
         ));
     }
 
+    apply_identity_bind(
+        &state,
+        &user,
+        &username,
+        req.identity_pubkey.as_deref(),
+        req.identity_bind_timestamp,
+        req.identity_bind_signature.as_deref(),
+    )?;
     let login = start_session(
         &state,
         user,
@@ -5762,14 +6844,24 @@ async fn login_two_factor(
             } else {
                 req.device_id.as_deref().unwrap_or_default()
             };
-            let login = start_session(
-                &state,
-                login_user,
-                public_key,
-                device_name,
-                device_id,
-                req.no_device,
-            )?;
+            let login = {
+                apply_identity_bind(
+                    &state,
+                    &login_user,
+                    &login_user.username,
+                    req.identity_pubkey.as_deref(),
+                    req.identity_bind_timestamp,
+                    req.identity_bind_signature.as_deref(),
+                )?;
+                start_session(
+                    &state,
+                    login_user,
+                    public_key,
+                    device_name,
+                    device_id,
+                    req.no_device,
+                )?
+            };
             info!(
                 "[auth] login 2fa ok user={} device={} token={}…",
                 login.user.username,
@@ -8165,15 +9257,25 @@ async fn create_chat(
             let keys = federation::fetch_user_keys(&state, &peer, &name)
                 .await
                 .map_err(federation_resolve_error)?;
-            let shadow = state.db.ensure_remote_user(
-                &peer.node_id,
-                &name,
-                &keys.display_name,
-                keys.avatar_hash.as_deref(),
-                &peer.node_name,
-                &peer.base_url,
-                now_ms(),
-            )?;
+            let remote_seq = keys
+                .migration_cert
+                .as_ref()
+                .map(|cert| cert.migration_seq as i64)
+                .unwrap_or(0);
+            let shadow = state
+                .db
+                .ensure_remote_user_with_identity(
+                    &peer.node_id,
+                    &name,
+                    &keys.display_name,
+                    keys.avatar_hash.as_deref(),
+                    &peer.node_name,
+                    &peer.base_url,
+                    now_ms(),
+                    keys.identity_pubkey.as_deref(),
+                    remote_seq,
+                )
+                .map_err(map_remote_identity_error)?;
             for device in &keys.devices {
                 if let Some(key) = device.public_key.as_deref() {
                     state.db.upsert_remote_device(
@@ -8193,7 +9295,8 @@ async fn create_chat(
                 .canonical_user_handle(&me.id, &state.node.node_id())?
                 .ok_or_else(|| ApiError::internal("own handle missing"))?;
             let remote_handle = format!("{}@{}", name, peer.node_id);
-            let chat_id = federation::federated_chat_id(&my_handle, &remote_handle);
+            let canonical_chat_id = federation::federated_chat_id(&my_handle, &remote_handle);
+            let chat_id = local_federated_chat_id(&state, &canonical_chat_id)?;
             let is_new = state.db.chat_kind(&chat_id)?.is_none();
             if is_new {
                 // The remote account's own policy is checked here so the UI
@@ -8471,15 +9574,25 @@ async fn create_group_chat(
 
     // Remote members join immediately; they receive the canonical state below.
     for (peer, keys) in &remote_members {
-        let shadow = state.db.ensure_remote_user(
-            &peer.node_id,
-            &keys.username,
-            &keys.display_name,
-            keys.avatar_hash.as_deref(),
-            &peer.node_name,
-            &peer.base_url,
-            now_ms(),
-        )?;
+        let remote_seq = keys
+            .migration_cert
+            .as_ref()
+            .map(|cert| cert.migration_seq as i64)
+            .unwrap_or(0);
+        let shadow = state
+            .db
+            .ensure_remote_user_with_identity(
+                &peer.node_id,
+                &keys.username,
+                &keys.display_name,
+                keys.avatar_hash.as_deref(),
+                &peer.node_name,
+                &peer.base_url,
+                now_ms(),
+                keys.identity_pubkey.as_deref(),
+                remote_seq,
+            )
+            .map_err(map_remote_identity_error)?;
         for device in &keys.devices {
             if let Some(key) = device.public_key.as_deref() {
                 state.db.upsert_remote_device(
@@ -8633,6 +9746,7 @@ async fn chat_federation_status(
             federated: false,
             owner_node_id: None,
             owner_node_name: None,
+            owner_node_url: None,
             reachable: true,
             pending_events: 0,
             last_error: None,
@@ -8644,6 +9758,7 @@ async fn chat_federation_status(
             federated: true,
             owner_node_id: Some(owner),
             owner_node_name: Some(state.config.node_name.clone()),
+            owner_node_url: Some(state.config.public_url.clone()),
             reachable: true,
             pending_events: 0,
             last_error: None,
@@ -8653,6 +9768,10 @@ async fn chat_federation_status(
     // last outbox delivery to it failed, without pinging it from a GET.
     let peer = state.db.federation_peer_by_node_id(&owner)?;
     let owner_node_name = peer.as_ref().map(|peer| peer.node_name.clone());
+    let owner_node_url = peer
+        .as_ref()
+        .map(|peer| peer.base_url.clone())
+        .filter(|url| !url.trim().is_empty());
     let (reachable, last_error) = match peer {
         Some(peer) => (
             peer.trust_state != federation::TRUST_BLOCKED && peer.last_error.is_none(),
@@ -8664,6 +9783,7 @@ async fn chat_federation_status(
         federated: true,
         owner_node_id: Some(owner.clone()),
         owner_node_name,
+        owner_node_url,
         reachable,
         pending_events: state.db.federation_outbox_pending_for(&owner)?,
         last_error,
@@ -9005,21 +10125,32 @@ async fn add_member(
             avatar_hash: keys.avatar_hash.clone(),
             role: ChatMemberRole::Member.as_str().to_string(),
             devices: keys.devices.clone(),
+            identity_pubkey: keys.identity_pubkey.clone(),
         };
         if is_foreign_group(&state, &chat_id) {
             // A member node only relays the request; the owner decides.
             enqueue_group_member_request(&state, &chat_id, &me, "request_add", Some(member), None)?;
             return Ok(Json(state.db.chat_member_keys(&chat_id)?));
         }
-        let shadow = state.db.ensure_remote_user(
-            &peer.node_id,
-            &keys.username,
-            &keys.display_name,
-            keys.avatar_hash.as_deref(),
-            &peer.node_name,
-            &peer.base_url,
-            now_ms(),
-        )?;
+        let remote_seq = keys
+            .migration_cert
+            .as_ref()
+            .map(|cert| cert.migration_seq as i64)
+            .unwrap_or(0);
+        let shadow = state
+            .db
+            .ensure_remote_user_with_identity(
+                &peer.node_id,
+                &keys.username,
+                &keys.display_name,
+                keys.avatar_hash.as_deref(),
+                &peer.node_name,
+                &peer.base_url,
+                now_ms(),
+                keys.identity_pubkey.as_deref(),
+                remote_seq,
+            )
+            .map_err(map_remote_identity_error)?;
         if state.db.is_member(&chat_id, &shadow.id)? {
             return Err(ApiError::bad_request("пользователь уже в группе"));
         }
@@ -9056,6 +10187,10 @@ async fn add_member(
             avatar_hash: user.avatar_hash.clone(),
             role: ChatMemberRole::Member.as_str().to_string(),
             devices: state.db.devices_for_user(&user.id)?,
+            identity_pubkey: state
+                .db
+                .user_identity(&user.id)?
+                .and_then(|row| row.identity_pubkey),
         };
         enqueue_group_member_request(&state, &chat_id, &me, "request_add", Some(member), None)?;
         return Ok(Json(state.db.chat_member_keys(&chat_id)?));
@@ -11646,12 +12781,17 @@ async fn ws_session(
                                                             .message_id_at_seq(&chat_id, last_read_seq)
                                                             .ok()
                                                             .flatten();
+                                                        let canonical_chat_id = canonical_dm_chat_id(
+                                                            &state,
+                                                            &user.username,
+                                                            &remote,
+                                                        );
                                                         let _ = enqueue_dm_receipt(
                                                             &state,
                                                             &node_id,
                                                             &user.username,
                                                             &remote.username,
-                                                            &chat_id,
+                                                            &canonical_chat_id,
                                                             "read",
                                                             message_id.as_deref(),
                                                             Some(now_ms()),

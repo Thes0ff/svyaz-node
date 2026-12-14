@@ -152,6 +152,9 @@ async fn register(client: &reqwest::Client, node: &TestNode, username: &str) -> 
     let response = client
         .post(format!("{}/api/auth/register", node.base))
         .json(&RegisterRequest {
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
             username: username.to_string(),
             password: PASSWORD.to_string(),
             display_name: Some(format!("{username} display")),

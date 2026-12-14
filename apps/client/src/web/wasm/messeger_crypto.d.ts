@@ -38,6 +38,10 @@ export function blake3_hex(bytes: Uint8Array | number[]): string;
  */
 export function chunk_frame_ranges_json(container: Uint8Array | number[]): string;
 
+export function decrypt_account_snapshot_json(file: string, password: string): string;
+
+export function decrypt_account_snapshot_with_recovery_json(file: string, recovery_key: string): string;
+
 export function decrypt_media_bytes(ciphertext: Uint8Array | number[], key_b64: string, nonce_b64: string): Uint8Array;
 
 /**
@@ -46,6 +50,10 @@ export function decrypt_media_bytes(ciphertext: Uint8Array | number[], key_b64: 
  * pre-existing message as "no key yet" instead of tampering.
  */
 export function decrypt_message_json(secret_b64: string, chat_id: string, me_id: string, device_id: string, envelope_json: string): string;
+
+export function encrypt_account_snapshot_json(password: string, snapshot_json: string): string;
+
+export function encrypt_account_snapshot_with_recovery_json(recovery_key: string, snapshot_json: string): string;
 
 export function encrypt_media_bytes(plaintext: Uint8Array | number[]): EncryptedMedia;
 
@@ -62,6 +70,11 @@ export function encrypt_message_json(chat_id: string, payload_json: string, reci
 
 export function export_backup_json(password: string, device_id: string, secret_b64: string): string;
 
+/**
+ * Stage 4A: backup that also embeds the permanent portable identity root.
+ */
+export function export_backup_with_root_json(password: string, device_id: string, secret_b64: string, root_secret_b64: string): string;
+
 export function export_sync_bundle_json(passphrase: string, plaintext: string): string;
 
 export function hash_pin_json(pin: string): string;
@@ -75,6 +88,22 @@ export function identity_generate(): string;
  * Derive the public key from a stored secret (used when restoring a profile).
  */
 export function identity_public(secret_b64: string): string;
+
+export function identity_root_fingerprint(public_b64: string): string;
+
+export function identity_root_generate(): string;
+
+export function identity_root_id(public_b64: string): string;
+
+export function identity_root_public(secret_b64: string): string;
+
+/**
+ * Sign a migration certificate JSON with the permanent root key. The cert
+ * must name the same `identity_pubkey` as the key generated from `secret_b64`.
+ */
+export function identity_root_sign_migration_cert(secret_b64: string, cert_json: string): string;
+
+export function identity_root_signed_bind(secret_b64: string, username: string, node_id: string, timestamp: number): string;
 
 export function import_backup_json(backup: string, password: string): string;
 
@@ -108,9 +137,13 @@ export function sha256_hex(bytes: Uint8Array | number[]): string;
 
 export function unwrap_identity_with_recovery_json(recovery_key: string, wrapped: string): string;
 
+export function verify_migration_cert_json(cert_json: string): void;
+
 export function verify_pin_json(pin: string, salt_b64: string, hash_b64: string): boolean;
 
 export function wrap_identity_for_recovery_json(recovery_key: string, device_id: string, secret_b64: string): string;
+
+export function wrap_identity_for_recovery_with_root_json(recovery_key: string, device_id: string, secret_b64: string, root_secret_b64: string): string;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -120,8 +153,12 @@ export interface InitOutput {
     readonly __wbg_sanitizedimagejs_free: (a: number, b: number) => void;
     readonly blake3_hex: (a: number, b: number) => [number, number];
     readonly chunk_frame_ranges_json: (a: number, b: number) => [number, number, number, number];
+    readonly decrypt_account_snapshot_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly decrypt_account_snapshot_with_recovery_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly decrypt_media_bytes: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly decrypt_message_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
+    readonly encrypt_account_snapshot_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly encrypt_account_snapshot_with_recovery_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly encrypt_media_bytes: (a: number, b: number) => number;
     readonly encrypt_media_chunked_bytes: (a: number, b: number) => [number, number, number];
     readonly encrypt_message_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
@@ -129,10 +166,17 @@ export interface InitOutput {
     readonly encryptedmedia_key_b64: (a: number) => [number, number];
     readonly encryptedmedia_nonce_b64: (a: number) => [number, number];
     readonly export_backup_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly export_backup_with_root_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly export_sync_bundle_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly hash_pin_json: (a: number, b: number) => [number, number, number, number];
     readonly identity_generate: () => [number, number];
     readonly identity_public: (a: number, b: number) => [number, number, number, number];
+    readonly identity_root_fingerprint: (a: number, b: number) => [number, number];
+    readonly identity_root_generate: () => [number, number];
+    readonly identity_root_id: (a: number, b: number) => [number, number];
+    readonly identity_root_public: (a: number, b: number) => [number, number, number, number];
+    readonly identity_root_sign_migration_cert: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly identity_root_signed_bind: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly import_backup_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly import_sync_bundle_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly is_chunked_media: (a: number, b: number) => number;
@@ -153,8 +197,10 @@ export interface InitOutput {
     readonly seal_history_for_device: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly sha256_hex: (a: number, b: number) => [number, number];
     readonly unwrap_identity_with_recovery_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly verify_migration_cert_json: (a: number, b: number) => [number, number];
     readonly verify_pin_json: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly wrap_identity_for_recovery_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly wrap_identity_for_recovery_with_root_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;

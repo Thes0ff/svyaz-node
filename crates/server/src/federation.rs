@@ -27,9 +27,10 @@ use std::time::{Duration, Instant};
 use axum::http::HeaderMap;
 use base64::Engine as _;
 use messeger_shared::{
-    now_ms, CallKind, CallSignal, ChatMemberDevice, DirectoryEntry, DirectoryResponse, E2eEnvelope,
-    FederatedUserKeys, GroupCallParticipant, IceServerConfig, MediaKind, NodeInfoResponse,
-    PowStamp, UserDto, FEDERATION_MODE_ALLOWLIST, FEDERATION_MODE_OFF, FEDERATION_MODE_OPEN,
+    identity_bind_payload, now_ms, CallKind, CallSignal, ChatMemberDevice, DirectoryEntry,
+    DirectoryResponse, E2eEnvelope, FederatedUserKeys, GroupCallParticipant, IceServerConfig,
+    MediaKind, MigrationCert, NodeInfoResponse, PowStamp, UserDto, FEDERATION_MODE_ALLOWLIST,
+    FEDERATION_MODE_OFF, FEDERATION_MODE_OPEN,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -119,6 +120,35 @@ pub const POW_CLOCK_SKEW_MS: i64 = 10 * 60 * 1000;
 pub const EVENT_DM_MESSAGE: &str = "dm.message";
 pub const EVENT_DM_RECEIPT: &str = "dm.receipt";
 
+/// Stage 4A: a user moved to another node and presented a self-signed
+/// `MigrationCert`. The payload carries only the certificate; the receiver
+/// verifies it independently and rebinds the contact in place.
+pub const EVENT_IDENTITY_MIGRATED: &str = "identity.migrated";
+/// Peer → new home node of a migrated user: carries an established direct
+/// chat over so the new node accepts messages without «Запросы» or PoW.
+pub const EVENT_IDENTITY_CHAT_REBIND: &str = "identity.chat_rebind";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityMigratedPayload {
+    pub sender_node_id: String,
+    pub cert: MigrationCert,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityChatRebindPayload {
+    pub sender_node_id: String,
+    pub cert: MigrationCert,
+    pub contact_username: String,
+    #[serde(default)]
+    pub contact_display_name: String,
+    #[serde(default)]
+    pub contact_avatar_hash: Option<String>,
+    #[serde(default)]
+    pub contact_identity_pubkey: Option<String>,
+    #[serde(default)]
+    pub contact_devices: Vec<ChatMemberDevice>,
+}
+
 /// One media reference carried by `dm.message`. Only metadata travels here; the
 /// bytes stay on the sender's node until the recipient's node fetches them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,6 +179,10 @@ pub struct DmMessagePayload {
     pub sender_display_name: String,
     #[serde(default)]
     pub sender_avatar_hash: Option<String>,
+    /// Stage 4A: portable identity of the sender, propagates the pin without an
+    /// extra keys round trip.
+    #[serde(default)]
+    pub sender_identity_pubkey: Option<String>,
     pub recipient_username: String,
     pub chat_id: String,
     pub message_id: String,
@@ -237,6 +271,10 @@ pub struct GroupMemberPayload {
     pub role: String,
     #[serde(default)]
     pub devices: Vec<ChatMemberDevice>,
+    /// Stage 4A: portable identity public key of the member, so the owner
+    /// node can verify a later migration certificate for this member.
+    #[serde(default)]
+    pub identity_pubkey: Option<String>,
 }
 
 /// Full canonical state of a federated group. `group.invite` and
@@ -689,6 +727,14 @@ pub enum FederationError {
     SpoofedSender(String),
     #[error("событие группы заявляет владельцем другой узел")]
     SpoofedOwner(String),
+    #[error("сертификат миграции не совпадает с закреплённым ключом личности")]
+    IdentityMismatch,
+    #[error("для контакта ещё не закреплён ключ личности — переезд нужно подтвердить вручную")]
+    IdentityNotPinned,
+    #[error("сертификат миграции устарел (replay/rollback)")]
+    MigrationReplayed,
+    #[error("новый узел не подтвердил владение ключом личности")]
+    IdentityUnconfirmed,
     #[error("менять группу может только узел-владелец")]
     GroupOwnerRequired,
     #[error("пользователь {0} не является участником группы")]
@@ -1464,6 +1510,64 @@ pub async fn post_call_event<T: serde::Serialize>(
     Ok(serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
+/// Decode and validate a standard base64 Ed25519 public key.
+pub fn valid_identity_pubkey(raw: &str) -> bool {
+    base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+        .is_some()
+}
+
+/// Verify the client signature binding a portable identity public key to one
+/// local account (`svyaz-identity-bind-v1|<username>|<node_id>|<timestamp>`).
+pub fn verify_identity_bind_signature(
+    identity_pubkey: &str,
+    username: &str,
+    node_id: &str,
+    timestamp: i64,
+    signature: &str,
+) -> bool {
+    if !valid_identity_pubkey(identity_pubkey) {
+        return false;
+    }
+    let payload = identity_bind_payload(username, node_id, timestamp);
+    verify_signature(identity_pubkey, &payload, signature)
+}
+
+/// Independently verify a portable migration certificate: version 1, non-empty
+/// fields, old/new handles differ, and the Ed25519 signature matches the
+/// identity root key embedded in the certificate. No server key is involved.
+pub fn verify_migration_cert(cert: &MigrationCert) -> Result<(), FederationError> {
+    if cert.version != 1 {
+        return Err(FederationError::BadSignature);
+    }
+    if !valid_identity_pubkey(&cert.identity_pubkey) {
+        return Err(FederationError::BadSignature);
+    }
+    if cert.old_username.trim().is_empty()
+        || cert.new_username.trim().is_empty()
+        || cert.old_node_id.trim().is_empty()
+        || cert.new_node_id.trim().is_empty()
+    {
+        return Err(FederationError::BadSignature);
+    }
+    if cert.migration_seq == 0 || cert.old_node_id == cert.new_node_id {
+        return Err(FederationError::BadSignature);
+    }
+    if cert.canonical_old_handle() == cert.canonical_new_handle() {
+        return Err(FederationError::BadSignature);
+    }
+    if !verify_signature(
+        &cert.identity_pubkey,
+        &cert.signing_payload(),
+        &cert.signature,
+    ) {
+        return Err(FederationError::BadSignature);
+    }
+    Ok(())
+}
+
 /// Deterministic id of a direct chat between two canonical cross-node
 /// identities. Both nodes must derive the exact same value: the E2E wrapping
 /// key is mixed with `chat_id`, so a mismatch would make every message
@@ -1531,6 +1635,11 @@ pub fn verify_pow(
 
 /// Build the signed record of one discoverable local account.
 pub fn directory_entry_for(state: &AppState, user: &UserDto, now: i64) -> DirectoryEntry {
+    let identity = state.db.user_identity(&user.id).ok().flatten();
+    let migration_cert = identity
+        .as_ref()
+        .and_then(|row| row.migration_cert_json.as_deref())
+        .and_then(|raw| serde_json::from_str::<MigrationCert>(raw).ok());
     let mut entry = DirectoryEntry {
         node_id: state.node.node_id(),
         node_name: state.config.node_name.clone(),
@@ -1541,6 +1650,8 @@ pub fn directory_entry_for(state: &AppState, user: &UserDto, now: i64) -> Direct
         endpoints: vec![state.config.public_url.trim_end_matches('/').to_string()],
         updated_at: now,
         expires_at: now + state.config.directory_ttl_secs.max(300) * 1000,
+        identity_pubkey: identity.and_then(|row| row.identity_pubkey),
+        migration_cert,
         signature: String::new(),
     };
     entry.signature = state.node.sign(&entry.signing_payload());
@@ -1585,6 +1696,19 @@ pub fn verify_directory_entry(entry: &DirectoryEntry, now: i64) -> Result<String
         &entry.signature,
     ) {
         return Err(FederationError::BadSignature);
+    }
+    if let Some(pubkey) = entry.identity_pubkey.as_deref() {
+        if !valid_identity_pubkey(pubkey) {
+            return Err(FederationError::BadSignature);
+        }
+    }
+    if let Some(cert) = &entry.migration_cert {
+        verify_migration_cert(cert)?;
+        if let Some(pubkey) = entry.identity_pubkey.as_deref() {
+            if cert.identity_pubkey != pubkey {
+                return Err(FederationError::BadSignature);
+            }
+        }
     }
     Ok(fingerprint_for_public_key(&key))
 }
@@ -1698,6 +1822,11 @@ pub async fn sync_directory(state: &AppState) -> DirectorySyncReport {
                 updated_at: entry.updated_at,
                 expires_at: entry.expires_at,
                 signature: entry.signature,
+                identity_pubkey: entry.identity_pubkey,
+                migration_cert: entry
+                    .migration_cert
+                    .as_ref()
+                    .and_then(|cert| serde_json::to_string(cert).ok()),
             };
             match state.db.upsert_directory_entry(&row) {
                 Ok(()) => report.entries += 1,

@@ -37,6 +37,11 @@ export interface FederatedUserInfo {
   base_url: string;
   canonical_handle: string;
   devices: FederatedUserDevice[];
+  /** Stage 4A: permanent portable identity root pinned by the home node. */
+  identity_pubkey?: string | null;
+  /** Stage 4A: latest verified migration certificate, when migrated. */
+  migration_cert?: MigrationCert | null;
+  migration_seq?: number;
 }
 
 /** One row of `GET /api/users/search` — never carries secrets. */
@@ -149,6 +154,8 @@ export interface GroupFederationStatus {
   federated: boolean;
   owner_node_id: string | null;
   owner_node_name: string | null;
+  /** Stage 4A: owner base URL hint stored in a portable account snapshot. */
+  owner_node_url?: string | null;
   reachable: boolean;
   pending_events: number;
   last_error: string | null;
@@ -177,6 +184,112 @@ export interface DirectorySearchResult {
   node_fingerprint: string;
   canonical_address: string;
   avatar_hash?: string | null;
+  identity_pubkey?: string | null;
+  migration_cert?: MigrationCert | null;
+}
+
+// -- stage 4A: portable identity and cryptographic node migration -------------
+
+/** Self-signed proof that one permanent identity moved to a new node. */
+export interface MigrationCert {
+  version: number;
+  identity_pubkey: string;
+  old_username: string;
+  old_node_id: string;
+  new_username: string;
+  new_node_id: string;
+  new_node_url: string;
+  migration_seq: number;
+  issued_at: number;
+  signature: string;
+}
+
+/** `GET /api/account/identity/status` — bound portable identity state. */
+export interface IdentityStatus {
+  identity_pubkey?: string | null;
+  migration_seq: number;
+  migrated_to?: string | null;
+  migration_cert?: MigrationCert | null;
+}
+
+/** Local public root key/fingerprint/id. */
+export interface PortableIdentityRoot {
+  public_key: string;
+  fingerprint: string;
+  identity_id: string;
+}
+
+/** One peer node notification result during a migration. */
+export interface MigrationNodeStatus {
+  node_id: string;
+  node_name: string;
+  /** `confirmed` (delivered) or `queued` (still in the federation outbox). */
+  status: string;
+}
+
+/** A peer node hint supplied by the client during a migration. */
+export interface MigrationPeerHint {
+  node_id: string;
+  base_url: string;
+}
+
+/** `POST /api/account/migrate-out` reply. */
+export interface MigrateOutResponse {
+  migrated_to: string;
+  migration_seq: number;
+  notified_nodes: MigrationNodeStatus[];
+}
+
+/** `POST /api/account/migrate-in` reply. */
+export interface MigrateInResponse {
+  migration_seq: number;
+  notified_nodes: MigrationNodeStatus[];
+}
+
+/** Contact record inside a portable encrypted account snapshot. */
+export interface SnapshotContact {
+  handle: string;
+  display_name: string;
+  identity_pubkey?: string | null;
+  node_url?: string | null;
+  local_alias?: string | null;
+}
+
+/** Direct chat record inside a portable encrypted account snapshot. */
+export interface SnapshotChat {
+  chat_id: string;
+  kind: string;
+  title: string;
+  peer_handle?: string | null;
+  peer_identity_pubkey?: string | null;
+  accepted: boolean;
+  local_alias?: string | null;
+}
+
+/** Federated group record inside a portable encrypted account snapshot. */
+export interface SnapshotGroup {
+  chat_id: string;
+  owner_node_id: string;
+  owner_node_url: string;
+  title: string;
+  key_epoch: number;
+}
+
+/** Plaintext payload of a portable encrypted account snapshot. */
+export interface AccountSnapshotData {
+  version: number;
+  identity_pubkey: string;
+  identity_root_secret: string;
+  old_username: string;
+  old_node_id: string;
+  old_node_url: string;
+  device_id: string;
+  identity_secret: string;
+  migration_seq: number;
+  exported_at: number;
+  contacts: SnapshotContact[];
+  chats: SnapshotChat[];
+  groups: SnapshotGroup[];
 }
 
 /** The owner's directory and direct-message policy. */
@@ -640,6 +753,20 @@ export type EngineEvent =
         saved_path?: string | null;
         saved_name?: string | null;
         error?: string | null;
+      };
+    }
+  | {
+      type: "contact_migrated";
+      data: {
+        chat_id: string;
+        contact_id: string;
+        old_handle: string;
+        new_handle: string;
+        old_node_id: string;
+        new_node_id: string;
+        old_node_name: string;
+        new_node_name: string;
+        migration_seq: number;
       };
     };
 

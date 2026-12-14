@@ -262,6 +262,35 @@ export class WebStore {
     await this.put(STORE_CHATS, chat);
   }
 
+  /**
+   * Stage 4A: a verified `ContactMigrated` moved a direct peer to a new home
+   * node. Keep the local chat id and history, only refresh the badge and the
+   * display title when it still looked like the old handle.
+   */
+  async applyContactMigrated(
+    chatId: string,
+    newNodeId: string,
+    newNodeName: string,
+    newTitle: string,
+    oldHandle: string,
+    oldUsername: string,
+  ): Promise<void> {
+    const chat = this.chats.get(chatId);
+    if (!chat || chat.kind !== "direct") return;
+    const title =
+      chat.title === oldHandle || chat.title === oldUsername || chat.title === ""
+        ? newTitle
+        : chat.title;
+    const updated: ChatView = {
+      ...chat,
+      peer_node_id: newNodeId,
+      peer_node_name: newNodeName !== "" ? newNodeName : chat.peer_node_name,
+      title,
+    };
+    this.chats.set(chatId, updated);
+    await this.put(STORE_CHATS, updated);
+  }
+
   async removeChat(chatId: string): Promise<void> {
     this.chats.delete(chatId);
     const ids = [...this.messages.values()]

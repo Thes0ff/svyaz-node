@@ -32,6 +32,9 @@ async fn register(
     let resp = client
         .post(format!("{base}/api/auth/register"))
         .json(&RegisterRequest {
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
             username: username.to_string(),
             password: PASSWORD.to_string(),
             display_name: None,

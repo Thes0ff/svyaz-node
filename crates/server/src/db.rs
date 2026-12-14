@@ -102,6 +102,19 @@ pub struct RemoteUserRow {
     pub avatar_hash: Option<String>,
     pub node_name: String,
     pub base_url: String,
+    /// Stage 4A: pinned permanent identity public key of this remote person.
+    pub identity_pubkey: Option<String>,
+    /// Stage 4A: highest accepted migration sequence for this contact.
+    pub migration_seq: i64,
+}
+
+/// Stage 4A: portable identity state of one local account.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserIdentityRow {
+    pub identity_pubkey: Option<String>,
+    pub migration_seq: i64,
+    pub migrated_to: Option<String>,
+    pub migration_cert_json: Option<String>,
 }
 
 /// One federated group row as stored on this node. `owner_node_id = None` is a
@@ -147,6 +160,10 @@ pub struct DirectoryRow {
     pub updated_at: i64,
     pub expires_at: i64,
     pub signature: String,
+    /// Stage 4A: portable identity public key advertised by the entry.
+    pub identity_pubkey: Option<String>,
+    /// Stage 4A: raw canonical JSON of the latest migration certificate.
+    pub migration_cert: Option<String>,
 }
 
 /// One resumable upload session (metadata fixed at `init`).
@@ -776,6 +793,39 @@ impl Db {
         // generations and is bumped on kick/leave (clients re-wrap per message).
         ensure_column(&conn, "chats", "owner_node_id", "TEXT")?;
         ensure_column(&conn, "chats", "key_epoch", "INTEGER NOT NULL DEFAULT 0")?;
+        // Stage 4A: portable identity, migration certificates and canonical
+        // chat-id aliases created when a remote contact moves to a new node.
+        ensure_column(&conn, "users", "identity_pubkey", "TEXT")?;
+        ensure_column(
+            &conn,
+            "users",
+            "migration_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&conn, "users", "migrated_to", "TEXT")?;
+        ensure_column(&conn, "users", "migration_cert_json", "TEXT")?;
+        ensure_column(&conn, "remote_users", "identity_pubkey", "TEXT")?;
+        ensure_column(
+            &conn,
+            "remote_users",
+            "migration_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "federation_directory_cache",
+            "identity_pubkey",
+            "TEXT",
+        )?;
+        ensure_column(
+            &conn,
+            "federation_directory_cache",
+            "migration_cert",
+            "TEXT",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS federated_chat_aliases (\n                 canonical_chat_id TEXT PRIMARY KEY,\n                 local_chat_id     TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,\n                 created_at        INTEGER NOT NULL\n             );\n             CREATE INDEX IF NOT EXISTS idx_federated_chat_aliases_local\n                 ON federated_chat_aliases(local_chat_id);",
+        )?;
         Ok(())
     }
 
@@ -956,7 +1006,8 @@ impl Db {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT node_id, username, user_id, display_name, avatar_hash, node_name, base_url
+                "SELECT node_id, username, user_id, display_name, avatar_hash, node_name, base_url,
+                        identity_pubkey, migration_seq
                    FROM remote_users WHERE user_id = ?1",
                 params![user_id],
                 map_remote_user,
@@ -973,9 +1024,27 @@ impl Db {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT node_id, username, user_id, display_name, avatar_hash, node_name, base_url
+                "SELECT node_id, username, user_id, display_name, avatar_hash, node_name, base_url,
+                        identity_pubkey, migration_seq
                    FROM remote_users WHERE node_id = ?1 AND username = ?2",
                 params![node_id, username],
+                map_remote_user,
+            )
+            .optional()?)
+    }
+
+    /// Registry row pinned to a portable identity public key.
+    pub fn remote_user_by_identity(
+        &self,
+        identity_pubkey: &str,
+    ) -> DbResult<Option<RemoteUserRow>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT node_id, username, user_id, display_name, avatar_hash, node_name, base_url,
+                        identity_pubkey, migration_seq
+                   FROM remote_users WHERE identity_pubkey = ?1 LIMIT 1",
+                params![identity_pubkey],
                 map_remote_user,
             )
             .optional()?)
@@ -996,6 +1065,37 @@ impl Db {
         base_url: &str,
         now: i64,
     ) -> DbResult<UserDto> {
+        self.ensure_remote_user_with_identity(
+            node_id,
+            username,
+            display_name,
+            avatar_hash,
+            node_name,
+            base_url,
+            now,
+            None,
+            0,
+        )
+    }
+
+    /// Stage 4A variant of [`Self::ensure_remote_user`] that pins the portable
+    /// `identity_pubkey` on first sight and advances `migration_seq`. A peer
+    /// trying to silently swap an already pinned identity is rejected with
+    /// `federation_identity_changed`; migration itself must go through a
+    /// signed migration certificate path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_remote_user_with_identity(
+        &self,
+        node_id: &str,
+        username: &str,
+        display_name: &str,
+        avatar_hash: Option<&str>,
+        node_name: &str,
+        base_url: &str,
+        now: i64,
+        identity_pubkey: Option<&str>,
+        migration_seq: i64,
+    ) -> DbResult<UserDto> {
         let display = display_name.trim();
         let display = if display.is_empty() {
             username
@@ -1005,19 +1105,27 @@ impl Db {
         let user_id = {
             let conn = self.conn();
             let tx = conn.unchecked_transaction()?;
-            let existing: Option<String> = tx
+            let existing: Option<(String, Option<String>)> = tx
                 .query_row(
-                    "SELECT user_id FROM remote_users WHERE node_id = ?1 AND username = ?2",
+                    "SELECT user_id, identity_pubkey FROM remote_users
+                      WHERE node_id = ?1 AND username = ?2",
                     params![node_id, username],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
             let id = match existing {
-                Some(id) => {
+                Some((id, pinned)) => {
+                    if let (Some(old), Some(new)) = (pinned.as_deref(), identity_pubkey) {
+                        if !old.is_empty() && old != new {
+                            return Err(DbError::Invalid("federation_identity_changed".into()));
+                        }
+                    }
                     tx.execute(
                         "UPDATE remote_users
                             SET display_name = ?3, avatar_hash = COALESCE(?4, avatar_hash),
-                                node_name = ?5, base_url = ?6, updated_at = ?7
+                                node_name = ?5, base_url = ?6, updated_at = ?7,
+                                identity_pubkey = COALESCE(identity_pubkey, ?8),
+                                migration_seq = CASE WHEN ?9 > migration_seq THEN ?9 ELSE migration_seq END
                           WHERE node_id = ?1 AND username = ?2",
                         params![
                             node_id,
@@ -1026,14 +1134,18 @@ impl Db {
                             avatar_hash,
                             node_name,
                             base_url,
-                            now
+                            now,
+                            identity_pubkey,
+                            migration_seq
                         ],
                     )?;
                     tx.execute(
                         "UPDATE users
-                            SET display_name = ?2, avatar_hash = COALESCE(?3, avatar_hash)
+                            SET display_name = ?2, avatar_hash = COALESCE(?3, avatar_hash),
+                                identity_pubkey = COALESCE(identity_pubkey, ?4),
+                                migration_seq = CASE WHEN ?5 > migration_seq THEN ?5 ELSE migration_seq END
                           WHERE id = ?1",
-                        params![id, display, avatar_hash],
+                        params![id, display, avatar_hash, identity_pubkey, migration_seq],
                     )?;
                     id
                 }
@@ -1042,15 +1154,24 @@ impl Db {
                     let canonical = format!("{username}@{node_id}");
                     tx.execute(
                         "INSERT INTO users
-                            (id, username, display_name, created_at, last_seen_at, remote_node_id)
-                         VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
-                        params![id, canonical, display, now, node_id],
+                            (id, username, display_name, created_at, last_seen_at, remote_node_id,
+                             identity_pubkey, migration_seq)
+                         VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7)",
+                        params![
+                            id,
+                            canonical,
+                            display,
+                            now,
+                            node_id,
+                            identity_pubkey,
+                            migration_seq.max(0)
+                        ],
                     )?;
                     tx.execute(
                         "INSERT INTO remote_users
                             (node_id, username, user_id, display_name, avatar_hash, node_name,
-                             base_url, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                             base_url, created_at, updated_at, identity_pubkey, migration_seq)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
                         params![
                             node_id,
                             username,
@@ -1059,7 +1180,9 @@ impl Db {
                             avatar_hash,
                             node_name,
                             base_url,
-                            now
+                            now,
+                            identity_pubkey,
+                            migration_seq.max(0)
                         ],
                     )?;
                     id
@@ -1071,6 +1194,291 @@ impl Db {
         // The transaction guard is gone: `user_by_id` may lock again.
         self.user_by_id(&user_id)?
             .ok_or_else(|| DbError::NotFound("shadow user vanished".into()))
+    }
+
+    /// Stage 4A: local account's portable identity state.
+    pub fn user_identity(&self, user_id: &str) -> DbResult<Option<UserIdentityRow>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT identity_pubkey, migration_seq, migrated_to, migration_cert_json
+                   FROM users WHERE id = ?1",
+                params![user_id],
+                |r| {
+                    Ok(UserIdentityRow {
+                        identity_pubkey: r.get(0)?,
+                        migration_seq: r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        migrated_to: r.get(2)?,
+                        migration_cert_json: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Bind (or idempotently confirm) the portable identity public key of a
+    /// local account. An already different key is rejected.
+    pub fn bind_user_identity(
+        &self,
+        user_id: &str,
+        identity_pubkey: &str,
+    ) -> DbResult<UserIdentityRow> {
+        let conn = self.conn();
+        let current: Option<Option<String>> = conn
+            .query_row(
+                "SELECT identity_pubkey FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Err(DbError::NotFound("user not found".into()));
+        };
+        if let Some(existing) = current {
+            if !existing.is_empty() && existing != identity_pubkey {
+                return Err(DbError::Invalid("identity_already_bound".into()));
+            }
+        }
+        conn.execute(
+            "UPDATE users SET identity_pubkey = ?2 WHERE id = ?1",
+            params![user_id, identity_pubkey],
+        )?;
+        drop(conn);
+        self.user_identity(user_id)?
+            .ok_or_else(|| DbError::NotFound("user not found".into()))
+    }
+
+    /// Old node records that this account migrated out with a signed cert.
+    pub fn set_user_migrated_out(
+        &self,
+        user_id: &str,
+        migrated_to: &str,
+        migration_seq: i64,
+        migration_cert_json: &str,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE users
+                SET migrated_to = ?2,
+                    migration_seq = CASE WHEN ?3 > migration_seq THEN ?3 ELSE migration_seq END,
+                    migration_cert_json = ?4
+              WHERE id = ?1",
+            params![user_id, migrated_to, migration_seq, migration_cert_json],
+        )?;
+        Ok(())
+    }
+
+    /// New node records an incoming migration certificate for a local account.
+    pub fn record_migration_in(
+        &self,
+        user_id: &str,
+        identity_pubkey: &str,
+        migration_seq: i64,
+        migration_cert_json: &str,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE users
+                SET identity_pubkey = ?2,
+                    migration_seq = CASE WHEN ?3 > migration_seq THEN ?3 ELSE migration_seq END,
+                    migration_cert_json = ?4
+              WHERE id = ?1",
+            params![user_id, identity_pubkey, migration_seq, migration_cert_json],
+        )?;
+        Ok(())
+    }
+
+    /// Remove every stored device of a shadow user (used before applying the
+    /// device list of a migrated account).
+    pub fn clear_devices_for_user(&self, user_id: &str) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM user_devices WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        Ok(())
+    }
+
+    /// Rebind an existing shadow user row to its migrated home node/username,
+    /// preserving its `user_id` so every chat, member and history row follows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebind_remote_identity(
+        &self,
+        user_id: &str,
+        new_node_id: &str,
+        new_username: &str,
+        display_name: Option<&str>,
+        avatar_hash: Option<&str>,
+        node_name: &str,
+        base_url: &str,
+        identity_pubkey: &str,
+        migration_seq: i64,
+        now: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let old: Option<(String, String, String, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT node_id, username, display_name, avatar_hash, migration_seq
+                   FROM remote_users WHERE user_id = ?1",
+                params![user_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((old_node, old_username, old_display, old_avatar, old_seq)) = old else {
+            return Err(DbError::NotFound("remote user not found".into()));
+        };
+        let conflict: Option<String> = tx
+            .query_row(
+                "SELECT user_id FROM remote_users WHERE node_id = ?1 AND username = ?2",
+                params![new_node_id, new_username],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(other) = conflict {
+            if other != user_id {
+                return Err(DbError::Invalid("remote_user_conflict".into()));
+            }
+        }
+        let final_display = display_name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or(old_display);
+        let final_avatar = avatar_hash
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or(old_avatar);
+        let next_seq = old_seq.max(migration_seq);
+        if old_node != new_node_id || old_username != new_username {
+            tx.execute(
+                "DELETE FROM remote_users WHERE user_id = ?1",
+                params![user_id],
+            )?;
+            tx.execute(
+                "INSERT INTO remote_users
+                    (node_id, username, user_id, display_name, avatar_hash, node_name, base_url,
+                     created_at, updated_at, identity_pubkey, migration_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
+                params![
+                    new_node_id,
+                    new_username,
+                    user_id,
+                    final_display,
+                    final_avatar,
+                    node_name,
+                    base_url,
+                    now,
+                    identity_pubkey,
+                    next_seq
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE remote_users
+                    SET display_name = ?2, avatar_hash = COALESCE(?3, avatar_hash),
+                        node_name = ?4, base_url = ?5, updated_at = ?6,
+                        identity_pubkey = ?7, migration_seq = ?8
+                  WHERE user_id = ?1",
+                params![
+                    user_id,
+                    final_display,
+                    avatar_hash,
+                    node_name,
+                    base_url,
+                    now,
+                    identity_pubkey,
+                    next_seq
+                ],
+            )?;
+        }
+        let canonical = format!("{new_username}@{new_node_id}");
+        tx.execute(
+            "UPDATE users
+                SET username = ?2, remote_node_id = ?3, display_name = ?4,
+                    avatar_hash = COALESCE(?5, avatar_hash),
+                    identity_pubkey = ?6, migration_seq = ?7
+              WHERE id = ?1",
+            params![
+                user_id,
+                canonical,
+                new_node_id,
+                final_display,
+                avatar_hash,
+                identity_pubkey,
+                next_seq
+            ],
+        )?;
+        tx.execute(
+            "UPDATE chat_members
+                SET request_state = 'none'
+              WHERE user_id = ?1 AND request_state <> 'none'",
+            params![user_id],
+        )?;
+        tx.execute(
+            "UPDATE chats SET request_pow = NULL
+              WHERE id IN (SELECT chat_id FROM chat_members WHERE user_id = ?1)",
+            params![user_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Map a canonical federated chat id to the existing local chat row that
+    /// carries its history after a contact migration.
+    pub fn local_chat_for_alias(&self, canonical_chat_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT local_chat_id FROM federated_chat_aliases WHERE canonical_chat_id = ?1",
+                params![canonical_chat_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_federated_chat_alias(
+        &self,
+        canonical_chat_id: &str,
+        local_chat_id: &str,
+        now: i64,
+    ) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO federated_chat_aliases (canonical_chat_id, local_chat_id, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(canonical_chat_id) DO UPDATE SET
+                local_chat_id = excluded.local_chat_id,
+                created_at = excluded.created_at",
+            params![canonical_chat_id, local_chat_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// Direct chat between two members regardless of the chat's id.
+    pub fn direct_chat_between(&self, a: &str, b: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT c.id FROM chats c
+                 JOIN chat_members m1 ON m1.chat_id = c.id AND m1.user_id = ?1
+                 JOIN chat_members m2 ON m2.chat_id = c.id AND m2.user_id = ?2
+                 WHERE c.kind = 'direct'
+                   AND (SELECT COUNT(*) FROM chat_members m3 WHERE m3.chat_id = c.id) = 2
+                 LIMIT 1",
+                params![a, b],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Remember (or refresh) one device of a remote person. The stored device id
@@ -5474,6 +5882,17 @@ impl Db {
         Ok(changed > 0)
     }
 
+    pub fn federation_event_seen(&self, sender_node_id: &str, event_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM federation_inbox
+              WHERE sender_node_id = ?1 AND event_id = ?2",
+            params![sender_node_id, event_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     pub fn federation_inbox_count(&self) -> DbResult<i64> {
         let conn = self.conn();
         Ok(conn.query_row("SELECT COUNT(*) FROM federation_inbox", [], |r| r.get(0))?)
@@ -5624,8 +6043,9 @@ impl Db {
         conn.execute(
             "INSERT INTO federation_directory_cache
                 (node_id, username, display_name, avatar_hash, node_name, node_public_key,
-                 node_fingerprint, endpoints, canonical_address, updated_at, expires_at, signature)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 node_fingerprint, endpoints, canonical_address, updated_at, expires_at, signature,
+                 identity_pubkey, migration_cert)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(node_id, username) DO UPDATE SET
                 display_name = excluded.display_name,
                 avatar_hash = excluded.avatar_hash,
@@ -5636,7 +6056,9 @@ impl Db {
                 canonical_address = excluded.canonical_address,
                 updated_at = excluded.updated_at,
                 expires_at = excluded.expires_at,
-                signature = excluded.signature
+                signature = excluded.signature,
+                identity_pubkey = excluded.identity_pubkey,
+                migration_cert = excluded.migration_cert
              WHERE excluded.updated_at >= federation_directory_cache.updated_at",
             params![
                 row.node_id,
@@ -5651,6 +6073,8 @@ impl Db {
                 row.updated_at,
                 row.expires_at,
                 row.signature,
+                row.identity_pubkey,
+                row.migration_cert,
             ],
         )?;
         Ok(())
@@ -5685,7 +6109,8 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT node_id, username, display_name, avatar_hash, node_name, node_public_key,
-                    node_fingerprint, endpoints, canonical_address, updated_at, expires_at, signature
+                    node_fingerprint, endpoints, canonical_address, updated_at, expires_at, signature,
+                    identity_pubkey, migration_cert
                FROM federation_directory_cache
               WHERE expires_at > ?1
               ORDER BY updated_at DESC LIMIT ?2",
@@ -5742,7 +6167,8 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT node_id, username, display_name, avatar_hash, node_name, node_public_key,
-                    node_fingerprint, endpoints, canonical_address, updated_at, expires_at, signature
+                    node_fingerprint, endpoints, canonical_address, updated_at, expires_at, signature,
+                    identity_pubkey, migration_cert
                FROM federation_directory_cache
               WHERE expires_at > ?1
                 AND (LOWER(username) LIKE ?2 ESCAPE '\\'
@@ -5927,6 +6353,8 @@ fn map_directory_row(r: &Row<'_>) -> rusqlite::Result<DirectoryRow> {
         updated_at: r.get(9)?,
         expires_at: r.get(10)?,
         signature: r.get(11)?,
+        identity_pubkey: r.get(12)?,
+        migration_cert: r.get(13)?,
     })
 }
 
@@ -6068,6 +6496,8 @@ fn map_remote_user(r: &Row<'_>) -> rusqlite::Result<RemoteUserRow> {
         avatar_hash: r.get(4)?,
         node_name: r.get(5)?,
         base_url: r.get(6)?,
+        identity_pubkey: r.get(7)?,
+        migration_seq: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
     })
 }
 

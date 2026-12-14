@@ -1992,7 +1992,7 @@ export default function SettingsScreen({
         </p>
       </div>
       <PasswordAndDevices onLogout={onLogout} />
-      <SecuritySettings />
+      <SecuritySettings onChangeNode={onChangeNode} />
       <PinAndBlocked onBlockedChanged={onBlockedChanged} />
 
       <div className="settings-brand">

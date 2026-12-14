@@ -12,14 +12,15 @@ use messeger_client_core::{
 #[cfg(desktop)]
 use messeger_shared::CallParticipantState;
 use messeger_shared::{
-    AdminRecoveryCodeResponse, AdminUserDto, AvatarUploadResponse, BackupCodesResponse,
-    BlockedUserDto, CallDto, CallKind, CallSignal, ChatMemberKey, ChatMemberRole,
-    DirectorySearchResult, FederatedUserInfo, FeedbackCreated, FeedbackReportDto, FeedbackRequest,
-    GroupCallInfo, GroupFederationStatus, GroupInviteDto, GroupInviteInfo, IceConfigResponse,
-    InviteCodeInfo, InviteValidation, MediaKind, NodeSettings, PresenceStatus, PrivacySettings,
-    ReactionDto, ReleaseInfo, SecurityStatus, ServerInfoResponse, SessionInfo, StoragePruneResult,
-    StorageStats as AdminStorageStats, TotpEnableResponse, TotpSetupResponse, UserDto,
-    UserSearchResult, AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
+    AccountSnapshotData, AdminRecoveryCodeResponse, AdminUserDto, AvatarUploadResponse,
+    BackupCodesResponse, BlockedUserDto, CallDto, CallKind, CallSignal, ChatMemberKey,
+    ChatMemberRole, DirectorySearchResult, FederatedUserInfo, FeedbackCreated, FeedbackReportDto,
+    FeedbackRequest, GroupCallInfo, GroupFederationStatus, GroupInviteDto, GroupInviteInfo,
+    IceConfigResponse, IdentityStatus, InviteCodeInfo, InviteValidation, MediaKind,
+    MigrateInResponse, MigrateOutResponse, MigrationCert, MigrationPeerHint, NodeSettings,
+    PresenceStatus, PrivacySettings, ReactionDto, ReleaseInfo, SecurityStatus, ServerInfoResponse,
+    SessionInfo, StoragePruneResult, StorageStats as AdminStorageStats, TotpEnableResponse,
+    TotpSetupResponse, UserDto, UserSearchResult, AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1095,6 +1096,147 @@ async fn import_identity_backup(
             .map_err(err)
     })
     .await
+}
+
+/// Local public root key/fingerprint/id, independent of the network. Stage 4A.
+#[derive(serde::Serialize)]
+struct PortableIdentityRoot {
+    public_key: String,
+    fingerprint: String,
+    identity_id: String,
+}
+
+#[tauri::command]
+async fn portable_identity_root(
+    state: tauri::State<'_, AppState>,
+) -> Result<PortableIdentityRoot, String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        Ok(PortableIdentityRoot {
+            public_key: engine.identity_root_public_key(),
+            fingerprint: engine.identity_root_fingerprint(),
+            identity_id: engine.identity_root_id(),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn identity_status(state: tauri::State<'_, AppState>) -> Result<IdentityStatus, String> {
+    let engine = state.engine.clone();
+    engine.identity_status().await.map_err(err)
+}
+
+#[tauri::command]
+async fn bind_identity(state: tauri::State<'_, AppState>) -> Result<IdentityStatus, String> {
+    let engine = state.engine.clone();
+    engine.bind_identity().await.map_err(err)
+}
+
+/// Portable encrypted account snapshot (Argon2id + XChaCha20). Stage 4A.
+#[tauri::command]
+async fn export_account_snapshot(
+    state: tauri::State<'_, AppState>,
+    password: String,
+) -> Result<String, String> {
+    let engine = state.engine.clone();
+    let snapshot = engine.build_account_snapshot().await.map_err(err)?;
+    // Argon2id deliberately burns CPU for ~0.5 s: never on the UI thread.
+    blocking(move || {
+        messeger_client_core::crypto::encrypt_account_snapshot(&password, &snapshot).map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_account_snapshot_with_recovery_key(
+    state: tauri::State<'_, AppState>,
+    recovery_key: String,
+) -> Result<String, String> {
+    let engine = state.engine.clone();
+    let snapshot = engine.build_account_snapshot().await.map_err(err)?;
+    blocking(move || {
+        messeger_client_core::crypto::encrypt_account_snapshot_with_recovery_key(
+            &recovery_key,
+            &snapshot,
+        )
+        .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn import_account_snapshot(
+    state: tauri::State<'_, AppState>,
+    file: String,
+    password: String,
+) -> Result<AccountSnapshotData, String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine
+            .import_account_snapshot(&file, &password)
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn import_account_snapshot_with_recovery_key(
+    state: tauri::State<'_, AppState>,
+    file: String,
+    recovery_key: String,
+) -> Result<AccountSnapshotData, String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine
+            .import_account_snapshot_with_recovery_key(&file, &recovery_key)
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn migration_peer_hints(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<MigrationPeerHint>, String> {
+    let engine = state.engine.clone();
+    blocking(move || Ok(engine.migration_peer_hints())).await
+}
+
+#[tauri::command]
+async fn issue_migration_cert(
+    state: tauri::State<'_, AppState>,
+    new_username: String,
+    new_node_id: String,
+    new_node_url: String,
+) -> Result<MigrationCert, String> {
+    let engine = state.engine.clone();
+    engine
+        .issue_migration_cert(&new_username, &new_node_id, &new_node_url)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn account_migrate_out(
+    state: tauri::State<'_, AppState>,
+    cert: MigrationCert,
+) -> Result<MigrateOutResponse, String> {
+    let engine = state.engine.clone();
+    engine.migrate_out(&cert).await.map_err(err)
+}
+
+#[tauri::command]
+async fn account_migrate_in(
+    state: tauri::State<'_, AppState>,
+    cert: MigrationCert,
+    peers: Option<Vec<MigrationPeerHint>>,
+) -> Result<MigrateInResponse, String> {
+    let engine = state.engine.clone();
+    match peers {
+        Some(peers) => engine.migrate_in(&cert, peers).await.map_err(err),
+        None => engine.migrate_in_with_hints(&cert).await.map_err(err),
+    }
 }
 
 #[tauri::command]
@@ -4657,6 +4799,17 @@ pub fn run() {
             logout,
             export_identity_backup,
             import_identity_backup,
+            portable_identity_root,
+            identity_status,
+            bind_identity,
+            export_account_snapshot,
+            export_account_snapshot_with_recovery_key,
+            import_account_snapshot,
+            import_account_snapshot_with_recovery_key,
+            migration_peer_hints,
+            issue_migration_cert,
+            account_migrate_out,
+            account_migrate_in,
             server_info,
             validate_invite,
             revoke_invite,

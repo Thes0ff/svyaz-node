@@ -759,6 +759,10 @@ pub struct GroupFederationStatus {
     pub owner_node_id: Option<String>,
     #[serde(default)]
     pub owner_node_name: Option<String>,
+    /// Stage 4A: public base URL of the owning node when known, so a portable
+    /// snapshot can carry peer hints for disaster-recovery migration.
+    #[serde(default)]
+    pub owner_node_url: Option<String>,
     /// `true` unless the last delivery to the owner failed or the peer is
     /// blocked. The check is passive: it never pings the foreign node.
     pub reachable: bool,
@@ -1198,6 +1202,236 @@ pub struct ChatMemberKey {
 }
 
 // ---------------------------------------------------------------------------
+// Stage 4A — portable identity and cryptographic node migration
+// ---------------------------------------------------------------------------
+
+/// Domain separator of the canonical identity-bind payload. The exact string
+/// is `svyaz-identity-bind-v1|<username>|<node_id>|<timestamp>`.
+pub const IDENTITY_BIND_DOMAIN: &str = "svyaz-identity-bind-v1";
+/// Domain separator of the portable migration certificate signature.
+pub const IDENTITY_MIGRATE_DOMAIN: &str = "svyaz-identity-migrate-v1";
+
+/// Canonical bytes signed by the client's permanent Ed25519 identity root key
+/// to prove ownership of `identity_pubkey` for a local account.
+pub fn identity_bind_payload(username: &str, node_id: &str, timestamp: i64) -> String {
+    format!("{IDENTITY_BIND_DOMAIN}|{username}|{node_id}|{timestamp}")
+}
+
+fn default_migration_version() -> u32 {
+    1
+}
+
+/// A self-signed, portable proof that one permanent identity (`identity_pubkey`)
+/// moved from `old_username@old_node_id` to `new_username@new_node_id`.
+///
+/// Neither the old nor the new server ever holds the private Ed25519 key, so
+/// only the user's own device can issue a certificate that verifies against
+/// `identity_pubkey`. `migration_seq` is strictly increasing per identity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationCert {
+    #[serde(default = "default_migration_version")]
+    pub version: u32,
+    /// Standard base64 Ed25519 public key of the portable identity root.
+    pub identity_pubkey: String,
+    pub old_username: String,
+    pub old_node_id: String,
+    pub new_username: String,
+    pub new_node_id: String,
+    /// Public base URL of the new home node (`https://host[:port]`).
+    #[serde(default)]
+    pub new_node_url: String,
+    pub migration_seq: u64,
+    pub issued_at: i64,
+    /// Standard base64 Ed25519 signature over [`Self::signing_payload`].
+    #[serde(default)]
+    pub signature: String,
+}
+
+impl MigrationCert {
+    /// Canonical signed payload: domain, version and every field except
+    /// `signature`, in a fixed order. `new_node_url` is normalized without a
+    /// trailing slash by the issuer before signing.
+    pub fn signing_payload(&self) -> String {
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            IDENTITY_MIGRATE_DOMAIN,
+            self.version,
+            self.identity_pubkey,
+            self.old_username,
+            self.old_node_id,
+            self.new_username,
+            self.new_node_id,
+            self.new_node_url.trim_end_matches('/'),
+            self.migration_seq,
+            self.issued_at,
+        )
+    }
+
+    pub fn canonical_old_handle(&self) -> String {
+        format!("{}@{}", self.old_username, self.old_node_id)
+    }
+
+    pub fn canonical_new_handle(&self) -> String {
+        format!("{}@{}", self.new_username, self.new_node_id)
+    }
+}
+
+/// `POST /api/account/identity/bind` — prove ownership of a portable identity
+/// root key for the currently authenticated local account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BindIdentityRequest {
+    pub identity_pubkey: String,
+    pub timestamp: i64,
+    pub signature: String,
+}
+
+/// `GET /api/account/identity/status` — the local account's bound identity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IdentityStatus {
+    #[serde(default)]
+    pub identity_pubkey: Option<String>,
+    #[serde(default)]
+    pub migration_seq: i64,
+    #[serde(default)]
+    pub migrated_to: Option<String>,
+    #[serde(default)]
+    pub migration_cert: Option<MigrationCert>,
+}
+
+/// `POST /api/account/migrate-out` — old node records that the identity moved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrateOutRequest {
+    pub cert: MigrationCert,
+}
+
+/// One peer that a migration notification was sent to (or attempted).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationNodeStatus {
+    pub node_id: String,
+    #[serde(default)]
+    pub node_name: String,
+    /// `confirmed` (delivered) or `queued` (still in the federation outbox).
+    pub status: String,
+}
+
+/// `POST /api/account/migrate-out` reply.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrateOutResponse {
+    pub migrated_to: String,
+    pub migration_seq: i64,
+    #[serde(default)]
+    pub notified_nodes: Vec<MigrationNodeStatus>,
+}
+
+/// A peer node hint supplied by the client during a migration (typically the
+/// home nodes of contacts and federated group owners).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationPeerHint {
+    pub node_id: String,
+    #[serde(default)]
+    pub base_url: String,
+}
+
+/// `POST /api/account/migrate-in` — new node stores the certificate and
+/// notifies the listed peer nodes directly (disaster recovery: old node dead).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrateInRequest {
+    pub cert: MigrationCert,
+    #[serde(default)]
+    pub peers: Vec<MigrationPeerHint>,
+}
+
+/// `POST /api/account/migrate-in` reply.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrateInResponse {
+    pub migration_seq: i64,
+    #[serde(default)]
+    pub notified_nodes: Vec<MigrationNodeStatus>,
+}
+
+/// Contact record inside a portable encrypted account snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SnapshotContact {
+    /// Canonical cross-node handle `<username>@<node_id>`.
+    pub handle: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub identity_pubkey: Option<String>,
+    #[serde(default)]
+    pub node_url: Option<String>,
+    #[serde(default)]
+    pub local_alias: Option<String>,
+}
+
+/// Direct chat record inside a portable encrypted account snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SnapshotChat {
+    pub chat_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    /// Canonical peer handle for direct chats (`alice@node`).
+    #[serde(default)]
+    pub peer_handle: Option<String>,
+    #[serde(default)]
+    pub peer_identity_pubkey: Option<String>,
+    #[serde(default)]
+    pub accepted: bool,
+    #[serde(default)]
+    pub local_alias: Option<String>,
+}
+
+/// Federated group record inside a portable encrypted account snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SnapshotGroup {
+    pub chat_id: String,
+    pub owner_node_id: String,
+    #[serde(default)]
+    pub owner_node_url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub key_epoch: i64,
+}
+
+/// Plaintext payload of a portable encrypted account snapshot. The whole struct
+/// is serialized and encrypted with Argon2id + XChaCha20Poly1305 before leaving
+/// the device; the server never sees any of these fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AccountSnapshotData {
+    #[serde(default = "default_migration_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub identity_pubkey: String,
+    /// Standard base64 Ed25519 seed of the permanent identity root key.
+    #[serde(default)]
+    pub identity_root_secret: String,
+    #[serde(default)]
+    pub old_username: String,
+    #[serde(default)]
+    pub old_node_id: String,
+    #[serde(default)]
+    pub old_node_url: String,
+    #[serde(default)]
+    pub device_id: String,
+    /// Standard base64 X25519 secret of the current device identity.
+    #[serde(default)]
+    pub identity_secret: String,
+    #[serde(default)]
+    pub migration_seq: u64,
+    #[serde(default)]
+    pub exported_at: i64,
+    #[serde(default)]
+    pub contacts: Vec<SnapshotContact>,
+    #[serde(default)]
+    pub chats: Vec<SnapshotChat>,
+    #[serde(default)]
+    pub groups: Vec<SnapshotGroup>,
+}
+
+// ---------------------------------------------------------------------------
 // HTTP payloads
 // ---------------------------------------------------------------------------
 
@@ -1220,6 +1454,13 @@ pub struct LoginRequest {
     /// people whose chats include the owner.
     #[serde(default)]
     pub no_device: bool,
+    /// Stage 4A: optional binding of a portable Ed25519 identity root key.
+    #[serde(default)]
+    pub identity_pubkey: Option<String>,
+    #[serde(default)]
+    pub identity_bind_timestamp: Option<i64>,
+    #[serde(default)]
+    pub identity_bind_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1236,6 +1477,13 @@ pub struct RegisterRequest {
     pub device_name: Option<String>,
     #[serde(default)]
     pub device_id: Option<String>,
+    /// Stage 4A: optional binding of a portable Ed25519 identity root key.
+    #[serde(default)]
+    pub identity_pubkey: Option<String>,
+    #[serde(default)]
+    pub identity_bind_timestamp: Option<i64>,
+    #[serde(default)]
+    pub identity_bind_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1271,6 +1519,12 @@ pub struct LoginTwoFactorRequest {
     /// Carry the CLI/service flag from the first step (`POST /api/auth/login`).
     #[serde(default)]
     pub no_device: bool,
+    #[serde(default)]
+    pub identity_pubkey: Option<String>,
+    #[serde(default)]
+    pub identity_bind_timestamp: Option<i64>,
+    #[serde(default)]
+    pub identity_bind_signature: Option<String>,
 }
 
 /// How the server keeps the account's chat-key backup.
@@ -1938,6 +2192,12 @@ pub struct DirectoryEntry {
     pub endpoints: Vec<String>,
     pub updated_at: i64,
     pub expires_at: i64,
+    /// Stage 4A: permanent portable identity public key of this account.
+    #[serde(default)]
+    pub identity_pubkey: Option<String>,
+    /// Stage 4A: latest migration certificate if this account migrated in.
+    #[serde(default)]
+    pub migration_cert: Option<MigrationCert>,
     /// Ed25519 signature by the home node over [`Self::signing_payload`].
     #[serde(default)]
     pub signature: String,
@@ -1946,12 +2206,14 @@ pub struct DirectoryEntry {
 impl DirectoryEntry {
     /// Domain separator of the canonical signed payload (versioned).
     pub const SIGNING_DOMAIN: &'static str = "svyaz-directory-entry-v1";
+    pub const SIGNING_DOMAIN_V2: &'static str = "svyaz-directory-entry-v2";
 
-    /// Stable payload every field except `signature`, in a fixed order.
+    /// Stable payload every field except `signature`, in a fixed order. Legacy
+    /// entries without identity fields keep the v1 payload; entries carrying
+    /// `identity_pubkey`/`migration_cert` sign a v2 payload with those fields.
     pub fn signing_payload(&self) -> String {
-        format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            Self::SIGNING_DOMAIN,
+        let base = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             self.node_id,
             self.username,
             self.display_name,
@@ -1960,8 +2222,24 @@ impl DirectoryEntry {
             self.node_public_key,
             self.endpoints.join(","),
             self.updated_at,
-            self.expires_at,
-        )
+        );
+        if self.identity_pubkey.is_none() && self.migration_cert.is_none() {
+            format!("{}\n{}\n{}", Self::SIGNING_DOMAIN, base, self.expires_at)
+        } else {
+            let cert = self
+                .migration_cert
+                .as_ref()
+                .map(|cert| serde_json::to_string(cert).unwrap_or_default())
+                .unwrap_or_default();
+            format!(
+                "{}\n{}\n{}\n{}\n{}",
+                Self::SIGNING_DOMAIN_V2,
+                base,
+                self.expires_at,
+                self.identity_pubkey.as_deref().unwrap_or(""),
+                cert,
+            )
+        }
     }
 }
 
@@ -2013,6 +2291,12 @@ pub struct FederatedUserKeys {
     pub dm_privacy: String,
     #[serde(default)]
     pub devices: Vec<ChatMemberDevice>,
+    /// Stage 4A: portable Ed25519 identity root public key of the account.
+    #[serde(default)]
+    pub identity_pubkey: Option<String>,
+    /// Stage 4A: latest migration certificate if the account migrated here.
+    #[serde(default)]
+    pub migration_cert: Option<MigrationCert>,
 }
 
 /// Result of resolving a handle on the home node: either a local account or a
@@ -2032,6 +2316,12 @@ pub struct FederatedUserInfo {
     pub canonical_handle: String,
     #[serde(default)]
     pub devices: Vec<ChatMemberDevice>,
+    #[serde(default)]
+    pub identity_pubkey: Option<String>,
+    #[serde(default)]
+    pub migration_cert: Option<MigrationCert>,
+    #[serde(default)]
+    pub migration_seq: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2611,6 +2901,22 @@ pub enum ServerEvent {
     AutoHistorySyncReady {
         bundle_id: String,
         target_device_id: String,
+    },
+    /// Stage 4A: a verified cryptographic migration certificate rebound a
+    /// contact to a new home node. Local chat history stays intact and no new
+    /// message request is created.
+    ContactMigrated {
+        chat_id: String,
+        contact_id: String,
+        old_handle: String,
+        new_handle: String,
+        old_node_id: String,
+        new_node_id: String,
+        #[serde(default)]
+        old_node_name: String,
+        #[serde(default)]
+        new_node_name: String,
+        migration_seq: u64,
     },
     Error {
         code: String,

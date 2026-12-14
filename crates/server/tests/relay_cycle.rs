@@ -28,6 +28,9 @@ async fn login(client: &reqwest::Client, base: &str, username: &str) -> LoginRes
     let reg = client
         .post(format!("{base}/api/auth/register"))
         .json(&RegisterRequest {
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
             username: username.to_string(),
             password: PASSWORD.to_string(),
             display_name: None,
@@ -43,6 +46,9 @@ async fn login(client: &reqwest::Client, base: &str, username: &str) -> LoginRes
         let resp = client
             .post(format!("{base}/api/auth/login"))
             .json(&LoginRequest {
+                identity_pubkey: None,
+                identity_bind_timestamp: None,
+                identity_bind_signature: None,
                 username: username.to_string(),
                 password: PASSWORD.to_string(),
                 public_key: None,

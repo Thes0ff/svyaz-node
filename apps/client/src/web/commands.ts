@@ -6,6 +6,7 @@
 // updates) resolve to harmless no-ops / defaults.
 
 import type {
+  AccountSnapshotData,
   AdminUserDto,
   AudioDevices,
   AudioSettings,
@@ -25,6 +26,9 @@ import type {
   InviteCodeInfo,
   MediaPayload,
   MessageView,
+  MigrationCert,
+  MigrationPeerHint,
+  PortableIdentityRoot,
   ProfileInfo,
   ReactionDto,
   RecoveryResultUi,
@@ -227,6 +231,43 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return engine.exportIdentityBackup(str(args, "password"));
     case "import_identity_backup":
       return engine.importIdentityBackup(str(args, "backup"), str(args, "password"));
+
+    // -- stage 4A: portable identity and node migration ----------------------
+    case "portable_identity_root":
+      return engine.portableIdentityRoot() satisfies Promise<PortableIdentityRoot>;
+    case "identity_status":
+      return engine.identityStatus();
+    case "bind_identity":
+      return engine.bindIdentity();
+    case "export_account_snapshot":
+      return engine.exportAccountSnapshot(str(args, "password"));
+    case "export_account_snapshot_with_recovery_key":
+      return engine.exportAccountSnapshotWithRecoveryKey(str(args, "recoveryKey"));
+    case "import_account_snapshot":
+      return engine.importAccountSnapshot(
+        str(args, "file"),
+        str(args, "password"),
+      ) satisfies Promise<AccountSnapshotData>;
+    case "import_account_snapshot_with_recovery_key":
+      return engine.importAccountSnapshotWithRecoveryKey(
+        str(args, "file"),
+        str(args, "recoveryKey"),
+      ) satisfies Promise<AccountSnapshotData>;
+    case "migration_peer_hints":
+      return engine.migrationPeerHints() satisfies MigrationPeerHint[];
+    case "issue_migration_cert":
+      return engine.issueMigrationCert(
+        str(args, "newUsername"),
+        str(args, "newNodeId"),
+        str(args, "newNodeUrl"),
+      ) satisfies Promise<MigrationCert>;
+    case "account_migrate_out":
+      return engine.migrateOut(args.cert as MigrationCert);
+    case "account_migrate_in":
+      return engine.migrateIn(
+        args.cert as MigrationCert,
+        Array.isArray(args.peers) ? (args.peers as MigrationPeerHint[]) : engine.migrationPeerHints(),
+      );
     case "server_info":
       return engine.serverInfo() satisfies Promise<ServerInfoResponse>;
     case "validate_invite":

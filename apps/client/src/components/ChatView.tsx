@@ -241,6 +241,7 @@ export default function ChatView({
   busy,
   typingLabel,
   highlightId,
+  migrationNotice = null,
   detachedFromTail = false,
   onReloadTail,
   search,
@@ -300,6 +301,8 @@ export default function ChatView({
   busy: boolean;
   typingLabel: string | null;
   highlightId: string | null;
+  /** Stage 4A: verified peer migration to a new home node. */
+  migrationNotice?: string | null;
   /** The loaded feed is a jump/history slice that ends before the chat tail. */
   detachedFromTail?: boolean;
   /** Re-read the newest page and replace the stale slice. */
@@ -1265,6 +1268,16 @@ export default function ChatView({
             <Icon name="x" size={14} />
           </span>
         </button>
+      )}
+
+      {migrationNotice && (
+        <div className="migration-notice" role="status">
+          <Icon name="shield" size={14} />
+          <span>
+            Собеседник переехал на узел <strong>{migrationNotice}</strong> —
+            криптографическая подпись личности подтверждена
+          </span>
+        </div>
       )}
 
       <div className="messages-wrap">

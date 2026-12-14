@@ -16,9 +16,11 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use messeger_shared::{
-    E2eEnvelope, WrappedKey, E2E_HKDF_INFO_PREFIX, E2E_VERSION, E2E_VERSION_LEGACY,
+    identity_bind_payload, AccountSnapshotData, E2eEnvelope, MigrationCert, WrappedKey,
+    E2E_HKDF_INFO_PREFIX, E2E_VERSION, E2E_VERSION_LEGACY,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -249,6 +251,346 @@ pub fn fingerprint(public_key_b64: &str) -> String {
     .join(" ")
 }
 
+// ---------------------------------------------------------------------------
+// Stage 4A — portable Ed25519 identity root key, migration certs and snapshots
+// ---------------------------------------------------------------------------
+
+/// Permanent Ed25519 identity root key of one person, independent of any node.
+/// The raw 32-byte seed is kept in page-locked/zeroized memory and never leaves
+/// the device in plaintext: servers only ever see `public_b64()` and signatures.
+pub struct IdentityRootKey {
+    seed: SecretBytes<32>,
+    verifying: VerifyingKey,
+}
+
+impl Clone for IdentityRootKey {
+    fn clone(&self) -> Self {
+        let mut raw = *self.seed.as_bytes();
+        let key = Self::from_secret_bytes(raw);
+        raw.zeroize();
+        key
+    }
+}
+
+impl std::fmt::Debug for IdentityRootKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityRootKey")
+            .field("public", &self.public_b64())
+            .field("identity_id", &self.identity_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl IdentityRootKey {
+    pub fn generate() -> Self {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let key = Self::from_secret_bytes(seed);
+        seed.zeroize();
+        key
+    }
+
+    pub fn from_secret_bytes(mut seed: [u8; 32]) -> Self {
+        let signing = SigningKey::from_bytes(&seed);
+        let verifying = signing.verifying_key();
+        let secret = SecretBytes::new(seed);
+        // `signing` owns its own copy and is dropped here; x25519/dalek key
+        // types wipe on drop where supported. Wipe the caller stack copy.
+        seed.zeroize();
+        Self {
+            seed: secret,
+            verifying,
+        }
+    }
+
+    pub fn from_secret_b64(raw: &str) -> CryptoResult<Self> {
+        let mut decoded = B64
+            .decode(raw.trim())
+            .map_err(|e| CryptoError::BadKey(format!("identity_root_secret: {e}")))?;
+        let seed: [u8; 32] = match decoded.as_slice().try_into() {
+            Ok(seed) => seed,
+            Err(_) => {
+                decoded.zeroize();
+                return Err(CryptoError::BadKey(
+                    "identity_root_secret должен быть 32 байта".into(),
+                ));
+            }
+        };
+        decoded.zeroize();
+        let mut seed = seed;
+        let key = Self::from_secret_bytes(seed);
+        seed.zeroize();
+        Ok(key)
+    }
+
+    pub fn secret_bytes(&self) -> [u8; 32] {
+        *self.seed.as_bytes()
+    }
+
+    pub fn secret_b64(&self) -> String {
+        B64.encode(self.seed.as_bytes())
+    }
+
+    pub fn public_b64(&self) -> String {
+        B64.encode(self.verifying.as_bytes())
+    }
+
+    /// Deterministic identifier derived from the public key.
+    pub fn identity_id(&self) -> String {
+        identity_id_for_public(&self.public_b64()).unwrap_or_default()
+    }
+
+    pub fn fingerprint(&self) -> String {
+        fingerprint(&self.public_b64())
+    }
+
+    fn signing_key(&self) -> SigningKey {
+        let mut raw = *self.seed.as_bytes();
+        let key = SigningKey::from_bytes(&raw);
+        raw.zeroize();
+        key
+    }
+
+    /// Standard base64 Ed25519 signature over arbitrary bytes.
+    pub fn sign_bytes(&self, message: &[u8]) -> String {
+        let signing = self.signing_key();
+        let signature: Signature = signing.sign(message);
+        B64.encode(signature.to_bytes())
+    }
+
+    pub fn sign_identity_bind(&self, username: &str, node_id: &str, timestamp: i64) -> String {
+        self.sign_bytes(identity_bind_payload(username, node_id, timestamp).as_bytes())
+    }
+
+    /// Sign a migration certificate in place. The public key inside the
+    /// certificate must match this root key.
+    pub fn sign_migration_cert(&self, cert: &mut MigrationCert) -> CryptoResult<()> {
+        if cert.identity_pubkey.trim() != self.public_b64() {
+            return Err(CryptoError::BadKey(
+                "identity_pubkey сертификата не совпадает с корневым ключом".into(),
+            ));
+        }
+        cert.signature = self.sign_bytes(cert.signing_payload().as_bytes());
+        Ok(())
+    }
+}
+
+/// Standard base64 Ed25519 public key -> verifying key.
+pub fn decode_identity_pubkey(public_b64: &str) -> CryptoResult<VerifyingKey> {
+    let raw = B64
+        .decode(public_b64.trim())
+        .map_err(|e| CryptoError::BadKey(format!("identity_pubkey: {e}")))?;
+    let bytes: [u8; 32] = raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| CryptoError::BadKey("identity_pubkey должен быть 32 байта".into()))?;
+    VerifyingKey::from_bytes(&bytes)
+        .map_err(|e| CryptoError::BadKey(format!("identity_pubkey: {e}")))
+}
+
+/// Verify a standard base64 Ed25519 signature over arbitrary bytes.
+pub fn verify_identity_signature(
+    identity_pubkey_b64: &str,
+    message: &[u8],
+    signature_b64: &str,
+) -> CryptoResult<()> {
+    let key = decode_identity_pubkey(identity_pubkey_b64)?;
+    let raw = B64
+        .decode(signature_b64.trim())
+        .map_err(|e| CryptoError::BadKey(format!("identity_signature: {e}")))?;
+    let sig = Signature::from_slice(&raw)
+        .map_err(|e| CryptoError::BadKey(format!("identity_signature: {e}")))?;
+    key.verify(message, &sig)
+        .map_err(|_| CryptoError::BadKey("недействительная подпись identity-ключа".into()))
+}
+
+/// Verify the proof-of-possession sent on register/login/identity bind.
+pub fn verify_identity_bind(
+    identity_pubkey_b64: &str,
+    username: &str,
+    node_id: &str,
+    timestamp: i64,
+    signature_b64: &str,
+) -> CryptoResult<()> {
+    let payload = identity_bind_payload(username, node_id, timestamp);
+    verify_identity_signature(identity_pubkey_b64, payload.as_bytes(), signature_b64)
+}
+
+/// Verify every field of a migration certificate against its embedded identity
+/// key. Servers only check this public signature; they never hold the private key.
+pub fn verify_migration_cert(cert: &MigrationCert) -> CryptoResult<()> {
+    if cert.version != 1 {
+        return Err(CryptoError::Version(cert.version));
+    }
+    if cert.identity_pubkey.trim().is_empty()
+        || cert.old_username.trim().is_empty()
+        || cert.old_node_id.trim().is_empty()
+        || cert.new_username.trim().is_empty()
+        || cert.new_node_id.trim().is_empty()
+    {
+        return Err(CryptoError::Format(
+            "в сертификате миграции не хватает обязательных полей".into(),
+        ));
+    }
+    if cert.migration_seq == 0 {
+        return Err(CryptoError::Format(
+            "migration_seq должен быть не меньше 1".into(),
+        ));
+    }
+    if cert.old_node_id == cert.new_node_id
+        || cert.canonical_old_handle() == cert.canonical_new_handle()
+    {
+        return Err(CryptoError::Format(
+            "старый и новый адрес миграции совпадают".into(),
+        ));
+    }
+    verify_identity_signature(
+        &cert.identity_pubkey,
+        cert.signing_payload().as_bytes(),
+        &cert.signature,
+    )
+}
+
+/// Deterministic short identifier of an identity public key.
+pub fn identity_id_for_public(identity_pubkey_b64: &str) -> Option<String> {
+    let raw = B64.decode(identity_pubkey_b64.trim()).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"svyaz-identity-id-v1");
+    hasher.update(&raw);
+    Some(format!("id-{}", &hasher.finalize().to_hex()[..16]))
+}
+
+const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_KDF: &str = "argon2id";
+const SNAPSHOT_RECOVERY_KDF: &str = "recovery-hkdf";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SnapshotFile {
+    version: u32,
+    kdf: String,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+fn encrypt_snapshot_with_key(
+    key: &SecretBytes<32>,
+    kdf: &str,
+    salt: &[u8],
+    snapshot: &AccountSnapshotData,
+) -> CryptoResult<String> {
+    let mut nonce = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce);
+    let plaintext = serde_json::to_vec(snapshot)
+        .map_err(|e| CryptoError::Format(format!("snapshot payload: {e}")))?;
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_bytes())
+        .map_err(|e| CryptoError::Format(format!("snapshot key: {e}")))?;
+    let ciphertext = cipher
+        .encrypt(XNonce::from_slice(&nonce), plaintext.as_ref())
+        .map_err(|e| CryptoError::Decrypt(format!("snapshot encrypt: {e}")))?;
+    let file = SnapshotFile {
+        version: SNAPSHOT_VERSION,
+        kdf: kdf.to_string(),
+        salt: B64.encode(salt),
+        nonce: B64.encode(nonce),
+        ciphertext: B64.encode(ciphertext),
+    };
+    serde_json::to_string_pretty(&file)
+        .map_err(|e| CryptoError::Format(format!("snapshot file: {e}")))
+}
+
+fn decrypt_snapshot_with_key(
+    file: &SnapshotFile,
+    key: &SecretBytes<32>,
+) -> CryptoResult<AccountSnapshotData> {
+    let nonce = decode_nonce(&file.nonce)?;
+    let ciphertext = B64
+        .decode(file.ciphertext.trim())
+        .map_err(|e| CryptoError::BadKey(format!("snapshot ciphertext: {e}")))?;
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_bytes())
+        .map_err(|e| CryptoError::Format(format!("snapshot key: {e}")))?;
+    let mut plaintext = cipher
+        .decrypt(XNonce::from_slice(&nonce), ciphertext.as_ref())
+        .map_err(|_| CryptoError::Decrypt("неверный пароль или файл снимка повреждён".into()))?;
+    let parsed: Result<AccountSnapshotData, _> = serde_json::from_slice(&plaintext);
+    plaintext.zeroize();
+    let mut snapshot = parsed.map_err(|e| CryptoError::Format(format!("snapshot payload: {e}")))?;
+    if snapshot.version == 0 {
+        snapshot.version = SNAPSHOT_VERSION;
+    }
+    Ok(snapshot)
+}
+
+/// Argon2id key derivation for account snapshots. Unlike the legacy backup
+/// helper this does not pre-check password length: a wrong short password on
+/// decrypt must fail the AEAD tag with [`CryptoError::Decrypt`], not a format
+/// error that would distinguish it from a wrong long one.
+fn derive_snapshot_key(password: &str, salt: &[u8]) -> CryptoResult<SecretBytes<32>> {
+    let mut key = SecretBytes::<32>::zeroed();
+    Argon2::default()
+        .hash_password_into(password.as_bytes(), salt, key.as_mut_bytes())
+        .map_err(|e| CryptoError::Format(format!("argon2: {e}")))?;
+    Ok(key)
+}
+
+/// Encrypt a portable account snapshot under a password (Argon2id + XChaCha20).
+/// A wrong password fails the AEAD tag check with [`CryptoError::Decrypt`].
+pub fn encrypt_account_snapshot(
+    password: &str,
+    snapshot: &AccountSnapshotData,
+) -> CryptoResult<String> {
+    if password.chars().count() < BACKUP_MIN_PASSWORD {
+        return Err(CryptoError::Format(format!(
+            "парольная фраза должна быть не короче {BACKUP_MIN_PASSWORD} символов"
+        )));
+    }
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    let key = derive_snapshot_key(password, &salt)?;
+    encrypt_snapshot_with_key(&key, SNAPSHOT_KDF, &salt, snapshot)
+}
+
+/// Decrypt a snapshot produced by [`encrypt_account_snapshot`].
+pub fn decrypt_account_snapshot(file: &str, password: &str) -> CryptoResult<AccountSnapshotData> {
+    let parsed: SnapshotFile = serde_json::from_str(file)
+        .map_err(|e| CryptoError::Format(format!("snapshot file: {e}")))?;
+    if parsed.version != SNAPSHOT_VERSION || parsed.kdf != SNAPSHOT_KDF {
+        return Err(CryptoError::Format(
+            "неподдерживаемый формат снимка аккаунта".into(),
+        ));
+    }
+    let salt = B64
+        .decode(parsed.salt.trim())
+        .map_err(|e| CryptoError::BadKey(format!("salt: {e}")))?;
+    let key = derive_snapshot_key(password, &salt)?;
+    decrypt_snapshot_with_key(&parsed, &key)
+}
+
+/// Encrypt a portable snapshot under the personal recovery key (no password
+/// prompt: the recovery phrase itself is the master secret).
+pub fn encrypt_account_snapshot_with_recovery_key(
+    recovery_key: &str,
+    snapshot: &AccountSnapshotData,
+) -> CryptoResult<String> {
+    let key = recovery_derive(recovery_key, b"svyaz-snapshot-v1")?;
+    encrypt_snapshot_with_key(&key, SNAPSHOT_RECOVERY_KDF, b"", snapshot)
+}
+
+pub fn decrypt_account_snapshot_with_recovery_key(
+    file: &str,
+    recovery_key: &str,
+) -> CryptoResult<AccountSnapshotData> {
+    let parsed: SnapshotFile = serde_json::from_str(file)
+        .map_err(|e| CryptoError::Format(format!("snapshot file: {e}")))?;
+    if parsed.version != SNAPSHOT_VERSION || parsed.kdf != SNAPSHOT_RECOVERY_KDF {
+        return Err(CryptoError::Format(
+            "снимок зашифрован не ключом восстановления".into(),
+        ));
+    }
+    let key = recovery_derive(recovery_key, b"svyaz-snapshot-v1")?;
+    decrypt_snapshot_with_key(&parsed, &key)
+}
+
 /// Password-protected export of the identity key. `device_id` travels with it so
 /// a fresh install can adopt the same device identity and read old messages.
 const BACKUP_VERSION: u32 = 1;
@@ -259,6 +601,10 @@ const BACKUP_MIN_PASSWORD: usize = 8;
 struct BackupPayload {
     device_id: String,
     identity_secret: String,
+    /// Stage 4A: permanent Ed25519 identity root seed. Optional so older backup
+    /// files keep importing; new exports embed it when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity_root_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -275,6 +621,55 @@ struct BackupFile {
 pub struct ImportedBackup {
     pub device_id: String,
     pub secret_bytes: [u8; 32],
+    /// Stage 4A: optional permanent portable identity root seed.
+    pub identity_root_secret: Option<[u8; 32]>,
+}
+
+fn decode_backup_payload(mut payload: BackupPayload) -> CryptoResult<ImportedBackup> {
+    let mut secret = B64
+        .decode(payload.identity_secret.trim())
+        .map_err(|e| CryptoError::BadKey(format!("identity_secret: {e}")))?;
+    let secret_bytes: [u8; 32] = match secret.as_slice().try_into() {
+        Ok(secret) => secret,
+        Err(_) => {
+            secret.zeroize();
+            payload.identity_secret.zeroize();
+            return Err(CryptoError::BadKey(
+                "identity_secret должен быть 32 байта".into(),
+            ));
+        }
+    };
+    secret.zeroize();
+    payload.identity_secret.zeroize();
+    let root = match payload.identity_root_secret.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let mut decoded = B64
+                .decode(raw.trim())
+                .map_err(|e| CryptoError::BadKey(format!("identity_root_secret: {e}")))?;
+            let bytes: [u8; 32] = match decoded.as_slice().try_into() {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    decoded.zeroize();
+                    return Err(CryptoError::BadKey(
+                        "identity_root_secret должен быть 32 байта".into(),
+                    ));
+                }
+            };
+            decoded.zeroize();
+            Some(bytes)
+        }
+        _ => None,
+    };
+    if payload.device_id.trim().is_empty() {
+        return Err(CryptoError::Format(
+            "в резервной копии нет device_id".into(),
+        ));
+    }
+    Ok(ImportedBackup {
+        device_id: payload.device_id,
+        secret_bytes,
+        identity_root_secret: root,
+    })
 }
 
 fn derive_backup_key(password: &str, salt: &[u8]) -> CryptoResult<SecretBytes<32>> {
@@ -296,6 +691,17 @@ pub fn export_backup(
     device_id: &str,
     secret_bytes: &[u8; 32],
 ) -> CryptoResult<String> {
+    export_backup_with_root(password, device_id, secret_bytes, None)
+}
+
+/// Same as [`export_backup`] but also embeds the portable Ed25519 identity root
+/// seed so one backup file restores both device and portable identity.
+pub fn export_backup_with_root(
+    password: &str,
+    device_id: &str,
+    secret_bytes: &[u8; 32],
+    identity_root_secret: Option<&[u8; 32]>,
+) -> CryptoResult<String> {
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut salt);
@@ -305,6 +711,7 @@ pub fn export_backup(
     let mut payload = BackupPayload {
         device_id: device_id.to_string(),
         identity_secret: B64.encode(secret_bytes),
+        identity_root_secret: identity_root_secret.map(|root| B64.encode(root)),
     };
     let mut plaintext = serde_json::to_vec(&payload)
         .map_err(|e| CryptoError::Format(format!("backup payload: {e}")))?;
@@ -352,31 +759,8 @@ pub fn import_backup(backup: &str, password: &str) -> CryptoResult<ImportedBacku
         .map_err(|_| CryptoError::Decrypt("неверная парольная фраза или файл повреждён".into()))?;
     let parsed: Result<BackupPayload, _> = serde_json::from_slice(&plaintext);
     plaintext.zeroize();
-    let mut payload = parsed.map_err(|e| CryptoError::Format(format!("backup payload: {e}")))?;
-    let mut secret = B64
-        .decode(payload.identity_secret.trim())
-        .map_err(|e| CryptoError::BadKey(format!("identity_secret: {e}")))?;
-    let secret_bytes: [u8; 32] = match secret.as_slice().try_into() {
-        Ok(secret) => secret,
-        Err(_) => {
-            secret.zeroize();
-            payload.identity_secret.zeroize();
-            return Err(CryptoError::BadKey(
-                "identity_secret должен быть 32 байта".into(),
-            ));
-        }
-    };
-    secret.zeroize();
-    payload.identity_secret.zeroize();
-    if payload.device_id.trim().is_empty() {
-        return Err(CryptoError::Format(
-            "в резервной копии нет device_id".into(),
-        ));
-    }
-    Ok(ImportedBackup {
-        device_id: payload.device_id,
-        secret_bytes,
-    })
+    let payload = parsed.map_err(|e| CryptoError::Format(format!("backup payload: {e}")))?;
+    decode_backup_payload(payload)
 }
 
 // ---------------------------------------------------------------------------
@@ -502,12 +886,24 @@ pub fn wrap_identity_for_recovery(
     device_id: &str,
     secret_bytes: &[u8; 32],
 ) -> CryptoResult<String> {
+    wrap_identity_for_recovery_with_root(recovery_key, device_id, secret_bytes, None)
+}
+
+/// Same as [`wrap_identity_for_recovery`] but also binds the portable Ed25519
+/// identity root seed into the same recovery-phrase envelope.
+pub fn wrap_identity_for_recovery_with_root(
+    recovery_key: &str,
+    device_id: &str,
+    secret_bytes: &[u8; 32],
+    identity_root_secret: Option<&[u8; 32]>,
+) -> CryptoResult<String> {
     let key = recovery_derive(recovery_key, RECOVERY_WRAP_INFO)?;
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
     let mut payload = BackupPayload {
         device_id: device_id.to_string(),
         identity_secret: B64.encode(secret_bytes),
+        identity_root_secret: identity_root_secret.map(|root| B64.encode(root)),
     };
     let mut plaintext = serde_json::to_vec(&payload)
         .map_err(|e| CryptoError::Format(format!("recovery payload: {e}")))?;
@@ -546,29 +942,8 @@ pub fn unwrap_identity_with_recovery(
         .map_err(|_| CryptoError::Decrypt("неверный ключ восстановления".into()))?;
     let parsed: Result<BackupPayload, _> = serde_json::from_slice(&plaintext);
     plaintext.zeroize();
-    let mut payload = parsed.map_err(|e| CryptoError::Format(format!("recovery payload: {e}")))?;
-    let mut secret = B64
-        .decode(payload.identity_secret.trim())
-        .map_err(|e| CryptoError::BadKey(format!("identity_secret: {e}")))?;
-    let secret_bytes: [u8; 32] = match secret.as_slice().try_into() {
-        Ok(secret) => secret,
-        Err(_) => {
-            secret.zeroize();
-            payload.identity_secret.zeroize();
-            return Err(CryptoError::BadKey(
-                "identity_secret должен быть 32 байта".into(),
-            ));
-        }
-    };
-    secret.zeroize();
-    payload.identity_secret.zeroize();
-    if payload.device_id.trim().is_empty() {
-        return Err(CryptoError::Format("в пакете нет device_id".into()));
-    }
-    Ok(ImportedBackup {
-        device_id: payload.device_id,
-        secret_bytes,
-    })
+    let payload = parsed.map_err(|e| CryptoError::Format(format!("recovery payload: {e}")))?;
+    decode_backup_payload(payload)
 }
 
 /// Base64 encode a raw X25519 secret (identity escrow transport form).
