@@ -36,6 +36,7 @@ async fn start(config: messeger_server::ServerConfig) -> (String, tokio::task::J
 
 fn register_body(username: &str, password: &str, device_id: Option<&str>) -> RegisterRequest {
     RegisterRequest {
+        accepted_legal_version: None,
         identity_pubkey: None,
         identity_bind_timestamp: None,
         identity_bind_signature: None,

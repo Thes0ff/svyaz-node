@@ -21,15 +21,15 @@ async function start() {
     root.render(<ToastApp />);
     return;
   }
-  const [{ default: App }, { default: PwaInstallHint }, { registerServiceWorker },
+  const [{ default: App }, { default: PwaInstallHint }, { default: WebUpdateBanner }, { registerServiceWorker },
     { installViewportSync }, { diag, installGlobalDiagnostics, platformLabel }] = await Promise.all([
-    import("./App"), import("./components/PwaInstallHint"), import("./web/pwa"),
+    import("./App"), import("./components/PwaInstallHint"), import("./components/WebUpdateBanner"), import("./web/pwa"),
     import("./web/viewport"), import("./diagnostics"),
   ]);
   installGlobalDiagnostics();
   diag.info("app", "start", { platform: platformLabel(), online: navigator.onLine });
   registerServiceWorker();
   installViewportSync();
-  root.render(<React.StrictMode><App /><PwaInstallHint /></React.StrictMode>);
+  root.render(<React.StrictMode><App /><PwaInstallHint /><WebUpdateBanner /></React.StrictMode>);
 }
 void start();

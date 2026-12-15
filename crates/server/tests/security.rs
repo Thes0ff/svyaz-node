@@ -27,6 +27,7 @@ const NEW_PASSWORD: &str = "new-password-456";
 
 fn register_body(username: &str, password: &str, public_key: Option<&str>) -> RegisterRequest {
     RegisterRequest {
+        accepted_legal_version: None,
         identity_pubkey: None,
         identity_bind_timestamp: None,
         identity_bind_signature: None,

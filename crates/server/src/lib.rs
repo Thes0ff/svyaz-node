@@ -40,6 +40,11 @@ use ws::Hub;
 /// Default public name of a fresh node (`SVYAZ_NODE_NAME` overrides it).
 pub const DEFAULT_NODE_NAME: &str = "Узел Связь";
 
+/// Default manifest location checked by `GET /api/admin/update-check`.
+/// `SVYAZ_UPDATE_FEED_URL` overrides it; forks point it at their own releases.
+pub const DEFAULT_UPDATE_FEED_URL: &str =
+    "https://github.com/Thes0ff/svyaz-node/releases/latest/download/latest.json";
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub data_dir: PathBuf,
@@ -176,6 +181,13 @@ pub struct ServerConfig {
     /// turns it on for a home PC.
     pub upnp_enabled: bool,
     pub bridge: bridge::Settings,
+    /// Stage 6: URL of the `latest.json` manifest for the node update check
+    /// (`SVYAZ_UPDATE_FEED_URL`). `None` disables the admin check.
+    pub update_feed_url: Option<String>,
+    /// Test-only escape hatch: allow `http://` and loopback/private addresses
+    /// for the update feed so a local mock server can be used. Never enable in
+    /// production.
+    pub update_allow_private_net: bool,
 }
 
 impl Default for ServerConfig {
@@ -238,6 +250,8 @@ impl Default for ServerConfig {
             setup_info_file: None,
             upnp_enabled: false,
             bridge: Default::default(),
+            update_feed_url: Some(DEFAULT_UPDATE_FEED_URL.to_string()),
+            update_allow_private_net: false,
         }
     }
 }
@@ -500,6 +514,11 @@ impl ServerConfig {
         cfg.federation_mode = federation::FederationMode::parse(&federation_raw)?;
         cfg.federation_allow_private_net = env_flag("SVYAZ_FEDERATION_ALLOW_PRIVATE_NET")
             || env_flag("MESSEGER_FEDERATION_ALLOW_PRIVATE_NET");
+        if let Ok(raw) = env_any(&["SVYAZ_UPDATE_FEED_URL", "MESSEGER_UPDATE_FEED_URL"]) {
+            let trimmed = raw.trim();
+            cfg.update_feed_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        cfg.update_allow_private_net = env_flag("SVYAZ_UPDATE_ALLOW_PRIVATE_NET");
         if let Ok(raw) = env_any(&[
             "SVYAZ_FEDERATION_OUTBOX_RETRY_MS",
             "MESSEGER_FEDERATION_OUTBOX_RETRY_MS",

@@ -1,6 +1,7 @@
 import BrandLogo from "./BrandLogo";
 import NodePackSummary from "./NodePackSummary";
-import type { Branding, PublicPolicies } from "../pack";
+import { LegalLinks } from "./LegalDocuments";
+import type { Branding, LegalSummary, PublicPolicies } from "../pack";
 import { useEffect, useRef, useState } from "react";
 import { isTauri } from "../bridge";
 import { openDownloadPage } from "../downloadLink";
@@ -76,6 +77,9 @@ export default function LoginScreen({
   nodeFingerprint,
   branding,
   policies,
+  legal,
+  legalAccepted = false,
+  onLegalAccepted,
   registrationClosed = false,
   onChangeNode,
   busy,
@@ -107,6 +111,9 @@ export default function LoginScreen({
   nodeFingerprint: string | null;
   branding?: Branding;
   policies?: PublicPolicies;
+  legal?: LegalSummary;
+  legalAccepted?: boolean;
+  onLegalAccepted?: (value: boolean) => void;
   registrationClosed?: boolean;
   onChangeNode: () => void;
   busy: boolean;
@@ -195,7 +202,7 @@ export default function LoginScreen({
             <p className="muted">{branding?.description || "Простой и безопасный мессенджер"}</p>
           </div>
         </div>
-        <NodePackSummary base={nodeUrl} branding={branding} policies={policies} />
+        <NodePackSummary base={nodeUrl} branding={branding} policies={policies} legal={legal} />
 
         <div className="login-node">
           <span className="muted small">Узел</span>
@@ -334,10 +341,27 @@ export default function LoginScreen({
             </>
           )}
 
+          {registering && legal?.require_acceptance && legal.version > 0 && (
+            <>
+              <label className="legal-consent">
+                <input
+                  type="checkbox"
+                  checked={legalAccepted}
+                  onChange={(event) => onLegalAccepted?.(event.target.checked)}
+                />
+                <span>
+                  Я принимаю условия использования и политику конфиденциальности этого узла
+                  {` (редакция ${legal.version})`}.
+                </span>
+              </label>
+              <LegalLinks base={nodeUrl} legal={legal} compact />
+            </>
+          )}
+
           <button
             type="submit"
             className="primary login-submit"
-            disabled={busy || cooldown > 0}
+            disabled={busy || cooldown > 0 || (registering && Boolean(legal?.require_acceptance) && (legal?.version ?? 0) > 0 && !legalAccepted)}
           >
             {busy
               ? "Подключение…"

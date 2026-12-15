@@ -1,0 +1,250 @@
+name: Release
+
+# One tag (`v*`) produces every artifact a self-hosted deployment needs:
+#
+#   svyaz-server-linux-x86_64 / -aarch64   static node binaries
+#   svyaz-web-dist.tar.gz                 PWA build for `SVYAZ_WEB_DIR`
+#   Svyaz_<version>_x64-setup.exe         signed Windows installer (+ .sig)
+#   Svyaz_<version>_amd64.AppImage        signed Linux AppImage (+ .sig)
+#   app-universal-release.apk             Android build (when the keystore exists)
+#   SHA256SUMS.txt                        checksums of every file above
+#   latest.json                           independent update manifest
+#
+# `workflow_dispatch` runs the same pipeline without touching a release: the
+# files land in the Actions run, so the manifest and the checksums can be
+# reviewed before tagging.
+#
+# Forks without signing secrets must not fail: the desktop and Android jobs are
+# skipped unless the corresponding secret is configured (`env` is readable in a
+# job-level `if`, the `secrets` context is not).
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_TARGET_DIR: target
+  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+  ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+
+jobs:
+  server:
+    name: Server ${{ matrix.asset }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            asset: svyaz-server-linux-x86_64
+          - target: aarch64-unknown-linux-musl
+            asset: svyaz-server-linux-aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - run: cargo install cargo-zigbuild --locked
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo zigbuild --release -p messeger-server --target ${{ matrix.target }}
+      - name: Stage asset
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/svyaz-server" "dist/${{ matrix.asset }}"
+          chmod 0755 "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  web:
+    name: PWA bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/client/pnpm-lock.yaml
+      - working-directory: apps/client
+        run: pnpm install --frozen-lockfile
+      - working-directory: apps/client
+        run: pnpm build:web
+      - name: Pack web bundle
+        run: tar -czf svyaz-web-dist.tar.gz -C apps/client/dist-web .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: svyaz-web-dist
+          path: svyaz-web-dist.tar.gz
+          if-no-files-found: error
+
+  desktop:
+    name: Desktop ${{ matrix.os }}
+    needs: [web]
+    if: ${{ env.TAURI_SIGNING_PRIVATE_KEY != '' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/client/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux bundle dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
+            librsvg2-dev patchelf libgtk-3-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.os }}
+      - working-directory: apps/client
+        run: pnpm install --frozen-lockfile
+      - working-directory: apps/client
+        run: pnpm build
+      - name: Tauri build
+        working-directory: apps/client
+        run: pnpm exec tauri build
+      - name: Collect signed bundles
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/release/bundle/nsis/*-setup.exe dist/ || true
+            cp target/release/bundle/nsis/*-setup.exe.sig dist/ || true
+          else
+            cp target/release/bundle/appimage/*.AppImage dist/ || true
+            cp target/release/bundle/appimage/*.AppImage.sig dist/ || true
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    name: Android APK
+    needs: [web]
+    if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/client/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Restore signing material
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/svyaz.keystore"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/svyaz.keystore" >> "$GITHUB_ENV"
+      - working-directory: apps/client
+        run: pnpm install --frozen-lockfile
+      - name: Tauri Android build
+        working-directory: apps/client
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: pnpm exec tauri android build --apk
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          cp apps/client/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk \
+            dist/app-universal-release.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/app-universal-release.apk
+          if-no-files-found: error
+
+  manifest:
+    name: Checksums and latest.json
+    needs: [server, web, desktop, android]
+    if: always() && needs.server.result == 'success' && needs.web.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+          pattern: "*"
+      - name: Write SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt || true
+          cat SHA256SUMS.txt
+      - name: Write latest.json
+        env:
+          REPO: ${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: node scripts/release-manifest.mjs dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: svyaz-release
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [manifest]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: svyaz-release
+          path: dist
+      - name: Upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" \
+                 --title "Связь $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber

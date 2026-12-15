@@ -30,8 +30,32 @@ export interface FederationRule {
 export interface Pack {
   policies: Policies;
   branding: Branding;
+  /** Absent in a stage-5 export; the node then keeps its current documents. */
+  legal?: LegalDocs;
   federation_rules: FederationRule[];
 }
+
+/** Public summary of the node legal documents (signed inside `profile_signature`). */
+export interface LegalSummary {
+  version: number;
+  require_acceptance: boolean;
+  has_terms: boolean;
+  has_privacy: boolean;
+  contact: string;
+}
+
+/** Full documents served by `GET /api/node/legal` and edited in the admin panel. */
+export interface LegalDocs {
+  version: number;
+  require_acceptance: boolean;
+  contact: string;
+  terms_markdown: string;
+  privacy_markdown: string;
+}
+
+export const DEFAULT_LEGAL: LegalDocs = {
+  version: 0, require_acceptance: false, contact: "", terms_markdown: "", privacy_markdown: "",
+};
 
 export const DEFAULT_BRANDING: Branding = {
   display_name: "", description: "", rules_markdown: "", accent_color: "#5b8def",
@@ -41,14 +65,17 @@ export const DEFAULT_BRANDING: Branding = {
 export const PACK_PRESETS = [
   {
     id: "private", label: "Семейный / личный", preview: "Приглашения · небольшие лимиты · гостевые звонки",
+    legal: { require_acceptance: false },
     policies: { registration_mode: "invite_only", guest_calls_enabled: true, max_upload_mb: 25, media_retention_days: 90, max_users: 20, federation_policy: "disabled" },
   },
   {
     id: "community", label: "Игровое сообщество", preview: "Открытая или приглашённая регистрация · увеличенная загрузка · гостевые звонки",
+    legal: { require_acceptance: false },
     policies: { registration_mode: "invite_only", guest_calls_enabled: true, max_upload_mb: 100, media_retention_days: 180, max_users: 500, federation_policy: "allowlist" },
   },
   {
-    id: "open", label: "Публичный узел", preview: "Открытая регистрация · ограниченная загрузка и хранение · открытая федерация",
+    id: "open", label: "Публичный узел", preview: "Открытая регистрация · ограниченная загрузка и хранение · открытая федерация · согласие с документами",
+    legal: { require_acceptance: true },
     policies: { registration_mode: "open", guest_calls_enabled: false, max_upload_mb: 25, media_retention_days: 30, max_users: null, federation_policy: "open" },
   },
 ] as const;
@@ -57,6 +84,18 @@ const DEFAULT_POLICIES: Policies = {
   registration_mode: "invite_only", guest_calls_enabled: true, max_upload_mb: 25,
   media_retention_days: 90, max_users: 20, federation_policy: "disabled",
 };
+
+export function normalizeLegal(value: unknown): LegalDocs {
+  const source = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  const text = (raw: unknown) => typeof raw === "string" ? raw : "";
+  return {
+    version: typeof source.version === "number" && Number.isFinite(source.version) ? Math.max(0, Math.trunc(source.version)) : 0,
+    require_acceptance: source.require_acceptance === true,
+    contact: text(source.contact).slice(0, 256),
+    terms_markdown: text(source.terms_markdown).slice(0, 32768),
+    privacy_markdown: text(source.privacy_markdown).slice(0, 32768),
+  };
+}
 
 export function normalizePack(value: unknown): Pack {
   const source = value && typeof value === "object" ? value as Record<string, unknown> : {};
@@ -81,6 +120,7 @@ export function normalizePack(value: unknown): Pack {
       max_users: p.max_users === null ? null : typeof p.max_users === "number" && Number.isFinite(p.max_users) ? Math.max(1, Math.min(1000000, p.max_users)) : DEFAULT_POLICIES.max_users,
     },
     branding,
+    ...(source.legal && typeof source.legal === "object" ? { legal: normalizeLegal(source.legal) } : {}),
     federation_rules: Array.isArray(source.federation_rules) ? source.federation_rules.filter((r): r is FederationRule => Boolean(r && typeof r === "object" && typeof (r as FederationRule).target === "string" && ["allow", "block"].includes((r as FederationRule).rule_type))) : [],
   };
 }
@@ -88,6 +128,12 @@ export function normalizePack(value: unknown): Pack {
 export function applyPackPreset(id: string): Policies {
   const preset = PACK_PRESETS.find((item) => item.id === id) ?? PACK_PRESETS[0];
   return { ...preset.policies } as Policies;
+}
+
+/** Whether the preset makes new accounts tick the legal acceptance box. */
+export function presetRequiresLegal(id: string): boolean {
+  const preset = PACK_PRESETS.find((item) => item.id === id) ?? PACK_PRESETS[0];
+  return preset.legal.require_acceptance;
 }
 
 export function policySummary(value: Partial<Policies>): string {

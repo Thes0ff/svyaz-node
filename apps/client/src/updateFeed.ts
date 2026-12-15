@@ -1,0 +1,233 @@
+// Independent release manifest (`latest.json`) shared by the desktop updater,
+// the Android build and the admin "check node updates" card.
+//
+// The same file is served from GitHub Releases (or any static host) and is
+// consumed by the Tauri updater format plus two extra sections:
+//
+// {
+//   "version": "0.6.3",
+//   "notes": "…",
+//   "pub_date": "2026-05-01T00:00:00Z",
+//   "platforms": { "windows-x86_64": { "signature": "…", "url": "https://…" } },
+//   "server": { "version": "0.6.3", "url": "https://…", "sha256": "…", "notes": "…" },
+//   "android": { "version": "0.6.3", "url": "https://….apk", "sha256": "…", "notes": "…" }
+// }
+//
+// Everything here is pure data handling with no React/Tauri imports so the Node
+// test runner can exercise the validation and the version decision.
+
+import { compareVersions, normalizeVersion } from "./updateCheck.ts";
+
+/** Default feed: the newest GitHub Release of the upstream fork. */
+export const DEFAULT_UPDATE_FEED =
+  "https://github.com/Thes0ff/svyaz-node/releases/latest/download/latest.json";
+
+/** Release page offered when an asset cannot be installed automatically. */
+export const DEFAULT_RELEASES_PAGE =
+  "https://github.com/Thes0ff/svyaz-node/releases/latest";
+
+/** A manifest larger than this is not a release file. */
+export const MANIFEST_MAX_BYTES = 512 * 1024;
+
+export interface ManifestAsset {
+  version: string;
+  url: string;
+  sha256: string;
+  notes: string;
+  pub_date: string | null;
+}
+
+export interface ManifestPlatformAsset {
+  signature: string;
+  url: string;
+}
+
+export interface UpdateManifest {
+  version: string;
+  notes: string;
+  pub_date: string | null;
+  platforms: Record<string, ManifestPlatformAsset>;
+  server: ManifestAsset | null;
+  android: ManifestAsset | null;
+}
+
+export interface AppUpdateInfo {
+  /** The installed build. */
+  current: string;
+  /** The published build. */
+  latest: string;
+  available: boolean;
+  notes: string;
+  pubDate: string | null;
+  /** Installer URL (strictly `https://`). */
+  url: string;
+  sha256: string;
+  /** Release page for manual download / non-installable artifacts. */
+  releasePage: string;
+}
+
+const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const SHA256_PATTERN = /^[0-9a-f]{64}$/i;
+
+/** `v0.6.3` → `0.6.3`; a malformed value returns an empty string. */
+export function parseManifestVersion(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const version = normalizeVersion(value);
+  return VERSION_PATTERN.test(version) ? version : "";
+}
+
+/**
+ * True for a URL the updater may fetch: `https://` in production, plain
+ * `http://` only for localhost/dev and only when explicitly allowed.
+ */
+export function isSafeUpdateUrl(value: unknown, allowHttp = false): boolean {
+  if (typeof value !== "string") return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password) return false;
+  if (parsed.protocol === "https:") return parsed.hostname.length > 0;
+  if (parsed.protocol !== "http:") return false;
+  if (!allowHttp) return false;
+  return (
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "[::1]" ||
+    parsed.hostname === "localhost"
+  );
+}
+
+/** `https://github.com/…/Svyaz_0.6.3_x64-setup.exe?x=1` → the file name. */
+export function fileNameFromUrl(value: string): string {
+  try {
+    const parsed = new URL(value);
+    const name = parsed.pathname.split("/").filter(Boolean).pop() ?? "";
+    return decodeURIComponent(name);
+  } catch {
+    return "";
+  }
+}
+
+/** Only installers the OS can launch directly are downloaded automatically. */
+export function isInstallableAsset(url: string): boolean {
+  return /\.(exe|msi|appimage|deb)$/i.test(fileNameFromUrl(url));
+}
+
+/** Platform keys of the Tauri manifest understood by this build. */
+export function platformKeys(platform: string, arch?: string): string[] {
+  const a = (arch ?? "").toLowerCase();
+  switch (platform) {
+    case "windows":
+      return a.includes("aarch") ? ["windows-aarch64", "windows-x86_64"] : ["windows-x86_64"];
+    case "macos":
+    case "darwin":
+      return a.includes("aarch") ? ["darwin-aarch64", "darwin-x86_64"] : ["darwin-x86_64"];
+    default:
+      return a.includes("aarch") ? ["linux-aarch64", "linux-x86_64"] : ["linux-x86_64"];
+  }
+}
+
+function readAsset(
+  value: unknown,
+  allowHttp: boolean,
+  fallbackVersion: string,
+  fallbackNotes: string,
+  fallbackDate: string | null,
+): ManifestAsset | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const url = typeof record.url === "string" ? record.url.trim() : "";
+  if (!isSafeUpdateUrl(url, allowHttp)) return null;
+  const version = parseManifestVersion(record.version) || fallbackVersion;
+  if (!version) return null;
+  const sha = typeof record.sha256 === "string" ? record.sha256.trim() : "";
+  if (sha && !SHA256_PATTERN.test(sha)) return null;
+  const notes = typeof record.notes === "string" ? record.notes.slice(0, 8_000) : fallbackNotes;
+  const date = typeof record.pub_date === "string" ? record.pub_date : fallbackDate;
+  return { version, url, sha256: sha.toLowerCase(), notes, pub_date: date };
+}
+
+/**
+ * Validate and normalise a manifest. Returns `null` when the document is not a
+ * usable release file: no version, an insecure URL or a malformed checksum.
+ */
+export function parseUpdateManifest(raw: unknown, options: { allowHttp?: boolean } = {}): UpdateManifest | null {
+  if (!raw || typeof raw !== "object") return null;
+  const allowHttp = options.allowHttp === true;
+  const record = raw as Record<string, unknown>;
+  const version = parseManifestVersion(record.version);
+  if (!version) return null;
+  const notes = typeof record.notes === "string" ? record.notes.slice(0, 8_000) : "";
+  const pubDate = typeof record.pub_date === "string" ? record.pub_date : null;
+  const platforms: Record<string, ManifestPlatformAsset> = {};
+  const rawPlatforms = record.platforms;
+  if (rawPlatforms && typeof rawPlatforms === "object") {
+    for (const [key, value] of Object.entries(rawPlatforms as Record<string, unknown>)) {
+      if (!value || typeof value !== "object") continue;
+      const entry = value as Record<string, unknown>;
+      const url = typeof entry.url === "string" ? entry.url.trim() : "";
+      if (!isSafeUpdateUrl(url, allowHttp)) continue;
+      platforms[key] = {
+        signature: typeof entry.signature === "string" ? entry.signature : "",
+        url,
+      };
+    }
+  }
+  const server = readAsset(record.server, allowHttp, version, notes, pubDate);
+  const android = readAsset(record.android, allowHttp, version, notes, pubDate);
+  if (Object.keys(platforms).length === 0 && !server && !android) return null;
+  return { version, notes, pub_date: pubDate, platforms, server, android };
+}
+
+/** Pick the asset for a target: `desktop`, `android` or `server`. */
+export function pickManifestAsset(
+  manifest: UpdateManifest,
+  target: "desktop" | "android" | "server",
+  platform = "windows",
+  arch?: string,
+): ManifestAsset | null {
+  if (target === "android") return manifest.android;
+  if (target === "server") return manifest.server;
+  for (const key of platformKeys(platform, arch)) {
+    const asset = manifest.platforms[key];
+    if (asset) {
+      return {
+        version: manifest.version,
+        url: asset.url,
+        sha256: "",
+        notes: manifest.notes,
+        pub_date: manifest.pub_date,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Compare the manifest with the installed build. Only a strictly newer version
+ * is an update; an equal or older publication is reported as "up to date".
+ */
+export function resolveAppUpdate(
+  manifest: UpdateManifest | null,
+  currentVersion: string,
+  target: "desktop" | "android" | "server",
+  platform = "windows",
+  arch?: string,
+  releasePage = DEFAULT_RELEASES_PAGE,
+): AppUpdateInfo | null {
+  if (!manifest) return null;
+  const asset = pickManifestAsset(manifest, target, platform, arch);
+  if (!asset) return null;
+  return {
+    current: normalizeVersion(currentVersion),
+    latest: asset.version,
+    available: compareVersions(asset.version, currentVersion) > 0,
+    notes: asset.notes,
+    pubDate: asset.pub_date,
+    url: asset.url,
+    sha256: asset.sha256,
+    releasePage,
+  };
+}

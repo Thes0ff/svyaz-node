@@ -11,9 +11,24 @@ export interface UserDto {
   avatar_hash?: string | null;
   bio?: string | null;
   read_receipts_enabled?: boolean;
+  discoverable?: boolean;
+  dm_privacy?: string;
+  /** Node legal documents accepted by this account (`0` = never). */
+  legal_accepted_version?: number;
+  legal_accepted_at?: number | null;
 }
 
 export type ChatMemberRole = "admin" | "member";
+
+/** `GET /api/admin/update-check`: the node compares its build with `latest.json`. */
+export interface NodeUpdateCheck {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url?: string | null;
+  notes?: string;
+  sha256?: string | null;
+}
 
 export interface BlockedUserDto {
   user_id: string;

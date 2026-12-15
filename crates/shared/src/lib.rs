@@ -663,6 +663,15 @@ pub struct UserDto {
     /// `contacts_only` (only an already accepted chat / personal link).
     #[serde(default = "default_dm_privacy")]
     pub dm_privacy: String,
+    /// Stage 6: version of the node's legal documents this account accepted.
+    /// `0` means nothing was accepted (legacy accounts and nodes without
+    /// acceptance requirements); the client shows a banner when the node
+    /// requires acceptance and this is behind the current version.
+    #[serde(default)]
+    pub legal_accepted_version: u32,
+    /// Unix time in milliseconds when the acceptance was recorded.
+    #[serde(default)]
+    pub legal_accepted_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1484,6 +1493,48 @@ pub struct RegisterRequest {
     pub identity_bind_timestamp: Option<i64>,
     #[serde(default)]
     pub identity_bind_signature: Option<String>,
+    /// Stage 6: version of the node's legal documents the person accepted in
+    /// the registration form. Required only when the node turns on
+    /// `require_legal_acceptance`.
+    #[serde(default)]
+    pub accepted_legal_version: Option<u32>,
+}
+
+/// `POST /api/account/accept-legal` — record acceptance of the current node
+/// documents (used by the in-app banner for existing accounts).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcceptLegalRequest {
+    pub version: u32,
+}
+
+/// Short legal summary published in the signed node profile. It carries no
+/// document bodies, so it stays small and can be compared on every launch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegalSummary {
+    /// Monotonic document version (`0` = node has no documents).
+    pub version: u32,
+    /// Registration requires the acceptance of exactly this version.
+    pub require_acceptance: bool,
+    pub has_terms: bool,
+    pub has_privacy: bool,
+    /// Abuse/legal contact of the operator (empty = not configured).
+    #[serde(default)]
+    pub contact: String,
+}
+
+/// `GET /api/node/legal` — full public documents of the node. They are public
+/// by nature (the operator must be able to show them before any account
+/// exists), so the answer needs no session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegalDocuments {
+    pub version: u32,
+    pub require_acceptance: bool,
+    #[serde(default)]
+    pub contact: String,
+    #[serde(default)]
+    pub terms_markdown: String,
+    #[serde(default)]
+    pub privacy_markdown: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1902,6 +1953,23 @@ pub struct ReleaseInfo {
     /// outside the relay channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub testflight_url: Option<String>,
+}
+
+/// Answer of `GET /api/admin/update-check`: the node compares its own build with
+/// an operator-configured release manifest (GitHub Releases or any static host).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateCheckResponse {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    /// Download page of the new build (strictly `https://`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+    /// SHA-256 of the published file, when the manifest carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// Highest release protocol this build understands. Bump when a frame or DTO

@@ -34,6 +34,9 @@ export default function GuestCall({ base, token }: { base: string; token: string
   const [cameraOn, setCameraOn] = useState(false);
   const [joined, setJoined] = useState(false);
   const [logoUrl, setLogoUrl] = useState("");
+  // The guest surface stays self-contained: the documents are rendered as
+  // pre-wrapped plain text, so a hostile operator body cannot inject markup.
+  const [legal, setLegal] = useState<{ version: number; contact: string; terms_markdown: string; privacy_markdown: string } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -66,6 +69,18 @@ export default function GuestCall({ base, token }: { base: string; token: string
       if (disposed) return;
       const logo = node.branding?.logo_url;
       if (logo === "/api/node/logo") setLogoUrl(endpoint(logo));
+    }).catch(() => undefined);
+    void request<{ version?: number; contact?: string; terms_markdown?: string; privacy_markdown?: string }>("/api/node/legal").then((docs) => {
+      if (disposed) return;
+      const terms = typeof docs.terms_markdown === "string" ? docs.terms_markdown : "";
+      const privacy = typeof docs.privacy_markdown === "string" ? docs.privacy_markdown : "";
+      if (!terms && !privacy) return;
+      setLegal({
+        version: typeof docs.version === "number" ? docs.version : 0,
+        contact: typeof docs.contact === "string" ? docs.contact : "",
+        terms_markdown: terms,
+        privacy_markdown: privacy,
+      });
     }).catch(() => undefined);
     return () => { disposed = true; };
   }, [base, token]);
@@ -290,6 +305,12 @@ export default function GuestCall({ base, token }: { base: string; token: string
         })}
       </div>
          <p style={{ marginTop: 26, opacity: .68, fontSize: 13 }}>DTLS-SRTP защищает аудио и видео до SFU узла. Сквозного шифрования между участниками нет.</p>
+         {legal && <details style={{ marginTop: 8, textAlign: "left", opacity: .8, fontSize: 13 }}>
+           <summary style={{ cursor: "pointer", textAlign: "center" }}>Условия использования и политика конфиденциальности{legal.version ? ` (ред. ${legal.version})` : ""}</summary>
+           {legal.terms_markdown && <><strong>Условия использования</strong><p style={{ whiteSpace: "pre-wrap" }}>{legal.terms_markdown}</p></>}
+           {legal.privacy_markdown && <><strong>Политика конфиденциальности</strong><p style={{ whiteSpace: "pre-wrap" }}>{legal.privacy_markdown}</p></>}
+           {legal.contact && <p style={{ opacity: .8 }}>Контакт оператора: {legal.contact}</p>}
+         </details>}
       </>}
     </section>
   </main>;

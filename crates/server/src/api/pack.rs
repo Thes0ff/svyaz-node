@@ -1,6 +1,6 @@
 use super::{require_server_admin, require_user, ApiError};
 use crate::{
-    policies::{self, Branding, Policies, Rule},
+    policies::{self, Branding, Legal, Policies, Rule},
     AppState,
 };
 use axum::{
@@ -29,6 +29,8 @@ pub(super) fn routes() -> Router<Shared> {
             "/api/admin/branding",
             get(get_branding).patch(edit_branding),
         )
+        .route("/api/admin/legal", get(get_legal).patch(edit_legal))
+        .route("/api/admin/update-check", get(update_check))
         .route(
             "/api/admin/branding/logo",
             post(upload_logo).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
@@ -144,11 +146,211 @@ async fn get_logo(
     ))
 }
 
+async fn get_legal(State(s): State<Shared>, h: HeaderMap) -> Reply {
+    admin(&s, &h)?;
+    Ok(Json(json!(policies::legal(&s.db)?)))
+}
+async fn edit_legal(State(s): State<Shared>, h: HeaderMap, Json(data): Json<Value>) -> Reply {
+    let actor = admin(&s, &h)?;
+    change(&s, &actor, "legal.update", "node", |conn| {
+        let current = policies::current_legal(conn)?;
+        let mut incoming = merge(current.clone(), data)?;
+        if !incoming.valid() {
+            return Err(ApiError::bad_request(
+                "Некорректные правовые документы узла",
+            ));
+        }
+        // The version is owned by the server: any client value is ignored and
+        // only a change to the terms/privacy bodies bumps it.
+        incoming.version = current.version;
+        incoming.version = policies::next_legal_version(&current, &incoming, current.version);
+        policies::save_legal(conn, &incoming)?;
+        Ok(json!(incoming))
+    })
+}
+async fn update_check(State(s): State<Shared>, h: HeaderMap) -> Reply {
+    admin(&s, &h)?;
+    let result = update_check_inner(&s).await?;
+    Ok(Json(json!(result)))
+}
+
+async fn update_check_inner(s: &Shared) -> Result<messeger_shared::UpdateCheckResponse, ApiError> {
+    use messeger_shared::UpdateCheckResponse;
+    let feed = s
+        .config
+        .update_feed_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("Источник обновлений не настроен"))?;
+    let allow_private = s.config.update_allow_private_net;
+    let mut current_url = parse_update_url(feed, allow_private)?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| ApiError::internal("HTTP-клиент"))?;
+    let mut body = None;
+    for _ in 0..6 {
+        if !allow_private {
+            crate::federation::ensure_public_address(&current_url, false)
+                .await
+                .map_err(|_| ApiError::bad_request("Адрес обновлений отклонён"))?;
+        }
+        let response = client.get(current_url.clone()).send().await.map_err(|_| {
+            ApiError::new(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "update_check_failed",
+                "Не удалось загрузить манифест обновлений",
+            )
+        })?;
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| ApiError::bad_request("Некорректный редирект манифеста"))?;
+            let next = current_url
+                .join(location)
+                .map_err(|_| ApiError::bad_request("Некорректный редирект манифеста"))?;
+            current_url = parse_update_url(next.as_str(), allow_private)?;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(ApiError::new(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "update_check_failed",
+                "Сервер обновлений ответил ошибкой",
+            ));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| ApiError::bad_request("Не удалось прочитать манифест обновлений"))?;
+        body = Some(bytes);
+        break;
+    }
+    let bytes = body.ok_or_else(|| ApiError::bad_request("Слишком много редиректов манифеста"))?;
+    if bytes.len() > 512 * 1024 {
+        return Err(ApiError::bad_request("Манифест обновлений слишком большой"));
+    }
+    let manifest: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::bad_request("Некорректный манифест обновлений"))?;
+    let section = manifest
+        .get("server")
+        .filter(|value| value.is_object())
+        .unwrap_or(&manifest);
+    let latest_text = section
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("В манифесте нет версии обновления"))?;
+    if !is_semver_like(latest_text) {
+        return Err(ApiError::bad_request(
+            "Некорректная версия в манифесте обновлений",
+        ));
+    }
+    let notes = section
+        .get("notes")
+        .and_then(Value::as_str)
+        .or_else(|| manifest.get("notes").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+    let release_url = section
+        .get("url")
+        .and_then(Value::as_str)
+        .or_else(|| manifest.get("url").and_then(Value::as_str))
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| -> Result<String, ApiError> {
+            let parsed = parse_update_url(value, allow_private)?;
+            Ok(parsed.to_string())
+        })
+        .transpose()?;
+    let sha256 = section
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| -> Result<String, ApiError> {
+            let clean = value.trim().to_ascii_lowercase();
+            if clean.len() != 64 || !clean.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(ApiError::bad_request(
+                    "Некорректная контрольная сумма в манифесте",
+                ));
+            }
+            Ok(clean)
+        })
+        .transpose()?;
+    let latest = latest_text.trim_start_matches(['v', 'V']).to_string();
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let update_available = semver_newer(&latest, &current_version);
+    Ok(UpdateCheckResponse {
+        current_version,
+        latest_version: latest,
+        update_available,
+        release_url,
+        notes,
+        sha256,
+    })
+}
+
+fn parse_update_url(raw: &str, allow_private: bool) -> Result<reqwest::Url, ApiError> {
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|_| ApiError::bad_request("Некорректный адрес обновлений"))?;
+    let https = url.scheme() == "https";
+    if !https && !(allow_private && url.scheme() == "http") {
+        return Err(ApiError::bad_request(
+            "Обновления загружаются только по HTTPS",
+        ));
+    }
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::bad_request("Некорректный адрес обновлений"));
+    }
+    let _ = allow_private;
+    Ok(url)
+}
+
+fn is_semver_like(value: &str) -> bool {
+    let clean = value.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next().unwrap_or_default();
+    let parts: Vec<&str> = core.split('.').collect();
+    (1..=3).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn semver_parts(value: &str) -> Vec<u64> {
+    let clean = value.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next().unwrap_or_default();
+    core.split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+fn semver_newer(candidate: &str, current: &str) -> bool {
+    let left = semver_parts(candidate);
+    let right = semver_parts(current);
+    let length = left.len().max(right.len());
+    for index in 0..length {
+        let x = left.get(index).copied().unwrap_or(0);
+        let y = right.get(index).copied().unwrap_or(0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pack {
     policies: Policies,
     branding: Branding,
+    /// Absent in a stage-5 export: such a pack keeps the node's current
+    /// documents instead of overwriting them with the default templates.
+    #[serde(default)]
+    legal: Option<Legal>,
     federation_rules: Vec<Rule>,
 }
 async fn export(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Pack>, ApiError> {
@@ -157,6 +359,7 @@ async fn export(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Pack>, Api
     Ok(Json(Pack {
         policies: policies::current(&conn, &s.config)?,
         branding: policies::read(&conn, "branding")?.unwrap_or_default(),
+        legal: Some(policies::current_legal(&conn)?),
         federation_rules: policies::rules(&conn)?,
     }))
 }
@@ -165,6 +368,7 @@ async fn import(State(s): State<Shared>, h: HeaderMap, Json(mut pack): Json<Pack
     let mut targets = std::collections::HashSet::new();
     if !pack.policies.valid()
         || !pack.branding.valid()
+        || pack.legal.as_ref().is_some_and(|legal| !legal.valid())
         || pack
             .federation_rules
             .iter_mut()
@@ -175,6 +379,12 @@ async fn import(State(s): State<Shared>, h: HeaderMap, Json(mut pack): Json<Pack
     change(&s, &actor, "pack.import", "node", |conn| {
         policies::save(conn, "policies", &pack.policies)?;
         policies::save(conn, "branding", &pack.branding)?;
+        if let Some(incoming) = pack.legal.clone() {
+            let current = policies::current_legal(conn)?;
+            let mut legal = incoming.clone();
+            legal.version = policies::next_legal_version(&current, &incoming, incoming.version);
+            policies::save_legal(conn, &legal)?;
+        }
         conn.execute("DELETE FROM federation_rules", [])
             .map_err(crate::db::DbError::from)?;
         for rule in &pack.federation_rules {

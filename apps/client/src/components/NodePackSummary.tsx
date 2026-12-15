@@ -1,9 +1,10 @@
-import type { Branding, PublicPolicies } from "../pack";
+import type { Branding, LegalSummary, PublicPolicies } from "../pack";
 import { policySummary } from "../pack";
 import { openExternal } from "../links";
+import { LegalLinks } from "./LegalDocuments";
 
-export default function NodePackSummary({ base, branding, policies }: { base?: string; branding?: Branding; policies?: PublicPolicies }) {
-  if (!branding && !policies) return null;
+export default function NodePackSummary({ base, branding, policies, legal }: { base?: string; branding?: Branding; policies?: PublicPolicies; legal?: LegalSummary }) {
+  if (!branding && !policies && !legal) return null;
   const logo = branding?.logo_url;
   const safeLogo = logo === "/api/node/logo" ? (base ?? "").replace(/\/$/, "") + logo : "";
   const accent = /^#[\da-f]{6}$/i.test(branding?.accent_color ?? "") ? branding?.accent_color : undefined;
@@ -22,6 +23,7 @@ export default function NodePackSummary({ base, branding, policies }: { base?: s
         {` · гостевые звонки ${policies.guest_calls_enabled ? "разрешены" : "отключены"}`}
       </div>}
       {branding?.support_url.startsWith("https://") && <button type="button" className="ghost small-btn" onClick={() => openExternal(branding.support_url)}>{branding.support_label || "Поддержать сервер"}</button>}
+      <LegalLinks base={base} legal={legal} compact />
     </section>
   );
 }

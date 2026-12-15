@@ -1,0 +1,85 @@
+# Чек-лист релиза «Связь»
+
+Один проход перед тегом `v*`. Если пункт не выполняется — релиз не готов.
+
+## 1. Версия
+
+- [ ] `Cargo.toml` + `Cargo.lock` (`messeger-*`)
+- [ ] `crates/crypto-wasm/Cargo.toml` + его `Cargo.lock`
+- [ ] `apps/client/package.json`, `apps/client/src-tauri/tauri.conf.json`
+- [ ] `apps/client/src-tauri/gen/android/app/tauri.properties` (`versionCode`
+      = `major * 10000 + minor * 100 + patch`, например `6002`)
+- [ ] `apps/client/public/sw.js` (`svyaz-node-<version>`), `index.html`,
+      `manifest.webmanifest`, `apps/client/src/web/push.ts`,
+      `apps/client/src/web/commands.ts` — иконки `?v=<version>`
+- [ ] `apps/client/src/web/engine.ts` (`APP_VERSION`)
+- [ ] версии в тестах `crates/server/tests/*`
+
+## 2. Гейты (обязательно чисто)
+
+```powershell
+. .\scripts\env.ps1
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo check --manifest-path apps/client/src-tauri/Cargo.toml --target aarch64-linux-android
+pnpm --dir apps/client test
+pnpm --dir apps/client build
+pnpm --dir apps/client build:web
+```
+
+- [ ] Все восемь команд зелёные.
+- [ ] `git status --short -uall` не содержит сгенерированных файлов
+      (`dist*`, `gen/`, `node_modules`, `src-tauri/target`).
+
+## 3. Правовые документы узла
+
+- [ ] `GET /api/node/legal` отдаёт актуальные ToS и Privacy (или шаблоны).
+- [ ] В админке заполнен «Контакт для жалоб и запросов».
+- [ ] Если узел публичный — включено «Требовать согласие при регистрации».
+- [ ] Новая редакция увеличила `legal_version`; у залогиненных появилась
+      плашка принятия.
+- [ ] На экране подключения, в регистрации, в «О сервере» и в гостевом звонке
+      документы открываются и не содержат сырого HTML.
+- [ ] Правовые документы не противоречат `SECURITY.md` (модель угроз, граница
+      моста, DTLS-SRTP гостевых звонков).
+
+## 4. Независимые обновления
+
+- [ ] `latest.json` собран workflow `Release` и содержит `version`, `notes`,
+      `pub_date`, `platforms` (Windows/Linux), `server`, `android`.
+- [ ] SHA-256 в манифесте совпадает с `SHA256SUMS.txt`.
+- [ ] `tauri.conf.json` → `plugins.updater.pubkey` заменён на публичный ключ
+      оператора (`pnpm exec tauri signer generate`), `endpoints` указывают на
+      его `latest.json`.
+- [ ] Автопроверка обновлений в клиенте: выключение даёт ноль фоновых
+      запросов; кнопка «Проверить обновления» показывает версию и notes.
+- [ ] Админская кнопка «Проверить обновления узла» отвечает
+      `update_available` и не делает фоновых запросов.
+
+## 5. Артефакты
+
+- [ ] `svyaz-server-linux-x86_64`, `svyaz-server-linux-aarch64` (musl).
+- [ ] `svyaz-web-dist.tar.gz` (распаковывается в корень веб-каталога).
+- [ ] Windows NSIS + `.sig`, Linux AppImage + `.sig`.
+- [ ] Android APK (arm64, `minSdk 28`, пакет `app.svyaz.node`).
+- [ ] `SHA256SUMS.txt` и `latest.json` приложены к релизу.
+
+## 6. Узел и установка
+
+- [ ] `curl -fsSL https://<узел>/install.sh | sudo bash` на чистой Ubuntu
+      и Debian (x86_64 и, если есть, aarch64).
+- [ ] `SVYAZ_PUBLIC_URL` задан до старта, QR ведёт на публичный адрес.
+- [ ] Первый админ создан, `setup_required` погас, повторный claim → 409/410.
+- [ ] TURN/SFU порты открыты, звонок 1-на-1 и групповой звонок проходят.
+- [ ] Медиа: загрузка, превью, докачка `Range`, удаление по политике.
+- [ ] Федерация: ping, DM, группа (если включена), блок-лист.
+- [ ] Мост (если используется): статус `connected`, E2E DM через префикс.
+
+## 7. Коммуникация
+
+- [ ] Release notes перечисляют изменения и известные ограничения.
+- [ ] `SECURITY.md` и `docs/RELEASE_CHECKLIST.md` актуальны.
+- [ ] `AGENTS.md` обновлён (этап, инварианты, новые команды).
+- [ ] Ссылка «Наш Boosty» — единственная константа `BOOSTY_URL`, чужих
+      платёжных адресов нет.

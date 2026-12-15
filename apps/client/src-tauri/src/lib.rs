@@ -49,6 +49,11 @@ mod unread_indicator;
 #[cfg(desktop)]
 use unread_indicator::{BadgeRenderer, RgbaIcon};
 
+/// Default independent release feed (the newest GitHub Release). The UI may
+/// point at any static host with the same `latest.json` shape.
+pub const DEFAULT_UPDATE_FEED_URL: &str =
+    "https://github.com/Thes0ff/svyaz-node/releases/latest/download/latest.json";
+
 /// Android/iOS never spawn a node: the same command names exist so the shared
 /// handler list compiles, and every call answers with a clear refusal. The UI
 /// hides the desktop-only «Запустить на этом ПК» path on mobile anyway.
@@ -990,17 +995,25 @@ async fn register(
     password: String,
     display_name: Option<String>,
     invite_code: Option<String>,
+    accepted_legal_version: Option<u32>,
 ) -> Result<UserDto, String> {
     let engine = state.engine.clone();
     engine
-        .register(
+        .register_with_legal(
             &username,
             &password,
             display_name.as_deref(),
             invite_code.as_deref(),
+            accepted_legal_version,
         )
         .await
         .map_err(err)
+}
+
+#[tauri::command]
+async fn accept_legal(state: tauri::State<'_, AppState>, version: u32) -> Result<UserDto, String> {
+    let engine = state.engine.clone();
+    engine.accept_legal(version).await.map_err(err)
 }
 
 /// Reply of `POST /api/setup/claim` for the first-admin wizard. A failure is a
@@ -2051,6 +2064,44 @@ async fn download_update(
 ) -> Result<String, String> {
     let engine = state.engine.clone();
     let path = engine.download_update(&release).await.map_err(err)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Fetch the independent release manifest (`latest.json`).
+///
+/// The shell performs the request so the WebView never needs a CORS exception
+/// for an arbitrary operator feed, and so the URL rules stay in one place
+/// (`Engine::fetch_update_manifest`): **https only**, no credentials, plain
+/// `http` solely for a loopback dev host, 512 KiB cap. The version and platform
+/// decision happens in `updateFeed.ts`, which the Node tests cover.
+#[tauri::command]
+async fn check_app_update(
+    state: tauri::State<'_, AppState>,
+    feed_url: Option<String>,
+) -> Result<String, String> {
+    let raw = feed_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(crate::DEFAULT_UPDATE_FEED_URL)
+        .to_string();
+    let engine = state.engine.clone();
+    engine.fetch_update_manifest(&raw).await.map_err(err)
+}
+/// Download an installer from the independent manifest into the profile and
+/// verify its SHA-256 before the UI offers to launch it.
+#[tauri::command]
+async fn download_app_update(
+    state: tauri::State<'_, AppState>,
+    url: String,
+    filename: String,
+    sha256: Option<String>,
+) -> Result<String, String> {
+    let engine = state.engine.clone();
+    let path = engine
+        .download_update_from(&url, &filename, sha256.as_deref().unwrap_or(""))
+        .await
+        .map_err(err)?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -4827,6 +4878,7 @@ pub fn run() {
             admin_revoke_recovery_codes,
             admin_reset_totp,
             register,
+            accept_legal,
             setup_claim,
             take_pending_deep_link,
             logout,
@@ -4916,6 +4968,8 @@ pub fn run() {
             set_presence,
             app_version,
             check_update,
+            check_app_update,
+            download_app_update,
             download_update,
             install_update,
             install_desktop_update,

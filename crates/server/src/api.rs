@@ -85,6 +85,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/server-info", get(server_info))
         .route("/api/node/info", get(node_info))
         .route("/api/node/local-network", get(node_local_network))
+        .route("/api/node/legal", get(node_legal))
         .route("/api/federation/v1/ping", post(federation_ping))
         .route("/api/federation/v1/events", post(federation_events))
         .route("/api/federation/v1/calls", post(federation_calls))
@@ -169,6 +170,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/account/migrate-out", post(account_migrate_out))
         .route("/api/account/migrate-in", post(account_migrate_in))
         .route("/api/account/recovery-mode", post(set_recovery_mode))
+        .route("/api/account/accept-legal", post(accept_legal))
         .route(
             "/api/account/recovery-key",
             axum::routing::put(set_recovery_key).delete(delete_recovery_key),
@@ -1061,6 +1063,7 @@ async fn node_info(
         "federation_policy": policy.federation_policy,
     });
     let branding = serde_json::json!(crate::policies::branding(&state.db)?);
+    let legal = serde_json::json!(crate::policies::legal(&state.db)?.summary());
     // Keep the v1 signature verifiable by existing nodes. Bind the two flat
     // objects to this exact signed answer with a second, domain-separated proof.
     let sorted = |value: &serde_json::Value| -> Result<String, ApiError> {
@@ -1071,15 +1074,25 @@ async fn node_info(
             .map_err(|_| ApiError::internal("node profile"))
     };
     let payload = format!(
-        "svyaz-node-profile-v1\n{}\n{}\n{}",
+        "svyaz-node-profile-v1\n{}\n{}\n{}\n{}",
         info.signature,
         sorted(&public)?,
-        sorted(&branding)?
+        sorted(&branding)?,
+        sorted(&legal)?
     );
     response["profile_signature"] = state.node.sign(&payload).into();
     response["policies"] = public;
     response["branding"] = branding;
+    response["legal"] = legal;
     Ok(Json(response))
+}
+
+/// `GET /api/node/legal` — public Terms of Use and Privacy Policy. Shown before
+/// login/registration and on the guest call page; no session is required.
+async fn node_legal(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<messeger_shared::LegalDocuments>, ApiError> {
+    Ok(Json(crate::policies::legal(&state.db)?.documents()))
 }
 
 /// `GET /api/node/local-network` — LAN/UPnP reachability for the desktop
@@ -6601,6 +6614,20 @@ async fn register(
         .ok_or_else(|| ApiError::bad_request("никнейм: 3–32 символа, латиница/цифры/_-."))?;
     validate_password(&req.password)
         .ok_or_else(|| ApiError::bad_request("пароль должен содержать минимум 8 символов"))?;
+    let legal = crate::policies::legal(&state.db)?;
+    if legal.require_acceptance && req.accepted_legal_version != Some(legal.version) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "legal_acceptance_required",
+            "нужно принять условия использования и политику конфиденциальности узла",
+        ));
+    }
+    let accepted_legal_version =
+        if legal.version > 0 && req.accepted_legal_version == Some(legal.version) {
+            legal.version
+        } else {
+            0
+        };
     precheck_identity_bind(
         &state,
         &username,
@@ -6683,6 +6710,7 @@ async fn register(
             req.public_key.as_deref(),
             redeemed_code.as_deref(),
             policies.max_users,
+            accepted_legal_version,
         )
         .map_err(|e| match e {
             DbError::Invalid(ref msg) if msg == "username_taken" => {
@@ -7830,6 +7858,28 @@ async fn put_identity_backup(
     Ok(Json(
         serde_json::json!({ "stored": true, "existing": false }),
     ))
+}
+
+async fn accept_legal(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<messeger_shared::AcceptLegalRequest>,
+) -> Result<Json<messeger_shared::UserDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let legal = crate::policies::legal(&state.db)?;
+    if legal.version == 0 {
+        return Err(ApiError::bad_request("на узле нет правовых документов"));
+    }
+    if req.version != legal.version {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "legal_version_mismatch",
+            "версия документов изменилась, обновите страницу",
+        ));
+    }
+    state.db.accept_legal(&me.id, legal.version)?;
+    let updated = state.db.find_user_by_username(&me.username)?.unwrap_or(me);
+    Ok(Json(updated))
 }
 
 async fn set_recovery_mode(
@@ -13494,6 +13544,8 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
         setup_info_file: None,
         upnp_enabled: false,
         bridge: Default::default(),
+        update_feed_url: None,
+        update_allow_private_net: true,
     }
 }
 

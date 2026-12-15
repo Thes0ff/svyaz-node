@@ -1,6 +1,6 @@
 import BrandLogo from "./BrandLogo";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { invoke } from "../bridge";
+import { invoke, isTauri } from "../bridge";
 import { diag } from "../diagnostics";
 import { formatBytes } from "../format";
 import type {
@@ -9,9 +9,8 @@ import type {
   BlockedUserDto,
   InviteCodeInfo,
   NodeSettings,
+  NodeUpdateCheck,
   PrivacySettings,
-  ReleaseInfo,
-  ServerInfoResponse,
   SessionInfo,
   StoragePruneResult,
   StorageStats,
@@ -31,11 +30,20 @@ import SecuritySettings from "./SecuritySettings";
 import Avatar from "./Avatar";
 import { ChevronLeftIcon } from "./icons";
 import Icon from "./Icon";
-import { UpdatePanel } from "./UpdateModal";
-import { currentVersionMessage, resolveUpdateCheck } from "../updateCheck";
+import { currentVersionMessage } from "../updateCheck";
+import {
+  DEFAULT_UPDATE_FEED,
+  fileNameFromUrl,
+  isInstallableAsset,
+  isSafeUpdateUrl,
+  parseUpdateManifest,
+  resolveAppUpdate,
+  type AppUpdateInfo,
+} from "../updateFeed";
+import { openExternal } from "../links";
 import { isWindowsDesktop } from "../windowsDesktop"
 import type { PinnedNode } from "../nodeSetup";;
-import { DEFAULT_BRANDING, PACK_PRESETS, applyPackPreset, normalizePack, type Pack, type FederationRule } from "../pack";
+import { DEFAULT_BRANDING, DEFAULT_LEGAL, PACK_PRESETS, applyPackPreset, normalizePack, presetRequiresLegal, type LegalDocs, type Pack, type FederationRule } from "../pack";
 import { stage5 } from "../stage5";
 import type { AndroidPermissionsStatus } from "../androidPermissions";
 import {
@@ -1089,6 +1097,9 @@ function AdminNodePack() {
   const [ruleType, setRuleType] = useState<"allow" | "block">("allow");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [nodeUpdate, setNodeUpdate] = useState<NodeUpdateCheck | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const importRef = useRef<HTMLInputElement | null>(null);
   type AuditEntry = { id: number; actor_user_id: string; action: string; target: string; details_json: string; created_at: number };
@@ -1105,20 +1116,38 @@ function AdminNodePack() {
 
   const load = useCallback(async () => {
     try {
-      const [policies, branding, rules] = await Promise.all([
+      const [policies, branding, rules, legal] = await Promise.all([
         stage5<Pack["policies"]>("GET", "/api/admin/policies"),
         stage5<Pack["branding"]>("GET", "/api/admin/branding"),
         stage5<FederationRule[]>("GET", "/api/admin/federation/rules"),
+        stage5<LegalDocs>("GET", "/api/admin/legal"),
       ]);
-      setPack(normalizePack({ policies, branding, federation_rules: rules }));
+      setPack(normalizePack({ policies, branding, federation_rules: rules, legal }));
       setError(null);
       await readAudit();
     } catch (err) { setError(String(err)); }
   }, [readAudit]);
+
+  const checkNodeUpdate = useCallback(async () => {
+    setUpdateBusy(true);
+    setUpdateError(null);
+    setNodeUpdate(null);
+    try {
+      setNodeUpdate(await stage5<NodeUpdateCheck>("GET", "/api/admin/update-check"));
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setUpdateBusy(false);
+    }
+  }, []);
   useEffect(() => { void load(); }, [load]);
 
   function updateBrand(key: keyof typeof DEFAULT_BRANDING, value: string) {
     setPack((current) => ({ ...current, branding: { ...current.branding, [key]: value } }));
+  }
+  const legal = pack.legal ?? DEFAULT_LEGAL;
+  function updateLegal<K extends keyof LegalDocs>(key: K, value: LegalDocs[K]) {
+    setPack((current) => ({ ...current, legal: { ...(current.legal ?? DEFAULT_LEGAL), [key]: value } }));
   }
   async function save() {
     setBusy(true); setError(null);
@@ -1126,6 +1155,7 @@ function AdminNodePack() {
       await Promise.all([
         stage5("PATCH", "/api/admin/policies", pack.policies),
         stage5("PATCH", "/api/admin/branding", pack.branding),
+        pack.legal ? stage5("PATCH", "/api/admin/legal", pack.legal) : Promise.resolve(null),
       ]);
       await load();
     } catch (err) { setError(String(err)); } finally { setBusy(false); }
@@ -1186,7 +1216,7 @@ function AdminNodePack() {
     <p className="muted small">Публичное оформление, правила узла, доступ и хранение данных.</p>
     {error && <div className="login-error">{error}</div>}
     <div className="segmented" role="group" aria-label="Пресет правил">
-      {PACK_PRESETS.map((preset) => <button key={preset.id} type="button" title={preset.preview} onClick={() => setPack((current) => ({ ...current, policies: applyPackPreset(preset.id) }))}>{preset.label}<span className="muted small">{preset.preview}</span></button>)}
+      {PACK_PRESETS.map((preset) => <button key={preset.id} type="button" title={preset.preview} onClick={() => setPack((current) => ({ ...current, policies: applyPackPreset(preset.id), legal: { ...(current.legal ?? DEFAULT_LEGAL), require_acceptance: presetRequiresLegal(preset.id) } }))}>{preset.label}<span className="muted small">{preset.preview}</span></button>)}
     </div>
     <div className="invite-create">
       <label className="field compact"><span className="muted small">Публичное имя</span><input value={pack.branding.display_name} maxLength={120} onChange={(event) => updateBrand("display_name", event.target.value)} /></label>
@@ -1197,6 +1227,17 @@ function AdminNodePack() {
       <label className="field compact"><span className="muted small">Название ссылки поддержки</span><input value={pack.branding.support_label} maxLength={80} onChange={(event) => updateBrand("support_label", event.target.value)} /></label>
     </div>
     {pack.branding.logo_url && <button className="ghost" type="button" onClick={() => updateBrand("logo_url", "")}>Скрыть логотип</button>}
+    <div className="setting-title" style={{ marginTop: 18 }}>Правовые документы (ToS / Приватность)</div>
+    <p className="muted small">
+      Текст показывается на экране подключения, в регистрации, гостевым участникам звонка и в разделе «О сервере».
+      Редакция {legal.version || "—"} увеличивается автоматически при изменении текста; уже созданные аккаунты увидят плашку принятия.
+    </p>
+    <div className="invite-create">
+      <label className="field compact"><span className="muted small">Условия использования (Markdown)</span><textarea value={legal.terms_markdown} maxLength={32768} rows={6} onChange={(event) => updateLegal("terms_markdown", event.target.value)} /></label>
+      <label className="field compact"><span className="muted small">Политика конфиденциальности (Markdown)</span><textarea value={legal.privacy_markdown} maxLength={32768} rows={6} onChange={(event) => updateLegal("privacy_markdown", event.target.value)} /></label>
+      <label className="field compact"><span className="muted small">Контакт для жалоб и запросов</span><input value={legal.contact} maxLength={256} placeholder="например, abuse@example.org" onChange={(event) => updateLegal("contact", event.target.value)} /></label>
+      <label className="node-trust"><input type="checkbox" checked={legal.require_acceptance} onChange={(event) => updateLegal("require_acceptance", event.target.checked)} />Требовать согласие при регистрации</label>
+    </div>
     <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(event) => { void uploadLogo(event.target.files?.[0]); event.target.value = ""; }} />
     <input ref={importRef} type="file" accept="application/json,.json" hidden onChange={(event) => { void importPack(event.target.files?.[0]); event.target.value = ""; }} />
     <button className="ghost" type="button" onClick={() => fileRef.current?.click()}>Загрузить логотип</button>
@@ -1224,6 +1265,30 @@ function AdminNodePack() {
       <button className="ghost" type="button" disabled={busy} onClick={() => importRef.current?.click()}>Импорт профиля</button>
       <button className="ghost" type="button" onClick={() => void readAudit()}>Обновить аудит</button>
     </div>
+    <div className="admin-users"><div className="setting-title">Обновления узла</div>
+      <p className="muted small">
+        Проверка выполняется только по кнопке: узел один раз читает манифест релизов
+        и сравнивает его со своей версией. Фоновых запросов нет.
+      </p>
+      <button className="ghost" type="button" disabled={updateBusy} onClick={() => void checkNodeUpdate()}>
+        {updateBusy ? "Проверяем…" : "Проверить обновления узла"}
+      </button>
+      {nodeUpdate && (
+        <div className="muted small" style={{ marginTop: 8 }}>
+          {nodeUpdate.update_available
+            ? `Доступна версия ${nodeUpdate.latest_version} (у вас ${nodeUpdate.current_version}).`
+            : `Узел обновлён: ${nodeUpdate.current_version}.`}
+          {nodeUpdate.notes ? ` ${nodeUpdate.notes}` : ""}
+          {nodeUpdate.sha256 ? ` · sha256 ${nodeUpdate.sha256.slice(0, 12)}…` : ""}
+          {nodeUpdate.release_url && (
+            <button className="ghost small-btn" type="button" onClick={() => openExternal(nodeUpdate.release_url as string)}>
+              Открыть страницу релиза
+            </button>
+          )}
+        </div>
+      )}
+      {updateError && <div className="login-error">{updateError}</div>}
+    </div>
     <div className="admin-users"><div className="setting-title">Журнал аудита</div>
       {entries.map(entry => <div className="muted small" key={entry.id}>
         {new Date(entry.created_at).toLocaleString()} · {entry.actor_user_id} · {entry.action} · {entry.target}
@@ -1235,12 +1300,15 @@ function AdminNodePack() {
 
 function UpdateSettings() {
   const [platform, setPlatform] = useState("");
-  const [release, setRelease] = useState<ReleaseInfo | null>(null);
+  const [currentVersion, setCurrentVersion] = useState("");
+  const [feedUrl, setFeedUrl] = useState(DEFAULT_UPDATE_FEED);
+  const [autoCheck, setAutoCheck] = useState(true);
+  const [update, setUpdate] = useState<AppUpdateInfo | null>(null);
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [installing, setInstalling] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [currentVersion, setCurrentVersion] = useState("");
-  const [serverProtocol, setServerProtocol] = useState<ServerInfoResponse | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     void invoke<string>("current_platform")
@@ -1250,71 +1318,175 @@ function UpdateSettings() {
 
   useEffect(() => {
     void invoke<string>("app_version")
-      .then((value) => setCurrentVersion(value))
+      .then(setCurrentVersion)
       .catch(() => setCurrentVersion(""));
   }, []);
 
   useEffect(() => {
-    void invoke<ServerInfoResponse>("server_info")
-      .then(setServerProtocol)
-      .catch(() => setServerProtocol(null));
+    void Promise.all([
+      invoke<string | null>("get_setting", { key: "update_feed_url" }),
+      invoke<string | null>("get_setting", { key: "auto_update_check" }),
+    ])
+      .then(([savedFeed, savedAuto]) => {
+        if (savedFeed && isSafeUpdateUrl(savedFeed, true)) setFeedUrl(savedFeed);
+        // Absent setting keeps the historical behaviour (check on start).
+        setAutoCheck(savedAuto !== "0");
+      })
+      .catch(() => undefined);
   }, []);
 
+  async function setAuto(value: boolean) {
+    setAutoCheck(value);
+    try {
+      await invoke("set_setting", { key: "auto_update_check", value: value ? "1" : "0" });
+    } catch (err) {
+      diag.error("updates", "set auto_update_check failed", { error: String(err) });
+    }
+  }
+
+  async function saveFeed(value: string) {
+    const trimmed = value.trim();
+    if (!isSafeUpdateUrl(trimmed, true)) {
+      setError("Лента обновлений должна быть HTTPS-адресом файла latest.json.");
+      return;
+    }
+    setFeedUrl(trimmed);
+    setError(null);
+    try {
+      await invoke("set_setting", { key: "update_feed_url", value: trimmed });
+      setNotice("Источник обновлений сохранён.");
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
   async function check() {
-    if (!platform) return;
     setBusy(true);
     setError(null);
-    setRelease(null);
+    setNotice(null);
+    setUpdate(null);
     setChecked(false);
     try {
-      const latest = await invoke<ReleaseInfo | null>("check_update", { platform });
+      let text: string;
+      if (isTauri()) {
+        text = await invoke<string>("check_app_update", { feedUrl });
+      } else {
+        const response = await fetch(feedUrl, { cache: "no-store", headers: { Accept: "application/json" } });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        text = await response.text();
+      }
+      const manifest = parseUpdateManifest(JSON.parse(text), { allowHttp: true });
+      if (!manifest) throw new Error("манифест не содержит файлов обновления");
       const version = currentVersion || (await invoke<string>("app_version"));
       if (!currentVersion) setCurrentVersion(version);
-      // A published build that is the same as (or older than) the installed one
-      // is not an update: never offer to download the current version again.
-      const status = resolveUpdateCheck(latest, version);
-      setRelease(status.kind === "available" ? status.release : null);
+      const target = platform === "android" ? "android" : "desktop";
+      const info = resolveAppUpdate(manifest, version, target, platform || "windows");
+      if (!info) throw new Error("в манифесте нет сборки для этой платформы");
+      setUpdate(info);
       setChecked(true);
     } catch (err) {
-      // The technical text (timeout, DNS, 5xx) is useful in the diagnostics log
-      // but confusing in the UI: show one clear sentence and keep the detail
-      // out of the way.
-      diag.error("updates", "check_update failed", { error: String(err) });
+      diag.error("updates", "check_app_update failed", { error: String(err) });
       setError(
-        "Не удалось проверить обновления. Проверьте подключение к интернету и повторите попытку.",
+        "Не удалось проверить обновления. Проверьте подключение к интернету и адрес ленты обновлений.",
       );
-      setRelease(null);
     } finally {
       setBusy(false);
     }
   }
 
-  const clientProtocol = 2;
-  const minProtocol = serverProtocol?.min_protocol_version ?? 0;
-  const unsupported = minProtocol > clientProtocol;
+  async function install() {
+    if (!update) return;
+    setInstalling(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const filename = fileNameFromUrl(update.url);
+      const path = await invoke<string>("download_app_update", {
+        url: update.url,
+        filename,
+        sha256: update.sha256 || null,
+      });
+      await invoke("install_update", { path });
+      setNotice("Установщик загружен и запущен. Приложение закроется для обновления.");
+    } catch (err) {
+      diag.error("updates", "download_app_update failed", { error: String(err) });
+      setError(String(err));
+    } finally {
+      setInstalling(false);
+    }
+  }
+
+  const canInstall = update?.available && isTauri() && platform !== "android" && isInstallableAsset(update.url);
 
   return (
     <div className="card" id="settings-updates">
-      <div className="setting-title">Обновление приложения</div>
+      <div className="setting-title">О приложении и обновлениях</div>
       <p className="muted small">
-        Новая версия скачивается с вашего сервера, проверяется по подписи и устанавливается
-        автоматически.
+        Связь обновляется независимо от узла: приложение читает подписанный манифест
+        релизов и проверяет SHA-256 перед установкой. Версия приложения:{" "}
+        <strong>{currentVersion || "—"}</strong>
+        {platform && <> · платформа: {platform}</>}
       </p>
-      {unsupported && (
-        <div className="toast notice" style={{ position: "static", marginBottom: 8 }}>
-          Сервер требует более новую версию приложения. Установите обновление ниже —
-          новые функции сейчас недоступны.
-        </div>
-      )}
+      <label className="node-trust">
+        <input type="checkbox" checked={autoCheck} onChange={(event) => void setAuto(event.target.checked)} />
+        Проверять обновления при запуске
+      </label>
+      <p className="muted small">
+        {autoCheck
+          ? "Один запрос к ленте релизов при старте; подпись проверяется до предложения обновления."
+          : "Фоновых запросов нет — обновления проверяются только вручную."}
+      </p>
+      <label className="field compact">
+        <span className="muted small">Источник релизов (latest.json)</span>
+        <input
+          value={feedUrl}
+          spellCheck={false}
+          onChange={(event) => setFeedUrl(event.target.value)}
+          onBlur={(event) => void saveFeed(event.target.value)}
+        />
+      </label>
       <div className="profile-actions">
         <button className="ghost" disabled={busy || !platform} onClick={() => void check()}>
           {busy ? "Проверяем…" : "Проверить обновления"}
         </button>
+        <button className="ghost" type="button" onClick={() => void saveFeed(feedUrl)}>
+          Сохранить источник
+        </button>
       </div>
-      {checked && !release && !error && (
-        <div className="muted small">{currentVersionMessage(currentVersion)}</div>
+      {checked && update && !update.available && (
+        <div className="muted small">{currentVersionMessage(update.current)}</div>
       )}
-      {release && <UpdatePanel release={release} />}
+      {update?.available && (
+        <div className="update-panel">
+          <div className="muted small">
+            Доступна версия {update.latest} (у вас {update.current || "—"})
+            {update.pubDate ? ` · ${new Date(update.pubDate).toLocaleDateString()}` : ""}
+            {update.sha256 ? ` · sha256 ${update.sha256.slice(0, 12)}…` : ""}
+          </div>
+          {update.notes && <p className="muted small">{update.notes}</p>}
+          <div className="profile-actions">
+            {canInstall && (
+              <button className="primary" disabled={installing} onClick={() => void install()}>
+                {installing ? "Загружаем…" : "Скачать и установить"}
+              </button>
+            )}
+            <button className="ghost" type="button" onClick={() => openExternal(update.releasePage)}>
+              Открыть страницу релиза
+            </button>
+            {platform === "android" && (
+              <button className="primary" type="button" onClick={() => openExternal(update.url)}>
+                Скачать APK
+              </button>
+            )}
+          </div>
+          {platform === "android" && (
+            <p className="muted small">
+              APK загружается в браузере по HTTPS; перед установкой сверьте SHA-256 с указанным выше.
+            </p>
+          )}
+        </div>
+      )}
+      {notice && <div className="muted small">{notice}</div>}
       {error && <div className="login-error">{error}</div>}
     </div>
   );
@@ -1683,7 +1855,7 @@ export default function SettingsScreen({
             Сменить узел
           </button>
         </div>
-        <NodePackSummary base={node?.url} branding={node?.branding} policies={node?.policies} />
+        <NodePackSummary base={node?.url} branding={node?.branding} policies={node?.policies} legal={node?.legal} />
       </div>
 
       <LocalServerPanel isAdmin={Boolean(me?.is_server_admin)} />

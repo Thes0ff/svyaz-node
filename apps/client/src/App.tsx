@@ -45,6 +45,7 @@ import PinLockOverlay from "./components/PinLockOverlay";
 import Sidebar from "./components/Sidebar";
 import WindowTitleBar from "./components/WindowTitleBar";
 import UpdateModal, { isNewerVersion } from "./components/UpdateModal";
+import { LegalAcceptanceBanner } from "./components/LegalDocuments";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { diag } from "./diagnostics";
 import { createEventQueue, type EventQueue } from "./eventQueue";
@@ -233,6 +234,10 @@ export default function App() {
   const [inviteCode, setInviteCode] = useState("");
   const [inviteCheck, setInviteCheck] = useState<InviteCheck>({ state: "idle" });
   const [authMode, setAuthMode] = useState<AuthMode>("login");
+  // Stage 6: registration consent. The checkbox is required only when the
+  // signed node profile says the operator demands it.
+  const [legalAccepted, setLegalAccepted] = useState(false);
+  const [legalBannerDismissed, setLegalBannerDismissed] = useState(false);
   const [twoFactorChallenge, setTwoFactorChallenge] = useState<string | null>(null);
   const [twoFactorCode, setTwoFactorCode] = useState("");
   const [forgotOpen, setForgotOpen] = useState(false);
@@ -1420,8 +1425,13 @@ export default function App() {
           }
         })();
         // Auto-check the self-hosted channel once per start. A skipped version
-        // stays quiet until an even newer build is published.
+        // stays quiet until an even newer build is published. The settings
+        // toggle disables the request entirely (no background network).
         try {
+          const autoCheck = await invoke<string | null>("get_setting", {
+            key: "auto_update_check",
+          });
+          if (autoCheck === "0") return;
           const platform = await invoke<string>("current_platform");
           const currentVersion = await invoke<string>("app_version");
           const [latest, skipped] = await Promise.all([
@@ -2131,6 +2141,10 @@ export default function App() {
         setError(inviteCheck.message || "Ссылка-приглашение недействительна");
         return;
       }
+      if (pinnedNode?.legal?.require_acceptance && (pinnedNode.legal.version ?? 0) > 0 && !legalAccepted) {
+        setError("Отметьте согласие с условиями использования и политикой конфиденциальности");
+        return;
+      }
     }
     setBusy(true);
     setError(null);
@@ -2141,6 +2155,9 @@ export default function App() {
           password: loginPassword,
           displayName: displayName.trim() || null,
           inviteCode: inviteCode.trim() || null,
+          acceptedLegalVersion: legalAccepted
+            ? pinnedNode?.legal?.version ?? null
+            : null,
         });
         await finishLogin(user);
         return;
@@ -2200,6 +2217,8 @@ export default function App() {
     setConfirmPassword("");
     setInviteCode("");
     setInviteCheck({ state: "idle" });
+    setLegalAccepted(false);
+    setLegalBannerDismissed(false);
     await refreshChats();
     await refreshStorage();
     await refreshInvites();
@@ -3467,6 +3486,9 @@ export default function App() {
         branding={pinnedNode?.branding}
         nodeUrl={pinnedNode?.url}
         policies={pinnedNode?.policies}
+        legal={pinnedNode?.legal}
+        legalAccepted={legalAccepted}
+        onLegalAccepted={setLegalAccepted}
         registrationClosed={pinnedNode?.policies?.registration_mode === "closed"}
         onChangeNode={() => openNodeConnect(null)}
         busy={busy}
@@ -3520,6 +3542,18 @@ export default function App() {
       className={`app-frame ${activeId || screen === "settings" ? "show-main" : ""}`}
     >
       <WindowTitleBar />
+      {!legalBannerDismissed && (
+        <LegalAcceptanceBanner
+          legal={pinnedNode?.legal}
+          acceptedVersion={me.legal_accepted_version}
+          base={pinnedNode?.url}
+          onAccepted={(user) => {
+            setMe(user);
+            setLegalBannerDismissed(true);
+          }}
+          onDismiss={() => setLegalBannerDismissed(true)}
+        />
+      )}
       <div className={`app ${activeId || screen === "settings" ? "show-main" : ""}`}>
         <Sidebar
           me={me}

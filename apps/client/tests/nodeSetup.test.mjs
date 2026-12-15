@@ -150,16 +150,38 @@ test("the public profile is signed separately and survives TOFU storage", async 
     registration_mode: "closed",
     policies: { federation_policy: "disabled", guest_calls_enabled: true, max_upload_mb: 64, registration_mode: "closed" },
     branding: { accent_color: "#224466", description: "", display_name: "Дом", logo_url: "", rules_markdown: "# Правила\nТекст", support_label: "", support_url: "" },
+    legal: { version: 3, require_acceptance: true, has_terms: true, has_privacy: true, contact: "abuse@node.example" },
+  });
+  const signed = text => sign(null, Buffer.from(text), privateKey).toString("base64");
+  const sorted = value => JSON.stringify(value, Object.keys(value).sort());
+  answer.signature = signed(signingPayload(answer));
+  answer.profile_signature = signed(["svyaz-node-profile-v1", answer.signature, sorted(answer.policies), sorted(answer.branding), sorted(answer.legal)].join("\n"));
+  const verified = await verifyNodeInfo(normalizeNodeInfo(answer), {now: TIMESTAMP});
+  const pin = pinnedFromInfo("https://node.example", verified);
+  assert.equal(pin.registrationMode, "closed");
+  assert.equal(pin.legal.version, 3);
+  assert.deepEqual(loadPinnedNode({getItem: () => JSON.stringify(pin)}).branding, answer.branding);
+  answer.branding.support_url = "https://different.example";
+  await assert.rejects(verifyNodeInfo(normalizeNodeInfo(answer), {now: TIMESTAMP}), rejectsWith("bad_signature"));
+  answer.branding.support_url = "";
+  answer.legal.version = 4;
+  await assert.rejects(verifyNodeInfo(normalizeNodeInfo(answer), {now: TIMESTAMP}), rejectsWith("bad_signature"));
+});
+
+test("an older three-part profile signature still verifies without legal", async () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const key = Buffer.from(publicKey.export({format: "jwk"}).x, "base64url");
+  const answer = vector({
+    public_key: key.toString("base64"), node_id: nodeIdForPublicKey(key), fingerprint: fingerprintForPublicKey(key),
+    registration_mode: "closed",
+    policies: { federation_policy: "disabled", guest_calls_enabled: true, max_upload_mb: 64, registration_mode: "closed" },
+    branding: { accent_color: "#224466", description: "", display_name: "Дом", logo_url: "", rules_markdown: "", support_label: "", support_url: "" },
   });
   const signed = text => sign(null, Buffer.from(text), privateKey).toString("base64");
   answer.signature = signed(signingPayload(answer));
   answer.profile_signature = signed(["svyaz-node-profile-v1", answer.signature, JSON.stringify(answer.policies), JSON.stringify(answer.branding)].join("\n"));
   const verified = await verifyNodeInfo(normalizeNodeInfo(answer), {now: TIMESTAMP});
-  const pin = pinnedFromInfo("https://node.example", verified);
-  assert.equal(pin.registrationMode, "closed");
-  assert.deepEqual(loadPinnedNode({getItem: () => JSON.stringify(pin)}).branding, answer.branding);
-  answer.branding.support_url = "https://different.example";
-  await assert.rejects(verifyNodeInfo(normalizeNodeInfo(answer), {now: TIMESTAMP}), rejectsWith("bad_signature"));
+  assert.equal(verified.legal, undefined);
 });
 
 test("a tampered signed field is rejected", async () => {

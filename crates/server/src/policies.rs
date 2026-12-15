@@ -68,6 +68,196 @@ impl Branding {
     }
 }
 
+/// Stage 6: operator legal documents. The struct is stored as JSON in
+/// `node_settings` under [`LEGAL_KEY`]; a node without a stored row serves the
+/// built-in RU templates below, which keep the software author and the node
+/// operator visibly separate.
+pub const LEGAL_KEY: &str = "legal";
+
+/// Default Terms of Use template. It is a starting point: the operator must
+/// review it for their jurisdiction before publishing it to users.
+pub const DEFAULT_TERMS_MARKDOWN: &str = "# Условия использования узла\n\n\
+Этот документ описывает правила работы с узлом «Связь». Узел — самостоятельный \
+сервер, который поднимает и обслуживает его оператор. Используя узел, вы \
+соглашаетесь с этими условиями.\n\n\
+## 1. Кто отвечает за узел\n\n\
+Узел администрирует его оператор: он определяет правила, принимает новых \
+участников, хранит сервер и отвечает за законность своей деятельности. \
+Автор программного обеспечения «Связь» не является оператором этого узла, \
+не имеет доступа к его данным и не управляет им.\n\n\
+## 2. Что видит узел\n\n\
+Переписка по умолчанию защищена сквозным шифрованием: тексты, имена файлов и \
+их содержимое создаются и расшифровываются на устройствах участников. Узел \
+видит служебные метаданные, необходимые для доставки: идентификаторы \
+участников и чатов, время, размер и маршрут сообщений, состояние доставки. \
+Подробнее — в Политике конфиденциальности.\n\n\
+## 3. Допустимое использование\n\n\
+Запрещены: незаконный контент, угрозы и преследование, распространение \
+вредоносного кода, массовые рассылки и попытки нарушить работу узла или \
+других участников. Оператор вправе ограничить доступ, заблокировать учётную \
+запись или удалить узел при нарушении этих правил.\n\n\
+## 4. Данные и резервные копии\n\n\
+Узел хранит данные в объёме, необходимом для работы сервиса, и удаляет их по \
+своей политике хранения. Делайте собственные резервные копии важных данных: \
+оператор не обязан восстанавливать утраченную переписку.\n\n\
+## 5. Доступность и изменения\n\n\
+Сервис предоставляется «как есть». Оператор может менять правила, ограничения \
+и состав функций, а также приостановить работу узла для обслуживания. \
+Актуальная версия этого документа всегда доступна по адресу узла.\n\n\
+## 6. Обратная связь\n\n\
+По вопросам работы узла обращайтесь к его оператору по контакту, указанному \
+в этом документе или в описании узла.\n";
+
+/// Default Privacy Policy template.
+pub const DEFAULT_PRIVACY_MARKDOWN: &str = "# Политика конфиденциальности узла\n\n\
+Этот документ объясняет, какие данные обрабатывает узел «Связь» и зачем. \
+Узел обслуживает его оператор; автор программного обеспечения не получает \
+данные узла.\n\n\
+## 1. Сквозное шифрование\n\n\
+Тексты сообщений, содержимое файлов, имена файлов и метаданные вложений \
+шифруются на устройствах участников. Сервер не хранит их в открытом виде и \
+не может прочитать. Ключи расшифровки остаются на устройствах.\n\n\
+## 2. Какие данные видит узел\n\n\
+- учётные данные: никнейм, хеш пароля, идентификаторы устройств и сессий;\n\
+- служебные метаданные: участники и чаты, время отправки и доставки, \
+  размер зашифрованных файлов, состояние прочтения;\n\
+- технические журналы: адрес подключения, время запросов, коды ошибок;\n\
+- зашифрованные файлы — временно или в пределах политики хранения узла.\n\n\
+## 3. Зачем это нужно\n\n\
+Только для работы сервиса: аутентификация, доставка сообщений и файлов, \
+борьба со спамом, диагностика сбоев и выполнение требований оператора узла. \
+Данные не продаются и не передаются третьим лицам, кроме случаев, прямо \
+предусмотренных законом.\n\n\
+## 4. Срок хранения\n\n\
+Оператор задаёт политику хранения: узел может удалять зашифрованные файлы по \
+сроку или при заполнении диска. Служебные записи и журналы хранятся \
+ограниченное время, необходимое для работы и безопасности.\n\n\
+## 5. Ваши действия\n\n\
+Вы можете изменить профиль, выйти со всех устройств, удалить переписку у себя \
+и запросить у оператора удаление учётной записи. Помните, что собеседник \
+хранит свою копию переписки на своём устройстве.\n\n\
+## 6. Контакт\n\n\
+Вопросы по обработке данных — оператору узла по контакту, указанному в \
+описании узла.\n";
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Legal {
+    #[serde(default)]
+    pub terms_markdown: String,
+    #[serde(default)]
+    pub privacy_markdown: String,
+    #[serde(default)]
+    pub contact: String,
+    /// Monotonic document version, bumped by the server when the body changes.
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub require_acceptance: bool,
+}
+
+impl Default for Legal {
+    fn default() -> Self {
+        Self {
+            terms_markdown: DEFAULT_TERMS_MARKDOWN.to_string(),
+            privacy_markdown: DEFAULT_PRIVACY_MARKDOWN.to_string(),
+            contact: String::new(),
+            version: 1,
+            require_acceptance: false,
+        }
+    }
+}
+
+impl Legal {
+    pub fn has_terms(&self) -> bool {
+        !self.terms_markdown.trim().is_empty()
+    }
+
+    pub fn has_privacy(&self) -> bool {
+        !self.privacy_markdown.trim().is_empty()
+    }
+
+    fn has_documents(&self) -> bool {
+        self.has_terms() || self.has_privacy()
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.terms_markdown.len() <= 32_768
+            && self.privacy_markdown.len() <= 32_768
+            && self.contact.chars().count() <= 256
+            && !self.contact.chars().any(char::is_control)
+            // Requiring acceptance of nothing would lock every new account out.
+            && (!self.require_acceptance || self.has_documents())
+    }
+
+    /// Stored values are normalised on read: a node without documents cannot
+    /// demand acceptance, and a zero version becomes the first published one.
+    fn normalize(mut self) -> Self {
+        self.contact = self.contact.trim().to_string();
+        if !self.has_documents() {
+            self.require_acceptance = false;
+            self.version = 0;
+        } else if self.version == 0 {
+            self.version = 1;
+        }
+        self
+    }
+
+    pub fn summary(&self) -> messeger_shared::LegalSummary {
+        messeger_shared::LegalSummary {
+            version: self.version,
+            require_acceptance: self.require_acceptance,
+            has_terms: self.has_terms(),
+            has_privacy: self.has_privacy(),
+            contact: self.contact.clone(),
+        }
+    }
+
+    pub fn documents(&self) -> messeger_shared::LegalDocuments {
+        messeger_shared::LegalDocuments {
+            version: self.version,
+            require_acceptance: self.require_acceptance,
+            contact: self.contact.clone(),
+            terms_markdown: self.terms_markdown.clone(),
+            privacy_markdown: self.privacy_markdown.clone(),
+        }
+    }
+
+    /// True when the published document bodies differ. Only a change here
+    /// forces every account to accept the new version again.
+    pub fn body_changed(&self, other: &Legal) -> bool {
+        self.terms_markdown != other.terms_markdown
+            || self.privacy_markdown != other.privacy_markdown
+    }
+}
+
+pub(crate) fn current_legal(conn: &Connection) -> DbResult<Legal> {
+    let stored: Option<Legal> = read(conn, LEGAL_KEY)?;
+    Ok(stored.unwrap_or_default().normalize())
+}
+
+/// Read the legal documents; an unreadable row falls back to the templates
+/// instead of failing a public endpoint that must never be unavailable.
+pub fn legal(db: &Db) -> DbResult<Legal> {
+    current_legal(&db.conn())
+}
+
+pub(crate) fn save_legal(conn: &Connection, legal: &Legal) -> DbResult<()> {
+    save(conn, LEGAL_KEY, legal)
+}
+
+/// The version an update should publish. A body change always moves the
+/// version forward; an unchanged body keeps it, so toggling the acceptance
+/// switch alone does not force everybody to re-read the documents.
+pub(crate) fn next_legal_version(current: &Legal, incoming: &Legal, requested: u32) -> u32 {
+    let base = current.version.max(requested).max(1);
+    if current.body_changed(incoming) {
+        base.max(current.version.saturating_add(1))
+    } else {
+        base
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Rule {

@@ -375,7 +375,7 @@ export default function NodeConnectScreen({
                     : "Только по приглашениям"}
               </span>
             </div>
-            <NodePackSummary base={result.url} branding={publicPack?.branding} policies={publicPack?.policies} />
+            <NodePackSummary base={result.url} branding={publicPack?.branding} policies={publicPack?.policies} legal={result.info.legal} />
 
             <div className="node-fingerprint-row">
               <span className="muted small">Отпечаток ключа</span>

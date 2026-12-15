@@ -767,6 +767,14 @@ impl Db {
             "dm_privacy",
             "TEXT NOT NULL DEFAULT 'everyone'",
         )?;
+        // Stage 6: accepted node legal documents (ToS / Privacy Policy).
+        ensure_column(
+            &conn,
+            "users",
+            "legal_accepted_version",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&conn, "users", "legal_accepted_at", "INTEGER")?;
         ensure_column(
             &conn,
             "chat_members",
@@ -851,7 +859,8 @@ impl Db {
         let row = conn
             .query_row(
                 "SELECT id, username, display_name, created_at, public_key, is_server_admin,
-                        avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy
+                        avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy,
+                        legal_accepted_version, legal_accepted_at
                  FROM users WHERE username = ?1",
                 params![username],
                 map_user,
@@ -869,10 +878,11 @@ impl Db {
         let row = conn
             .query_row(
                 "SELECT id, username, display_name, created_at, public_key, is_server_admin,
-                        avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy, password_hash
+                        avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy,
+                        legal_accepted_version, legal_accepted_at, password_hash
                  FROM users WHERE username = ?1",
                 params![username],
-                |r| Ok((map_user(r)?, r.get(12)?)),
+                |r| Ok((map_user(r)?, r.get(14)?)),
             )
             .optional()?;
         Ok(row)
@@ -883,7 +893,8 @@ impl Db {
         let row = conn
             .query_row(
                 "SELECT id, username, display_name, created_at, public_key, is_server_admin,
-                        avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy
+                        avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy,
+                        legal_accepted_version, legal_accepted_at
                  FROM users WHERE id = ?1",
                 params![id],
                 map_user,
@@ -941,11 +952,15 @@ impl Db {
             public_key,
             invited_by_code,
             None,
+            0,
         )
     }
 
     /// Account creation with a hard maximum checked while holding the same
     /// SQLite transaction that inserts the row (prevents concurrent overrun).
+    /// `legal_accepted_version` records the node documents accepted in the
+    /// registration form (`0` = nothing accepted).
+    #[allow(clippy::too_many_arguments)]
     pub fn register_user_limited(
         &self,
         username: &str,
@@ -954,6 +969,7 @@ impl Db {
         public_key: Option<&str>,
         invited_by_code: Option<&str>,
         max_users: Option<u32>,
+        legal_accepted_version: u32,
     ) -> DbResult<UserDto> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
@@ -976,6 +992,8 @@ impl Db {
             return Err(DbError::Invalid("max_users_reached".into()));
         }
         let is_admin = count == 0;
+        let now = now_ms();
+        let legal_accepted_at = (legal_accepted_version > 0).then_some(now);
         let user = UserDto {
             id: uuid::Uuid::new_v4().to_string(),
             username: username.to_string(),
@@ -984,7 +1002,7 @@ impl Db {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(username)
                 .to_string(),
-            created_at: now_ms(),
+            created_at: now,
             public_key: public_key.map(|s| s.to_string()),
             is_server_admin: is_admin,
             avatar_id: None,
@@ -993,12 +1011,15 @@ impl Db {
             read_receipts_enabled: true,
             discoverable: false,
             dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
+            legal_accepted_version,
+            legal_accepted_at,
         };
         tx.execute(
             "INSERT INTO users
                 (id, username, display_name, created_at, last_seen_at, public_key,
-                 password_hash, is_server_admin, invited_by_code)
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8)",
+                 password_hash, is_server_admin, invited_by_code,
+                 legal_accepted_version, legal_accepted_at)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 user.id,
                 user.username,
@@ -1008,10 +1029,22 @@ impl Db {
                 password_hash,
                 i64::from(user.is_server_admin),
                 invited_by_code,
+                i64::from(legal_accepted_version),
+                legal_accepted_at,
             ],
         )?;
         tx.commit()?;
         Ok(user)
+    }
+
+    /// Record acceptance of the current node legal documents.
+    pub fn accept_legal(&self, user_id: &str, version: u32) -> DbResult<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE users SET legal_accepted_version=?1, legal_accepted_at=?2 WHERE id=?3",
+            params![i64::from(version), now_ms(), user_id],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Store a new Argon2 hash for an existing account.
@@ -1754,6 +1787,8 @@ impl Db {
             read_receipts_enabled: true,
             discoverable: false,
             dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
+            legal_accepted_version: 0,
+            legal_accepted_at: None,
         };
         tx.execute(
             "INSERT INTO users
@@ -1825,6 +1860,8 @@ impl Db {
             read_receipts_enabled: true,
             discoverable: false,
             dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
+            legal_accepted_version: 0,
+            legal_accepted_at: None,
         };
         let conn = self.conn();
         conn.execute(
@@ -1940,7 +1977,8 @@ impl Db {
             .query_row(
                 "SELECT u.id, u.username, u.display_name, u.created_at, u.public_key,
                         u.is_server_admin, u.avatar_id, u.avatar_hash, u.bio,
-                        u.read_receipts_enabled, u.discoverable, u.dm_privacy
+                        u.read_receipts_enabled, u.discoverable, u.dm_privacy,
+                        u.legal_accepted_version, u.legal_accepted_at
                  FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.token = ?1 AND (s.expires_at IS NULL OR s.expires_at > ?2)",
                 params![token, now_ms()],
@@ -6232,7 +6270,8 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT u.id, u.username, u.display_name, u.created_at, u.public_key,
                     u.is_server_admin, u.avatar_id, u.avatar_hash, u.bio,
-                    u.read_receipts_enabled, u.discoverable, u.dm_privacy
+                    u.read_receipts_enabled, u.discoverable, u.dm_privacy,
+                    u.legal_accepted_version, u.legal_accepted_at
                FROM users u
               WHERE u.remote_node_id IS NULL AND u.discoverable = 1
               ORDER BY u.username LIMIT ?1",
@@ -6297,7 +6336,8 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT u.id, u.username, u.display_name, u.created_at, u.public_key,
                     u.is_server_admin, u.avatar_id, u.avatar_hash, u.bio,
-                    u.read_receipts_enabled, u.discoverable, u.dm_privacy
+                    u.read_receipts_enabled, u.discoverable, u.dm_privacy,
+                    u.legal_accepted_version, u.legal_accepted_at
                FROM users u
               WHERE u.id <> ?1
                 AND u.remote_node_id IS NULL
@@ -6580,6 +6620,8 @@ fn map_user(r: &Row<'_>) -> rusqlite::Result<UserDto> {
         dm_privacy: r
             .get::<_, Option<String>>(11)?
             .unwrap_or_else(|| messeger_shared::DM_PRIVACY_EVERYONE.to_string()),
+        legal_accepted_version: r.get::<_, Option<i64>>(12)?.unwrap_or(0).max(0) as u32,
+        legal_accepted_at: r.get::<_, Option<i64>>(13)?,
     })
 }
 

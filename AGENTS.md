@@ -37,7 +37,7 @@
 | **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | **3A, 3B сделано**: федеративные E2EE-группы по модели Owner-Node (`group.*`, ротация ключей, медиа между узлами); федеративные звонки 1-на-1 через быстрый S2S-канал и групповые звонки на SFU узла-владельца; админ-панель — далее |
 | **4** | Переносимая личность и доступность домашних узлов | **4A, 4B сделано**: `IdentityRootKey`, `MigrationCert`, зашифрованный снимок и переезд между узлами; исходящий туннель к дружественному VPS для узлов за CGNAT. Подписанные релизы, `latest.json` и автообновления — отдельная задача. |
 | **5** | Гостевые ссылки, политики узла, аудит и «Админ-пак» | **сделано**: гостевой вход в активные комнаты SFU, правила федерации и лимиты, журнал администратора, пресеты и брендинг (§7.11) |
-| **6** | Публичный релиз: сайт и документация, миграция с чужих серверов, аудит безопасности | — |
+| **6** | Публичный релиз: правовые документы узла, независимые обновления, релизный конвейер и документация | **сделано**: ToS/Privacy и согласие, `latest.json` и автообновления Desktop/Android/PWA, `Release` workflow, `SECURITY.md`, `RELEASE_CHECKLIST.md`; аудит безопасности — при подготовке тега |
 
 Правило этапа 0: **не менять протокол и крипто**, только идентификаторы,
 дефолты и тексты. Всё, что уже работает (E2E, звонки, медиа, поиск),
@@ -962,6 +962,68 @@ pnpm build:web      # dist-web/ для PWA
   Нативный `node_management` — async + blocking, фиксированный список путей.
 * Проверки: `cargo test -p messeger-server --test stage5_policies_and_guests`,
   `guestLinks.test.mjs`, `guestRender.test.mjs`, `pack.test.mjs`, `nodeSetup.test.mjs`.
+
+### 7.12 Правовые документы и независимые обновления (этап 6)
+
+* **Правовые документы узла.** `node_settings.legal` (через
+  `policies::LEGAL_KEY`) хранит `terms_markdown`, `privacy_markdown`,
+  `contact`, `require_acceptance`, `version`. `version` принадлежит серверу:
+  PATCH игнорирует присланную версию и увеличивает её только при изменении
+  тела (`next_legal_version`). RU-шаблоны разделяют ответственность оператора
+  узла и автора ПО. `require_acceptance` по умолчанию `false`, пресет
+  «Публичный узел» включает его.
+* Публично `GET /api/node/legal` (`LegalDocuments`); документы также
+  проксируются мостом под `/bridge/<node_id>/api/node/legal`. Админски
+  `GET|PATCH /api/admin/legal` (тело — `Legal`), запись `legal.update` в
+  `admin_audit_log`. `GET /api/node/info` добавляет `legal` (сводку) и
+  подписывает четырёхчастный `svyaz-node-profile-v1`
+  (`signature|policies|branding|legal`); старые клиенты проверяют три части.
+  Правовые документы входят в `GET /api/admin/pack/export` / `import`
+  (`Pack.legal` — `Option<Legal>`: экспорт stage 5 не затирает документы
+  шаблонами), импорт транзакционный и аудируется.
+* **Согласие.** `users.legal_accepted_version` / `legal_accepted_at`
+  (аддитивная миграция, `UserDto`). При `require_acceptance=true`
+  `POST /api/auth/register` требует `accepted_legal_version`, равный текущей
+  версии, иначе `400 legal_acceptance_required`; `POST
+  /api/account/accept-legal { version }` принимает только текущую версию
+  (`409 legal_version_mismatch`).
+* **Проверка обновлений узла.** `GET /api/admin/update-check` — только по
+  действию админа, фоновых запросов нет. `ServerConfig.update_feed_url`
+  (env `SVYAZ_UPDATE_FEED_URL`) по умолчанию
+  `DEFAULT_UPDATE_FEED_URL` = GitHub Releases `latest.json`. Правила:
+  строго `https://`, без credentials, редиректы перепроверяются, SSRF-фильтр
+  (`update_allow_private_net` — только тесты/разработка, env
+  `SVYAZ_UPDATE_ALLOW_PRIVATE_NET`), лимит 512 КиБ. Секция `server` (или
+  корень) даёт `version`/`notes`/`url`/`sha256`; ответ
+  `UpdateCheckResponse { current_version, latest_version, update_available,
+  release_url, notes, sha256 }`.
+* **Манифест `latest.json`** — формат Tauri updater (`version`, `notes`,
+  `pub_date`, `platforms` с `signature`/`url`) плюс секции `server` и
+  `android` (`version`, `url`, `sha256`, `notes`). Собирается
+  `scripts/release-manifest.mjs` из артефактов workflow. Клиентский
+  `apps/client/src/updateFeed.ts` чист: `parseUpdateManifest` (semver,
+  HTTPS, sha256), `pickManifestAsset`, `resolveAppUpdate` (только строго
+  новее), `isInstallableAsset`; тесты — `updateFeed.test.mjs`.
+* **Desktop.** `tauri.conf.json plugins.updater` содержит placeholder
+  `pubkey` и default `endpoints` (локальные build/check не падают; оператор
+  заменяет ключ). Tauri-команда `check_app_update` (`async`, GET манифеста) и
+  `download_app_update` (`Engine::download_update_from`: абсолютный URL,
+  только HTTPS или loopback, безопасное имя, SHA-256). Настройки «О приложении
+  и обновлениях»: тумблер автопроверки (`auto_update_check=0` — ноль фоновых
+  запросов), источник `update_feed_url`, версии, notes, sha256, установка.
+* **Android.** Та же проверка по манифесту; APK показывается с SHA-256 и
+  скачивается по HTTPS через системный браузер. **PWA** — плашка «Доступна
+  новая версия» по событию `svyaz-node-sw-update` (`skipWaiting` + reload).
+* **Релиз.** `.github/workflows/release.yml` по тегу `v*` (и
+  `workflow_dispatch`): Linux x86_64/aarch64, PWA-архив, Desktop Tauri,
+  Android APK, `SHA256SUMS.txt`, `latest.json`, публикация релиза. Desktop и
+  Android пропускаются, если нет подписных секретов, — форк без них не
+  падает. `SECURITY.md` — раскрытие уязвимостей и модель угроз (включая
+  границу моста §7.10 и DTLS-SRTP гостевых звонков);
+  `docs/RELEASE_CHECKLIST.md` — единый чек-лист тега.
+* Проверки: `cargo test -p messeger-server --test stage6_legal_and_updates`,
+  `updateFeed.test.mjs`, `stage6Legal.test.mjs`, `nodeSetup.test.mjs`
+  (4-частная подпись профиля).
 
 ## 8. Подсистемы
 

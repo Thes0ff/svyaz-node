@@ -20,6 +20,7 @@ async fn register_admin(client: &reqwest::Client, base: &str) -> LoginResponse {
     let resp = client
         .post(format!("{base}/api/auth/register"))
         .json(&RegisterRequest {
+            accepted_legal_version: None,
             identity_pubkey: None,
             identity_bind_timestamp: None,
             identity_bind_signature: None,

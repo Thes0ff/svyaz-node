@@ -189,7 +189,10 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
         str(args, "password"),
         optStr(args, "displayName"),
         optStr(args, "inviteCode"),
+        optNum(args, "acceptedLegalVersion") ?? null,
       );
+    case "accept_legal":
+      return engine.acceptLegal(num(args, "version"));
     case "setup_claim": {
       try {
         const user = await engine.setupClaim(

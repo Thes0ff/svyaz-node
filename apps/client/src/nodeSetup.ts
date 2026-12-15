@@ -47,13 +47,30 @@ export function inviteNodeAddress(raw: string): string | null {
   return null;
 }
 
-import type { Branding, PublicPolicies } from "./pack";
+import type { Branding, LegalSummary, PublicPolicies } from "./pack";
 
 export type RegistrationMode = "invite_only" | "open" | "closed";
 
 interface NodeProfile {
   branding?: Branding;
   policies?: PublicPolicies;
+  legal?: LegalSummary;
+}
+
+/** The public legal summary from the signed node profile; malformed input is dropped. */
+function readLegalSummary(raw: unknown): LegalSummary | undefined {
+  if (!isRecord(raw)) return undefined;
+  if (typeof raw.version !== "number" || !Number.isFinite(raw.version) || raw.version < 0) return undefined;
+  if (typeof raw.require_acceptance !== "boolean") return undefined;
+  if (typeof raw.has_terms !== "boolean" || typeof raw.has_privacy !== "boolean") return undefined;
+  if (typeof raw.contact !== "string") return undefined;
+  return {
+    version: Math.trunc(raw.version),
+    require_acceptance: raw.require_acceptance,
+    has_terms: raw.has_terms,
+    has_privacy: raw.has_privacy,
+    contact: raw.contact,
+  };
 }
 
 function readProfile(raw: unknown): NodeProfile {
@@ -66,7 +83,8 @@ function readProfile(raw: unknown): NodeProfile {
       typeof policies.guest_calls_enabled !== "boolean" || typeof policies.max_upload_mb !== "number" ||
       !["open", "invite_only", "closed"].includes(String(policies.registration_mode)) ||
       !["open", "allowlist", "blocklist", "disabled"].includes(String(policies.federation_policy))) return {};
-  return { branding, policies } as unknown as NodeProfile;
+  const legal = readLegalSummary(raw.legal);
+  return { branding, policies, ...(legal ? { legal } : {}) } as unknown as NodeProfile;
 }
 
 export interface NodeCapabilities {
@@ -496,10 +514,16 @@ export async function verifyNodeInfo(
   if (info.branding || info.policies || info.profile_signature) {
     const proof = base64ToBytes(info.profile_signature ?? "");
     const sorted = (value: object) => JSON.stringify(value, Object.keys(value).sort());
+    // Stage 6 nodes sign a fourth component: the legal summary. Nodes without
+    // documents still publish it (version 0), so a 3-part payload only verifies
+    // for an older server that never sent `legal` at all.
+    const payload = [
+      "svyaz-node-profile-v1", info.signature, info.policies && sorted(info.policies),
+      info.branding && sorted(info.branding),
+      ...(info.legal ? [sorted(info.legal)] : []),
+    ].join("\n");
     if (!info.policies || !info.branding || !proof || proof.length !== 64 ||
-        !(await verifyEd25519(publicKey, proof, utf8([
-          "svyaz-node-profile-v1", info.signature, sorted(info.policies), sorted(info.branding),
-        ].join("\n"))))) {
+        !(await verifyEd25519(publicKey, proof, utf8(payload)))) {
       throw new NodeSetupError("bad_signature", "Подпись настроек узла недействительна.");
     }
   }

@@ -3,6 +3,9 @@
 import { pageBridge } from "../nodeSetup";
 const HINT_KEY = "svyaz-node-install-hint-dismissed";
 
+/** Window event fired when a freshly deployed service worker took control. */
+export const SW_UPDATE_EVENT = "svyaz-node-sw-update";
+
 export function isTauriShell(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -23,9 +26,23 @@ export function registerServiceWorker(): void {
   if (pageBridge) document.querySelector('link[rel="manifest"]')?.setAttribute("href", `${pageBridge}/manifest.webmanifest`);
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
   const start = () => {
+    // Only a page that already had a controller can see a real update: the very
+    // first activation must not pop the banner on a fresh install.
+    const hadController = Boolean(navigator.serviceWorker.controller);
     navigator.serviceWorker
       .register("/sw.js", { scope: "/" })
       .then((registration) => {
+        if (hadController) {
+          registration.addEventListener("updatefound", () => {
+            const worker = registration.installing;
+            if (!worker) return;
+            worker.addEventListener("statechange", () => {
+              if (worker.state === "installed") {
+                window.dispatchEvent(new CustomEvent(SW_UPDATE_EVENT));
+              }
+            });
+          });
+        }
         // iOS standalone apps are resumed, not relaunched, and WebKit rarely
         // re-checks the worker on its own: ask on every return to the app so a
         // new release is not stuck behind the old cached bundle.

@@ -4221,6 +4221,139 @@ button.link:hover:not(:disabled) {
   overflow-wrap: anywhere;
 }
 
+/* stage 6: node legal documents and the independent update surfaces */
+.legal-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.legal-links.compact {
+  margin-top: 6px;
+  font-size: 0.92em;
+}
+
+.legal-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--accent-2, #7cb7ff);
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+
+.legal-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 10px 0 4px;
+  font-size: 0.94em;
+  line-height: 1.35;
+}
+
+.legal-consent input {
+  margin-top: 2px;
+  flex: 0 0 auto;
+}
+
+.legal-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 14px;
+  font-size: 0.92em;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.legal-banner-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.modal-backdrop.legal-modal {
+  padding-top: calc(24px + var(--titlebar-height, 0px));
+}
+
+.legal-modal-card {
+  width: min(780px, 94vw);
+  max-height: min(82dvh, calc(100dvh - 64px - var(--titlebar-height, 0px)));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.legal-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.legal-modal-meta {
+  opacity: 0.8;
+}
+
+.legal-doc-body {
+  overflow-y: auto;
+  padding-right: 6px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.legal-doc-body h1,
+.legal-doc-body h2,
+.legal-doc-body h3,
+.legal-doc-body h4 {
+  margin: 14px 0 6px;
+  font-size: 1.02em;
+}
+
+.legal-doc-body p {
+  margin: 6px 0;
+  white-space: pre-wrap;
+}
+
+.legal-doc-body blockquote {
+  margin: 6px 0;
+  padding-left: 10px;
+  border-left: 3px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--muted);
+}
+
+.legal-doc-bullet {
+  padding-left: 12px;
+  text-indent: -12px;
+  margin: 3px 0;
+}
+
+.web-update-banner {
+  position: fixed;
+  left: 50%;
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 10px 14px;
+  max-width: calc(100vw - 24px);
+  border-radius: 12px;
+  background: var(--panel, #23252b);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  font-size: 0.92em;
+}
+
+.web-update-banner span {
+  min-width: 0;
+}
+
 /* emoji picker */
 .emoji-toggle.active {
   background: color-mix(in srgb, var(--accent) 24%, transparent);

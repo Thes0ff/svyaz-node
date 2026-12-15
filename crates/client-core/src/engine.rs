@@ -1860,11 +1860,28 @@ impl Engine {
         display_name: Option<&str>,
         invite_code: Option<&str>,
     ) -> Result<UserDto, EngineError> {
+        self.register_with_legal(username, password, display_name, invite_code, None)
+            .await
+    }
+
+    /// Register and, when the node requires it, record the accepted legal
+    /// document version in the same request. `accepted_legal_version` is the
+    /// `legal.version` from `GET /api/node/info`; the node rejects the account
+    /// with `legal_acceptance_required` when it is missing or stale.
+    pub async fn register_with_legal(
+        &self,
+        username: &str,
+        password: &str,
+        display_name: Option<&str>,
+        invite_code: Option<&str>,
+        accepted_legal_version: Option<u32>,
+    ) -> Result<UserDto, EngineError> {
         let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
         let resp = self
             .http
             .post(self.url("/api/auth/register"))
             .json(&RegisterRequest {
+                accepted_legal_version,
                 identity_pubkey: pubkey,
                 identity_bind_timestamp: timestamp,
                 identity_bind_signature: signature,
@@ -2959,7 +2976,8 @@ impl Engine {
         };
         let segments: Vec<_> = path.split('/').collect();
         let allowed = match (method, segments.as_slice()) {
-            ("GET" | "PATCH", ["", "api", "admin", "policies" | "branding"])
+            ("GET" | "PATCH", ["", "api", "admin", "policies" | "branding" | "legal"])
+            | ("GET", ["", "api", "admin", "update-check"])
             | ("GET" | "POST" | "DELETE", ["", "api", "admin", "federation", "rules"])
             | ("GET", ["", "api", "admin", "pack", "export"])
             | (
@@ -3990,6 +4008,21 @@ impl Engine {
         Ok(user)
     }
 
+    /// `POST /api/account/accept-legal` — record the accepted document version.
+    /// The server compares it with the current `legal_version`, so a stale UI
+    /// gets `409 legal_version_mismatch` instead of silently accepting an
+    /// outdated text.
+    pub async fn accept_legal(&self, version: u32) -> Result<UserDto, EngineError> {
+        let resp = self
+            .authed(self.http.post(self.url("/api/account/accept-legal")))?
+            .json(&messeger_shared::AcceptLegalRequest { version })
+            .send()
+            .await?;
+        let user: UserDto = parse_json(resp).await?;
+        *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(user.clone());
+        Ok(user)
+    }
+
     // -- local PIN lock ----------------------------------------------------
 
     pub fn pin_enabled(&self) -> Result<bool, EngineError> {
@@ -4205,6 +4238,152 @@ impl Engine {
             total: if total > 0 { total } else { downloaded },
         });
         Ok(path)
+    }
+
+    /// Download an installer from an **absolute** URL published in the
+    /// independent release manifest (`latest.json`), verifying its SHA-256.
+    ///
+    /// Only `https://` is accepted in release builds; plain `http://` is
+    /// limited to a loopback dev host so a local test feed keeps working. The
+    /// file name is sanitised because the manifest is not a trusted path source.
+    pub async fn download_update_from(
+        &self,
+        url: &str,
+        filename: &str,
+        sha256: &str,
+    ) -> Result<PathBuf, EngineError> {
+        let name = filename.trim();
+        if !Self::safe_update_filename(name) {
+            return Err(EngineError::Other(
+                "недопустимое имя файла обновления".into(),
+            ));
+        }
+        let parsed = reqwest::Url::parse(url.trim())
+            .map_err(|_| EngineError::Other("недопустимый адрес обновления".into()))?;
+        let loopback = matches!(
+            parsed.host_str(),
+            Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+        );
+        if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback)) {
+            return Err(EngineError::Other(
+                "обновления загружаются только по HTTPS".into(),
+            ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(EngineError::Other("недопустимый адрес обновления".into()));
+        }
+        let mut resp = self.http.get(parsed).send().await?;
+        if !resp.status().is_success() {
+            return Err(EngineError::Other(format!(
+                "загрузка обновления: HTTP {}",
+                resp.status()
+            )));
+        }
+        let dir = self.cfg.profile_dir.join("updates");
+        tokio::fs::create_dir_all(&dir).await?;
+        let path = dir.join(name);
+        let tmp = dir.join(format!("{name}.part"));
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let _ = self.events.send(EngineEvent::UpdateProgress {
+            downloaded,
+            total: 0,
+        });
+        while let Some(chunk) = resp.chunk().await? {
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+            let _ = self.events.send(EngineEvent::UpdateProgress {
+                downloaded,
+                total: 0,
+            });
+        }
+        file.flush().await?;
+        drop(file);
+        let digest = hex::encode(hasher.finalize());
+        if !sha256.trim().is_empty() && !digest.eq_ignore_ascii_case(sha256.trim()) {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(EngineError::Other(
+                "контрольная сумма обновления не совпадает".into(),
+            ));
+        }
+        tokio::fs::rename(&tmp, &path).await?;
+        Ok(path)
+    }
+
+    /// Fetch the independent release manifest (`latest.json`) without trusting
+    /// it: **https only** (plain `http` solely for a loopback dev feed), no
+    /// credentials, one revalidated redirect and a 512 KiB cap. The returned
+    /// text is parsed by `updateFeed.ts`, which also compares versions.
+    pub async fn fetch_update_manifest(&self, url: &str) -> Result<String, EngineError> {
+        const MAX_BYTES: usize = 512 * 1024;
+        let parsed = reqwest::Url::parse(url.trim())
+            .map_err(|_| EngineError::Other("недопустимый адрес ленты обновлений".into()))?;
+        let loopback = matches!(
+            parsed.host_str(),
+            Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+        );
+        if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback)) {
+            return Err(EngineError::Other(
+                "лента обновлений должна быть HTTPS".into(),
+            ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(EngineError::Other(
+                "недопустимый адрес ленты обновлений".into(),
+            ));
+        }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|error| EngineError::Other(error.to_string()))?;
+        let resp = client
+            .get(parsed)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|_| {
+                EngineError::Other("не удалось проверить обновления: нет связи с лентой".into())
+            })?;
+        if !resp.status().is_success() {
+            return Err(EngineError::Other(format!(
+                "лента обновлений ответила HTTP {}",
+                resp.status()
+            )));
+        }
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_BYTES as u64)
+        {
+            return Err(EngineError::Other(
+                "манифест обновлений слишком большой".into(),
+            ));
+        }
+        let final_url = resp.url().clone();
+        let final_loopback = matches!(
+            final_url.host_str(),
+            Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+        );
+        if !(final_url.scheme() == "https" || (final_url.scheme() == "http" && final_loopback)) {
+            return Err(EngineError::Other(
+                "лента обновлений перенаправила на небезопасный адрес".into(),
+            ));
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() > MAX_BYTES {
+            return Err(EngineError::Other(
+                "манифест обновлений слишком большой".into(),
+            ));
+        }
+        let text = String::from_utf8(bytes.to_vec())
+            .map_err(|_| EngineError::Other("манифест обновлений повреждён".into()))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| EngineError::Other("манифест обновлений повреждён".into()))?;
+        if !value.is_object() {
+            return Err(EngineError::Other("манифест обновлений повреждён".into()));
+        }
+        Ok(text)
     }
 
     /// Save the installer only inside `<profile>/updates`; the manifest is fed by
@@ -9510,6 +9689,8 @@ mod tests {
             read_receipts_enabled: true,
             discoverable: false,
             dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
+            legal_accepted_version: 0,
+            legal_accepted_at: None,
         };
         *engine.token.write().unwrap() = Some(token.clone());
         *engine.me.write().unwrap() = Some(user);

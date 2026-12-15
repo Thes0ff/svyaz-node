@@ -151,6 +151,7 @@ async fn register_with_root(
     let response = client
         .post(format!("{}/api/auth/register", node.base))
         .json(&RegisterRequest {
+            accepted_legal_version: None,
             identity_pubkey: Some(root.public_b64()),
             identity_bind_timestamp: Some(timestamp),
             identity_bind_signature: Some(signature),

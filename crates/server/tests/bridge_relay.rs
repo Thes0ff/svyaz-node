@@ -1,7 +1,7 @@
 //! Three actual listeners; only admin bootstrap uses the private home address.
 include!("common/federated_pair.rs");
 use futures_util::StreamExt;
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[tokio::test]
 async fn bridge_relay() {
@@ -80,6 +80,20 @@ async fn bridge_relay() {
         .unwrap();
     federation::verify_node_info(&signed).unwrap();
     assert_eq!(signed.node_id, home.node_id());
+    // Stage 6: the public legal documents are proxied through the same bridge
+    // prefix as every other `/api/*` route.
+    let legal: Value = client
+        .get(format!("{}/api/node/legal", home.base))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(legal["terms_markdown"].as_str().unwrap().contains("Связь"));
+    assert!(legal["version"].as_u64().unwrap() >= 1);
     assert_eq!(home.state.network.snapshot().reachability, "public_bridge");
     assert_eq!(home.state.advertised_url(), home.base);
     assert_ne!(
