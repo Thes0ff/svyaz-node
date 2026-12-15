@@ -1322,8 +1322,12 @@ pub struct MigrationNodeStatus {
     pub node_id: String,
     #[serde(default)]
     pub node_name: String,
-    /// `confirmed` (delivered) or `queued` (still in the federation outbox).
+    /// `confirmed` (delivered), `queued` (still in the federation outbox),
+    /// `rejected` (the peer answered 4xx) or `failed` (delivery error).
     pub status: String,
+    /// Human-readable delivery error for `rejected` / `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// `POST /api/account/migrate-out` reply.

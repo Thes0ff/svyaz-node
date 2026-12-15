@@ -301,6 +301,8 @@ function downloadTextFile(filename: string, content: string): void {
 function migrationStatusLabel(status: string): string {
   if (status === "confirmed") return "подтверждено";
   if (status === "queued") return "в очереди на доставку";
+  if (status === "rejected") return "отклонено узлом";
+  if (status === "failed") return "ошибка доставки";
   return status;
 }
 
@@ -313,8 +315,10 @@ function MigrationNodeList({ nodes }: { nodes: MigrationNodeStatus[] }) {
           <span>{node.node_name || node.node_id}</span>
           <span
             className={`security-badge ${node.status === "confirmed" ? "on" : "off"}`}
+            title={node.message ?? undefined}
           >
             {migrationStatusLabel(node.status)}
+            {node.message ? `: ${node.message}` : ""}
           </span>
         </li>
       ))}

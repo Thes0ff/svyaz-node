@@ -238,8 +238,10 @@ export interface PortableIdentityRoot {
 export interface MigrationNodeStatus {
   node_id: string;
   node_name: string;
-  /** `confirmed` (delivered) or `queued` (still in the federation outbox). */
+  /** `confirmed`, `queued`, `rejected` (peer answered 4xx) or `failed`. */
   status: string;
+  /** Human-readable delivery error for `rejected` / `failed`. */
+  message?: string;
 }
 
 /** A peer node hint supplied by the client during a migration. */

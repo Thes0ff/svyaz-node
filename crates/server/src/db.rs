@@ -1541,6 +1541,90 @@ impl Db {
         Ok(())
     }
 
+    /// Active direct chats between a local user who is migrating away and
+    /// local interlocutors on this node (`request_state = 'none'` on both
+    /// sides). Returns `(chat_id, local_peer_user_id)` pairs.
+    pub fn active_local_direct_chats(&self, user_id: &str) -> DbResult<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT c.id, peer.user_id
+               FROM chats c
+               JOIN chat_members me ON me.chat_id = c.id AND me.user_id = ?1
+               JOIN chat_members peer ON peer.chat_id = c.id AND peer.user_id <> ?1
+               JOIN users u ON u.id = peer.user_id AND u.remote_node_id IS NULL
+              WHERE c.kind = 'direct'
+                AND me.request_state = 'none'
+                AND peer.request_state = 'none'
+                AND (SELECT COUNT(*) FROM chat_members m WHERE m.chat_id = c.id) = 2
+              ORDER BY c.last_message_at DESC, c.id ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Federated group projections where this local user is still a member.
+    pub fn federated_group_chats_for_user(&self, user_id: &str) -> DbResult<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT c.id FROM chats c
+               JOIN chat_members cm ON cm.chat_id = c.id AND cm.user_id = ?1
+              WHERE c.kind = 'group' AND c.owner_node_id IS NOT NULL
+              ORDER BY c.id ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| r.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Move one chat membership row from a local account to its new remote
+    /// shadow, preserving read marks and history. Returns `true` when a row was
+    /// actually moved (so repeated migration notifications stay idempotent).
+    pub fn transfer_chat_member(
+        &self,
+        chat_id: &str,
+        from_user_id: &str,
+        to_user_id: &str,
+    ) -> DbResult<bool> {
+        if from_user_id == to_user_id {
+            return Ok(false);
+        }
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let row: Option<(i64, String, i64, i64)> = tx
+            .query_row(
+                "SELECT joined_at, role, last_read_seq, cleared_before_seq
+                   FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+                params![chat_id, from_user_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((joined_at, role, last_read_seq, cleared_before_seq)) = row else {
+            return Ok(false);
+        };
+        tx.execute(
+            "INSERT OR REPLACE INTO chat_members
+                (chat_id, user_id, joined_at, role, request_state, last_read_seq, cleared_before_seq)
+             VALUES (?1, ?2, ?3, ?4, 'none', ?5, ?6)",
+            params![
+                chat_id,
+                to_user_id,
+                joined_at,
+                role,
+                last_read_seq,
+                cleared_before_seq
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM chat_members WHERE chat_id = ?1 AND user_id = ?2 AND user_id <> ?3",
+            params![chat_id, from_user_id, to_user_id],
+        )?;
+        tx.execute(
+            "UPDATE chats SET request_pow = NULL WHERE id = ?1",
+            params![chat_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Map a canonical federated chat id to the existing local chat row that
     /// carries its history after a contact migration.
     pub fn local_chat_for_alias(&self, canonical_chat_id: &str) -> DbResult<Option<String>> {
@@ -6011,6 +6095,19 @@ impl Db {
     pub fn federation_inbox_count(&self) -> DbResult<i64> {
         let conn = self.conn();
         Ok(conn.query_row("SELECT COUNT(*) FROM federation_inbox", [], |r| r.get(0))?)
+    }
+
+    /// Stored inbox payloads of one event type with their authenticated sender.
+    /// Used to recognise the same migration certificate announced by the other
+    /// legitimate node (old and new both fan it out).
+    pub fn federation_inbox_payloads(&self, event_type: &str) -> DbResult<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT sender_node_id, payload_json FROM federation_inbox
+              WHERE event_type = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![event_type], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn enqueue_federation_event(

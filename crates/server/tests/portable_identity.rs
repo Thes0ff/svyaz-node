@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use messeger_crypto::{
     encrypt_message, IdentityKeys, IdentityRootKey, MessagePayload, RecipientKey,
 };
@@ -34,9 +35,14 @@ use messeger_shared::{
     now_ms, ChatDto, ChatMemberKey, CreateChatRequest, CreateGroupChatRequest, E2eEnvelope,
     IdentityStatus, LoginResponse, MessageDto, MigrateInRequest, MigrateInResponse,
     MigrateOutRequest, MigrateOutResponse, MigrationCert, MigrationPeerHint, PowParamsResponse,
-    PowStamp, RegisterRequest, ResolveUserRequest, SendTextRequest, SetupClaimRequest,
+    PowStamp, RegisterRequest, ResolveUserRequest, SendTextRequest, ServerEvent, SetupClaimRequest,
 };
 use reqwest::StatusCode;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const PASSWORD: &str = "password-123";
 const EVENTS_PATH: &str = "/api/federation/v1/events";
@@ -1718,4 +1724,481 @@ async fn snapshot_import_before_setup_claim_then_migrate_in_restores_dm() {
         "после импорта снимка",
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Two-node migration of a local user with a local contact on the old node
+// ---------------------------------------------------------------------------
+
+async fn connect_ws(base: &str, token: &str) -> Ws {
+    let url = format!(
+        "{}/ws?token={}",
+        base.replacen("http://", "ws://", 1),
+        token
+    );
+    let (socket, _) = connect_async(url).await.expect("ws connect");
+    socket
+}
+
+async fn wait_contact_migrated(socket: &mut Ws, secs: u64) -> Option<(String, String, String)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(remaining, socket.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if let Ok(ServerEvent::ContactMigrated {
+                    chat_id,
+                    old_handle,
+                    new_handle,
+                    ..
+                }) = serde_json::from_str::<ServerEvent>(text.as_str())
+                {
+                    return Some((chat_id, old_handle, new_handle));
+                }
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => return None,
+            Ok(Some(Ok(_))) => continue,
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_contact_migration_rebinds_dm_and_preserves_history() {
+    let dir_old = tempfile::tempdir().expect("dir old");
+    let dir_new = tempfile::tempdir().expect("dir new");
+    let old_node = spawn(dir_old.path(), FederationMode::Allowlist, free_port()).await;
+    let new_node = spawn(dir_new.path(), FederationMode::Allowlist, free_port()).await;
+    trust_both(&old_node, &new_node);
+    let client = reqwest::Client::new();
+
+    // Alice and Bob are both local accounts on the old node with an established
+    // E2EE direct chat and history.
+    let root = IdentityRootKey::generate();
+    let alice_old = register_with_root(
+        &client,
+        &old_node,
+        "alice",
+        root.clone(),
+        "alice-old-device",
+    )
+    .await;
+    let bob = register_with_root(
+        &client,
+        &old_node,
+        "bob",
+        IdentityRootKey::generate(),
+        "bob-device",
+    )
+    .await;
+    let response = client
+        .post(format!("{}/api/chats", old_node.base))
+        .bearer_auth(&alice_old.login.token)
+        .json(&CreateChatRequest {
+            peer_username: "bob".to_string(),
+            pow: None,
+        })
+        .send()
+        .await
+        .expect("create local chat");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "create local chat: {}",
+        response.text().await.unwrap_or_default()
+    );
+    let chat: ChatDto = response.json().await.expect("local chat json");
+    let chat_id = chat.id.clone();
+    assert_eq!(chat.request_state, "none");
+    send_and_decrypt(
+        &client,
+        &old_node,
+        &alice_old,
+        &old_node,
+        &bob,
+        &chat_id,
+        "локальная история до переезда",
+    )
+    .await;
+
+    let mut bob_ws = connect_ws(&old_node.base, &bob.login.token).await;
+
+    // Alice restores the very same portable identity on the new node.
+    let alice_new = register_with_root(
+        &client,
+        &new_node,
+        "alice",
+        root.clone(),
+        "alice-new-device",
+    )
+    .await;
+    let cert = migration_cert(&root, "alice", &old_node, "alice", &new_node, 1);
+
+    // Old node signs and announces the move. Its local contact Bob must be
+    // rebound immediately even though Bob lives on that very node.
+    let response = client
+        .post(format!("{}/api/account/migrate-out", old_node.base))
+        .bearer_auth(&alice_old.login.token)
+        .json(&MigrateOutRequest { cert: cert.clone() })
+        .send()
+        .await
+        .expect("migrate-out request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "migrate-out: {}",
+        response.text().await.unwrap_or_default()
+    );
+    let _out: MigrateOutResponse = response.json().await.expect("migrate-out json");
+
+    // New node records the cert and notifies the old node as a peer hint.
+    let response = migrate_in(
+        &client,
+        &new_node,
+        &alice_new.login.token,
+        &cert,
+        vec![MigrationPeerHint {
+            node_id: old_node.node_id(),
+            base_url: old_node.base.clone(),
+        }],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "migrate-in: {}",
+        response.text().await.unwrap_or_default()
+    );
+    let migrated: MigrateInResponse = response.json().await.expect("migrate-in json");
+    assert_eq!(migrated.migration_seq, 1);
+    let old_status = migrated
+        .notified_nodes
+        .iter()
+        .find(|node| node.node_id == old_node.node_id())
+        .expect("old node is notified");
+    assert_eq!(
+        old_status.status, "confirmed",
+        "old node must accept identity.migrated without 409 identity_not_pinned: {:?}",
+        old_status
+    );
+
+    // Bob keeps his chat id/history and receives ContactMigrated.
+    let notified = wait_contact_migrated(&mut bob_ws, 15).await;
+    let (event_chat, old_handle, new_handle) = notified.expect("Bob must receive ContactMigrated");
+    assert_eq!(event_chat, chat_id);
+    assert_eq!(old_handle, format!("alice@{}", old_node.node_id()));
+    assert_eq!(new_handle, format!("alice@{}", new_node.node_id()));
+    let b_chat = wait_until(15, || async {
+        chats(&client, &old_node, &bob.login.token)
+            .await
+            .iter()
+            .any(|row| {
+                row.id == chat_id
+                    && row.peer_node_id.as_deref() == Some(new_node.node_id().as_str())
+                    && row.request_state == "none"
+            })
+    })
+    .await;
+    assert!(
+        b_chat,
+        "Bob's existing direct chat must rebind to alice@new without a request"
+    );
+    let shadow = old_node
+        .state
+        .db
+        .remote_user_by_handle(&new_node.node_id(), "alice")
+        .expect("query shadow")
+        .expect("old node must create the migrated shadow user");
+    assert_eq!(
+        shadow.identity_pubkey.as_deref(),
+        Some(root.public_b64().as_str())
+    );
+    let history = messages(&client, &old_node, &bob.login.token, &chat_id).await;
+    assert_eq!(history.len(), 1, "old history must stay intact for Bob");
+    assert_eq!(
+        decrypt_text(
+            &bob.identity,
+            history[0].e2e.as_ref().expect("envelope"),
+            &chat_id,
+            &bob.login.user.id,
+            &bob.device_id
+        ),
+        "локальная история до переезда"
+    );
+
+    // New node automatically restores the direct chat with bob@old without
+    // PoW or «Запросы», keeping the original local chat id for E2EE.
+    let new_chat = wait_until(25, || async {
+        chats(&client, &new_node, &alice_new.login.token)
+            .await
+            .iter()
+            .any(|row| {
+                row.id == chat_id
+                    && row.peer_node_id.as_deref() == Some(old_node.node_id().as_str())
+                    && row.request_state == "none"
+            })
+    })
+    .await;
+    assert!(
+        new_chat,
+        "new node must restore the direct chat with bob@old without a request"
+    );
+    let canonical = federation::federated_chat_id(
+        &format!("bob@{}", old_node.node_id()),
+        &format!("alice@{}", new_node.node_id()),
+    );
+    assert_eq!(
+        new_node
+            .state
+            .db
+            .local_chat_for_alias(&canonical)
+            .expect("query new alias"),
+        Some(chat_id.clone()),
+        "new canonical fed chat id must resolve to the original local chat"
+    );
+
+    // Two-way E2EE continues on the same chat id across the two nodes.
+    send_and_decrypt(
+        &client,
+        &new_node,
+        &alice_new,
+        &old_node,
+        &bob,
+        &chat_id,
+        "сообщение с нового узла после переезда",
+    )
+    .await;
+    send_and_decrypt(
+        &client,
+        &old_node,
+        &bob,
+        &new_node,
+        &alice_new,
+        &chat_id,
+        "ответ Боба со старого узла",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_identity_migrated_is_not_marked_confirmed() {
+    let dir_a = tempfile::tempdir().expect("dir a");
+    let dir_b = tempfile::tempdir().expect("dir b");
+    let dir_c = tempfile::tempdir().expect("dir c");
+    let a = spawn(dir_a.path(), FederationMode::Allowlist, free_port()).await;
+    let b = spawn(dir_b.path(), FederationMode::Allowlist, free_port()).await;
+    let c = spawn(dir_c.path(), FederationMode::Allowlist, free_port()).await;
+    trust_both(&a, &b);
+    trust_both(&b, &c);
+    trust_both(&a, &c);
+    let client = reqwest::Client::new();
+
+    let root = IdentityRootKey::generate();
+    let dave = register_with_root(&client, &c, "dave", root.clone(), "dave-c-device").await;
+    // B knows dave@A only as an unpinned contact: it must answer 409
+    // identity_not_pinned to the migration announcement.
+    b.state
+        .db
+        .ensure_remote_user_with_identity(
+            &a.node_id(),
+            "dave",
+            "Dave",
+            None,
+            &a.state.config.node_name,
+            &a.base,
+            now_ms(),
+            None,
+            0,
+        )
+        .expect("create unpinned shadow");
+
+    let cert = migration_cert(&root, "dave", &a, "dave", &c, 1);
+    let response = migrate_in(
+        &client,
+        &c,
+        &dave.login.token,
+        &cert,
+        vec![MigrationPeerHint {
+            node_id: b.node_id(),
+            base_url: b.base.clone(),
+        }],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "migrate-in: {}",
+        response.text().await.unwrap_or_default()
+    );
+    let migrated: MigrateInResponse = response.json().await.expect("migrate-in json");
+    let status = migrated
+        .notified_nodes
+        .iter()
+        .find(|node| node.node_id == b.node_id())
+        .expect("peer B is notified");
+    assert_ne!(
+        status.status, "confirmed",
+        "409 identity_not_pinned must never be reported as confirmed"
+    );
+    assert_eq!(status.status, "rejected");
+    assert!(
+        status
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("409")),
+        "rejection reason must be present: {:?}",
+        status.message
+    );
+
+    // The outbox record must not be marked delivered either.
+    let stats = c.state.db.federation_outbox_stats().expect("outbox stats");
+    assert_eq!(stats.delivered, 0, "rejected event must not be delivered");
+    assert!(stats.dead >= 1, "rejected event must be dead/failed");
+    let still_unpinned = b
+        .state
+        .db
+        .remote_user_by_handle(&a.node_id(), "dave")
+        .expect("query shadow")
+        .expect("shadow stays on old node");
+    assert!(still_unpinned.identity_pubkey.is_none());
+}
+
+#[tokio::test]
+async fn local_group_owner_migration_updates_group_without_identity_not_pinned() {
+    let dir_old = tempfile::tempdir().expect("dir old");
+    let dir_new = tempfile::tempdir().expect("dir new");
+    let old_node = spawn(dir_old.path(), FederationMode::Allowlist, free_port()).await;
+    let new_node = spawn(dir_new.path(), FederationMode::Allowlist, free_port()).await;
+    trust_both(&old_node, &new_node);
+    let client = reqwest::Client::new();
+
+    let root = IdentityRootKey::generate();
+    let alice_old = register_with_root(
+        &client,
+        &old_node,
+        "alice",
+        root.clone(),
+        "alice-old-device",
+    )
+    .await;
+    let carol = register_with_root(
+        &client,
+        &new_node,
+        "carol",
+        IdentityRootKey::generate(),
+        "carol-device",
+    )
+    .await;
+    let chat = create_federated_group(
+        &client,
+        &old_node,
+        &alice_old.login.token,
+        "Группа старого узла",
+        &[format!("carol@{}", new_node.node_id())],
+    )
+    .await;
+    let chat_id = chat.id.clone();
+    let joined = wait_until(20, || async {
+        chats(&client, &new_node, &carol.login.token)
+            .await
+            .iter()
+            .any(|row| row.id == chat_id)
+    })
+    .await;
+    assert!(joined, "carol must see the group before the migration");
+    let epoch_before = old_node
+        .state
+        .db
+        .chat_key_epoch(&chat_id)
+        .expect("key epoch");
+
+    let alice_new = register_with_root(
+        &client,
+        &new_node,
+        "alice",
+        root.clone(),
+        "alice-new-device",
+    )
+    .await;
+    let cert = migration_cert(&root, "alice", &old_node, "alice", &new_node, 1);
+
+    let response = client
+        .post(format!("{}/api/account/migrate-out", old_node.base))
+        .bearer_auth(&alice_old.login.token)
+        .json(&MigrateOutRequest { cert: cert.clone() })
+        .send()
+        .await
+        .expect("migrate-out request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "migrate-out: {}",
+        response.text().await.unwrap_or_default()
+    );
+
+    // The old node moved its local owner onto the shadow alice@new, bumped the
+    // key epoch once and pushed the new member/device list to the new node.
+    assert_eq!(
+        old_node.state.db.chat_key_epoch(&chat_id).unwrap(),
+        epoch_before + 1
+    );
+    let shadow = old_node
+        .state
+        .db
+        .remote_user_by_handle(&new_node.node_id(), "alice")
+        .expect("query shadow")
+        .expect("shadow alice@new exists");
+    assert_eq!(
+        shadow.identity_pubkey.as_deref(),
+        Some(root.public_b64().as_str())
+    );
+    let projected = wait_until(20, || async {
+        chats(&client, &new_node, &alice_new.login.token)
+            .await
+            .iter()
+            .any(|row| row.id == chat_id)
+    })
+    .await;
+    assert!(
+        projected,
+        "the group must be projected on the new node for alice@new"
+    );
+
+    // migrate-in notifies the old owner node again: it must answer 200 (no
+    // 409 identity_not_pinned) and must not bump the epoch a second time.
+    let response = migrate_in(
+        &client,
+        &new_node,
+        &alice_new.login.token,
+        &cert,
+        vec![MigrationPeerHint {
+            node_id: old_node.node_id(),
+            base_url: old_node.base.clone(),
+        }],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "migrate-in: {}",
+        response.text().await.unwrap_or_default()
+    );
+    let migrated: MigrateInResponse = response.json().await.expect("migrate-in json");
+    let old_status = migrated
+        .notified_nodes
+        .iter()
+        .find(|node| node.node_id == old_node.node_id())
+        .expect("old owner node is notified");
+    assert_eq!(
+        old_status.status, "confirmed",
+        "old owner must accept identity.migrated: {:?}",
+        old_status
+    );
+    assert_eq!(
+        old_node.state.db.chat_key_epoch(&chat_id).unwrap(),
+        epoch_before + 1,
+        "repeated notification must not rotate the group key epoch again"
+    );
 }

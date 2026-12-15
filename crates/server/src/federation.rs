@@ -202,6 +202,10 @@ pub struct IdentityChatRebindPayload {
     pub contact_identity_pubkey: Option<String>,
     #[serde(default)]
     pub contact_devices: Vec<ChatMemberDevice>,
+    /// Local chat row id that carries the established E2EE history on the old
+    /// node (for local-local DMs it is a random UUID, not the canonical fed id).
+    #[serde(default)]
+    pub local_chat_id: Option<String>,
 }
 
 /// One media reference carried by `dm.message`. Only metadata travels here; the
@@ -2164,7 +2168,33 @@ pub fn spawn(state: Arc<AppState>) {
                     Err(error) => {
                         let attempts = row.attempts + 1;
                         let message = error.to_string();
-                        if attempts >= state.config.federation_outbox_max_attempts.max(1) {
+                        let rejected = matches!(
+                            &error,
+                            FederationError::BadStatus { status: code, .. }
+                                if (400..500).contains(code)
+                        );
+                        if rejected {
+                            if let Err(mark_error) = state.db.mark_federation_outbox_dead(
+                                &row.event_id,
+                                &row.target_node_id,
+                                attempts,
+                                &message,
+                            ) {
+                                warn!(
+                                    "[federation] could not mark {} rejected: {mark_error}",
+                                    row.event_id
+                                );
+                            }
+                            warn!(
+                                "[federation] event {} to {} rejected by peer: {message}",
+                                row.event_id, row.target_node_id
+                            );
+                            let _ = state.db.touch_federation_peer(
+                                &row.target_node_id,
+                                now_ms(),
+                                Some(&message),
+                            );
+                        } else if attempts >= state.config.federation_outbox_max_attempts.max(1) {
                             if let Err(mark_error) = state.db.mark_federation_outbox_dead(
                                 &row.event_id,
                                 &row.target_node_id,
