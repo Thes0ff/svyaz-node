@@ -3261,6 +3261,21 @@ export class WebEngine {
     });
   }
 
+  async adminBridge(action: string, data: unknown): Promise<unknown> {
+    const settings = "/api/admin/bridge/settings";
+    const nodes = "/api/admin/bridge/nodes";
+    const body = JSON.stringify(data);
+    switch (action) {
+      case "network": return this.api.get("/api/admin/node/network");
+      case "settings": return this.api.get(settings);
+      case "update": return this.api.json(settings, {method: "PATCH", body});
+      case "nodes": return this.api.get(nodes);
+      case "add": return this.api.json(nodes, {method: "POST", body});
+      case "remove": return this.api.json(nodes, {method: "DELETE", body});
+      default: throw new Error("Неизвестная команда моста");
+    }
+  }
+
   async adminNodeSettings(): Promise<NodeSettings> {
     return this.api.get<NodeSettings>("/api/admin/node/settings");
   }

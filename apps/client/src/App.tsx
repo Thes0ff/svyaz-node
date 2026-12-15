@@ -122,6 +122,9 @@ import type {
 import {
   claimProblem,
   fetchNodeInfo,
+  inviteNodeAddress,
+  pageBridge,
+  savePinnedNode,
   loadPinnedNode,
   localStoragePinStorage,
   parseSetupLink,
@@ -1280,7 +1283,20 @@ export default function App() {
         // node would otherwise fall back to that address on every start. In the
         // PWA the page is already served by the node, so there is nothing to do.
         let resolvedInfo = engineInfo;
-        const savedNode = loadPinnedNode(localStoragePinStorage());
+        let savedNode = loadPinnedNode(localStoragePinStorage());
+        const firstBridgeVisit = pageBridge && !savedNode;
+        if (firstBridgeVisit) {
+          try {
+            savedNode = pinnedFromInfo(engineInfo.server_url, await fetchNodeInfo(engineInfo.server_url));
+            savePinnedNode(localStoragePinStorage(), savedNode);
+            setPinnedNode(savedNode);
+          } catch (error) {
+            setNodeConnectSeed(engineInfo.server_url);
+            setNodeConnectNote(String(error));
+            setNodeConnectOpen(true);
+            return;
+          }
+        }
         if (isTauri() && savedNode && savedNode.url !== engineInfo.server_url) {
           resolvedInfo = await invoke<ProfileInfo>("set_server_url", {
             url: savedNode.url,
@@ -1293,7 +1309,7 @@ export default function App() {
         // sending the saved session to a swapped node. A timeout or clock skew
         // is a normal offline start and must not block login.
         let nodeKeySuspect = false;
-        if (savedNode && savedNode.url === resolvedInfo.server_url) {
+        if (!firstBridgeVisit && savedNode && savedNode.url === resolvedInfo.server_url) {
           try {
             const fresh = await fetchNodeInfo(savedNode.url, { timeoutMs: 6000 });
             if (fresh.public_key !== savedNode.publicKey) {
@@ -1542,6 +1558,13 @@ export default function App() {
       };
       if (bridge.__messegerInviteApplied === code) return;
       bridge.__messegerInviteApplied = code;
+      const target = inviteNodeAddress(raw);
+      if (target && target !== loadPinnedNode(localStoragePinStorage())?.url) {
+        setSetupLink(null);
+        setNodeConnectKey(value => value + 1);
+        setNodeConnectSeed(target);
+        setNodeConnectOpen(true);
+      }
       setInviteCode(code);
       setAuthMode("register");
       setError(null);
@@ -2025,7 +2048,7 @@ export default function App() {
     }
     setSetupWizard(null);
     // No token: the first account on a bare node registers without an invite.
-    setAuthMode(node.setup_required ? "register" : "login");
+    setAuthMode(node.setup_required || inviteCode ? "register" : "login");
   }
 
   /** Submit the first-admin wizard (`POST /api/setup/claim`). */

@@ -548,6 +548,10 @@ impl RequestBuilder {
         if let Some(error) = self.error {
             return Err(error);
         }
+        // A bridge terminates HTTPS/WSS, not the home node's UDP transport.
+        if self.url.contains("/bridge/") {
+            return self.send_https().await;
+        }
         let transport = self.client.transport.clone();
         let mode = transport.mode();
         let config = transport.config();

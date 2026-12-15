@@ -7,6 +7,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
+import { BridgeClient } from "./BridgeSettings";
 import Icon from "./Icon";
 import { SupportProjectLink } from "./SupportProject";
 import {
@@ -229,6 +230,16 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
                   <p className="muted small">UPnP: {status.upnp_error}</p>
                 )}
               </div>
+            )}
+
+            {status.running && status.node_id && (isAdmin || status.setup_required) && (
+              <BridgeClient key={status.node_id} network={{...status, node_id: status.node_id}}
+                initial={status.config.bridge_upstream_url} setup={status.setup_required}
+                persist={async (url) => {
+                  const next = await localServerUpdateConfig({...status.config, bridge_upstream_url: url});
+                  setStatus(next);
+                  setDraft((old) => old && ({...old, bridge_upstream_url: url}));
+                }} />
             )}
 
             {status.running && status.lan_urls.length > 0 && (

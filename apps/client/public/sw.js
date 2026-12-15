@@ -93,6 +93,7 @@ self.addEventListener("fetch", (event) => {
   // (invite cards, the public /download page and its /apps short link; release
   // files live under /api/releases/ and are covered by the /api/ rule).
   if (
+    url.pathname.startsWith("/bridge/") ||
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/ws") ||
     url.pathname.startsWith("/invite/") ||

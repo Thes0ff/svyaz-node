@@ -202,7 +202,7 @@ pub fn banner_hint(config: &ServerConfig, base_url: &str) -> Option<&'static str
     }
 }
 
-fn host_is_public(base_url: &str) -> bool {
+pub(crate) fn host_is_public(base_url: &str) -> bool {
     match url_host(base_url) {
         Some(host) => !is_private_host(host),
         None => false,

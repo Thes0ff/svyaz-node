@@ -4,6 +4,7 @@
 // production. A dev override (`?server=` or `localStorage.svyaz-node-dev-server`)
 // lets `vite` point at a local relay.
 
+import { pageBridge } from "../nodeSetup.ts";
 import type {
   ChatMemberRole,
   E2eDeviceInfo,
@@ -185,6 +186,7 @@ export function isApiFailure(value: unknown): value is ApiFailure {
 }
 
 export function resolveBaseUrl(): string {
+  if (pageBridge) return window.location.origin + pageBridge;
   const params = new URLSearchParams(window.location.search);
   const fromQuery = params.get("server");
   const fromStorage = window.localStorage.getItem("svyaz-node-dev-server");

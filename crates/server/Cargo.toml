@@ -30,7 +30,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true }
 rusqlite = { workspace = true }
-axum = { workspace = true }
+axum = { workspace = true, features = ["http2"] }
 tower = { workspace = true }
 tower-http = { workspace = true }
 # Serving the same axum router over QUIC bidirectional streams.
@@ -67,12 +67,13 @@ qrcode = { version = "0.14", default-features = false }
 # UDP ports are mapped, in a background task with a short timeout.
 igd-next = { version = "0.17", features = ["aio_tokio"] }
 
-[dev-dependencies]
-tempfile = { workspace = true }
 http-body-util = { workspace = true }
-reqwest = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+reqwest = { workspace = true }
 base64 = { workspace = true }
 # Real X25519/XChaCha20 envelopes in the federation DM tests: the wire must
 # carry ciphertext that a device on the other node can actually decrypt.

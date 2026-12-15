@@ -1541,7 +1541,7 @@ impl Engine {
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}{}", self.server_url().trim_end_matches('/'), path)
+        endpoint(&self.server_url(), path)
     }
 
     fn authed(
@@ -2944,6 +2944,29 @@ impl Engine {
     }
 
     /// `GET /api/admin/node/settings` — operator-level switches.
+    pub async fn admin_bridge(
+        &self,
+        action: &str,
+        data: serde_json::Value,
+    ) -> Result<serde_json::Value, EngineError> {
+        let settings = self.url("/api/admin/bridge/settings");
+        let nodes = self.url("/api/admin/bridge/nodes");
+        let request = match action {
+            "network" => self.http.get(self.url("/api/admin/node/network")),
+            "settings" => self.http.get(settings),
+            "update" => self.http.patch(settings).json(&data),
+            "nodes" => self.http.get(nodes),
+            "add" => self.http.post(nodes).json(&data),
+            "remove" => self.http.delete(nodes).json(&data),
+            _ => return Err(EngineError::Other("Неизвестная команда моста".into())),
+        };
+        let response = self.authed(request)?.send().await?;
+        if response.status().as_u16() == 204 {
+            return Ok(serde_json::Value::Null);
+        }
+        parse_json(response).await
+    }
+
     pub async fn admin_node_settings(&self) -> Result<NodeSettings, EngineError> {
         let resp = self
             .authed(self.http.get(self.url("/api/admin/node/settings")))?
@@ -6760,7 +6783,12 @@ fn urlencoding(value: &str) -> String {
     out
 }
 
+fn endpoint(base: &str, path: &str) -> String {
+    format!("{}{}", base.trim_end_matches('/'), path)
+}
+
 pub(crate) fn ws_base(http_base: &str) -> String {
+    let http_base = http_base.trim_end_matches('/');
     if let Some(rest) = http_base.strip_prefix("https://") {
         format!("wss://{rest}")
     } else if let Some(rest) = http_base.strip_prefix("http://") {
@@ -8345,6 +8373,9 @@ impl WsWorker {
     /// the live QUIC connection when there is one, otherwise it tries the
     /// obfuscated handshake and falls back to WSS 443 on any failure.
     async fn open_socket(&self, url: &str) -> Result<TransportWs, EngineError> {
+        if self.base.contains("/bridge/") {
+            return Ok(TransportWs::Https(Box::new(dial_https_ws(url).await?)));
+        }
         let transport = self.http.transport().clone();
         match transport.mode() {
             TransportMode::Https => Ok(TransportWs::Https(Box::new(dial_https_ws(url).await?))),
@@ -9252,6 +9283,19 @@ pub fn default_server_url() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bridge_prefix_survives_http_and_ws() {
+        for base in [
+            "https://vps.example/bridge/id/",
+            "https://vps.example/bridge/id",
+        ] {
+            assert_eq!(
+                super::endpoint(base, "/api/media/1"),
+                "https://vps.example/bridge/id/api/media/1"
+            );
+            assert_eq!(super::ws_base(base), "wss://vps.example/bridge/id");
+        }
+    }
     use super::*;
 
     fn test_config(dir: &std::path::Path) -> EngineConfig {

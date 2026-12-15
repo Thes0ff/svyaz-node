@@ -8,6 +8,7 @@ pub mod api;
 pub mod apns;
 pub mod auth;
 pub mod blob_store;
+pub mod bridge;
 pub mod call;
 pub mod callpush;
 pub mod db;
@@ -173,6 +174,7 @@ pub struct ServerConfig {
     /// UPnP (`SVYAZ_UPNP_ENABLED`). Off for a normal VPS; the desktop sidecar
     /// turns it on for a home PC.
     pub upnp_enabled: bool,
+    pub bridge: bridge::Settings,
 }
 
 impl Default for ServerConfig {
@@ -234,6 +236,7 @@ impl Default for ServerConfig {
             media_retention: relay::RetentionPolicy::default(),
             setup_info_file: None,
             upnp_enabled: false,
+            bridge: Default::default(),
         }
     }
 }
@@ -270,6 +273,16 @@ impl ServerConfig {
             }
         }
         cfg.upnp_enabled = env_flag("SVYAZ_UPNP_ENABLED");
+        cfg.bridge.bridge_enabled = env_flag("SVYAZ_BRIDGE_ENABLED");
+        cfg.bridge.bridge_mode =
+            std::env::var("SVYAZ_BRIDGE_MODE").unwrap_or_else(|_| "allowlist".into());
+        cfg.bridge.bridge_upstream_url = std::env::var("SVYAZ_BRIDGE_UPSTREAM_URL")
+            .ok()
+            .filter(|s| !s.is_empty());
+        cfg.bridge.bridge_client_enabled = std::env::var("SVYAZ_BRIDGE_CLIENT_ENABLED")
+            .map_or(cfg.bridge.bridge_upstream_url.is_some(), |_| {
+                env_flag("SVYAZ_BRIDGE_CLIENT_ENABLED")
+            });
         if let Ok(ttl) = std::env::var("MESSENGER_TTL_SECS") {
             if let Ok(ttl) = ttl.parse() {
                 cfg.ttl_secs = ttl;
@@ -635,6 +648,7 @@ pub struct AppState {
     pub federated_calls: fed_calls::FederatedCallState,
     /// Stage 1C: last known LAN/UPnP reachability, refreshed in the background.
     pub network: network::NetworkState,
+    pub bridge: bridge::BridgeRegistry,
 }
 
 impl AppState {
@@ -713,6 +727,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
     let federation = federation::FederationState::new().context("init federation client")?;
 
     Ok(Arc::new(AppState {
+        bridge: bridge::BridgeRegistry::load(&db, &config)?,
         db,
         node,
         setup_token,
@@ -858,6 +873,7 @@ pub async fn run(config: ServerConfig) -> Result<()> {
     federation::spawn(state.clone());
     federation::spawn_directory_sync(state.clone());
     network::spawn(state.clone());
+    tokio::spawn(bridge::manage(state.clone(), app.clone()));
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1019,12 +1035,14 @@ pub async fn spawn_test_server_with_state(
     media::spawn_events(state.clone());
     federation::spawn(state.clone());
     federation::spawn_directory_sync(state.clone());
+    let manager = bridge::manage(state.clone(), app.clone());
+    let shutdown = state.bridge.shutdown.clone().drop_guard();
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(
+        let _shutdown = shutdown;
+        tokio::select! { _ = manager => (), _ = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await;
+        ) => () }
     });
     Ok((addr, handle, state))
 }

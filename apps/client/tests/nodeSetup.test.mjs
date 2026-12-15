@@ -25,6 +25,9 @@ import {
   nodeIdForPublicKey,
   normalizeNodeInfo,
   parseNodeAddress,
+  bridgePath,
+  inviteNodeAddress,
+  socketUrl,
   parseSetupLink,
   pinnedFromInfo,
   savePinnedNode,
@@ -37,6 +40,19 @@ const b64ToBytes = (value) => new Uint8Array(Buffer.from(value, "base64"));
 
 const PUBLIC_KEY = "GX9rI+FshTLGq8g4+s1ep4m+DHaykgM0A5v6iz02jWE=";
 const NODE_ID = "svyaz1fs2zqgi4b6m23f5ut4jcz4yjme";
+
+test("bridge URLs keep the home prefix for REST, WS, setup and invites", () => {
+  const base = `https://vps.example/bridge/${NODE_ID}`;
+  for (const url of [base, `${base}/`]) {
+    assert.equal(parseNodeAddress(url), base);
+    assert.equal(bridgePath(new URL(url).pathname), `/bridge/${NODE_ID}`);
+    assert.equal(socketUrl(url, "a+b"), `wss://vps.example/bridge/${NODE_ID}/ws?token=a%2Bb`);
+    assert.equal(parseSetupLink(buildSetupLink({url, nodeId: NODE_ID, token: "0123456789"})).url, base);
+    assert.equal(inviteNodeAddress(`svyaz-node://invite/ABC?url=${encodeURIComponent(url)}`), base);
+  }
+  assert.equal(inviteNodeAddress(`${base}/invite/ABC`), base);
+  assert.equal(bridgePath("/bridge/not-a-node/"), "");
+});
 const FINGERPRINT = "2CB5-9819";
 const SIGNATURE =
   "Rm/AyfOhvtVodxTpnee24uT6cxZsCgWHHBLcgrFmKv64rOwm0l6jVYoHhrPl59vUH/POHWNV/T10gqAHC4+bBg==";

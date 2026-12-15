@@ -70,6 +70,7 @@ pub struct LocalServerConfig {
     pub node_name: String,
     /// Try UPnP on the home router; off by default for a VPS deployment.
     pub upnp_enabled: bool,
+    pub bridge_upstream_url: Option<String>,
 }
 
 impl Default for LocalServerConfig {
@@ -81,6 +82,7 @@ impl Default for LocalServerConfig {
             port: DEFAULT_PORT,
             node_name: DEFAULT_NODE_NAME.to_string(),
             upnp_enabled: true,
+            bridge_upstream_url: None,
         }
     }
 }
@@ -116,6 +118,19 @@ impl LocalServerConfig {
     /// Reject values that would make the node fail at startup with a cryptic
     /// error (`port 0`, an empty name, a filesystem root as data dir).
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(raw) = &self.bridge_upstream_url {
+            if !reqwest::Url::parse(raw).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.host().is_some()
+                    && url.path() == "/"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            }) {
+                return Err("Укажите HTTPS-адрес моста без пути".into());
+            }
+        }
         if self.port == 0 {
             return Err("порт должен быть в диапазоне 1–65535".to_string());
         }
@@ -168,6 +183,10 @@ struct NetworkAnswer {
     upnp_error: Option<String>,
     #[serde(default)]
     external_ip: Option<String>,
+    #[serde(default)]
+    bridge_status: String,
+    bridge_public_url: Option<String>,
+    bridge_error: Option<String>,
 }
 
 /// Subset of `/api/node/info` needed by the panel and by the start health check.
@@ -216,6 +235,9 @@ pub struct LocalServerStatus {
     pub reachability: String,
     pub upnp_error: Option<String>,
     pub external_ip: Option<String>,
+    pub bridge_status: String,
+    pub bridge_public_url: Option<String>,
+    pub bridge_error: Option<String>,
     pub data_dir: String,
     pub data_bytes: u64,
     pub log_path: String,
@@ -241,6 +263,9 @@ impl LocalServerStatus {
             reachability: "lan_only".to_string(),
             upnp_error: None,
             external_ip: None,
+            bridge_status: "disabled".into(),
+            bridge_public_url: None,
+            bridge_error: None,
             data_dir: data_dir.to_string_lossy().into_owned(),
             data_bytes: 0,
             log_path: profile.join(LOG_FILE).to_string_lossy().into_owned(),
@@ -632,6 +657,19 @@ pub async fn status(state: &LocalServerState) -> Result<LocalServerStatus, Strin
                 .unwrap_or_else(|| "lan_only".to_string());
             status.upnp_error = network.upnp_error;
             status.external_ip = network.external_ip;
+            status.bridge_status = network.bridge_status;
+            status.bridge_public_url = network.bridge_public_url;
+            status.bridge_error = network.bridge_error;
+            if let (Some(mut file), Some(url)) = (
+                setup,
+                status
+                    .external_url
+                    .as_ref()
+                    .or(status.bridge_public_url.as_ref()),
+            ) {
+                file.url = url.clone();
+                status.setup_link = setup_link(&file);
+            }
         }
         if status.node_id.is_none() {
             if let Some(info) = fetch_node_info(config.port).await {
@@ -691,6 +729,11 @@ pub async fn start(state: &LocalServerState) -> Result<LocalServerStatus, String
         .ok_or_else(|| "Не найден svyaz-server".to_string())?;
 
     let mut command = Command::new(&binary);
+    if let Some(url) = &config.bridge_upstream_url {
+        command
+            .env("SVYAZ_BRIDGE_UPSTREAM_URL", url)
+            .env("SVYAZ_BRIDGE_CLIENT_ENABLED", "1");
+    }
     command
         .arg("--data-dir")
         .arg(&data_dir)
@@ -975,6 +1018,8 @@ pub async fn local_server_update_config(
         && (previous.port != next.port
             || previous.data_dir != next.data_dir
             || previous.node_name != next.node_name
+            || (previous.bridge_upstream_url != next.bridge_upstream_url
+                && read_setup_file(&profile).is_some_and(|file| file.setup_required))
             || previous.upnp_enabled != next.upnp_enabled);
     if needs_restart {
         let result = restart(state).await;

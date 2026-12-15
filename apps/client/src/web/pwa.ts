@@ -1,5 +1,6 @@
 // Browser-only extras: service worker registration and install affordances.
 
+import { pageBridge } from "../nodeSetup";
 const HINT_KEY = "svyaz-node-install-hint-dismissed";
 
 export function isTauriShell(): boolean {
@@ -19,6 +20,7 @@ export function isStandaloneApp(): boolean {
 /** Register `/sw.js` for the browser build (no-op inside Tauri). */
 export function registerServiceWorker(): void {
   if (isTauriShell()) return;
+  if (pageBridge) document.querySelector('link[rel="manifest"]')?.setAttribute("href", `${pageBridge}/manifest.webmanifest`);
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
   const start = () => {
     navigator.serviceWorker

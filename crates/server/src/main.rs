@@ -20,6 +20,7 @@ use std::path::PathBuf;
 /// Parsed command line.
 #[derive(Debug, Default)]
 struct Cli {
+    bridge_upstream_url: Option<String>,
     data_dir: Option<PathBuf>,
     bind_host: Option<String>,
     port: Option<u16>,
@@ -38,6 +39,10 @@ fn main() -> Result<()> {
         return Ok(());
     };
     let mut config = ServerConfig::from_env().map_err(|error| anyhow::anyhow!(error))?;
+    if let Some(url) = cli.bridge_upstream_url {
+        config.bridge.bridge_upstream_url = Some(url);
+        config.bridge.bridge_client_enabled = true;
+    }
     if let Some(dir) = cli.data_dir {
         config.data_dir = dir;
     }
@@ -77,6 +82,12 @@ fn parse_args() -> Result<Option<Cli>> {
                     .next()
                     .context("--bind-host requires an address: --bind-host 0.0.0.0")?;
                 cli.bind_host = Some(value);
+            }
+            "--bridge-upstream-url" => {
+                cli.bridge_upstream_url = Some(
+                    args.next()
+                        .context("--bridge-upstream-url requires a URL")?,
+                );
             }
             "--port" => {
                 let value = args
@@ -151,6 +162,7 @@ fn print_help() {
          \x20 svyaz-server --data-dir <PATH>   каталог данных (по умолчанию ./svyaz-data)\n\
          \x20 svyaz-server --bind-host <ADDR>  адрес прослушивания (по умолчанию 0.0.0.0)\n\
          \x20 svyaz-server --port <PORT>       порт HTTP/API (по умолчанию 8088)\n\
+         \x20 svyaz-server --bridge-upstream-url <URL>  HTTPS-адрес моста\n\
          \x20 svyaz-server --setup-info-file <PATH>\n\
          \x20                               писать состояние первого запуска в JSON\n\
          \x20 svyaz-server --version           версия сервера\n\

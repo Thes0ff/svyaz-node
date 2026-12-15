@@ -323,7 +323,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/media/{media_id}", get(download_media))
         .route("/api/media/{media_id}/delivered", post(media_delivered))
-        .route("/ws", get(ws_upgrade))
+        .route("/ws", get(ws_upgrade).connect(ws_upgrade))
+        .merge(crate::bridge::routes())
         .fallback(serve_web)
         .layer(DefaultBodyLimit::max(json_limit))
         .layer(cors_layer())
@@ -359,6 +360,7 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
     // Everything outside the API, the socket and the invite landing page is the
     // bundled PWA and needs a normal app CSP (WASM, blob media, same-origin WS).
     let is_web_app = !path.starts_with("/api/")
+        && !(path.starts_with("/bridge/") && path.contains("/api/"))
         && path != "/ws"
         && path != "/download"
         && path != "/apps"
@@ -444,7 +446,7 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -569,11 +571,11 @@ fn legacy_device_id(user_id: &str) -> String {
     format!("legacy:{user_id}")
 }
 
-fn require_user(state: &AppState, headers: &HeaderMap) -> Result<UserDto, ApiError> {
+pub(crate) fn require_user(state: &AppState, headers: &HeaderMap) -> Result<UserDto, ApiError> {
     require_auth(state, headers).map(|(user, _)| user)
 }
 
-fn require_server_admin(user: &UserDto) -> Result<(), ApiError> {
+pub(crate) fn require_server_admin(user: &UserDto) -> Result<(), ApiError> {
     if user.is_server_admin {
         Ok(())
     } else {
@@ -1040,7 +1042,9 @@ async fn node_local_network(
         return Err(ApiError::not_found("not found"));
     }
     state.network.refresh_lan(state.config.port);
-    Ok(Json(state.network.snapshot()))
+    let mut status = state.network.snapshot();
+    status.node_id = state.node.node_id();
+    Ok(Json(status))
 }
 
 // ---------------------------------------------------------------------------
@@ -2099,7 +2103,7 @@ async fn confirm_migration_new_owner(
             display_name: user.display_name,
             avatar_hash: user.avatar_hash,
             node_name: state.config.node_name.clone(),
-            base_url: state.config.public_url.trim_end_matches('/').to_string(),
+            base_url: state.advertised_url(),
             devices,
         });
     }
@@ -4892,7 +4896,7 @@ fn node_ref_is_self(state: &AppState, node_ref: &str) -> bool {
     let Ok(candidate) = federation::normalize_base_url(node_ref) else {
         return false;
     };
-    federation::normalize_base_url(&state.config.public_url)
+    federation::normalize_base_url(&state.advertised_url())
         .map(|own| own == candidate)
         .unwrap_or(false)
 }
@@ -5178,7 +5182,7 @@ async fn federation_resolve_user(
         user,
         node_id: node_id.clone(),
         node_name: state.config.node_name.clone(),
-        base_url: state.config.public_url.clone(),
+        base_url: state.advertised_url(),
         canonical_handle: canonical,
         devices,
         identity_pubkey,
@@ -5686,7 +5690,9 @@ async fn admin_node_network(
     let me = require_user(&state, &headers)?;
     require_server_admin(&me)?;
     state.network.refresh_lan(state.config.port);
-    Ok(Json(state.network.snapshot()))
+    let mut status = state.network.snapshot();
+    status.node_id = state.node.node_id();
+    Ok(Json(status))
 }
 
 /// `GET /api/admin/storage/stats` — how much of the disk the media store uses.
@@ -6254,7 +6260,7 @@ async fn admin_federation_status(
         node_id: state.node.node_id(),
         fingerprint: state.node.fingerprint(),
         node_name: state.config.node_name.clone(),
-        public_url: state.config.public_url.clone(),
+        public_url: state.advertised_url(),
         allow_private_net: state.config.federation_allow_private_net,
         outbox: federation::FederationOutboxStats {
             pending: outbox.pending,
@@ -7859,14 +7865,18 @@ fn extract_invite_code(raw: &str) -> String {
 }
 
 /// Fill the shareable browser link and app deep link for an invite.
-fn fill_invite_links(config: &ServerConfig, invite: &mut InviteCodeInfo) {
-    let base = config.public_url.trim_end_matches('/');
+fn fill_invite_links(state: &AppState, invite: &mut InviteCodeInfo) {
+    let base = state.advertised_url();
     invite.invite_url = format!("{base}/invite/{}", invite.code);
     invite.deep_link = format!(
         "{}://invite/{}",
         messeger_shared::DEEP_LINK_SCHEME,
         invite.code
     );
+    if base.contains("/bridge/") {
+        invite.deep_link.push_str("?url=");
+        invite.deep_link.push_str(&base);
+    }
 }
 
 fn html_escape(raw: &str) -> String {
@@ -7909,7 +7919,7 @@ async fn create_invite(
     let mut invite = state
         .db
         .create_invite(&code, Some(&me.id), max_uses, expires_at, &label)?;
-    fill_invite_links(&state.config, &mut invite);
+    fill_invite_links(&state, &mut invite);
     info!("[auth] invite created by={} code={code}", me.username);
     Ok(Json(invite))
 }
@@ -7922,7 +7932,7 @@ async fn list_invites(
     require_server_admin(&me)?;
     let mut invites = state.db.list_invites()?;
     for invite in &mut invites {
-        fill_invite_links(&state.config, invite);
+        fill_invite_links(&state, invite);
     }
     Ok(Json(invites))
 }
@@ -8216,7 +8226,7 @@ async fn serve_web_file(path: &FsPath, rel: &str, head_only: bool) -> Response {
 /// application paths fall back to `index.html`, and API/socket/invite paths are
 /// never shadowed. Without `MESSEGER_WEB_DIR` the relay behaves exactly as
 /// before (plain 404 for anything outside its routes).
-async fn serve_web(
+pub(crate) async fn serve_web(
     State(state): State<Arc<AppState>>,
     method: axum::http::Method,
     uri: axum::http::Uri,
@@ -8302,7 +8312,7 @@ async fn invite_page(
             .into_response();
     }
     let problem = state.db.invite_problem(&code, now_ms()).ok().flatten();
-    let base = state.config.public_url.trim_end_matches('/');
+    let base = state.advertised_url();
     let invite_url = html_escape(&format!("{base}/invite/{code}"));
     let deep_link = html_escape(&format!(
         "{}://invite/{code}",
@@ -8469,7 +8479,7 @@ async fn download_page(
     let html = render_download_page(
         &releases,
         detected,
-        &state.config.public_url,
+        &state.advertised_url(),
         env!("CARGO_PKG_VERSION"),
     );
     (
@@ -9758,7 +9768,7 @@ async fn chat_federation_status(
             federated: true,
             owner_node_id: Some(owner),
             owner_node_name: Some(state.config.node_name.clone()),
-            owner_node_url: Some(state.config.public_url.clone()),
+            owner_node_url: Some(state.advertised_url()),
             reachable: true,
             pending_events: 0,
             last_error: None,
@@ -12206,7 +12216,8 @@ async fn ws_upgrade(
     } else {
         device_id
     };
-    ws.on_upgrade(move |socket| ws_session(state, user, session_id, device_id, socket))
+    ws.max_message_size(8 * 1024 * 1024)
+        .on_upgrade(move |socket| ws_session(state, user, session_id, device_id, socket))
 }
 
 async fn ws_session(
@@ -13287,6 +13298,7 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
         },
         setup_info_file: None,
         upnp_enabled: false,
+        bridge: Default::default(),
     }
 }
 

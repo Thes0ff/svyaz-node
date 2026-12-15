@@ -18,7 +18,8 @@ import type { ChatDto } from "./api";
 import { sortChats } from "../chatSort";
 import { mergePeerPresenceState } from "../presence";
 
-const DB_NAME = "svyaz-node-web";
+import { pageBridge } from "../nodeSetup";
+const DB_NAME = "svyaz-node-web" + pageBridge;
 const DB_VERSION = 3;
 
 const STORE_KV = "kv";

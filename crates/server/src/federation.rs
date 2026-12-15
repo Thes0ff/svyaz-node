@@ -918,6 +918,11 @@ pub async fn discover(
         .await
         .map_err(|e| FederationError::InvalidNodeInfo(format!("не JSON: {e}")))?;
     verify_node_info(&info)?;
+    if let Some((_, home)) = base_url.rsplit_once("/bridge/") {
+        if home != info.node_id {
+            return Err(FederationError::NodeIdMismatch);
+        }
+    }
     if info.federation_mode == FEDERATION_MODE_OFF {
         return Err(FederationError::FederationOff(base_url));
     }
@@ -954,7 +959,7 @@ pub fn verify_node_info(info: &NodeInfoResponse) -> Result<(), FederationError> 
     if !verify_signature(&info.public_key, &info.signing_payload(), &info.signature) {
         return Err(FederationError::BadSignature);
     }
-    if (now_ms() - info.timestamp).abs() > NODE_INFO_CLOCK_SKEW_MS {
+    if now_ms().abs_diff(info.timestamp) > NODE_INFO_CLOCK_SKEW_MS as u64 {
         return Err(FederationError::ClockSkew);
     }
     match info.federation_mode.as_str() {
@@ -963,7 +968,7 @@ pub fn verify_node_info(info: &NodeInfoResponse) -> Result<(), FederationError> 
     }
 }
 
-fn public_key_matches_node_id(public_key_b64: &str, node_id: &str) -> bool {
+pub(crate) fn public_key_matches_node_id(public_key_b64: &str, node_id: &str) -> bool {
     base64::engine::general_purpose::STANDARD
         .decode(public_key_b64.trim())
         .ok()
@@ -1415,7 +1420,7 @@ pub async fn deliver_outbox_event(
         "POST",
         EVENTS_PATH,
         &body,
-        &state.config.public_url,
+        &state.advertised_url(),
     );
     let url = format!("{}{}", peer.base_url.trim_end_matches('/'), EVENTS_PATH);
     let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
@@ -1477,7 +1482,7 @@ pub async fn post_call_event<T: serde::Serialize>(
         "POST",
         CALLS_PATH,
         &body,
-        &state.config.public_url,
+        &state.advertised_url(),
     );
     let url = format!("{}{CALLS_PATH}", peer.base_url.trim_end_matches('/'));
     let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
@@ -1647,7 +1652,15 @@ pub fn directory_entry_for(state: &AppState, user: &UserDto, now: i64) -> Direct
         username: user.username.clone(),
         display_name: user.display_name.clone(),
         avatar_hash: user.avatar_hash.clone(),
-        endpoints: vec![state.config.public_url.trim_end_matches('/').to_string()],
+        endpoints: {
+            let mut urls = vec![state.advertised_url()];
+            if let Some(url) = state.network.snapshot().bridge_public_url {
+                if !urls.contains(&url) {
+                    urls.push(url);
+                }
+            }
+            urls
+        },
         updated_at: now,
         expires_at: now + state.config.directory_ttl_secs.max(300) * 1000,
         identity_pubkey: identity.and_then(|row| row.identity_pubkey),
@@ -1723,7 +1736,7 @@ pub async fn fetch_directory(
         "GET",
         DIRECTORY_PATH,
         b"",
-        &state.config.public_url,
+        &state.advertised_url(),
     );
     let url = format!("{}{}", peer.base_url.trim_end_matches('/'), DIRECTORY_PATH);
     let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
@@ -1898,7 +1911,7 @@ pub async fn fetch_user_keys(
     username: &str,
 ) -> Result<FederatedUserKeys, FederationError> {
     let path = user_keys_path(username);
-    let headers = sign_s2s_request(&state.node, "GET", &path, b"", &state.config.public_url);
+    let headers = sign_s2s_request(&state.node, "GET", &path, b"", &state.advertised_url());
     let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
     let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
     ensure_public_address(&parsed, state.config.federation_allow_private_net).await?;
@@ -1934,7 +1947,7 @@ pub async fn fetch_blob(
     media_id: &str,
 ) -> Result<(Vec<u8>, Option<String>), FederationError> {
     let path = format!("{BLOBS_PATH}/{media_id}");
-    let headers = sign_s2s_request(&state.node, "GET", &path, b"", &state.config.public_url);
+    let headers = sign_s2s_request(&state.node, "GET", &path, b"", &state.advertised_url());
     let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
     let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
     ensure_public_address(&parsed, state.config.federation_allow_private_net).await?;
@@ -1969,7 +1982,7 @@ pub async fn ack_blob(
     media_id: &str,
 ) -> Result<(), FederationError> {
     let path = format!("{BLOBS_PATH}/{media_id}/ack");
-    let headers = sign_s2s_request(&state.node, "POST", &path, b"", &state.config.public_url);
+    let headers = sign_s2s_request(&state.node, "POST", &path, b"", &state.advertised_url());
     let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
     let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
     ensure_public_address(&parsed, state.config.federation_allow_private_net).await?;
@@ -2171,7 +2184,7 @@ pub async fn ping_peer(
         "POST",
         PING_PATH,
         &body,
-        &state.config.public_url,
+        &state.advertised_url(),
     );
     let url = format!("{}{}", peer.base_url.trim_end_matches('/'), PING_PATH);
     let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;

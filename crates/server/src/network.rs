@@ -135,6 +135,12 @@ pub struct NetworkStatus {
     pub port: u16,
     /// Raw WAN address reported by the router (diagnostics only).
     pub external_ip: Option<String>,
+    #[serde(default)]
+    pub bridge_status: String,
+    #[serde(default)]
+    pub node_id: String,
+    pub bridge_public_url: Option<String>,
+    pub bridge_error: Option<String>,
 }
 
 impl NetworkStatus {
@@ -147,6 +153,10 @@ impl NetworkStatus {
             upnp_enabled: config.upnp_enabled,
             port: config.port,
             external_ip: None,
+            bridge_status: "disabled".into(),
+            node_id: String::new(),
+            bridge_public_url: None,
+            bridge_error: None,
         }
     }
 }
@@ -169,28 +179,37 @@ impl NetworkState {
     }
 
     pub fn snapshot(&self) -> NetworkStatus {
-        self.0
+        let mut result = self
+            .0
             .lock()
             .map(|status| status.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        if result.bridge_public_url.is_some() && result.external_url.is_none() {
+            result.reachability = "public_bridge".into();
+        }
+        result
     }
 
-    fn set(&self, status: NetworkStatus) {
-        match self.0.lock() {
-            Ok(mut guard) => *guard = status,
-            Err(poisoned) => *poisoned.into_inner() = status,
-        }
+    pub(crate) fn bridge(&self, status: &str, url: Option<String>, error: Option<String>) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.bridge_status = status.into();
+        g.bridge_public_url = url;
+        g.bridge_error = error;
+    }
+
+    fn set(&self, mut status: NetworkStatus) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        status.bridge_status.clone_from(&g.bridge_status);
+        status.bridge_public_url.clone_from(&g.bridge_public_url);
+        status.bridge_error.clone_from(&g.bridge_error);
+        *g = status;
     }
 
     /// Refresh only the LAN list, keeping the UPnP verdict. Called when the
     /// admin asks for network status (Wi-Fi may have changed since startup).
     pub fn refresh_lan(&self, port: u16) {
-        let mut status = self.snapshot();
         let next = lan_urls(port);
-        if status.lan_urls != next {
-            status.lan_urls = next;
-            self.set(status);
-        }
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).lan_urls = next;
     }
 }
 
@@ -301,6 +320,10 @@ async fn probe(config: &ServerConfig) -> Result<NetworkStatus, String> {
         upnp_enabled: true,
         port: config.port,
         external_ip: Some(external.to_string()),
+        bridge_status: "disabled".into(),
+        node_id: String::new(),
+        bridge_public_url: None,
+        bridge_error: None,
     })
 }
 

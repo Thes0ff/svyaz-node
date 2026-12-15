@@ -13,6 +13,7 @@ export interface LocalServerConfig {
   port: number;
   node_name: string;
   upnp_enabled: boolean;
+  bridge_upstream_url: string | null;
 }
 
 /** `lan_only` | `public_upnp` | `cgnat_or_no_upnp`; kept open for new values. */
@@ -36,6 +37,9 @@ export interface LocalServerStatus {
   reachability: Reachability;
   upnp_error: string | null;
   external_ip: string | null;
+  bridge_status: string;
+  bridge_public_url: string | null;
+  bridge_error: string | null;
   data_dir: string;
   data_bytes: number;
   log_path: string;
@@ -171,6 +175,8 @@ export function reachabilityInfo(
   externalUrl: string | null,
 ): ReachabilityInfo {
   switch (reachability) {
+    case "public_bridge":
+      return { title: "Доступен через мост", text: "Можно подключиться из мобильной сети.", tone: "ok" };
     case "public_upnp":
       return {
         title: "Доступен из интернета",

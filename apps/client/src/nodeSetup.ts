@@ -23,7 +23,29 @@ export const NODE_CLOCK_SKEW_MS = 10 * 60 * 1000;
 /** Deep-link schemes accepted on input (`svyaz-node` is the current one). */
 const SETUP_LINK_SCHEMES = ["svyaz-node", "svyaz", "messeger"];
 /** localStorage key of the pinned node. */
-export const PINNED_NODE_KEY = "svyaz-node-pinned";
+export function bridgePath(pathname: string): string {
+  return pathname.match(/^\/bridge\/svyaz1[a-z2-7]{26}(?=\/|$)/)?.[0] ?? "";
+}
+
+export const pageBridge = typeof location === "undefined" ? "" : bridgePath(location.pathname);
+export const PINNED_NODE_KEY = "svyaz-node-pinned" + pageBridge;
+
+export function socketUrl(base: string, token: string): string {
+  const root = base.replace(/\/+$/, "").replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+  return `${root}/ws?token=${encodeURIComponent(token)}`;
+}
+
+export function inviteNodeAddress(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    if (SETUP_LINK_SCHEMES.includes(url.protocol.slice(0, -1)) && url.host === "invite") {
+      return parseNodeAddress(url.searchParams.get("url") ?? "");
+    }
+    const prefix = bridgePath(url.pathname);
+    if (prefix && url.pathname.startsWith(`${prefix}/invite/`)) return parseNodeAddress(url.origin + prefix);
+  } catch { /* bare invite code */ }
+  return null;
+}
 
 export type RegistrationMode = "invite_only" | "open";
 
@@ -501,6 +523,10 @@ export async function fetchNodeInfo(
     throw new NodeSetupError("bad_response", "Узел вернул не JSON.");
   }
   const info = normalizeNodeInfo(raw);
+  const expected = bridgePath(new URL(base).pathname);
+  if (expected && expected !== `/bridge/${info.node_id}`) {
+    throw new NodeSetupError("node_id_mismatch", "Идентификатор домашнего узла не совпадает с адресом моста.");
+  }
   return verifyNodeInfo(info, { now: options.now ?? Date.now() });
 }
 
@@ -548,6 +574,7 @@ export function parseNodeAddress(raw: string): string | null {
   if (!url.hostname) return null;
   if (url.username || url.password) return null;
   const path = url.pathname.replace(/\/+$/, "");
+  if (path.startsWith("/bridge/") && bridgePath(path) !== path) return null;
   return `${url.origin}${path === "/" ? "" : path}`;
 }
 

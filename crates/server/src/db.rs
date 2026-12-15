@@ -779,6 +779,13 @@ impl Db {
         ensure_column(&conn, "media_blobs", "last_accessed_at", "INTEGER")?;
         ensure_column(&conn, "media_blobs", "deleted_reason", "TEXT")?;
         conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bridge_allowed_nodes (
+                node_id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );",
+        )?;
+        conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_media_blobs_created
                  ON media_blobs(created_at);
              CREATE INDEX IF NOT EXISTS idx_media_blobs_storage
@@ -6013,6 +6020,27 @@ impl Db {
     }
 
     // -- stage 2C: node settings, nickname directory and requests -----------
+
+    pub(crate) fn bridge_nodes(&self) -> DbResult<Vec<(String, String, i64)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT node_id,label,created_at FROM bridge_allowed_nodes")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn bridge_allow(&self, id: &str, label: Option<&str>, now: i64) -> DbResult<()> {
+        let conn = self.conn();
+        if let Some(label) = label {
+            conn.execute(
+                "INSERT INTO bridge_allowed_nodes(node_id,label,created_at) VALUES(?1,?2,?3)
+                 ON CONFLICT(node_id) DO UPDATE SET label=excluded.label",
+                params![id, label, now],
+            )?;
+        } else {
+            conn.execute("DELETE FROM bridge_allowed_nodes WHERE node_id=?1", [id])?;
+        }
+        Ok(())
+    }
 
     /// Runtime operator switches (`node_settings`). The environment value is
     /// only the seed: an administrator may flip a switch without a restart.

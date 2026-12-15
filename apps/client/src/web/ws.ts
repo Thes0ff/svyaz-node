@@ -6,6 +6,7 @@
 // connection that stopped answering pings is torn down and re-opened instead
 // of silently swallowing every `new_message` that arrives while it is "open".
 
+import { socketUrl } from "../nodeSetup.ts";
 export type RawServerEvent = Record<string, unknown> & { type?: string };
 
 interface WsHandlers {
@@ -61,9 +62,7 @@ export class WsClient {
   }
 
   private url(): string {
-    const root = this.base.replace(/\/+$/, "");
-    const wsRoot = root.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
-    return `${wsRoot}/ws?token=${encodeURIComponent(this.token)}`;
+    return socketUrl(this.base, this.token);
   }
 
   private open(): void {

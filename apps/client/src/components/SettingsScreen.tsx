@@ -25,6 +25,7 @@ import AudioSettingsCard from "./AudioSettingsCard";
 import { AdminFeedback, DiagnosticsPanel, FeedbackCard } from "./SupportSettings";
 import { BoostyPerksCard, SupportProjectCard } from "./SupportProject";
 import LocalServerPanel from "./LocalServerPanel";
+import BridgeSettings from "./BridgeSettings";
 import SecuritySettings from "./SecuritySettings";
 import Avatar from "./Avatar";
 import { ChevronLeftIcon } from "./icons";
@@ -2018,6 +2019,7 @@ export default function SettingsScreen({
           <h3 className="section-title">Приглашения и доступ</h3>
           <DirectoryNodeCard />
           <MediaStorageCard />
+          <BridgeSettings />
           <AdminAccess />
           <AdminFeedback />
         </>

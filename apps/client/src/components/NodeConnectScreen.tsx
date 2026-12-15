@@ -52,15 +52,6 @@ function errorText(error: unknown): string {
   return String(error ?? "неизвестная ошибка");
 }
 
-/** Origin of a saved address, or `null` when it cannot be parsed. */
-function originOf(url: string | null | undefined): string | null {
-  if (!url) return null;
-  try {
-    return new URL(url).origin;
-  } catch {
-    return null;
-  }
-}
 
 export default function NodeConnectScreen({
   initialLink,
@@ -143,7 +134,7 @@ export default function NodeConnectScreen({
       let currentOrigin: string | null = null;
       if (!isTauri()) {
         const profile = await invoke<ProfileInfo>("engine_info").catch(() => null);
-        currentOrigin = originOf(profile?.server_url);
+        currentOrigin = parseNodeAddress(profile?.server_url ?? "");
       }
       setResult({
         url,
@@ -151,15 +142,15 @@ export default function NodeConnectScreen({
         setup,
         relation: checkPinnedNode(pinned, info, url),
       });
-      if (currentOrigin && new URL(url).origin !== currentOrigin) {
+      if (currentOrigin && url !== currentOrigin) {
         setBrowserOpenUrl(url);
       }
     } catch (err) {
       setError(errorText(err));
       if (!isTauri()) {
         const profile = await invoke<ProfileInfo>("engine_info").catch(() => null);
-        const currentOrigin = originOf(profile?.server_url);
-        if (!currentOrigin || new URL(url).origin !== currentOrigin) {
+        const currentOrigin = parseNodeAddress(profile?.server_url ?? "");
+        if (!currentOrigin || url !== currentOrigin) {
           setBrowserOpenUrl(url);
         }
       }
