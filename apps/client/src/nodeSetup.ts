@@ -47,7 +47,27 @@ export function inviteNodeAddress(raw: string): string | null {
   return null;
 }
 
-export type RegistrationMode = "invite_only" | "open";
+import type { Branding, PublicPolicies } from "./pack";
+
+export type RegistrationMode = "invite_only" | "open" | "closed";
+
+interface NodeProfile {
+  branding?: Branding;
+  policies?: PublicPolicies;
+}
+
+function readProfile(raw: unknown): NodeProfile {
+  if (!isRecord(raw) || !isRecord(raw.branding) || !isRecord(raw.policies)) return {};
+  const { branding, policies } = raw;
+  if (!["display_name", "description", "rules_markdown", "accent_color", "logo_url", "support_url", "support_label"]
+        .every(key => typeof branding[key] === "string") ||
+      (branding.logo_url !== "" && branding.logo_url !== "/api/node/logo") ||
+      (branding.support_url !== "" && !/^https:\/\//.test(String(branding.support_url))) ||
+      typeof policies.guest_calls_enabled !== "boolean" || typeof policies.max_upload_mb !== "number" ||
+      !["open", "invite_only", "closed"].includes(String(policies.registration_mode)) ||
+      !["open", "allowlist", "blocklist", "disabled"].includes(String(policies.federation_policy))) return {};
+  return { branding, policies } as unknown as NodeProfile;
+}
 
 export interface NodeCapabilities {
   sfu: boolean;
@@ -57,7 +77,8 @@ export interface NodeCapabilities {
 }
 
 /** The signed part of `GET /api/node/info`, already normalised. */
-export interface NodeInfo {
+export interface NodeInfo extends NodeProfile {
+  profile_signature?: string;
   node_id: string;
   public_key: string;
   fingerprint: string;
@@ -79,7 +100,7 @@ export interface SetupLink {
 }
 
 /** The locally trusted node (TOFU). */
-export interface PinnedNode {
+export interface PinnedNode extends NodeProfile {
   url: string;
   nodeId: string;
   publicKey: string;
@@ -411,8 +432,10 @@ export function normalizeNodeInfo(raw: unknown): NodeInfo {
   if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) {
     throw new NodeSetupError("bad_response", "Узел вернул некорректное время ответа.");
   }
-  const mode = raw.registration_mode === "open" ? "open" : "invite_only";
+  const mode = raw.registration_mode === "open" || raw.registration_mode === "closed" ? raw.registration_mode : "invite_only";
   return {
+    ...readProfile(raw),
+    ...(typeof raw.profile_signature === "string" ? {profile_signature: raw.profile_signature} : {}),
     node_id: text("node_id"),
     public_key: text("public_key"),
     fingerprint: text("fingerprint"),
@@ -469,6 +492,16 @@ export async function verifyNodeInfo(
       "bad_signature",
       "Подпись узла недействительна: ответ подменён или повреждён.",
     );
+  }
+  if (info.branding || info.policies || info.profile_signature) {
+    const proof = base64ToBytes(info.profile_signature ?? "");
+    const sorted = (value: object) => JSON.stringify(value, Object.keys(value).sort());
+    if (!info.policies || !info.branding || !proof || proof.length !== 64 ||
+        !(await verifyEd25519(publicKey, proof, utf8([
+          "svyaz-node-profile-v1", info.signature, sorted(info.policies), sorted(info.branding),
+        ].join("\n"))))) {
+      throw new NodeSetupError("bad_signature", "Подпись настроек узла недействительна.");
+    }
   }
   const now = options.now ?? Date.now();
   if (Math.abs(now - info.timestamp) > NODE_CLOCK_SKEW_MS) {
@@ -645,7 +678,8 @@ export function loadPinnedNode(storage: PinStorage | null): PinnedNode | null {
     fingerprint: raw.fingerprint,
     nodeName: raw.nodeName,
     capabilities: readCapabilities(raw.capabilities),
-    registrationMode: raw.registrationMode === "open" ? "open" : "invite_only",
+    registrationMode: raw.registrationMode === "open" || raw.registrationMode === "closed" ? raw.registrationMode : "invite_only",
+    ...readProfile(raw),
     pinnedAt: raw.pinnedAt,
   };
 }
@@ -678,6 +712,7 @@ export function pinnedFromInfo(url: string, info: NodeInfo, now = Date.now()): P
     nodeName: info.node_name,
     capabilities: info.capabilities,
     registrationMode: info.registration_mode,
+    ...readProfile(info),
     pinnedAt: now,
   };
 }

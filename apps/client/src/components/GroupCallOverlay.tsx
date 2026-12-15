@@ -17,8 +17,11 @@ import {
 import type { CallTransport } from "../nativeCall";
 import type { GroupCallParticipant } from "../types";
 import Icon from "./Icon";
+import GuestInvites from "./GuestInvites";
 
 export interface GroupCallOverlayProps {
+  roomId: string | null;
+  serverUrl?: string;
   title: string;
   meId: string;
   participants: GroupCallParticipant[];
@@ -88,6 +91,8 @@ function hasVideo(stream: MediaStream | undefined): boolean {
 }
 
 export default function GroupCallOverlay({
+  roomId,
+  serverUrl,
   title,
   meId,
   participants,
@@ -177,7 +182,7 @@ export default function GroupCallOverlay({
             <span className="group-call-state">
               {joining
                 ? "Подключение…"
-                : `${remote.length + 1} ${participantsWord(remote.length + 1)}`}
+                : `${remote.length + 1} ${participantsWord(remote.length + 1)} · DTLS-SRTP до SFU, без сквозного шифрования`}
             </span>
             {ownerNodeName ? (
               <span className="group-call-state" title="Узел, который ведёт медиасервер звонка">
@@ -196,6 +201,8 @@ export default function GroupCallOverlay({
             {transport === "native" ? "Нативный" : "WebRTC"}
           </span>
         </header>
+
+        {roomId && !joining && <GuestInvites key={roomId} roomId={roomId} serverUrl={serverUrl} />}
 
         <div className={`group-call-grid tiles-${Math.min(tiles, 9)}`}>
           <div className={`group-call-tile self${cameraOn && localStream ? " video" : ""}`}>
@@ -234,6 +241,7 @@ export default function GroupCallOverlay({
                 <span className="group-call-name">
                   {participant.muted && <Icon name="mic-off" size={13} />}
                   {participant.screen_sharing && <Icon name="screen-share" size={13} />}
+                  {participant.user_id.startsWith("guest:") && <strong className="guest-mark">Гость</strong>}
                   {participant.display_name}
                 </span>
               </div>

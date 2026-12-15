@@ -208,7 +208,7 @@ export class Api {
 
   async json<T>(path: string, init: RequestInit = {}): Promise<T> {
     const headers = this.headers(init.headers);
-    if (init.body && !(init.body instanceof FormData)) {
+    if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
     const method = init.method ?? "GET";

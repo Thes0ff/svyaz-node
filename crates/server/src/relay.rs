@@ -793,8 +793,12 @@ impl RelayStore {
         self.gc_upload_dirs();
         report.migrated = self.migrate_legacy_blobs();
 
-        if policy.mode == RetentionMode::TtlDays {
-            let cutoff = now.saturating_sub(policy.ttl_ms());
+        let configured_retention_days = crate::policies::retention_days(&self.db)?;
+        if policy.mode == RetentionMode::TtlDays || configured_retention_days.is_some() {
+            let ttl_ms = configured_retention_days
+                .map(|days| i64::from(days).saturating_mul(24 * 60 * 60 * 1000))
+                .unwrap_or_else(|| policy.ttl_ms());
+            let cutoff = now.saturating_sub(ttl_ms);
             for (media_id, path, is_preview) in self.db.expired_media_before(cutoff)? {
                 self.unlink(&media_id, &path);
                 self.db.mark_media_deleted_reason(&media_id, "expired")?;

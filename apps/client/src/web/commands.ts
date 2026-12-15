@@ -324,6 +324,8 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return engine.acceptChatRequest(str(args, "chatId"));
     case "decline_chat_request":
       return engine.declineChatRequest(str(args, "chatId"), bool(args, "blockUser"));
+    case "node_management":
+      return engine.nodeManagement(str(args, "method"), str(args, "path"), args.data);
     case "admin_bridge":
       return engine.adminBridge(str(args,"action"), args.data);
     case "admin_node_settings":

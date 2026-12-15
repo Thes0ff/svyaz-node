@@ -4,6 +4,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import BrandLogo from "./BrandLogo";
+import NodePackSummary from "./NodePackSummary";
 import { invoke, isTauri } from "../bridge";
 import type { ProfileInfo } from "../types";
 import {
@@ -263,6 +264,7 @@ export default function NodeConnectScreen({
   }
 
   const capabilities = result ? capabilityNames(result.info.capabilities) : [];
+  const publicPack = result?.info;
 
   function openWebVersion() {
     const url = result?.url ?? browserOpenUrl;
@@ -289,7 +291,6 @@ export default function NodeConnectScreen({
             </p>
           </div>
         </div>
-
         {!result && (
           <form
             className="login-form"
@@ -364,16 +365,17 @@ export default function NodeConnectScreen({
               </div>
               <span
                 className={
-                  result.info.registration_mode === "open"
-                    ? "node-badge open"
-                    : "node-badge"
+                (publicPack?.policies?.registration_mode ?? result.info.registration_mode) === "open" ? "node-badge open" : "node-badge"
                 }
               >
-                {result.info.registration_mode === "open"
+                {(publicPack?.policies?.registration_mode ?? result.info.registration_mode) === "open"
                   ? "Открытая регистрация"
-                  : "Только по приглашениям"}
+                  : (publicPack?.policies?.registration_mode ?? result.info.registration_mode) === "closed"
+                    ? "Регистрация закрыта"
+                    : "Только по приглашениям"}
               </span>
             </div>
+            <NodePackSummary base={result.url} branding={publicPack?.branding} policies={publicPack?.policies} />
 
             <div className="node-fingerprint-row">
               <span className="muted small">Отпечаток ключа</span>

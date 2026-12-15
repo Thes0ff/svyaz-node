@@ -36,7 +36,7 @@
 | **2** | Федерация узлов: рукопожатие по ключам, доставка сообщений между нодами, политика доверия | **2A, 2B, 2C, 2D сделано**: S2S-транспорт, discovery, allowlist/open, админ-API и outbox; E2E-переписка `name@узел`, медиа через S2S-прокси и receipts; gossip-каталог никнеймов, папка «Запросы» и PoW против спама; постоянный BlobStore с политикой хранения и шифрованными превью |
 | **3** | Админ-панель: пользователи, инвайты, релизы, статистика, бэкапы и восстановление | **3A, 3B сделано**: федеративные E2EE-группы по модели Owner-Node (`group.*`, ротация ключей, медиа между узлами); федеративные звонки 1-на-1 через быстрый S2S-канал и групповые звонки на SFU узла-владельца; админ-панель — далее |
 | **4** | Переносимая личность и доступность домашних узлов | **4A, 4B сделано**: `IdentityRootKey`, `MigrationCert`, зашифрованный снимок и переезд между узлами; исходящий туннель к дружественному VPS для узлов за CGNAT. Подписанные релизы, `latest.json` и автообновления — отдельная задача. |
-| **5** | Мобильный паритет и звонки: настройка SFU/TURN, пуши iOS/Android, групповые звонки | — |
+| **5** | Гостевые ссылки, политики узла, аудит и «Админ-пак» | **сделано**: гостевой вход в активные комнаты SFU, правила федерации и лимиты, журнал администратора, пресеты и брендинг (§7.11) |
 | **6** | Публичный релиз: сайт и документация, миграция с чужих серверов, аудит безопасности | — |
 
 Правило этапа 0: **не менять протокол и крипто**, только идентификаторы,
@@ -273,7 +273,8 @@ pnpm build:web      # dist-web/ для PWA
 * Режим — `SVYAZ_FEDERATION_MODE=off` (по умолчанию) | `allowlist` | `open`;
   неизвестное значение останавливает старт с внятной ошибкой. Клиент читает
   `federation_mode` из подписанного `/api/node/info` и принимает все три
-  значения. `off` не поднимает S2S-эндпоинты и outbox-воркер.
+  значения. В режиме `off` S2S отклонён, воркеры не выполняют доставку.
+  Сохранённая политика из §7.11 меняет режим без перезапуска.
 * Исходящие запросы: `X-Svyaz-Node-Id`, `X-Svyaz-Timestamp` (unix-секунды),
   `X-Svyaz-Nonce` (16 случайных байт base64url), `X-Svyaz-Signature`
   (base64url) и `X-Svyaz-Sender-Url`. Каноническая строка подписи
@@ -912,6 +913,55 @@ pnpm build:web      # dist-web/ для PWA
 * Проверки: `crates/server/tests/bridge_relay.rs` (три узла, подпись, replay,
   перезапуск, отзыв, WS, E2EE DM, медиа и Range), `bridge_prefix_survives_http_and_ws`
   и `apps/client/tests/nodeSetup.test.mjs`.
+
+### 7.11 Гостевые звонки, политики и «Админ-пак» (этап 5)
+
+* Ссылки выдаёт узел-владелец активной групповой SFU-комнаты (`room_id`
+  равен `chat_id`). Участник звонка или админ: `POST /api/calls/{room_id}/guest-links`
+  с `ttl_minutes` (1–10080), `max_uses?` и `label?`, `GET` там же — активные
+  ссылки и счётчики, `DELETE …/{id}` — отзыв. В `call_guest_links` сохраняется
+  только SHA-256 токена. Исходная ссылка есть только в ответе создания.
+* PWA: `/join/{token}` или `/bridge/{node_id}/join/{token}` загружает
+  `GuestCall` без обычного движка, хранилища аккаунта и диагностики. На
+  прокси отключать журналирование путей с токенами. `GET /api/guest/calls/{token}`
+  проверяет приглашение, `POST …/join` с `display_name` атомарно расходует
+  вход и выдаёт JWT EdDSA (`role=guest`, `room_id`, `guest_id`, имя и `exp`
+  в Unix-секундах, срок 1 час). Отзыв ссылки запрещает новые входы.
+* JWT в памяти: Bearer только для `GET /api/guest/rooms/{room_id}/ice`;
+  `/ws/guest/{room_id}` принимает `{token}` первым кадром, далее только
+  `group_call_join/sdp/ice/state/leave` своей комнаты. Отдельная очередь
+  сигналинга без регистрации в Hub. Остальные API с гостевым Bearer —
+  `403 guest_forbidden`. Мост поддерживает Upgrade и extended CONNECT для
+  гостевого WS. Карточка `guest:` помечена «Гость». DTLS-SRTP заканчивается
+  на SFU, SFrame-ключа нет. Прямые звонки 1-на-1 не имеют SFU-комнаты.
+* `GET/PATCH /api/admin/policies`: `node_settings.policies` — JSON с
+  `registration_mode` (`open/invite_only/closed`), `guest_calls_enabled`
+  (по умолчанию true), `max_upload_mb` (1–200 МиБ), `max_users?`,
+  `media_retention_days?` (GC удаляет байты, оставляет отметку об истечении)
+  и `federation_policy` (`disabled/open/allowlist/blocklist`). До первой
+  настройки действуют параметры запуска. `GET/POST/DELETE /api/admin/federation/rules`
+  управляют `federation_rules` по `target` (домен или node_id), `rule_type`
+  (`allow/block`), `note`, `created_at`. DELETE принимает `{target}`. Блок
+  приоритетнее разрешения, проверка на приёме и отправке S2S.
+* `GET/PATCH /api/admin/branding`: `display_name`, `description`,
+  `rules_markdown` (React без raw HTML), `accent_color` (#RRGGBB),
+  `logo_url`, `support_url` (HTTPS), `support_label`. `POST …/branding/logo`
+  принимает PNG/WebP/JPEG до 2 МиБ, перекодирует как JPEG, выдаёт через
+  `/api/node/logo`. Публичный `/api/node/info` добавляет `branding` и четыре
+  поля `policies` (без лимита пользователей и TTL). `profile_signature` —
+  Ed25519 над `svyaz-node-profile-v1`, подписью v1 и двумя компактными JSON
+  (`policies`, затем `branding`, ключи по алфавиту), разделитель LF.
+* Настройки → «Политики и Админ-пак»: семейный, игровой и публичный
+  пресеты с предпросмотром. `GET /api/admin/pack/export` и `POST …/pack/import`:
+  `{policies,branding,federation_rules}`. Импорт транзакционный, профиль
+  переносит ссылку на локальный логотип, не байты. Нет учётных записей,
+  ключей, паролей, токенов, параметров моста и журнала. `admin_audit_log`
+  хранит id, actor_user_id, action, target, details_json и created_at;
+  `GET /api/admin/audit-log?limit=20&before=<id>` — от новых к старым.
+  Записываются настройки, импорт, правила, мост, бан/разбан и отзывы.
+  Нативный `node_management` — async + blocking, фиксированный список путей.
+* Проверки: `cargo test -p messeger-server --test stage5_policies_and_guests`,
+  `guestLinks.test.mjs`, `guestRender.test.mjs`, `pack.test.mjs`, `nodeSetup.test.mjs`.
 
 ## 8. Подсистемы
 

@@ -1,4 +1,6 @@
 import BrandLogo from "./BrandLogo";
+import NodePackSummary from "./NodePackSummary";
+import type { Branding, PublicPolicies } from "../pack";
 import { useEffect, useRef, useState } from "react";
 import { isTauri } from "../bridge";
 import { openDownloadPage } from "../downloadLink";
@@ -70,7 +72,11 @@ export default function LoginScreen({
   inviteRequired,
   inviteCheck,
   nodeName,
+  nodeUrl,
   nodeFingerprint,
+  branding,
+  policies,
+  registrationClosed = false,
   onChangeNode,
   busy,
   error,
@@ -97,7 +103,11 @@ export default function LoginScreen({
   inviteRequired: boolean;
   inviteCheck: InviteCheck;
   nodeName: string | null;
+  nodeUrl?: string;
   nodeFingerprint: string | null;
+  branding?: Branding;
+  policies?: PublicPolicies;
+  registrationClosed?: boolean;
   onChangeNode: () => void;
   busy: boolean;
   error: string | null;
@@ -117,7 +127,7 @@ export default function LoginScreen({
 }) {
   const [showPassword, setShowPassword] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
-  const registering = mode === "register";
+  const registering = mode === "register" && !registrationClosed;
   const cooldown = useCooldown(error);
   const codeRef = useRef<HTMLInputElement | null>(null);
 
@@ -181,10 +191,11 @@ export default function LoginScreen({
         <div className="login-brand">
           <BrandLogo size={52} />
           <div>
-            <h1>Связь</h1>
-            <p className="muted">Простой и безопасный мессенджер</p>
+            <h1>{branding?.display_name || "Связь"}</h1>
+            <p className="muted">{branding?.description || "Простой и безопасный мессенджер"}</p>
           </div>
         </div>
+        <NodePackSummary base={nodeUrl} branding={branding} policies={policies} />
 
         <div className="login-node">
           <span className="muted small">Узел</span>
@@ -208,7 +219,7 @@ export default function LoginScreen({
         </div>
 
         <div className="segmented auth-tabs" role="tablist" aria-label="Вход или регистрация">
-          <button
+          {!registrationClosed && <button
             type="button"
             role="tab"
             aria-selected={!registering}
@@ -216,7 +227,7 @@ export default function LoginScreen({
             onClick={() => onMode("login")}
           >
             Вход
-          </button>
+          </button>}
           <button
             type="button"
             role="tab"

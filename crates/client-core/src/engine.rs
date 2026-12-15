@@ -2943,7 +2943,67 @@ impl Engine {
         parse_json(resp).await
     }
 
-    /// `GET /api/admin/node/settings` — operator-level switches.
+    /// Only expose the node profile and guest-link operations to the WebView.
+    pub async fn node_management(
+        &self,
+        method: &str,
+        path: &str,
+        data: serde_json::Value,
+    ) -> Result<serde_json::Value, EngineError> {
+        use base64::Engine as _;
+        let invalid = || EngineError::Other("Некорректный запрос настроек узла".into());
+        let valid_id = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        };
+        let segments: Vec<_> = path.split('/').collect();
+        let allowed = match (method, segments.as_slice()) {
+            ("GET" | "PATCH", ["", "api", "admin", "policies" | "branding"])
+            | ("GET" | "POST" | "DELETE", ["", "api", "admin", "federation", "rules"])
+            | ("GET", ["", "api", "admin", "pack", "export"])
+            | (
+                "POST",
+                ["", "api", "admin", "pack", "import"] | ["", "api", "admin", "branding", "logo"],
+            ) => true,
+            ("GET", ["", "api", "admin", query]) => {
+                *query == "audit-log"
+                    || query.strip_prefix("audit-log?").is_some_and(|q| {
+                        q.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b'&'))
+                    })
+            }
+            ("GET" | "POST", ["", "api", "calls", room, "guest-links"]) => valid_id(room),
+            ("DELETE", ["", "api", "calls", room, "guest-links", id]) => {
+                valid_id(room) && valid_id(id)
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(invalid());
+        }
+        let url = self.url(path);
+        let request = match method {
+            "GET" => self.http.get(url),
+            "PATCH" => self.http.patch(url).json(&data),
+            "DELETE" => self.http.delete(url).json(&data),
+            "POST" if path == "/api/admin/branding/logo" => {
+                let mime = data["mime"].as_str().ok_or_else(invalid)?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data["base64"].as_str().ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
+                self.http.post(url).header("content-type", mime).body(bytes)
+            }
+            "POST" => self.http.post(url).json(&data),
+            _ => return Err(invalid()),
+        };
+        let response = self.authed(request)?.send().await?;
+        if response.status().as_u16() == 204 {
+            return Ok(serde_json::Value::Null);
+        }
+        parse_json(response).await
+    }
+
     pub async fn admin_bridge(
         &self,
         action: &str,

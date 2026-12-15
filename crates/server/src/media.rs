@@ -42,6 +42,7 @@ const TURN_SECRET_FILE: &str = "turn_secret";
 
 /// Bound media listeners plus everything the API needs to advertise them.
 pub struct MediaState {
+    pub(crate) guests: Mutex<crate::api::guests::GuestEventMap>,
     pub server: MediaServer,
     /// Shared secret of the embedded TURN relay (generated when unset).
     pub turn_secret: Option<String>,
@@ -137,6 +138,7 @@ pub fn prepare(config: &ServerConfig) -> Option<Arc<MediaState>> {
     }
 
     Some(Arc::new(MediaState {
+        guests: Mutex::default(),
         max_participants: config.sfu_max_participants.max(2),
         turn_ttl_secs: EMBEDDED_TURN_TTL_SECS,
         turn_secret: turn_secret(config),
@@ -172,6 +174,11 @@ pub fn spawn_events(state: Arc<AppState>) {
     };
     tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
+            // Guest sockets are isolated from the account WebSocket hub; copy
+            // only SFU media events for rooms in which a guest is connected.
+            if let Some(media) = &state.media {
+                crate::api::guests::publish_sfu_event(media, &event);
+            }
             match event {
                 SfuEvent::Sdp {
                     chat_id,

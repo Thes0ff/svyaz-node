@@ -289,12 +289,14 @@ impl Db {
         &self.path
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn migrate(&self) -> DbResult<()> {
         let conn = self.conn();
+        conn.execute_batch(include_str!("policies.sql"))?;
+        conn.execute_batch(include_str!("guests.sql"))?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS users (
@@ -306,6 +308,12 @@ impl Db {
                 public_key   TEXT,
                 password_hash TEXT,
                 is_server_admin INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS admin_user_bans (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                banned_by TEXT NOT NULL,
+                created_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS sessions (
@@ -884,6 +892,38 @@ impl Db {
         Ok(row)
     }
 
+    pub fn is_admin_banned(&self, user_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM admin_user_bans WHERE user_id=?1)",
+            [user_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn admin_ban_user(&self, user_id: &str, actor_id: &str, now: i64) -> DbResult<bool> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "INSERT INTO admin_user_bans(user_id,banned_by,created_at)
+             SELECT id,?2,?3 FROM users WHERE id=?1 AND remote_node_id IS NULL
+             ON CONFLICT(user_id) DO UPDATE SET
+                 banned_by=excluded.banned_by, created_at=excluded.created_at",
+            params![user_id, actor_id, now],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM sessions WHERE user_id=?1", [user_id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn admin_unban_user(&self, user_id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        Ok(conn.execute("DELETE FROM admin_user_bans WHERE user_id=?1", [user_id])? > 0)
+    }
+
     /// Create an account with a password hash. The first user of an empty
     /// database always becomes the server administrator.
     pub fn register_user(
@@ -893,6 +933,27 @@ impl Db {
         password_hash: &str,
         public_key: Option<&str>,
         invited_by_code: Option<&str>,
+    ) -> DbResult<UserDto> {
+        self.register_user_limited(
+            username,
+            display_name,
+            password_hash,
+            public_key,
+            invited_by_code,
+            None,
+        )
+    }
+
+    /// Account creation with a hard maximum checked while holding the same
+    /// SQLite transaction that inserts the row (prevents concurrent overrun).
+    pub fn register_user_limited(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        password_hash: &str,
+        public_key: Option<&str>,
+        invited_by_code: Option<&str>,
+        max_users: Option<u32>,
     ) -> DbResult<UserDto> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
@@ -906,7 +967,14 @@ impl Db {
         if taken.is_some() {
             return Err(DbError::Invalid("username_taken".into()));
         }
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM users WHERE remote_node_id IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        if max_users.is_some_and(|max| count >= i64::from(max)) {
+            return Err(DbError::Invalid("max_users_reached".into()));
+        }
         let is_admin = count == 0;
         let user = UserDto {
             id: uuid::Uuid::new_v4().to_string(),

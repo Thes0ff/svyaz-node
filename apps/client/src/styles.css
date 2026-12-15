@@ -13405,6 +13405,17 @@ button.danger:hover:not(:disabled) {
 /* The overlay is always dark, like the 1-on-1 call: it is a media surface, not
    a themed screen. Geometry uses the safe-area variables so nothing slides
    under a notch or the home indicator. */
+.node-public-logo { width: 56px; height: 56px; object-fit: cover; border-radius: 14px; }
+.node-public-pack { overflow-wrap: anywhere; max-height: 34dvh; overflow-y: auto; }
+.node-public-pack details { text-align: left; white-space: pre-wrap; }
+.admin-node-pack .invite-create, .admin-node-pack .segmented {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px;
+}
+.admin-node-pack .segmented button { height: auto; white-space: normal; padding: 10px; }
+.admin-node-pack .segmented span { display: block; margin-top: 6px; }
+.admin-node-pack .field { min-width: 0; }
+.admin-node-pack .admin-users { max-height: 260px; overflow: auto; overflow-wrap: anywhere; }
+
 .group-call {
   position: fixed;
   inset: 0;

@@ -58,6 +58,61 @@ pub enum FederationMode {
     Open,
 }
 
+#[derive(Debug, Clone)]
+pub struct FederationPolicy {
+    pub policy: String,
+    pub explicitly_configured: bool,
+    pub rules: Vec<(String, String)>,
+}
+
+impl FederationPolicy {
+    pub fn disabled_error(&self) -> FederationError {
+        if self.explicitly_configured {
+            FederationError::PolicyBlocked("disabled".into())
+        } else {
+            FederationError::Disabled
+        }
+    }
+    pub fn mode(&self, legacy: FederationMode) -> FederationMode {
+        match self.policy.as_str() {
+            "disabled" | "off" => FederationMode::Off,
+            "open" | "blocklist" => FederationMode::Open,
+            "allowlist" => FederationMode::Allowlist,
+            _ if !self.explicitly_configured => legacy,
+            _ => FederationMode::Off,
+        }
+    }
+
+    pub fn matches_rule(&self, node_id: &str, base_url: Option<&str>, kind: &str) -> bool {
+        self.rules.iter().any(|(target, rule_type)| {
+            rule_type == kind
+                && (target.eq_ignore_ascii_case(node_id)
+                    || base_url.is_some_and(|url| {
+                        target.eq_ignore_ascii_case(url)
+                            || Url::parse(url)
+                                .ok()
+                                .and_then(|parsed| parsed.host_str().map(str::to_owned))
+                                .is_some_and(|host| target.eq_ignore_ascii_case(&host))
+                    }))
+        })
+    }
+}
+
+pub fn load_policy(state: &AppState) -> Result<FederationPolicy, FederationError> {
+    let conn = state.db.conn();
+    let loaded = crate::policies::read::<crate::policies::Policies>(&conn, "policies")?;
+    let explicitly_configured = loaded.is_some();
+    let rules = crate::policies::rules(&conn)?
+        .into_iter()
+        .map(|r| (r.target, r.rule_type))
+        .collect();
+    Ok(FederationPolicy {
+        policy: loaded.map(|p| p.federation_policy).unwrap_or_default(),
+        explicitly_configured,
+        rules,
+    })
+}
+
 impl FederationMode {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -709,6 +764,8 @@ pub enum FederationError {
     },
     #[error("пир {0} заблокирован")]
     Blocked(String),
+    #[error("узел {0} заблокирован политикой федерации")]
+    PolicyBlocked(String),
     #[error("пир {0} не разрешён (режим allowlist)")]
     NotAllowed(String),
     #[error("незнакомый узел {0}: нужен X-Svyaz-Sender-Url для discovery")]
@@ -1239,9 +1296,10 @@ pub async fn verify_s2s_request(
     path_and_query: &str,
     body: &[u8],
 ) -> Result<VerifiedSender, FederationError> {
-    let mode = state.config.federation_mode;
+    let policy = load_policy(state)?;
+    let mode = policy.mode(state.config.federation_mode);
     if !mode.enabled() {
-        return Err(FederationError::Disabled);
+        return Err(policy.disabled_error());
     }
 
     let node_id = required_header(headers, HEADER_NODE_ID)?.to_string();
@@ -1282,7 +1340,48 @@ pub async fn verify_s2s_request(
     // Resolve the key this node is allowed to speak for. In `open` mode an
     // unknown sender is discovered by its advertised URL and pinned as `tofu`
     // before its signature is checked.
-    let peer = state.db.federation_peer_by_node_id(&node_id)?;
+    let mut peer = state.db.federation_peer_by_node_id(&node_id)?;
+    if policy.matches_rule(
+        &node_id,
+        peer.as_ref()
+            .map(|p| p.base_url.as_str())
+            .or(sender_url.as_deref()),
+        "block",
+    ) {
+        return Err(FederationError::PolicyBlocked(node_id));
+    }
+    if policy.explicitly_configured
+        && mode == FederationMode::Allowlist
+        && !policy.matches_rule(
+            &node_id,
+            peer.as_ref()
+                .map(|p| p.base_url.as_str())
+                .or(sender_url.as_deref()),
+            "allow",
+        )
+    {
+        return Err(FederationError::PolicyBlocked(node_id));
+    }
+    if peer.is_none() && mode == FederationMode::Allowlist && policy.explicitly_configured {
+        let url = sender_url
+            .as_deref()
+            .ok_or_else(|| FederationError::UnknownPeer(node_id.clone()))?;
+        let discovered = discover(
+            &state.federation.http,
+            url,
+            state.config.federation_allow_private_net,
+        )
+        .await?;
+        if discovered.node_id != node_id {
+            return Err(FederationError::NodeIdMismatch);
+        }
+        peer = Some(remember_discovered_peer(
+            &state.db,
+            &discovered,
+            TRUST_ALLOWED,
+            now,
+        )?);
+    }
     let public_key = match mode {
         FederationMode::Off => return Err(FederationError::Disabled),
         FederationMode::Allowlist => {
@@ -1290,6 +1389,8 @@ pub async fn verify_s2s_request(
             match peer.trust_state.as_str() {
                 TRUST_BLOCKED => return Err(FederationError::Blocked(node_id.clone())),
                 TRUST_ALLOWED => {}
+                _ if policy.explicitly_configured
+                    && policy.matches_rule(&node_id, Some(&peer.base_url), "allow") => {}
                 _ => return Err(FederationError::NotAllowed(node_id.clone())),
             }
             if !public_key_matches_node_id(&peer.public_key, &node_id) {
@@ -1403,6 +1504,7 @@ pub async fn deliver_outbox_event(
         .db
         .federation_peer_by_node_id(&row.target_node_id)?
         .ok_or_else(|| FederationError::PeerNotFound(row.target_node_id.clone()))?;
+    enforce_outbound_policy(state, &peer)?;
     if peer.trust_state == TRUST_BLOCKED {
         return Err(FederationError::Blocked(peer.node_id));
     }
@@ -1440,6 +1542,30 @@ pub async fn deliver_outbox_event(
     Ok(())
 }
 
+pub fn enforce_outbound_policy(
+    state: &AppState,
+    peer: &FederationPeer,
+) -> Result<(), FederationError> {
+    let policy = load_policy(state)?;
+    let mode = policy.mode(state.config.federation_mode);
+    if !mode.enabled() {
+        return Err(policy.disabled_error());
+    }
+    if peer.trust_state == TRUST_BLOCKED
+        || policy.matches_rule(&peer.node_id, Some(&peer.base_url), "block")
+    {
+        return Err(FederationError::PolicyBlocked(peer.node_id.clone()));
+    }
+    if mode == FederationMode::Allowlist
+        && ((policy.explicitly_configured
+            && !policy.matches_rule(&peer.node_id, Some(&peer.base_url), "allow"))
+            || (!policy.explicitly_configured && peer.trust_state != TRUST_ALLOWED))
+    {
+        return Err(FederationError::PolicyBlocked(peer.node_id.clone()));
+    }
+    Ok(())
+}
+
 /// Deliver one **call** event directly, bypassing `federation_outbox`.
 ///
 /// Signalling is only useful for a few seconds: if the peer does not answer
@@ -1453,21 +1579,11 @@ pub async fn post_call_event<T: serde::Serialize>(
     event_type: &str,
     payload: &T,
 ) -> Result<Value, FederationError> {
-    if !state.config.federation_mode.enabled() {
-        return Err(FederationError::Disabled);
-    }
     let peer = state
         .db
         .federation_peer_by_node_id(target_node_id)?
         .ok_or_else(|| FederationError::PeerNotFound(target_node_id.to_string()))?;
-    if peer.trust_state == TRUST_BLOCKED {
-        return Err(FederationError::Blocked(peer.node_id));
-    }
-    if state.config.federation_mode == FederationMode::Allowlist
-        && peer.trust_state != TRUST_ALLOWED
-    {
-        return Err(FederationError::NotAllowed(peer.node_id));
-    }
+    enforce_outbound_policy(state, &peer)?;
     let envelope = FederationEventEnvelope {
         event_id: uuid::Uuid::new_v4().to_string(),
         event_type: event_type.to_string(),
@@ -1731,6 +1847,7 @@ pub async fn fetch_directory(
     state: &AppState,
     peer: &FederationPeer,
 ) -> Result<DirectoryResponse, FederationError> {
+    enforce_outbound_policy(state, peer)?;
     let headers = sign_s2s_request(
         &state.node,
         "GET",
@@ -1856,9 +1973,6 @@ pub async fn sync_directory(state: &AppState) -> DirectorySyncReport {
 /// Background gossip worker. No-op with federation off; every pass is also
 /// reachable manually from the admin API, which is what tests use.
 pub fn spawn_directory_sync(state: Arc<AppState>) {
-    if !state.config.federation_mode.enabled() {
-        return;
-    }
     let period = Duration::from_secs(
         state
             .config
@@ -1870,6 +1984,9 @@ pub fn spawn_directory_sync(state: Arc<AppState>) {
         ticker.tick().await;
         loop {
             ticker.tick().await;
+            if !enabled(&state) {
+                continue;
+            }
             let report = sync_directory(&state).await;
             if report.entries > 0 || report.rejected > 0 {
                 info!(
@@ -1910,6 +2027,7 @@ pub async fn fetch_user_keys(
     peer: &FederationPeer,
     username: &str,
 ) -> Result<FederatedUserKeys, FederationError> {
+    enforce_outbound_policy(state, peer)?;
     let path = user_keys_path(username);
     let headers = sign_s2s_request(&state.node, "GET", &path, b"", &state.advertised_url());
     let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
@@ -1946,6 +2064,7 @@ pub async fn fetch_blob(
     peer: &FederationPeer,
     media_id: &str,
 ) -> Result<(Vec<u8>, Option<String>), FederationError> {
+    enforce_outbound_policy(state, peer)?;
     let path = format!("{BLOBS_PATH}/{media_id}");
     let headers = sign_s2s_request(&state.node, "GET", &path, b"", &state.advertised_url());
     let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
@@ -1981,6 +2100,7 @@ pub async fn ack_blob(
     peer: &FederationPeer,
     media_id: &str,
 ) -> Result<(), FederationError> {
+    enforce_outbound_policy(state, peer)?;
     let path = format!("{BLOBS_PATH}/{media_id}/ack");
     let headers = sign_s2s_request(&state.node, "POST", &path, b"", &state.advertised_url());
     let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
@@ -2000,11 +2120,12 @@ pub async fn ack_blob(
     Ok(())
 }
 
-/// Background outbox worker. No-op in `off` mode (no queue is produced anyway).
+pub fn enabled(state: &AppState) -> bool {
+    crate::policies::load(&state.db, &state.config).is_ok_and(|p| p.federation_policy != "disabled")
+}
+
+/// Keep the worker asleep while federation is off. A PATCH can enable it live.
 pub fn spawn(state: Arc<AppState>) {
-    if !state.config.federation_mode.enabled() {
-        return;
-    }
     let tick_ms = (state.config.federation_outbox_retry_base_ms / 2).clamp(100, 2_000);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
@@ -2012,6 +2133,9 @@ pub fn spawn(state: Arc<AppState>) {
         loop {
             ticker.tick().await;
             let now = now_ms();
+            if !enabled(&state) {
+                continue;
+            }
             let due = match state.db.federation_outbox_due(now, 20) {
                 Ok(due) => due,
                 Err(error) => {
@@ -2171,9 +2295,7 @@ pub async fn ping_peer(
     state: &AppState,
     peer: &FederationPeer,
 ) -> Result<FederationPingResult, FederationError> {
-    if peer.trust_state == TRUST_BLOCKED {
-        return Err(FederationError::Blocked(peer.node_id.clone()));
-    }
+    enforce_outbound_policy(state, peer)?;
     let body = serde_json::to_vec(&serde_json::json!({
         "from": state.node.node_id(),
         "timestamp": now_ms(),
@@ -2240,6 +2362,7 @@ pub fn queue_test_event(
     state: &AppState,
     peer: &FederationPeer,
 ) -> Result<FederationQueuedEvent, FederationError> {
+    enforce_outbound_policy(state, peer)?;
     if peer.trust_state == TRUST_BLOCKED {
         return Err(FederationError::Blocked(peer.node_id.clone()));
     }

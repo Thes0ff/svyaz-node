@@ -182,7 +182,8 @@ async fn update(
     h: HeaderMap,
     Json(patch): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Json<Settings>, ApiError> {
-    admin(&s, &h)?;
+    let actor = require_user(&s, &h)?;
+    require_server_admin(&actor)?;
     let mut hosts = s.bridge.lock();
     let prev = s.bridge.settings.borrow().clone();
     let mut value = serde_json::to_value(&prev).map_err(|_| invalid())?;
@@ -195,6 +196,7 @@ async fn update(
         &serde_json::to_string(&cfg).map_err(|_| invalid())?,
         now_ms(),
     )?;
+    crate::policies::audit(&s.db, &actor.id, "bridge.settings.update", "bridge")?;
     hosts.revoke(&cfg);
     // Host-only edits must not disconnect the node's own upstream.
     s.bridge.settings.send_if_modified(|current| {
@@ -251,13 +253,15 @@ async fn add(
     h: HeaderMap,
     Json(row): Json<Entry>,
 ) -> Result<StatusCode, ApiError> {
-    admin(&s, &h)?;
+    let actor = require_user(&s, &h)?;
+    require_server_admin(&actor)?;
     if !valid_id(&row.node_id) || row.label.len() > 256 {
         return Err(invalid());
     }
     let mut hosts = s.bridge.lock();
     let now = now_ms();
     s.db.bridge_allow(&row.node_id, Some(&row.label), now)?;
+    crate::policies::audit(&s.db, &actor.id, "bridge.allow", &row.node_id)?;
     hosts
         .allowed
         .entry(row.node_id)
@@ -270,9 +274,11 @@ async fn remove(
     h: HeaderMap,
     Json(row): Json<Entry>,
 ) -> Result<StatusCode, ApiError> {
-    admin(&s, &h)?;
+    let actor = require_user(&s, &h)?;
+    require_server_admin(&actor)?;
     let mut hosts = s.bridge.lock();
     s.db.bridge_allow(&row.node_id, None, now_ms())?;
+    crate::policies::audit(&s.db, &actor.id, "bridge.disallow", &row.node_id)?;
     hosts.allowed.remove(&row.node_id);
     hosts.revoke(&s.bridge.settings.borrow());
     Ok(StatusCode::NO_CONTENT)

@@ -25,6 +25,7 @@ import AudioSettingsCard from "./AudioSettingsCard";
 import { AdminFeedback, DiagnosticsPanel, FeedbackCard } from "./SupportSettings";
 import { BoostyPerksCard, SupportProjectCard } from "./SupportProject";
 import LocalServerPanel from "./LocalServerPanel";
+import NodePackSummary from "./NodePackSummary";
 import BridgeSettings from "./BridgeSettings";
 import SecuritySettings from "./SecuritySettings";
 import Avatar from "./Avatar";
@@ -34,6 +35,8 @@ import { UpdatePanel } from "./UpdateModal";
 import { currentVersionMessage, resolveUpdateCheck } from "../updateCheck";
 import { isWindowsDesktop } from "../windowsDesktop"
 import type { PinnedNode } from "../nodeSetup";;
+import { DEFAULT_BRANDING, PACK_PRESETS, applyPackPreset, normalizePack, type Pack, type FederationRule } from "../pack";
+import { stage5 } from "../stage5";
 import type { AndroidPermissionsStatus } from "../androidPermissions";
 import {
   getAndroidPermissionsStatus,
@@ -1080,6 +1083,156 @@ function AdminAccess() {
   );
 }
 
+function AdminNodePack() {
+  const [pack, setPack] = useState<Pack>(() => normalizePack(null));
+  const [target, setTarget] = useState("");
+  const [ruleType, setRuleType] = useState<"allow" | "block">("allow");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const importRef = useRef<HTMLInputElement | null>(null);
+  type AuditEntry = { id: number; actor_user_id: string; action: string; target: string; details_json: string; created_at: number };
+  const [entries, setEntries] = useState<AuditEntry[]>([]);
+  const [more, setMore] = useState(false);
+  const [note, setNote] = useState("");
+  const readAudit = useCallback(async (before?: number) => {
+    try {
+      const page = await stage5<AuditEntry[]>("GET", `/api/admin/audit-log?limit=20${before ? `&before=${before}` : ""}`);
+      setEntries(old => before ? [...old, ...page] : page);
+      setMore(page.length === 20);
+    } catch (err) { setError(String(err)); }
+  }, []);
+
+  const load = useCallback(async () => {
+    try {
+      const [policies, branding, rules] = await Promise.all([
+        stage5<Pack["policies"]>("GET", "/api/admin/policies"),
+        stage5<Pack["branding"]>("GET", "/api/admin/branding"),
+        stage5<FederationRule[]>("GET", "/api/admin/federation/rules"),
+      ]);
+      setPack(normalizePack({ policies, branding, federation_rules: rules }));
+      setError(null);
+      await readAudit();
+    } catch (err) { setError(String(err)); }
+  }, [readAudit]);
+  useEffect(() => { void load(); }, [load]);
+
+  function updateBrand(key: keyof typeof DEFAULT_BRANDING, value: string) {
+    setPack((current) => ({ ...current, branding: { ...current.branding, [key]: value } }));
+  }
+  async function save() {
+    setBusy(true); setError(null);
+    try {
+      await Promise.all([
+        stage5("PATCH", "/api/admin/policies", pack.policies),
+        stage5("PATCH", "/api/admin/branding", pack.branding),
+      ]);
+      await load();
+    } catch (err) { setError(String(err)); } finally { setBusy(false); }
+  }
+  async function addRule(event: React.FormEvent) {
+    event.preventDefault();
+    const value = target.trim(); if (!value) return;
+    setBusy(true); setError(null);
+    try {
+      const rule = await stage5<FederationRule>("POST", "/api/admin/federation/rules", { target: value, rule_type: ruleType, note });
+      setPack(old => ({ ...old, federation_rules: [...old.federation_rules.filter(r => r.target !== rule.target), rule] }));
+      setTarget(""); setNote(""); await readAudit();
+    }
+    catch (err) { setError(String(err)); } finally { setBusy(false); }
+  }
+  async function removeRule(rule: FederationRule) {
+    setBusy(true); setError(null);
+    try {
+      await stage5("DELETE", "/api/admin/federation/rules", { target: rule.target });
+      setPack(old => ({ ...old, federation_rules: old.federation_rules.filter(r => r.target !== rule.target) }));
+      await readAudit();
+    }
+    catch (err) { setError(String(err)); } finally { setBusy(false); }
+  }
+  async function exportPack() {
+    setBusy(true); setError(null);
+    try {
+      const profile = await stage5<unknown>("GET", "/api/admin/pack/export");
+      const blob = new Blob([JSON.stringify(profile, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob); const link = document.createElement("a");
+      link.href = url; link.download = "svyaz-node-profile.json"; link.click(); URL.revokeObjectURL(url);
+    } catch (err) { setError(String(err)); } finally { setBusy(false); }
+  }
+  async function importPack(file?: File) {
+    if (!file) return;
+    setError(null);
+    try {
+      const parsed: unknown = JSON.parse(await file.text());
+      await stage5("POST", "/api/admin/pack/import", parsed);
+      await load();
+    } catch (err) { setError(`Не удалось импортировать набор настроек: ${String(err)}`); }
+  }
+  async function uploadLogo(file?: File) {
+    if (!file) return;
+    if (!/^image\/(png|jpeg|webp)$/.test(file.type) || file.size > 2 * 1024 * 1024) { setError("Выберите PNG, JPEG или WebP до 2 МиБ."); return; }
+    try {
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader(); reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+        reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? ""); reader.readAsDataURL(file);
+      });
+      await stage5("POST", "/api/admin/branding/logo", { mime: file.type, base64 });
+      updateBrand("logo_url", "/api/node/logo");
+    } catch (err) { setError(String(err)); }
+  }
+
+  return <div className="card admin-node-pack">
+    <div className="setting-title">Политики и Админ-пак</div>
+    <p className="muted small">Публичное оформление, правила узла, доступ и хранение данных.</p>
+    {error && <div className="login-error">{error}</div>}
+    <div className="segmented" role="group" aria-label="Пресет правил">
+      {PACK_PRESETS.map((preset) => <button key={preset.id} type="button" title={preset.preview} onClick={() => setPack((current) => ({ ...current, policies: applyPackPreset(preset.id) }))}>{preset.label}<span className="muted small">{preset.preview}</span></button>)}
+    </div>
+    <div className="invite-create">
+      <label className="field compact"><span className="muted small">Публичное имя</span><input value={pack.branding.display_name} maxLength={120} onChange={(event) => updateBrand("display_name", event.target.value)} /></label>
+      <label className="field compact"><span className="muted small">Описание</span><textarea value={pack.branding.description} maxLength={1000} onChange={(event) => updateBrand("description", event.target.value)} /></label>
+      <label className="field compact"><span className="muted small">Правила (Markdown, отображаются как текст)</span><textarea value={pack.branding.rules_markdown} maxLength={12000} rows={5} onChange={(event) => updateBrand("rules_markdown", event.target.value)} /></label>
+      <label className="field compact"><span className="muted small">Акцентный цвет</span><input type="color" value={pack.branding.accent_color} onChange={(event) => updateBrand("accent_color", event.target.value)} /></label>
+      <label className="field compact"><span className="muted small">Поддержка (только HTTPS)</span><input value={pack.branding.support_url} maxLength={500} placeholder="https://…" onChange={(event) => updateBrand("support_url", event.target.value)} /></label>
+      <label className="field compact"><span className="muted small">Название ссылки поддержки</span><input value={pack.branding.support_label} maxLength={80} onChange={(event) => updateBrand("support_label", event.target.value)} /></label>
+    </div>
+    {pack.branding.logo_url && <button className="ghost" type="button" onClick={() => updateBrand("logo_url", "")}>Скрыть логотип</button>}
+    <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(event) => { void uploadLogo(event.target.files?.[0]); event.target.value = ""; }} />
+    <input ref={importRef} type="file" accept="application/json,.json" hidden onChange={(event) => { void importPack(event.target.files?.[0]); event.target.value = ""; }} />
+    <button className="ghost" type="button" onClick={() => fileRef.current?.click()}>Загрузить логотип</button>
+    <div className="invite-create">
+      <label className="field compact"><span className="muted small">Регистрация</span><select value={pack.policies.registration_mode} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, registration_mode: event.target.value as Pack["policies"]["registration_mode"] } }))}><option value="invite_only">По приглашениям</option><option value="open">Открытая</option><option value="closed">Закрыта</option></select></label>
+      <label className="field compact"><span className="muted small">Федерация</span><select value={pack.policies.federation_policy} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, federation_policy: event.target.value as Pack["policies"]["federation_policy"] } }))}><option value="disabled">Отключена</option><option value="allowlist">По списку</option><option value="blocklist">С блок-листом</option><option value="open">Открытая</option></select></label>
+      <label className="node-trust"><input type="checkbox" checked={pack.policies.guest_calls_enabled} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, guest_calls_enabled: event.target.checked } }))} />Гостевые звонки разрешены</label>
+      <label className="field compact"><span className="muted small">Макс. загрузка, МиБ</span><input type="number" min="1" max="200" value={pack.policies.max_upload_mb} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, max_upload_mb: Number(event.target.value) } }))} /></label>
+      <label className="field compact"><span className="muted small">Срок хранения медиа, дней (пусто — без срока)</span><input type="number" min="1" max="3650" value={pack.policies.media_retention_days ?? ""} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, media_retention_days: event.target.value ? Number(event.target.value) : null } }))} /></label>
+      <label className="field compact"><span className="muted small">Макс. пользователей (пусто — без лимита)</span><input type="number" min="1" value={pack.policies.max_users ?? ""} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, max_users: event.target.value ? Number(event.target.value) : null } }))} /></label>
+    </div>
+    <button type="button" className="primary" disabled={busy} onClick={() => void save()}>{busy ? "Сохранение…" : "Сохранить правила и оформление"}</button>
+    <form className="invite-create" onSubmit={(event) => void addRule(event)}>
+      <label className="field compact"><span className="muted small">Узел федерации</span><input value={target} maxLength={256} onChange={(event) => setTarget(event.target.value)} placeholder="node-id или адрес узла" /></label>
+      <select value={ruleType} onChange={(event) => setRuleType(event.target.value as "allow" | "block")} aria-label="Тип правила"><option value="allow">Разрешить</option><option value="block">Заблокировать</option></select>
+      <input value={note} aria-label="Примечание" placeholder="Примечание" maxLength={256} onChange={event => setNote(event.target.value)} />
+      <button className="ghost" disabled={busy || !target.trim()}>Добавить правило</button>
+    </form>
+    <div className="invite-list">{pack.federation_rules.map(rule => <div className="invite-row" key={rule.target}>
+      <span>{rule.rule_type === "allow" ? "Разрешён" : "Заблокирован"}: {rule.target} {rule.note}</span>
+      <button className="ghost danger-text" type="button" disabled={busy} onClick={() => void removeRule(rule)}>Удалить</button>
+    </div>)}</div>
+    <div className="node-connect-actions">
+      <button className="ghost" type="button" disabled={busy} onClick={() => void exportPack()}>Экспорт профиля узла (.json)</button>
+      <button className="ghost" type="button" disabled={busy} onClick={() => importRef.current?.click()}>Импорт профиля</button>
+      <button className="ghost" type="button" onClick={() => void readAudit()}>Обновить аудит</button>
+    </div>
+    <div className="admin-users"><div className="setting-title">Журнал аудита</div>
+      {entries.map(entry => <div className="muted small" key={entry.id}>
+        {new Date(entry.created_at).toLocaleString()} · {entry.actor_user_id} · {entry.action} · {entry.target}
+      </div>)}
+      {more && <button className="ghost" onClick={() => void readAudit(entries[entries.length - 1]?.id)}>Показать ещё</button>}
+    </div>
+  </div>;
+}
+
 function UpdateSettings() {
   const [platform, setPlatform] = useState("");
   const [release, setRelease] = useState<ReleaseInfo | null>(null);
@@ -1500,7 +1653,7 @@ export default function SettingsScreen({
 
       <TransportSettingsCard />
 
-      <h3 className="section-title">Узел</h3>
+      <h3 className="section-title">О сервере</h3>
       <div className="card node-settings-card">
         <div className="node-card-head">
           <div>
@@ -1514,7 +1667,7 @@ export default function SettingsScreen({
           >
             {node?.registrationMode === "open"
               ? "Открытая регистрация"
-              : "По приглашениям"}
+              : node?.registrationMode === "closed" ? "Регистрация закрыта" : "По приглашениям"}
           </span>
         </div>
         <div className="node-fingerprint-row">
@@ -1530,6 +1683,7 @@ export default function SettingsScreen({
             Сменить узел
           </button>
         </div>
+        <NodePackSummary base={node?.url} branding={node?.branding} policies={node?.policies} />
       </div>
 
       <LocalServerPanel isAdmin={Boolean(me?.is_server_admin)} />
@@ -2018,6 +2172,7 @@ export default function SettingsScreen({
         <>
           <h3 className="section-title">Приглашения и доступ</h3>
           <DirectoryNodeCard />
+          <AdminNodePack />
           <MediaStorageCard />
           <BridgeSettings />
           <AdminAccess />

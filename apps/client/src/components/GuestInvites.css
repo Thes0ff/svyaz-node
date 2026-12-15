@@ -1,0 +1,11 @@
+.guest-invites {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  max-height: 30%; overflow: auto; flex-shrink: 0; font-size: 13px;
+}
+.guest-invites > div { display: flex; align-items: center; justify-content: space-between; width: 100%; }
+.guest-invites button, .guest-mark {
+  color: #e6f1ff; background: #254174; border: 0; border-radius: 12px; padding: 8px 12px;
+}
+.guest-invites button:hover { background: #30538e; }
+.guest-invites input { width: 100%; user-select: text; }
+.guest-mark { padding: 2px 6px; font-size: 11px; }

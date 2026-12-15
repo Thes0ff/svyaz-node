@@ -7,6 +7,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -139,6 +140,26 @@ test("a valid node answer verifies at its own timestamp", async () => {
   const info = await verifyNodeInfo(vector(), { now: TIMESTAMP });
   assert.equal(info.node_id, NODE_ID);
   assert.equal(info.fingerprint, FINGERPRINT);
+});
+
+test("the public profile is signed separately and survives TOFU storage", async () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const key = Buffer.from(publicKey.export({format: "jwk"}).x, "base64url");
+  const answer = vector({
+    public_key: key.toString("base64"), node_id: nodeIdForPublicKey(key), fingerprint: fingerprintForPublicKey(key),
+    registration_mode: "closed",
+    policies: { federation_policy: "disabled", guest_calls_enabled: true, max_upload_mb: 64, registration_mode: "closed" },
+    branding: { accent_color: "#224466", description: "", display_name: "Дом", logo_url: "", rules_markdown: "# Правила\nТекст", support_label: "", support_url: "" },
+  });
+  const signed = text => sign(null, Buffer.from(text), privateKey).toString("base64");
+  answer.signature = signed(signingPayload(answer));
+  answer.profile_signature = signed(["svyaz-node-profile-v1", answer.signature, JSON.stringify(answer.policies), JSON.stringify(answer.branding)].join("\n"));
+  const verified = await verifyNodeInfo(normalizeNodeInfo(answer), {now: TIMESTAMP});
+  const pin = pinnedFromInfo("https://node.example", verified);
+  assert.equal(pin.registrationMode, "closed");
+  assert.deepEqual(loadPinnedNode({getItem: () => JSON.stringify(pin)}).branding, answer.branding);
+  answer.branding.support_url = "https://different.example";
+  await assert.rejects(verifyNodeInfo(normalizeNodeInfo(answer), {now: TIMESTAMP}), rejectsWith("bad_signature"));
 });
 
 test("a tampered signed field is rejected", async () => {

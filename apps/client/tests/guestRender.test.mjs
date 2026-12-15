@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import Module from "node:module";
+import ts from "typescript";
+
+const client = join(dirname(fileURLToPath(import.meta.url)), "..");
+const require = createRequire(join(client, "package.json"));
+
+test("GuestCall renders a self-contained guest join screen", async () => {
+  const source = readFileSync(join(client, "src/components/GuestCall.tsx"), "utf8");
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const loaded = new Module(join(client, "src/components/GuestCall.test.cjs"));
+  loaded.filename = join(client, "src/components/GuestCall.test.cjs");
+  loaded.paths = Module._nodeModulePaths(client);
+  loaded._compile(outputText.replace('require("../groupCall")', 'require("../groupCall.ts")'), loaded.filename);
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const html = renderToStaticMarkup(React.createElement(loaded.exports.default, {
+    base: "https://example.test/bridge/svyaz1demo", token: "invite-token",
+  }));
+
+  assert.match(html, /Гостевой звонок/);
+  assert.match(html, /Проверяем приглашение/);
+  assert.match(html, /Гостевой звонок/);
+  assert.match(source, /Имя для звонка/);
+  assert.match(source, /Войти в звонок/);
+  assert.match(source, /guest\/calls/);
+  assert.match(source, /guest\/rooms/);
+  assert.match(source, /guest:/);
+  assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB|web\/engine/);
+});

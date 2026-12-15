@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 messeger-shared = { workspace = true }
 messeger-media-sfu = { workspace = true }
+messeger-media-sanitize = { workspace = true }
 messeger-transport = { workspace = true }
 quinn = { workspace = true }
 serde = { workspace = true }

@@ -1437,6 +1437,25 @@ async fn decline_chat_request(
 }
 
 #[tauri::command]
+async fn node_management(
+    state: tauri::State<'_, AppState>,
+    method: String,
+    path: String,
+    data: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        tauri::async_runtime::block_on(engine.node_management(
+            &method,
+            &path,
+            data.unwrap_or_default(),
+        ))
+        .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn admin_bridge(
     state: tauri::State<'_, AppState>,
     action: String,
@@ -4847,6 +4866,7 @@ pub fn run() {
             decline_chat_request,
             admin_node_settings,
             admin_bridge,
+            node_management,
             admin_set_node_settings,
             admin_set_media_retention,
             admin_storage_stats,

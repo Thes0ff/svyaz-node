@@ -1,0 +1,286 @@
+use messeger_server::{api::default_test_config, relay::AcceptMedia, spawn_test_server_with_state};
+use reqwest::{Client, StatusCode};
+use serde_json::{json, Value};
+
+async fn admin(client: &Client, base: &str) -> String {
+    let response: Value = client
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({"username":"limitadmin","password":"password-123"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    response["token"].as_str().unwrap().to_owned()
+}
+
+async fn set_policies(client: &Client, base: &str, token: &str, policies: Value) {
+    client
+        .patch(format!("{base}/api/admin/policies"))
+        .bearer_auth(token)
+        .json(&policies)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn closed_registration_and_atomic_user_cap_are_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, task, state) = spawn_test_server_with_state(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let client = Client::new();
+    let base = format!("http://{addr}");
+    let _admin = admin(&client, &base).await;
+
+    set_policies(
+        &client,
+        &base,
+        &_admin,
+        json!({"registration_mode":"closed"}),
+    )
+    .await;
+    let closed = client
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({"username":"closeduser","password":"password-123"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        closed.json::<Value>().await.unwrap()["code"],
+        "registration_closed"
+    );
+
+    set_policies(
+        &client,
+        &base,
+        &_admin,
+        json!({"registration_mode":"open","max_users":1}),
+    )
+    .await;
+    let capped = client
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({"username":"cappeduser","password":"password-123"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(capped.status(), StatusCode::FORBIDDEN);
+    assert_eq!(state.db.count_users().unwrap(), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn chunked_upload_init_obeys_runtime_upload_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, task, _) = spawn_test_server_with_state(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let client = Client::new();
+    let base = format!("http://{addr}");
+    let token = admin(&client, &base).await;
+    let chat: Value = client
+        .post(format!("{base}/api/chats/group"))
+        .bearer_auth(&token)
+        .json(&json!({"title":"upload limit","invitee_ids":[],"members":[]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    set_policies(&client, &base, &token, json!({"max_upload_mb":1})).await;
+    let response = client.post(format!("{base}/api/media/uploads/init"))
+        .bearer_auth(&token)
+        .json(&json!({"message_id":"oversize","chat_id":chat["id"],"kind":"file","mime":"application/octet-stream","size_bytes":1_048_577,"chunk_count":2}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    task.abort();
+}
+
+#[tokio::test]
+async fn admin_ban_revokes_sessions_and_unban_restores_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, task, _) = spawn_test_server_with_state(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let client = Client::new();
+    let base = format!("http://{addr}");
+    let admin_token = admin(&client, &base).await;
+    client
+        .patch(format!("{base}/api/admin/policies"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"registration_mode":"open"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let target: Value = client
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({"username":"ban-target","password":"password-123"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let target_id = target["user"]["id"].as_str().unwrap();
+    let target_token = target["token"].as_str().unwrap();
+    client
+        .post(format!("{base}/api/admin/users/{target_id}/ban"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        client
+            .get(format!("{base}/api/chats"))
+            .bearer_auth(target_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let login = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username":"ban-target","password":"password-123"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::FORBIDDEN);
+    client
+        .delete(format!("{base}/api/admin/users/{target_id}/ban"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let login: Value = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username":"ban-target","password":"password-123"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(login["token"].as_str().is_some());
+    task.abort();
+}
+
+#[tokio::test]
+async fn configured_retention_removes_aged_blob_and_keeps_fresh_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, task, state) = spawn_test_server_with_state(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let client = Client::new();
+    let base = format!("http://{addr}");
+    let login: Value = client
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({"username":"retentionadmin","password":"password-123"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = login["token"].as_str().unwrap();
+    let user_id = login["user"]["id"].as_str().unwrap();
+    let chat: Value = client
+        .post(format!("{base}/api/chats/group"))
+        .bearer_auth(token)
+        .json(&json!({"title":"retention","invitee_ids":[],"members":[]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let chat_id = chat["id"].as_str().unwrap();
+    let now = messeger_shared::now_ms();
+    let aged = state
+        .relay
+        .accept(AcceptMedia {
+            message_id: "aged-retention".into(),
+            chat_id: chat_id.into(),
+            sender_id: user_id.into(),
+            sender_device_id: "retention-device".into(),
+            kind: messeger_shared::MediaKind::File,
+            mime: "application/octet-stream".into(),
+            width: None,
+            height: None,
+            duration_ms: None,
+            bytes: b"aged ciphertext".to_vec(),
+            blake3: None,
+            e2e_envelope: None,
+            reply_to_message_id: None,
+            thread_root_id: None,
+            preview_media_id: None,
+        })
+        .unwrap()
+        .media
+        .media_id;
+    let fresh = state
+        .relay
+        .accept(AcceptMedia {
+            message_id: "fresh-retention".into(),
+            chat_id: chat_id.into(),
+            sender_id: user_id.into(),
+            sender_device_id: "retention-device".into(),
+            kind: messeger_shared::MediaKind::File,
+            mime: "application/octet-stream".into(),
+            width: None,
+            height: None,
+            duration_ms: None,
+            bytes: b"fresh ciphertext".to_vec(),
+            blake3: None,
+            e2e_envelope: None,
+            reply_to_message_id: None,
+            thread_root_id: None,
+            preview_media_id: None,
+        })
+        .unwrap()
+        .media
+        .media_id;
+    let conn = rusqlite::Connection::open(state.db.path()).unwrap();
+    conn.execute(
+        "UPDATE media_blobs SET created_at=?1 WHERE media_id=?2",
+        rusqlite::params![now - 3 * 24 * 60 * 60 * 1000i64, aged],
+    )
+    .unwrap();
+    drop(conn);
+    set_policies(&client, &base, token, json!({"media_retention_days":1})).await;
+    client
+        .post(format!("{base}/api/admin/storage/prune"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(!state.relay.blob_path(&aged).exists());
+    assert!(state.relay.blob_path(&fresh).exists());
+    task.abort();
+}

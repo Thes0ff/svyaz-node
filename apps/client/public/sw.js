@@ -97,6 +97,7 @@ self.addEventListener("fetch", (event) => {
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/ws") ||
     url.pathname.startsWith("/invite/") ||
+    url.pathname.startsWith("/join/") ||
     url.pathname.startsWith("/releases/") ||
     url.pathname === "/download" ||
     url.pathname === "/download/" ||

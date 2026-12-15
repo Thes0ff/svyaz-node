@@ -139,8 +139,18 @@ fn limited(body: Body, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Bod
         },
     ))
 }
-fn allowed(path: &str) -> bool {
+fn socket_path(path: &str) -> bool {
     path == "/ws"
+        || path.strip_prefix("/ws/guest/").is_some_and(|room| {
+            !room.is_empty()
+                && room
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
+}
+
+fn allowed(path: &str) -> bool {
+    socket_path(path)
         || (path.starts_with("/api/")
             && !path.starts_with("/api/bridge/")
             && path != "/api/node/local-network")
@@ -203,7 +213,7 @@ pub(super) async fn proxy(State(s): State<Shared>, mut req: Request) -> Response
     let Ok(target) = format!("https://home.invalid{suffix}").parse::<Uri>() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let upgrade = if path == "/ws" {
+    let upgrade = if socket_path(path) {
         if req.method() != Method::GET
             || !req
                 .headers()
@@ -318,7 +328,8 @@ async fn dispatch(
     app: Router,
     mut req: Request<hyper::body::Incoming>,
 ) -> Result<Response, std::convert::Infallible> {
-    if !allowed(req.uri().path()) || (req.method() == Method::CONNECT && req.uri().path() != "/ws")
+    if !allowed(req.uri().path())
+        || (req.method() == Method::CONNECT && !socket_path(req.uri().path()))
     {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }

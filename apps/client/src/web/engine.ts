@@ -3261,6 +3261,15 @@ export class WebEngine {
     });
   }
 
+  async nodeManagement(method: string, path: string, data: unknown): Promise<unknown> {
+    if (path === "/api/admin/branding/logo") {
+      const { mime, base64 } = data as { mime: string; base64: string };
+      return this.api.json(path, { method, headers: { "Content-Type": mime },
+        body: Uint8Array.from(atob(base64), c => c.charCodeAt(0)) });
+    }
+    return this.api.json(path, { method, body: data == null ? undefined : JSON.stringify(data) });
+  }
+
   async adminBridge(action: string, data: unknown): Promise<unknown> {
     const settings = "/api/admin/bridge/settings";
     const nodes = "/api/admin/bridge/nodes";

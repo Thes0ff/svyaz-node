@@ -1,11 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import App from "./App";
-import PwaInstallHint from "./components/PwaInstallHint";
-import ToastApp from "./ToastApp";
-import { registerServiceWorker } from "./web/pwa";
-import { installViewportSync } from "./web/viewport";
-import { diag, installGlobalDiagnostics, platformLabel } from "./diagnostics";
+import { guestRoute } from "./guestLinks";
 import "./styles.css";
 
 // The `toast` window reuses the same embedded bundle; the query string decides
@@ -13,21 +8,28 @@ import "./styles.css";
 const isToast = new URLSearchParams(window.location.search).get("window") === "toast";
 if (isToast) document.documentElement.dataset.window = "toast";
 
-if (!isToast) {
+const root = ReactDOM.createRoot(document.getElementById("root") as HTMLElement);
+async function start() {
+  const guest = guestRoute(location);
+  if (guest) {
+    const { default: GuestCall } = await import("./components/GuestCall");
+    root.render(<GuestCall {...guest} />);
+    return;
+  }
+  if (isToast) {
+    const { default: ToastApp } = await import("./ToastApp");
+    root.render(<ToastApp />);
+    return;
+  }
+  const [{ default: App }, { default: PwaInstallHint }, { registerServiceWorker },
+    { installViewportSync }, { diag, installGlobalDiagnostics, platformLabel }] = await Promise.all([
+    import("./App"), import("./components/PwaInstallHint"), import("./web/pwa"),
+    import("./web/viewport"), import("./diagnostics"),
+  ]);
   installGlobalDiagnostics();
   diag.info("app", "start", { platform: platformLabel(), online: navigator.onLine });
+  registerServiceWorker();
+  installViewportSync();
+  root.render(<React.StrictMode><App /><PwaInstallHint /></React.StrictMode>);
 }
-if (!isToast) registerServiceWorker();
-// iOS PWA: follow visualViewport so the composer stays above the keyboard.
-if (!isToast) installViewportSync();
-
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  isToast ? (
-    <ToastApp />
-  ) : (
-    <React.StrictMode>
-      <App />
-      <PwaInstallHint />
-    </React.StrictMode>
-  ),
-);
+void start();

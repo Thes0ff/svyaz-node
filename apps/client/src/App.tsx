@@ -284,7 +284,9 @@ export default function App() {
   const [permsWizard, setPermsWizard] = useState<AndroidPermissionsStatus | null>(null);
   const [notifyOnboarding, setNotifyOnboarding] = useState(false);
   const [notifyOnboardingDone, setNotifyOnboardingDone] = useState(true);
-  const inviteRequired = Boolean(serverInfo?.invite_required);
+  const inviteRequired = !serverInfo?.bootstrap_open && (pinnedNode?.policies
+    ? pinnedNode.policies.registration_mode !== "open"
+    : Boolean(serverInfo?.invite_required));
 
   const [replyTo, setReplyTo] = useState<MessageView | null>(null);
   const [editTarget, setEditTarget] = useState<MessageView | null>(null);
@@ -1285,6 +1287,15 @@ export default function App() {
         let resolvedInfo = engineInfo;
         let savedNode = loadPinnedNode(localStoragePinStorage());
         const firstBridgeVisit = pageBridge && !savedNode;
+        if (!isTauri() && !savedNode && !pageBridge) {
+          const base = engineInfo.server_url || location.origin;
+          const fresh = await fetchNodeInfo(base, { timeoutMs: 6000 }).catch(() => null);
+          if (fresh) {
+            const pin = pinnedFromInfo(base, fresh);
+            savePinnedNode(localStoragePinStorage(), pin);
+            setPinnedNode(pin);
+          }
+        }
         if (firstBridgeVisit) {
           try {
             savedNode = pinnedFromInfo(engineInfo.server_url, await fetchNodeInfo(engineInfo.server_url));
@@ -1315,7 +1326,9 @@ export default function App() {
             if (fresh.public_key !== savedNode.publicKey) {
               nodeKeySuspect = true;
             } else {
-              setPinnedNode(pinnedFromInfo(savedNode.url, fresh, savedNode.pinnedAt));
+              const refreshed = pinnedFromInfo(savedNode.url, fresh, savedNode.pinnedAt);
+              savePinnedNode(localStoragePinStorage(), refreshed);
+              setPinnedNode(refreshed);
             }
           } catch (error) {
             nodeKeySuspect =
@@ -3451,6 +3464,10 @@ export default function App() {
         inviteCheck={inviteCheck}
         nodeName={pinnedNode?.nodeName ?? null}
         nodeFingerprint={pinnedNode?.fingerprint ?? null}
+        branding={pinnedNode?.branding}
+        nodeUrl={pinnedNode?.url}
+        policies={pinnedNode?.policies}
+        registrationClosed={pinnedNode?.policies?.registration_mode === "closed"}
         onChangeNode={() => openNodeConnect(null)}
         busy={busy}
         error={error}
@@ -3866,6 +3883,8 @@ export default function App() {
 
       {groupCallCtl.state !== "idle" && (
         <GroupCallOverlay
+          roomId={pinnedNode?.policies?.guest_calls_enabled === false ? null : groupCallCtl.chatId}
+          serverUrl={info?.server_url}
           title={
             (groupCallCtl.chatId && chats.find((c) => c.id === groupCallCtl.chatId)?.title) ||
             activeChat?.title ||

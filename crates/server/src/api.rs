@@ -17,7 +17,7 @@ use crate::federation::{
 };
 use crate::relay::{AcceptMedia, AcceptPreview, ByteRange, RetentionMode};
 use crate::security;
-use crate::{setup, AppState, ServerConfig};
+use crate::{policies, setup, AppState, ServerConfig};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, OriginalUri, Path, Query, State};
@@ -73,6 +73,9 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::info;
+
+pub(crate) mod guests;
+mod pack;
 
 pub fn router(state: Arc<AppState>) -> Router {
     let json_limit = state.config.json_body_limit_bytes.max(64 * 1024);
@@ -182,6 +185,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/invites", get(list_invites).post(create_invite))
         .route("/api/admin/invites/{code}", delete(revoke_invite))
         .route("/api/admin/users", get(list_admin_users))
+        .route(
+            "/api/admin/users/{user_id}/ban",
+            post(admin_ban_user).delete(admin_unban_user),
+        )
         .route(
             "/api/admin/users/{user_id}/recovery-code",
             post(admin_issue_recovery_code).delete(admin_revoke_recovery_code),
@@ -325,7 +332,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/media/{media_id}/delivered", post(media_delivered))
         .route("/ws", get(ws_upgrade).connect(ws_upgrade))
         .merge(crate::bridge::routes())
+        .merge(pack::routes())
+        .merge(guests::routes())
         .fallback(serve_web)
+        .layer(middleware::from_fn(guests::isolate))
         .layer(DefaultBodyLimit::max(json_limit))
         .layer(cors_layer())
         .layer(middleware::from_fn(security_headers))
@@ -367,6 +377,9 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
         && !path.starts_with("/invite/");
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
+    if path.contains("/join/") || path.contains("/api/guest/") || path.contains("/guest-links") {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -558,6 +571,9 @@ fn require_auth_device(
         .db
         .user_by_id(&user_id)?
         .ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
+    if state.db.is_admin_banned(&user_id)? {
+        return Err(ApiError::forbidden("account_banned"));
+    }
     let device_id = if device_id.trim().is_empty() {
         legacy_device_id(&user.id)
     } else {
@@ -984,8 +1000,9 @@ fn turn_is_configured(state: &AppState) -> bool {
 async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoResponse> {
     let bootstrap_open = state.db.count_users().unwrap_or(0) == 0;
     Json(ServerInfoResponse {
-        invite_required: state.config.require_invite
-            && !state.config.bootstrap_invite
+        invite_required: crate::policies::load(&state.db, &state.config)
+            .map(|p| p.registration_mode == "invite_only")
+            .unwrap_or(true)
             && !bootstrap_open,
         bootstrap_open,
         turn_configured: turn_is_configured(&state),
@@ -996,15 +1013,23 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoRespo
 }
 
 /// Build the signed node identity answer (also used by the tests).
-fn build_node_info(state: &AppState) -> Result<NodeInfoResponse, ApiError> {
+fn build_node_info(
+    state: &AppState,
+    policies: &crate::policies::Policies,
+) -> Result<NodeInfoResponse, ApiError> {
     let mut info = NodeInfoResponse {
         node_id: state.node.node_id(),
         public_key: state.node.public_key_b64(),
         fingerprint: state.node.fingerprint(),
         node_name: state.config.node_name.clone(),
         version: SERVER_VERSION.to_string(),
-        registration_mode: state.config.registration_mode().to_string(),
-        federation_mode: state.config.federation_mode.as_str().to_string(),
+        registration_mode: policies.registration_mode.clone(),
+        federation_mode: match policies.federation_policy.as_str() {
+            "disabled" => "off",
+            "allowlist" => "allowlist",
+            _ => "open",
+        }
+        .into(),
         capabilities: NodeCapabilities {
             sfu: state.media.as_ref().and_then(|media| media.sfu()).is_some(),
             turn: turn_is_configured(state),
@@ -1023,8 +1048,38 @@ fn build_node_info(state: &AppState) -> Result<NodeInfoResponse, ApiError> {
 }
 
 /// `GET /api/node/info` — public node identity, capabilities and setup state.
-async fn node_info(State(state): State<Arc<AppState>>) -> Result<Json<NodeInfoResponse>, ApiError> {
-    Ok(Json(build_node_info(&state)?))
+async fn node_info(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let policy = crate::policies::load(&state.db, &state.config)?;
+    let info = build_node_info(&state, &policy)?;
+    let mut response = serde_json::json!(info);
+    let public = serde_json::json!({
+        "registration_mode": policy.registration_mode,
+        "guest_calls_enabled": policy.guest_calls_enabled,
+        "max_upload_mb": policy.max_upload_mb,
+        "federation_policy": policy.federation_policy,
+    });
+    let branding = serde_json::json!(crate::policies::branding(&state.db)?);
+    // Keep the v1 signature verifiable by existing nodes. Bind the two flat
+    // objects to this exact signed answer with a second, domain-separated proof.
+    let sorted = |value: &serde_json::Value| -> Result<String, ApiError> {
+        let fields = value
+            .as_object()
+            .ok_or_else(|| ApiError::internal("node profile"))?;
+        serde_json::to_string(&fields.iter().collect::<std::collections::BTreeMap<_, _>>())
+            .map_err(|_| ApiError::internal("node profile"))
+    };
+    let payload = format!(
+        "svyaz-node-profile-v1\n{}\n{}\n{}",
+        info.signature,
+        sorted(&public)?,
+        sorted(&branding)?
+    );
+    response["profile_signature"] = state.node.sign(&payload).into();
+    response["policies"] = public;
+    response["branding"] = branding;
+    Ok(Json(response))
 }
 
 /// `GET /api/node/local-network` — LAN/UPnP reachability for the desktop
@@ -1060,6 +1115,7 @@ fn federation_api_error(error: federation::FederationError) -> ApiError {
     let (status, code): (StatusCode, &'static str) = match &error {
         F::Disabled => (StatusCode::FORBIDDEN, "federation_disabled"),
         F::Blocked(_) => (StatusCode::FORBIDDEN, "federation_peer_blocked"),
+        F::PolicyBlocked(_) => (StatusCode::FORBIDDEN, "federation_blocked"),
         F::NotAllowed(_) => (StatusCode::FORBIDDEN, "federation_not_allowed"),
         F::UnknownPeer(_) => (StatusCode::FORBIDDEN, "federation_unknown_peer"),
         F::PeerNotFound(_) => (StatusCode::NOT_FOUND, "federation_peer_not_found"),
@@ -1164,9 +1220,6 @@ async fn federation_ping(
     OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !state.config.federation_mode.enabled() {
-        return Err(federation_api_error(federation::FederationError::Disabled));
-    }
     let path_and_query = signed_path_and_query(&uri);
     federation::verify_s2s_request(&state, &headers, "POST", &path_and_query, &body)
         .await
@@ -1186,9 +1239,6 @@ async fn federation_events(
     OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !state.config.federation_mode.enabled() {
-        return Err(federation_api_error(federation::FederationError::Disabled));
-    }
     let path_and_query = signed_path_and_query(&uri);
     let sender = federation::verify_s2s_request(&state, &headers, "POST", &path_and_query, &body)
         .await
@@ -2585,9 +2635,6 @@ async fn federation_calls(
     OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !state.config.federation_mode.enabled() {
-        return Err(federation_api_error(federation::FederationError::Disabled));
-    }
     let path_and_query = signed_path_and_query(&uri);
     let sender = federation::verify_s2s_request(&state, &headers, "POST", &path_and_query, &body)
         .await
@@ -4906,14 +4953,26 @@ fn node_ref_is_self(state: &AppState, node_ref: &str) -> bool {
 fn check_peer_trust(
     mode: FederationMode,
     peer: &FederationPeer,
+    policy: &federation::FederationPolicy,
 ) -> Result<(), federation::FederationError> {
     use federation::FederationError as F;
     if peer.trust_state == federation::TRUST_BLOCKED {
         return Err(F::Blocked(peer.node_id.clone()));
     }
+    if policy.matches_rule(&peer.node_id, Some(&peer.base_url), "block")
+        || (policy.explicitly_configured
+            && policy.policy == "allowlist"
+            && !policy.matches_rule(&peer.node_id, Some(&peer.base_url), "allow"))
+    {
+        return Err(F::PolicyBlocked(peer.node_id.clone()));
+    }
     match mode {
         FederationMode::Off => Err(F::Disabled),
-        FederationMode::Allowlist if peer.trust_state != federation::TRUST_ALLOWED => {
+        FederationMode::Allowlist
+            if peer.trust_state != federation::TRUST_ALLOWED
+                && !(policy.explicitly_configured
+                    && policy.matches_rule(&peer.node_id, Some(&peer.base_url), "allow")) =>
+        {
             Err(F::NotAllowed(peer.node_id.clone()))
         }
         _ => Ok(()),
@@ -4927,32 +4986,59 @@ async fn resolve_peer(
     node_ref: &str,
 ) -> Result<FederationPeer, federation::FederationError> {
     use federation::FederationError as F;
-    let mode = state.config.federation_mode;
+    let policy = federation::load_policy(state)?;
+    let mode = policy.mode(state.config.federation_mode);
     if !mode.enabled() {
-        return Err(F::Disabled);
+        return Err(policy.disabled_error());
     }
     if node_ref.starts_with("svyaz1") {
         let peer = match state.db.federation_peer_by_node_id(node_ref)? {
             Some(peer) => peer,
             // Nothing to discover from a bare node id: the caller must supply
             // the address. In `allowlist` the honest answer is “not approved”.
-            None if mode == FederationMode::Allowlist => {
+            None if mode == FederationMode::Allowlist && !policy.explicitly_configured => {
                 return Err(F::NotAllowed(node_ref.to_string()))
             }
             None => return Err(F::PeerNotFound(node_ref.to_string())),
         };
-        check_peer_trust(mode, &peer)?;
+        check_peer_trust(mode, &peer, &policy)?;
         return Ok(peer);
     }
     let base_url = federation::normalize_base_url(node_ref)?;
     if let Some(peer) = state.db.federation_peer_by_base_url(&base_url)? {
-        check_peer_trust(mode, &peer)?;
+        check_peer_trust(mode, &peer, &policy)?;
         return Ok(peer);
     }
     match mode {
         FederationMode::Off => Err(F::Disabled),
+        FederationMode::Allowlist
+            if policy.explicitly_configured
+                && policy.matches_rule("", Some(&base_url), "allow") =>
+        {
+            let discovered = federation::discover(
+                &state.federation.http,
+                &base_url,
+                state.config.federation_allow_private_net,
+            )
+            .await?;
+            if policy.matches_rule(&discovered.node_id, Some(&base_url), "block") {
+                return Err(F::PolicyBlocked(discovered.node_id));
+            }
+            Ok(federation::remember_discovered_peer(
+                &state.db,
+                &discovered,
+                federation::TRUST_ALLOWED,
+                now_ms(),
+            )?)
+        }
+        FederationMode::Allowlist if policy.explicitly_configured => {
+            Err(F::PolicyBlocked(base_url))
+        }
         FederationMode::Allowlist => Err(F::NotAllowed(base_url)),
         FederationMode::Open => {
+            if policy.matches_rule("", Some(&base_url), "block") {
+                return Err(F::PolicyBlocked(base_url));
+            }
             let discovered = federation::discover(
                 &state.federation.http,
                 &base_url,
@@ -4977,9 +5063,6 @@ async fn federation_user_keys(
     OriginalUri(uri): OriginalUri,
     Path(username): Path<String>,
 ) -> Result<Json<FederatedUserKeys>, ApiError> {
-    if !state.config.federation_mode.enabled() {
-        return Err(federation_api_error(federation::FederationError::Disabled));
-    }
     let path_and_query = signed_path_and_query(&uri);
     federation::verify_s2s_request(&state, &headers, "GET", &path_and_query, b"")
         .await
@@ -5033,9 +5116,6 @@ async fn federation_blob(
     OriginalUri(uri): OriginalUri,
     Path(media_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    if !state.config.federation_mode.enabled() {
-        return Err(federation_api_error(federation::FederationError::Disabled));
-    }
     let path_and_query = signed_path_and_query(&uri);
     let sender = federation::verify_s2s_request(&state, &headers, "GET", &path_and_query, b"")
         .await
@@ -5065,9 +5145,6 @@ async fn federation_blob_ack(
     OriginalUri(uri): OriginalUri,
     Path(media_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !state.config.federation_mode.enabled() {
-        return Err(federation_api_error(federation::FederationError::Disabled));
-    }
     let path_and_query = signed_path_and_query(&uri);
     let sender = federation::verify_s2s_request(&state, &headers, "POST", &path_and_query, b"")
         .await
@@ -5405,9 +5482,6 @@ async fn federation_directory(
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Json<messeger_shared::DirectoryResponse>, ApiError> {
-    if !state.config.federation_mode.enabled() {
-        return Err(federation_api_error(federation::FederationError::Disabled));
-    }
     let path_and_query = signed_path_and_query(&uri);
     federation::verify_s2s_request(&state, &headers, "GET", &path_and_query, b"")
         .await
@@ -5536,7 +5610,7 @@ async fn directory_status(
 }
 
 fn directory_state_enabled(state: &AppState) -> bool {
-    state.config.federation_mode.enabled() && directory_public(state)
+    federation::enabled(state) && directory_public(state)
 }
 
 #[derive(Debug, Deserialize)]
@@ -5733,7 +5807,11 @@ async fn admin_directory_sync(
 ) -> Result<Json<federation::DirectorySyncReport>, ApiError> {
     let me = require_user(&state, &headers)?;
     require_server_admin(&me)?;
-    if !state.config.federation_mode.enabled() {
+    let federation_policy = federation::load_policy(&state).map_err(federation_api_error)?;
+    if !federation_policy
+        .mode(state.config.federation_mode)
+        .enabled()
+    {
         return Err(federation_api_error(federation::FederationError::Disabled));
     }
     Ok(Json(federation::sync_directory(&state).await))
@@ -6256,7 +6334,11 @@ async fn admin_federation_status(
     require_server_admin(&me)?;
     let outbox = state.db.federation_outbox_stats()?;
     Ok(Json(federation::FederationStatusResponse {
-        federation_mode: state.config.federation_mode.as_str().to_string(),
+        federation_mode: federation::load_policy(&state)
+            .map_err(federation_api_error)?
+            .mode(state.config.federation_mode)
+            .as_str()
+            .to_string(),
         node_id: state.node.node_id(),
         fingerprint: state.node.fingerprint(),
         node_name: state.config.node_name.clone(),
@@ -6294,7 +6376,11 @@ async fn admin_add_federation_peer(
 ) -> Result<Json<federation::FederationPeerDto>, ApiError> {
     let me = require_user(&state, &headers)?;
     require_server_admin(&me)?;
-    if !state.config.federation_mode.enabled() {
+    let federation_policy = federation::load_policy(&state).map_err(federation_api_error)?;
+    if !federation_policy
+        .mode(state.config.federation_mode)
+        .enabled()
+    {
         return Err(federation_api_error(federation::FederationError::Disabled));
     }
     let peer = federation::approve_peer(
@@ -6327,6 +6413,7 @@ async fn admin_block_federation_peer(
     {
         return Err(ApiError::not_found("пир не найден"));
     }
+    policies::audit(&state.db, &me.id, "federation.peer.block", &node_id)?;
     let peer = state
         .db
         .federation_peer_by_node_id(&node_id)?
@@ -6346,6 +6433,7 @@ async fn admin_delete_federation_peer(
     if !state.db.delete_federation_peer(&node_id)? {
         return Err(ApiError::not_found("пир не найден"));
     }
+    policies::audit(&state.db, &me.id, "federation.peer.remove", &node_id)?;
     info!("[federation] peer {node_id} removed by {}", me.username);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -6501,6 +6589,14 @@ async fn register(
     Extension(ClientIp(ip)): Extension<ClientIp>,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
+    let policies = crate::policies::load(&state.db, &state.config)?;
+    if policies.registration_mode == "closed" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "registration_closed",
+            "регистрация на узле закрыта",
+        ));
+    }
     let username = valid_account_username(&req.username)
         .ok_or_else(|| ApiError::bad_request("никнейм: 3–32 символа, латиница/цифры/_-."))?;
     validate_password(&req.password)
@@ -6527,8 +6623,23 @@ async fn register(
 
     let existing = state.db.count_users()?;
     let bootstrap_open = existing == 0;
-    let invite_required =
-        state.config.require_invite && !state.config.bootstrap_invite && !bootstrap_open;
+    if policies
+        .max_users
+        .is_some_and(|max| existing >= i64::from(max))
+    {
+        return Err(ApiError::forbidden("достигнут лимит пользователей узла"));
+    }
+    let invite_required = policies.registration_mode == "invite_only" && !bootstrap_open;
+    if policies
+        .max_users
+        .is_some_and(|max| existing >= i64::from(max))
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "max_users_reached",
+            "достигнут лимит пользователей узла",
+        ));
+    }
     let code = req
         .invite_code
         .as_deref()
@@ -6537,10 +6648,16 @@ async fn register(
     let mut redeemed_code: Option<String> = None;
     if invite_required {
         let Some(code) = code else {
-            return Err(ApiError::forbidden("для регистрации нужен код приглашения"));
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invite_required",
+                "для регистрации нужен код приглашения",
+            ));
         };
         if !state.db.redeem_invite(&code, now_ms())? {
-            return Err(ApiError::forbidden(
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invite_required",
                 "код приглашения недействителен, истёк или уже использован",
             ));
         }
@@ -6559,17 +6676,23 @@ async fn register(
         .map_err(ApiError::internal)?;
     let user = state
         .db
-        .register_user(
+        .register_user_limited(
             &username,
             req.display_name.as_deref(),
             &password_hash,
             req.public_key.as_deref(),
             redeemed_code.as_deref(),
+            policies.max_users,
         )
         .map_err(|e| match e {
             DbError::Invalid(ref msg) if msg == "username_taken" => {
                 ApiError::conflict("этот никнейм уже занят")
             }
+            DbError::Invalid(ref msg) if msg == "max_users_reached" => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "max_users_reached",
+                "достигнут лимит пользователей узла",
+            ),
             other => ApiError::internal(other.to_string()),
         })?;
     apply_identity_bind(
@@ -6730,6 +6853,9 @@ async fn login(
         .map_err(ApiError::internal)?;
     if !ok {
         return Err(record_login_failure(&state, &ip_key, &user_key, WRONG));
+    }
+    if state.db.is_admin_banned(&user.id)? {
+        return Err(ApiError::forbidden("account_banned"));
     }
     state.attempts.success(&ip_key);
     state.attempts.success(&user_key);
@@ -7920,7 +8046,8 @@ async fn create_invite(
         .db
         .create_invite(&code, Some(&me.id), max_uses, expires_at, &label)?;
     fill_invite_links(&state, &mut invite);
-    info!("[auth] invite created by={} code={code}", me.username);
+    info!("[auth] invite created by={}", me.username);
+    policies::audit(&state.db, &me.id, "invite.create", "invite")?;
     Ok(Json(invite))
 }
 
@@ -7948,6 +8075,7 @@ async fn revoke_invite(
     if !state.db.revoke_invite(&code)? {
         return Err(ApiError::not_found("приглашение не найдено"));
     }
+    policies::audit(&state.db, &me.id, "invite.revoke", "invite")?;
     info!("[auth] invite revoked by={} code={code}", me.username);
     Ok(Json(serde_json::json!({ "revoked": true })))
 }
@@ -8006,6 +8134,44 @@ async fn list_admin_users(
     let me = require_user(&state, &headers)?;
     require_server_admin(&me)?;
     Ok(Json(state.db.admin_users()?))
+}
+
+async fn admin_ban_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let actor = require_user(&state, &headers)?;
+    require_server_admin(&actor)?;
+    if actor.id == user_id {
+        return Err(ApiError::bad_request("cannot ban the active administrator"));
+    }
+    if !state.db.admin_ban_user(&user_id, &actor.id, now_ms())? {
+        return Err(ApiError::not_found("user not found"));
+    }
+    state.hub.revoke_user_except(
+        &user_id,
+        "",
+        &ServerEvent::SessionRevoked {
+            reason: "user_banned".into(),
+        },
+    );
+    policies::audit(&state.db, &actor.id, "user.ban", &user_id)?;
+    Ok(Json(serde_json::json!({"banned": user_id})))
+}
+
+async fn admin_unban_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let actor = require_user(&state, &headers)?;
+    require_server_admin(&actor)?;
+    if !state.db.admin_unban_user(&user_id)? {
+        return Err(ApiError::not_found("ban not found"));
+    }
+    policies::audit(&state.db, &actor.id, "user.unban", &user_id)?;
+    Ok(Json(serde_json::json!({"unbanned": user_id})))
 }
 
 // ---------------------------------------------------------------------------
@@ -11331,6 +11497,7 @@ async fn upload_media(
     mut multipart: Multipart,
 ) -> Result<Json<MessageDto>, ApiError> {
     let (me, session_id) = require_auth(&state, &headers)?;
+    let upload_limit = policies::load(&state.db, &state.config)?.max_upload_mb as u64 * 1024 * 1024;
     let sender_device_id = state
         .db
         .session_device(&session_id)?
@@ -11361,13 +11528,13 @@ async fn upload_media(
                 .bytes()
                 .await
                 .map_err(|e| ApiError::bad_request(format!("file read: {e}")))?;
-            if data.len() as u64 > MAX_MEDIA_BYTES {
+            if data.len() as u64 > upload_limit {
                 return Err(ApiError::new(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "too_large",
                     format!(
                         "файл больше {}",
-                        messeger_shared::format_bytes(MAX_MEDIA_BYTES)
+                        messeger_shared::format_bytes(upload_limit)
                     ),
                 ));
             }
@@ -11495,6 +11662,9 @@ async fn upload_preview(
     mut multipart: Multipart,
 ) -> Result<Json<PreviewUploadResponse>, ApiError> {
     let (me, _session_id) = require_auth(&state, &headers)?;
+    let upload_limit =
+        (policies::load(&state.db, &state.config)?.max_upload_mb as u64 * 1024 * 1024)
+            .min(MAX_PREVIEW_BYTES);
     let mut chat_id: Option<String> = None;
     let mut kind: Option<MediaKind> = None;
     let mut sha256: Option<String> = None;
@@ -11511,7 +11681,7 @@ async fn upload_preview(
                 .bytes()
                 .await
                 .map_err(|e| ApiError::bad_request(format!("file read: {e}")))?;
-            if data.len() as u64 > MAX_PREVIEW_BYTES {
+            if data.len() as u64 > upload_limit {
                 return Err(ApiError::new(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "too_large",
@@ -11605,6 +11775,7 @@ async fn media_upload_init(
     Json(req): Json<MediaUploadInitRequest>,
 ) -> Result<Json<MediaUploadInitResponse>, ApiError> {
     let (me, session_id, device_id) = require_auth_device(&state, &headers)?;
+    let upload_limit = policies::load(&state.db, &state.config)?.max_upload_mb as u64 * 1024 * 1024;
     if !state.db.is_member(&req.chat_id, &me.id)? {
         return Err(ApiError::not_found("chat not found"));
     }
@@ -11615,13 +11786,13 @@ async fn media_upload_init(
     if req.size_bytes <= 0 || req.chunk_count == 0 {
         return Err(ApiError::bad_request("пустой файл"));
     }
-    if req.size_bytes as u64 > MAX_MEDIA_BYTES {
+    if req.size_bytes as u64 > upload_limit {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "too_large",
             format!(
                 "файл больше {}",
-                messeger_shared::format_bytes(MAX_MEDIA_BYTES)
+                messeger_shared::format_bytes(upload_limit)
             ),
         ));
     }
@@ -11719,6 +11890,14 @@ async fn media_upload_status(
         .media_upload(&upload_id)?
         .filter(|row| row.user_id == me.id)
         .ok_or_else(|| ApiError::not_found("upload not found"))?;
+    let upload_limit = policies::load(&state.db, &state.config)?.max_upload_mb as u64 * 1024 * 1024;
+    if row.size_bytes <= 0 || row.size_bytes as u64 > upload_limit {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "файл превышает лимит узла",
+        ));
+    }
     Ok(Json(upload_status(&state.db, &row)?))
 }
 
@@ -11736,6 +11915,14 @@ async fn media_upload_chunk(
         .media_upload(&upload_id)?
         .filter(|row| row.user_id == me.id)
         .ok_or_else(|| ApiError::not_found("upload not found"))?;
+    let upload_limit = policies::load(&state.db, &state.config)?.max_upload_mb as u64 * 1024 * 1024;
+    if row.size_bytes <= 0 || row.size_bytes as u64 > upload_limit {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "файл превышает лимит узла",
+        ));
+    }
     if row.completed_media_id.is_some() {
         return Err(ApiError::conflict("загрузка уже завершена"));
     }
@@ -11807,6 +11994,14 @@ async fn media_upload_complete(
         .media_upload(&upload_id)?
         .filter(|row| row.user_id == me.id)
         .ok_or_else(|| ApiError::not_found("upload not found"))?;
+    let upload_limit = policies::load(&state.db, &state.config)?.max_upload_mb as u64 * 1024 * 1024;
+    if row.size_bytes <= 0 || row.size_bytes as u64 > upload_limit {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "файл превышает лимит узла",
+        ));
+    }
     if row.completed_media_id.is_some() {
         return state
             .db
