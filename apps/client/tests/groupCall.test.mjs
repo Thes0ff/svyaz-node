@@ -8,6 +8,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import {
   callBlockedReason,
   createGroupCallRegistry,
@@ -265,6 +266,18 @@ test("the registry tracks rooms per chat and clears them", () => {
   assert.equal(registry.hasOther("b"), false);
   registry.clearAll();
   assert.deepEqual(registry.entries(), []);
+});
+
+test("group call audio unlock uses a revocable Blob URL, never a data: URL", () => {
+  const source = readFileSync(new URL("../src/hooks/useGroupCall.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /data:audio\/wav/);
+  assert.match(source, /new Blob\(/);
+  assert.match(source, /URL\.createObjectURL/);
+  assert.match(source, /URL\.revokeObjectURL/);
+  assert.match(source, /clearChat/);
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /isGroupCallEligible\(opened\)/);
+  assert.match(app, /groupCallRef\.current\.clearChat\(chatId\)/);
 });
 
 test("1-on-1 and group calls block each other with a readable reason", () => {

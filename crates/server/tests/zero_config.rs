@@ -179,6 +179,9 @@ async fn setup_claim_creates_the_admin_exactly_once() {
             public_key: None,
             device_name: Some("setup".to_string()),
             device_id: Some("owner-device".to_string()),
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
         })
         .send()
         .await
@@ -207,6 +210,9 @@ async fn setup_claim_creates_the_admin_exactly_once() {
             public_key: None,
             device_name: None,
             device_id: None,
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
         })
         .send()
         .await
@@ -224,6 +230,9 @@ async fn setup_claim_creates_the_admin_exactly_once() {
             public_key: None,
             device_name: None,
             device_id: None,
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
         })
         .send()
         .await
@@ -251,6 +260,9 @@ async fn setup_claim_creates_the_admin_exactly_once() {
             public_key: None,
             device_name: None,
             device_id: None,
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
         })
         .send()
         .await
@@ -498,6 +510,9 @@ async fn claim(client: &reqwest::Client, base: &str, token: String) -> LoginResp
             public_key: None,
             device_name: Some("setup".to_string()),
             device_id: None,
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
         })
         .send()
         .await

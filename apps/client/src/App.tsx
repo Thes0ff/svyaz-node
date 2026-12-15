@@ -47,6 +47,7 @@ import WindowTitleBar from "./components/WindowTitleBar";
 import UpdateModal, { isNewerVersion } from "./components/UpdateModal";
 import { LegalAcceptanceBanner } from "./components/LegalDocuments";
 import { ErrorBanner } from "./components/ErrorBanner";
+import { errorMessage } from "./errorText";
 import { diag } from "./diagnostics";
 import { createEventQueue, type EventQueue } from "./eventQueue";
 import {
@@ -70,7 +71,7 @@ import type { ChatMenuActionId } from "./chatMenu";
 import { fileToBase64 } from "./format";
 
 import { prepareAvatar } from "./avatar";
-import { callBlockedReason } from "./groupCall";
+import { callBlockedReason, isGroupCallEligible } from "./groupCall";
 import { shouldRecordCallHistory } from "./callHistory";
 import { chatSupportsGroupCall, useGroupCall } from "./hooks/useGroupCall";
 import { useCall } from "./hooks/useCall";
@@ -713,7 +714,13 @@ export default function App() {
       setComments([]);
       // A room may already be running: the banner above the feed needs its
       // participant count before the first `group_call_participants` frame.
-      void groupCallRef.current.refresh(chatId);
+      // Direct chats cannot host a group call, so never ask the server for it.
+      const opened = chatsRef.current.find((chat) => chat.id === chatId);
+      if (opened && isGroupCallEligible(opened)) {
+        void groupCallRef.current.refresh(chatId);
+      } else {
+        groupCallRef.current.clearChat(chatId);
+      }
       try {
         await reloadChat(chatId, token);
         if (!switchGuardRef.current?.isCurrent(token)) return;
@@ -726,7 +733,7 @@ export default function App() {
         }
         if (switchGuardRef.current?.isCurrent(token)) await refreshChats();
       } catch (err) {
-        if (switchGuardRef.current?.isCurrent(token)) setError(String(err));
+        if (switchGuardRef.current?.isCurrent(token)) setError(errorMessage(err));
       }
     },
     [cancelMediaQueue, markFeedDetached, refreshChats, reloadChat],
@@ -1308,7 +1315,7 @@ export default function App() {
             setPinnedNode(savedNode);
           } catch (error) {
             setNodeConnectSeed(engineInfo.server_url);
-            setNodeConnectNote(String(error));
+            setNodeConnectNote(errorMessage(error));
             setNodeConnectOpen(true);
             return;
           }
@@ -1449,7 +1456,7 @@ export default function App() {
           /* an older server without a release channel is fine */
         }
       } catch (err) {
-        setError(String(err));
+        setError(errorMessage(err));
       }
     })();
 
@@ -1862,7 +1869,7 @@ export default function App() {
         limit: 200,
       })
         .then(setSearchHits)
-        .catch((err) => setError(String(err)))
+        .catch((err) => setError(errorMessage(err)))
         .finally(() => setSearchBusy(false));
     }, 220);
     return () => window.clearTimeout(handle);
@@ -2174,7 +2181,7 @@ export default function App() {
       }
       await finishLogin(outcome.user);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -2242,7 +2249,7 @@ export default function App() {
       });
       await finishLogin(user);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -2316,7 +2323,7 @@ export default function App() {
       await refreshChats();
       await openChat(chat.id);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       throw err;
     } finally {
       setBusy(false);
@@ -2331,7 +2338,7 @@ export default function App() {
       await refreshChats();
       await openChat(chat.id);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -2345,7 +2352,7 @@ export default function App() {
       closeChat();
       await refreshChats();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -2385,7 +2392,7 @@ export default function App() {
       await refreshChats();
       await openChat(chat.id);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       throw err;
     } finally {
       setBusy(false);
@@ -2398,7 +2405,7 @@ export default function App() {
     try {
       setInvites(await invoke<GroupInviteDto[]>("decline_group_invite", { inviteId }));
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       throw err;
     } finally {
       setBusy(false);
@@ -2413,7 +2420,7 @@ export default function App() {
       await refreshChats();
       await openChat(chat.id);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -2473,7 +2480,7 @@ export default function App() {
       await refreshChats();
       await refreshStorage();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2482,7 +2489,7 @@ export default function App() {
       const updated = await invoke<UserDto>("set_read_receipts", { enabled });
       setMe(updated);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2504,7 +2511,7 @@ export default function App() {
       }
       await refreshBlocked();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2516,7 +2523,7 @@ export default function App() {
       await refreshChats();
       await reloadChat(chatId);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2566,7 +2573,7 @@ export default function App() {
       await refreshChats();
       return true;
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       return false;
     }
   }
@@ -2599,7 +2606,7 @@ export default function App() {
       return true;
     } catch (err) {
       // A user-cancelled upload is not an error worth a banner.
-      if (!String(err).includes("загрузка отменена")) setError(String(err));
+      if (!errorMessage(err).includes("загрузка отменена")) setError(errorMessage(err));
       return false;
     } finally {
       setBusy(false);
@@ -2622,7 +2629,7 @@ export default function App() {
         current && current.id === message.id ? { ...current, reactions } : current,
       );
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2635,7 +2642,7 @@ export default function App() {
       await refreshChats();
       await refreshStorage();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2648,7 +2655,7 @@ export default function App() {
       await reloadChat(editTarget.chat_id).catch(() => undefined);
       await refreshChats();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -2673,7 +2680,7 @@ export default function App() {
       });
       setWarning(`Сохранено в ${path}`);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2687,7 +2694,7 @@ export default function App() {
       );
       await reloadChat(message.chat_id);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2699,7 +2706,7 @@ export default function App() {
       void loadMediaFor(list);
       await refreshStorage();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2730,7 +2737,7 @@ export default function App() {
           stage: "failed",
           received: current[messageId]?.received ?? 0,
           total: current[messageId]?.total ?? message.media_size ?? 0,
-          error: String(err),
+          error: errorMessage(err),
         },
       }));
     } finally {
@@ -2755,7 +2762,7 @@ export default function App() {
     try {
       await invoke("open_downloaded_file", { messageId: message.id });
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       await reloadChat(message.chat_id).catch(() => undefined);
     }
   }
@@ -2764,7 +2771,7 @@ export default function App() {
     try {
       await invoke("reveal_downloaded_file", { messageId: message.id });
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       await reloadChat(message.chat_id).catch(() => undefined);
     }
   }
@@ -2773,7 +2780,7 @@ export default function App() {
     try {
       await invoke("share_downloaded_file", { messageId: message.id });
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       await reloadChat(message.chat_id).catch(() => undefined);
     }
   }
@@ -2783,7 +2790,7 @@ export default function App() {
     try {
       await invoke("save_downloaded_file", { messageId: message.id });
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       await reloadChat(message.chat_id).catch(() => undefined);
     }
   }
@@ -2808,7 +2815,7 @@ export default function App() {
           } as UploadState,
         }));
         void invoke<MessageView>("resume_upload", { messageId: message.id }).catch((err) =>
-          setError(String(err)),
+          setError(errorMessage(err)),
         );
         break;
       case "open":
@@ -2836,7 +2843,7 @@ export default function App() {
       await refreshChats();
       setWarning("Сообщение переслано");
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2845,7 +2852,7 @@ export default function App() {
       await invoke("pin_message", { chatId: message.chat_id, messageId: message.id });
       await refreshChats();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2856,7 +2863,7 @@ export default function App() {
       await invoke("unpin_message", { chatId });
       await refreshChats();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2866,7 +2873,7 @@ export default function App() {
       await invoke("set_chat_muted", { chatId: activeChat.id, muted: !activeChat.muted });
       await refreshChats();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2891,7 +2898,7 @@ export default function App() {
       await invoke<AvatarUploadResponse>("upload_my_avatar", { dataB64 });
       setWarning("Аватар обновлён");
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2900,7 +2907,7 @@ export default function App() {
       await invoke("delete_my_avatar");
       setWarning("Аватар удалён");
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -2914,7 +2921,7 @@ export default function App() {
       setWarning("Фото чата обновлено");
       return true;
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       return false;
     }
   }
@@ -2928,7 +2935,7 @@ export default function App() {
       setWarning("Фото чата удалено");
       return true;
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       return false;
     }
   }
@@ -2949,7 +2956,7 @@ export default function App() {
       await refreshChats();
       await refreshE2e();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -2963,7 +2970,7 @@ export default function App() {
       await refreshE2e();
       await refreshChats();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -2977,7 +2984,7 @@ export default function App() {
       await refreshE2e();
       await refreshChats();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -2995,7 +3002,7 @@ export default function App() {
       await refreshChats();
       await refreshStorage();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -3112,7 +3119,7 @@ export default function App() {
       await refreshChats();
     } catch (err) {
       setHighlightId(null);
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -3193,7 +3200,7 @@ export default function App() {
         setCommentsHasMore(list.length >= 200);
         await loadMediaFor([post, ...list]);
       } catch (err) {
-        setError(String(err));
+        setError(errorMessage(err));
       } finally {
         setCommentsLoading(false);
       }
@@ -3238,7 +3245,7 @@ export default function App() {
         setCommentsHasMore(list.length >= 200);
         await loadMediaFor(list);
       } catch (err) {
-        setError(String(err));
+        setError(errorMessage(err));
       } finally {
         setCommentsLoadingMore(false);
       }
@@ -3258,7 +3265,7 @@ export default function App() {
       if (created.media_state === "local") void loadMediaFor([created]);
       return true;
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       return false;
     }
   }
@@ -3292,7 +3299,7 @@ export default function App() {
       }
       return true;
     } catch (err) {
-      if (!String(err).includes("загрузка отменена")) setError(String(err));
+      if (!errorMessage(err).includes("загрузка отменена")) setError(errorMessage(err));
       return false;
     }
   }
@@ -3304,7 +3311,7 @@ export default function App() {
       await invoke<Chat>("update_channel_settings", { chatId, commentsEnabled: enabled });
       await refreshChats();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       throw err;
     }
   }
@@ -3317,7 +3324,7 @@ export default function App() {
       await refreshChats();
       if (chatId === activeRef.current) await reloadChat(chatId);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       throw err;
     }
   }
@@ -3331,7 +3338,7 @@ export default function App() {
       setMe(updated);
       await refreshChats();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       throw err;
     }
   }
@@ -3610,7 +3617,7 @@ export default function App() {
                   if (activeId) await reloadChat(activeId);
                   await refreshChats();
                 } catch (err) {
-                  setError(String(err));
+                  setError(errorMessage(err));
                 }
               }}
               onClear={async () => {
@@ -3618,7 +3625,7 @@ export default function App() {
                   setStats(await invoke<StorageStats>("clear_cache"));
                   if (activeId) await reloadChat(activeId);
                 } catch (err) {
-                  setError(String(err));
+                  setError(errorMessage(err));
                 }
               }}
               onClearFiltered={async (chatId, types, includeProtected) => {
@@ -3633,7 +3640,7 @@ export default function App() {
                   if (activeId) await reloadChat(activeId);
                   await refreshChats();
                 } catch (err) {
-                  setError(String(err));
+                  setError(errorMessage(err));
                 }
               }}
             />
@@ -3736,7 +3743,7 @@ export default function App() {
                   } as UploadState,
                 }));
                 void invoke<MessageView>("resume_upload", { messageId: message.id }).catch((err) =>
-                  setError(String(err)),
+                  setError(errorMessage(err)),
                 );
               }}
             />

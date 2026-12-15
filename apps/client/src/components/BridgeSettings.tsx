@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import { invoke } from "../bridge";
+import { errorMessage } from "../errorText";
 import type { InviteCodeInfo } from "../types";
 
 interface Network {
@@ -67,7 +68,7 @@ export function BridgeClient({network, initial, persist, setup}: {
       }
       await persist?.(value);
       setInvite("");
-    } catch (e) { setError(String(e)); }
+    } catch (e) { setError(errorMessage(e)); }
     finally { setBusy(false); }
   }
 
@@ -110,7 +111,7 @@ export default function BridgeSettings() {
       try {
         const [config, status, rows] = await Promise.all([admin<Settings>("settings"), admin<Network>("network"), admin<Home[]>("nodes")]);
         if (active) { setSettings(config); setNetwork(status); setNodes(rows); }
-      } catch (e) { if (active) setError(String(e)); }
+      } catch (e) { if (active) setError(errorMessage(e)); }
       if (active) timer = window.setTimeout(poll, 5000);
     }
     void poll();

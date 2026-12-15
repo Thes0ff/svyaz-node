@@ -45,6 +45,7 @@ import type {
   UserSearchResult,
 } from "../types";
 import type { ChatMemberKeyDto } from "./api";
+import { errorMessage } from "../errorText";
 import {
   listWebAudioDevices,
   loadWebAudioSettings,
@@ -207,7 +208,7 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
         return {
           result: "failed",
           http_status: typeof failure.status === "number" ? failure.status : 0,
-          message: failure.message || String(error),
+          message: failure.message || errorMessage(error),
         };
       }
     }
@@ -256,6 +257,8 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
         str(args, "file"),
         str(args, "recoveryKey"),
       ) satisfies Promise<AccountSnapshotData>;
+    case "probe_migration_node":
+      return engine.probeMigrationNode(str(args, "url")) as Promise<unknown>;
     case "migration_peer_hints":
       return engine.migrationPeerHints() satisfies MigrationPeerHint[];
     case "issue_migration_cert":

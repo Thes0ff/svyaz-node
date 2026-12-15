@@ -2,6 +2,7 @@ import { useState } from "react";
 import { stage5 } from "../stage5";
 import { guestLink } from "../guestLinks";
 import { copyToClipboard } from "../logExport";
+import { errorMessage } from "../errorText";
 import "./GuestInvites.css";
 
 type Link = { id: string; label?: string; max_uses?: number; use_count: number; expires_at: number };
@@ -29,7 +30,7 @@ export default function GuestInvites({ roomId, serverUrl }: { roomId: string; se
       }
       setLinks(await stage5<Link[]>("GET", path));
     } catch (error) {
-      setMessage(String(error));
+      setMessage(errorMessage(error));
     } finally { setBusy(false); }
   }
 

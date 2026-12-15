@@ -821,6 +821,9 @@ pub struct AdminUserDto {
     pub totp_enabled: bool,
     #[serde(default)]
     pub backup_mode: RecoveryMode,
+    /// Whether this account is temporarily banned by the server administrator.
+    #[serde(default)]
+    pub banned: bool,
 }
 
 /// Max characters of a feedback report text / contact / attached logs.
@@ -1339,6 +1342,15 @@ pub struct MigrationPeerHint {
     pub node_id: String,
     #[serde(default)]
     pub base_url: String,
+}
+
+/// `POST /api/account/migration/probe-node` — server-side fetch of another
+/// node's signed `/api/node/info` for the migration wizard. The server only
+/// enforces URL/SSRF rules and returns the raw JSON; the client verifies the
+/// Ed25519 signature and `node_id` itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeMigrationNodeRequest {
+    pub url: String,
 }
 
 /// `POST /api/account/migrate-in` — new node stores the certificate and
@@ -1899,6 +1911,14 @@ pub struct SetupClaimRequest {
     pub device_name: Option<String>,
     #[serde(default)]
     pub device_id: Option<String>,
+    /// Stage 4A: proof-of-possession of the portable identity root key. A
+    /// snapshot imported before the first-admin claim supplies its root here.
+    #[serde(default)]
+    pub identity_pubkey: Option<String>,
+    #[serde(default)]
+    pub identity_bind_timestamp: Option<i64>,
+    #[serde(default)]
+    pub identity_bind_signature: Option<String>,
 }
 
 /// Result of `GET /api/transport`.

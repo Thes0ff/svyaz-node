@@ -76,13 +76,28 @@ export interface GroupCallController {
   clearError: () => void;
   /** Re-read the SFU room of a chat (called when it opens). */
   refresh: (chatId: string) => Promise<void>;
+  /** Forget the cached banner state of a chat without a network request. */
+  clearChat: (chatId: string) => void;
 }
 
 const SEND_SLOTS: SendSlot[] = ["audio", "camera", "screen"];
 
 /** A muted, 0.05 s WAV used only to unlock playback inside a click gesture. */
-const SILENT_WAV =
-  "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+const SILENT_WAV_B64 =
+  "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+
+/** Blob URL keeps the clip under the PWA's `media-src 'self' blob:` CSP. */
+function silentWavBlobUrl(): string | null {
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
+  try {
+    const raw = atob(SILENT_WAV_B64);
+    const bytes = new Uint8Array(raw.length);
+    for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index);
+    return URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
+  } catch {
+    return null;
+  }
+}
 
 let audioUnlocked = false;
 
@@ -108,16 +123,32 @@ function unlockAudioPlayback(): void {
   } catch {
     /* no WebAudio: the silent element below still helps */
   }
+  const source = silentWavBlobUrl();
+  if (!source) return;
   try {
     const element = document.createElement("audio");
-    element.src = SILENT_WAV;
+    element.src = source;
     element.setAttribute("playsinline", "true");
+    const release = () => {
+      try {
+        URL.revokeObjectURL(source);
+      } catch {
+        /* already revoked */
+      }
+    };
     void element
       .play()
-      .then(() => element.pause())
-      .catch(() => undefined);
+      .then(() => {
+        element.pause();
+        release();
+      })
+      .catch(release);
   } catch {
-    /* playback policy will surface on the first remote audio element */
+    try {
+      URL.revokeObjectURL(source);
+    } catch {
+      /* already revoked */
+    }
   }
 }
 
@@ -771,6 +802,11 @@ export function useGroupCall(meId: string | null): GroupCallController {
     }
   }, []);
 
+  const clearChat = useCallback((target: string) => {
+    registryRef.current.clear(target);
+    publishActiveCalls();
+  }, []);
+
   // Engine events: SFU signalling for our room, participant snapshots for every
   // chat we are watching.
   useEffect(() => {
@@ -910,6 +946,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
     toggleMinimize,
     clearError,
     refresh,
+    clearChat,
   };
 }
 

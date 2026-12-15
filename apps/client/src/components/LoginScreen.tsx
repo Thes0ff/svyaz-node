@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { isTauri } from "../bridge";
 import { openDownloadPage } from "../downloadLink";
 import FeedbackModal from "./FeedbackModal";
+import SnapshotImportOption from "./SnapshotImportOption";
 import { EyeIcon, EyeOffIcon, LockIcon, UserIcon } from "./icons";
 
 export type AuthMode = "login" | "register";
@@ -340,6 +341,8 @@ export default function LoginScreen({
               )}
             </>
           )}
+
+          {registering && <SnapshotImportOption />}
 
           {registering && legal?.require_acceptance && legal.version > 0 && (
             <>

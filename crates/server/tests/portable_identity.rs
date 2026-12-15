@@ -34,7 +34,7 @@ use messeger_shared::{
     now_ms, ChatDto, ChatMemberKey, CreateChatRequest, CreateGroupChatRequest, E2eEnvelope,
     IdentityStatus, LoginResponse, MessageDto, MigrateInRequest, MigrateInResponse,
     MigrateOutRequest, MigrateOutResponse, MigrationCert, MigrationPeerHint, PowParamsResponse,
-    PowStamp, RegisterRequest, ResolveUserRequest, SendTextRequest,
+    PowStamp, RegisterRequest, ResolveUserRequest, SendTextRequest, SetupClaimRequest,
 };
 use reqwest::StatusCode;
 
@@ -89,8 +89,7 @@ fn config(dir: &Path, mode: FederationMode, port: u16) -> ServerConfig {
     config
 }
 
-async fn spawn(dir: &Path, mode: FederationMode, port: u16) -> TestNode {
-    let config = config(dir, mode, port);
+async fn spawn_with_config(dir: &Path, config: ServerConfig) -> TestNode {
     let mut last = String::new();
     for _ in 0..30 {
         match spawn_test_server_with_state(config.clone()).await {
@@ -109,6 +108,10 @@ async fn spawn(dir: &Path, mode: FederationMode, port: u16) -> TestNode {
         }
     }
     panic!("could not bind the test node: {last}");
+}
+
+async fn spawn(dir: &Path, mode: FederationMode, port: u16) -> TestNode {
+    spawn_with_config(dir, config(dir, mode, port)).await
 }
 
 fn allow_peer(target: &AppState, peer: &TestNode) {
@@ -172,6 +175,54 @@ async fn register_with_root(
         response.text().await.unwrap_or_default()
     );
     let login: LoginResponse = response.json().await.expect("register json");
+    Person {
+        login,
+        identity,
+        device_id: device_id.to_string(),
+    }
+}
+
+/// Claim the first administrator with the portable identity proof already bound
+/// (the client imports an encrypted snapshot before calling `setup_claim`).
+async fn claim_with_root(
+    client: &reqwest::Client,
+    node: &TestNode,
+    username: &str,
+    root: &IdentityRootKey,
+    device_id: &str,
+) -> Person {
+    let token = node
+        .state
+        .setup_token
+        .clone()
+        .expect("fresh node has a setup token");
+    let identity = IdentityKeys::generate();
+    let timestamp = now_ms();
+    let signature = root.sign_identity_bind(username, &node.node_id(), timestamp);
+    let response = client
+        .post(format!("{}/api/setup/claim", node.base))
+        .json(&SetupClaimRequest {
+            setup_token: token,
+            username: username.to_string(),
+            password: PASSWORD.to_string(),
+            display_name: Some("Alice".to_string()),
+            public_key: Some(identity.public_b64()),
+            device_name: Some(device_id.to_string()),
+            device_id: Some(device_id.to_string()),
+            identity_pubkey: Some(root.public_b64()),
+            identity_bind_timestamp: Some(timestamp),
+            identity_bind_signature: Some(signature),
+        })
+        .send()
+        .await
+        .expect("setup claim request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "setup claim: {}",
+        response.text().await.unwrap_or_default()
+    );
+    let login: LoginResponse = response.json().await.expect("setup claim json");
     Person {
         login,
         identity,
@@ -1486,4 +1537,185 @@ async fn group_member_migration_updates_owner_state_and_new_devices() {
         ),
         text
     );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Migration probe proxy and snapshot-import-before-claim flow
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn migration_probe_node_proxies_raw_info_and_blocks_private_addresses() {
+    let dir_target = tempfile::tempdir().expect("dir target");
+    let dir_off = tempfile::tempdir().expect("dir probe off");
+    let dir_on = tempfile::tempdir().expect("dir probe on");
+    let target = spawn(dir_target.path(), FederationMode::Open, free_port()).await;
+
+    let mut off_cfg = config(dir_off.path(), FederationMode::Open, free_port());
+    off_cfg.federation_allow_private_net = false;
+    let off = spawn_with_config(dir_off.path(), off_cfg).await;
+    let on_cfg = config(dir_on.path(), FederationMode::Open, free_port());
+    let on = spawn_with_config(dir_on.path(), on_cfg).await;
+    let client = reqwest::Client::new();
+
+    let probe_root = IdentityRootKey::generate();
+    let off_user = register_with_root(&client, &off, "probe", probe_root, "probe-off").await;
+    let on_root = IdentityRootKey::generate();
+    let on_user = register_with_root(&client, &on, "probe", on_root, "probe-on").await;
+    let url = format!("{}/api/account/migration/probe-node", off.base);
+
+    // Authentication is required: this endpoint can make the server fetch URLs.
+    let unauth = client
+        .post(&url)
+        .json(&serde_json::json!({"url": target.base}))
+        .send()
+        .await
+        .expect("unauth probe");
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // With the SSRF private-network opt-in off, loopback targets are rejected.
+    let private = client
+        .post(&url)
+        .bearer_auth(&off_user.login.token)
+        .json(&serde_json::json!({"url": target.base}))
+        .send()
+        .await
+        .expect("private probe");
+    assert_eq!(private.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(private).await, "federation_private_address");
+
+    let bad_scheme = client
+        .post(&url)
+        .bearer_auth(&off_user.login.token)
+        .json(&serde_json::json!({"url": "ftp://example.com"}))
+        .send()
+        .await
+        .expect("bad scheme probe");
+    assert_eq!(bad_scheme.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(bad_scheme).await, "federation_invalid_url");
+
+    // The development/test opt-in allows localhost and returns the raw JSON,
+    // including the extra signed-profile fields that `NodeInfoResponse` drops.
+    let ok = client
+        .post(format!("{}/api/account/migration/probe-node", on.base))
+        .bearer_auth(&on_user.login.token)
+        .json(&serde_json::json!({"url": target.base}))
+        .send()
+        .await
+        .expect("ok probe");
+    assert_eq!(ok.status(), StatusCode::OK);
+    let raw: serde_json::Value = ok.json().await.expect("probe json");
+    assert_eq!(raw["node_id"].as_str(), Some(target.node_id().as_str()));
+    assert_eq!(
+        raw["public_key"].as_str(),
+        Some(target.state.node.public_key_b64().as_str())
+    );
+    assert!(raw["signature"].is_string());
+    assert!(
+        raw.get("branding").is_some(),
+        "raw profile fields must stay intact"
+    );
+    let info: messeger_shared::NodeInfoResponse =
+        serde_json::from_value(raw).expect("node info shape");
+    federation::verify_node_info(&info).expect("client can verify the proxied answer");
+}
+
+#[tokio::test]
+async fn snapshot_import_before_setup_claim_then_migrate_in_restores_dm() {
+    let dir_a = tempfile::tempdir().expect("dir a");
+    let dir_b = tempfile::tempdir().expect("dir b");
+    let dir_c = tempfile::tempdir().expect("dir c");
+    let a = spawn(dir_a.path(), FederationMode::Allowlist, free_port()).await;
+    let b = spawn(dir_b.path(), FederationMode::Allowlist, free_port()).await;
+    let c = spawn(dir_c.path(), FederationMode::Allowlist, free_port()).await;
+    trust_both(&a, &b);
+    trust_both(&b, &c);
+    trust_both(&a, &c);
+    let client = reqwest::Client::new();
+
+    let root = IdentityRootKey::generate();
+    let alice_a = register_with_root(&client, &a, "alice", root.clone(), "alice-a-device").await;
+    let bob = register_with_root(
+        &client,
+        &b,
+        "bob",
+        IdentityRootKey::generate(),
+        "bob-device",
+    )
+    .await;
+    let chat_id = establish_dm(
+        &client,
+        &a,
+        &alice_a,
+        &b,
+        &bob,
+        &format!("bob@{}", b.node_id()),
+    )
+    .await;
+
+    // PWA flow: the snapshot is imported locally before the first account is
+    // claimed on the new node, so setup_claim carries the imported root proof.
+    let alice_c = claim_with_root(&client, &c, "alice", &root, "alice-c-device").await;
+    assert!(alice_c.login.user.is_server_admin);
+    let c_status = identity_status(&client, &c, &alice_c.login.token).await;
+    assert_eq!(
+        c_status.identity_pubkey.as_deref(),
+        Some(root.public_b64().as_str())
+    );
+
+    let cert = migration_cert(&root, "alice", &a, "alice", &c, 1);
+    let response = client
+        .post(format!("{}/api/account/migrate-out", a.base))
+        .bearer_auth(&alice_a.login.token)
+        .json(&MigrateOutRequest { cert: cert.clone() })
+        .send()
+        .await
+        .expect("migrate-out");
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = migrate_in(
+        &client,
+        &c,
+        &alice_c.login.token,
+        &cert,
+        vec![MigrationPeerHint {
+            node_id: b.node_id(),
+            base_url: b.base.clone(),
+        }],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "migrate-in after pre-claim snapshot import: {}",
+        response.text().await.unwrap_or_default()
+    );
+    let migrated: MigrateInResponse = response.json().await.expect("migrate-in json");
+    assert_eq!(migrated.migration_seq, 1);
+
+    // B rebounds the DM and carries it over to C: the contact/chat appears on
+    // the new node without identity_mismatch or a new request.
+    let c_chat = wait_until(25, || async {
+        chats(&client, &c, &alice_c.login.token)
+            .await
+            .iter()
+            .any(|row| {
+                row.id == chat_id
+                    && row.peer_node_id.as_deref() == Some(b.node_id().as_str())
+                    && row.request_state == "none"
+            })
+    })
+    .await;
+    assert!(
+        c_chat,
+        "C must restore the migrated DM/contact after migrate-in"
+    );
+    send_and_decrypt(
+        &client,
+        &b,
+        &bob,
+        &c,
+        &alice_c,
+        &chat_id,
+        "после импорта снимка",
+    )
+    .await;
 }

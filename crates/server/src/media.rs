@@ -413,10 +413,39 @@ fn sfu_config(config: &ServerConfig) -> Option<SfuConfig> {
             return None;
         }
     };
+    // A local-only node (`--bind-host 127.0.0.1`) should not advertise the LAN
+    // egress address in ICE candidates: browsers on the same machine can fail
+    // to reach it (firewall/VPN). Keep an explicit SFU_BIND_ADDR / SFU_PUBLIC_IP
+    // untouched so LAN and public deployments keep their configured address.
+    let bind = loopback_default_sfu_bind(config, raw, bind).unwrap_or(bind);
     let mut cfg = SfuConfig::new(bind);
     cfg.public_ip = parse_ip(config.sfu_public_ip.as_deref());
     cfg.max_participants = config.sfu_max_participants.max(2);
     Some(cfg)
+}
+
+fn loopback_default_sfu_bind(
+    config: &ServerConfig,
+    raw_bind: &str,
+    bind: SocketAddr,
+) -> Option<SocketAddr> {
+    if config.sfu_bind_explicit || config.sfu_public_ip.is_some() || !bind.ip().is_unspecified() {
+        return None;
+    }
+    let default_bind = format!("0.0.0.0:{}", messeger_shared::DEFAULT_SFU_PORT);
+    if raw_bind != default_bind {
+        return None;
+    }
+    let server_ip = config.bind.trim();
+    let loopback = if server_ip.eq_ignore_ascii_case("localhost") {
+        Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+    } else {
+        server_ip
+            .parse::<IpAddr>()
+            .ok()
+            .filter(|ip| ip.is_loopback())
+    }?;
+    Some(SocketAddr::new(loopback, bind.port()))
 }
 
 fn parse_addr(raw: &str) -> Result<SocketAddr> {
@@ -485,4 +514,65 @@ fn load_or_create_secret(data_dir: &Path) -> Result<String> {
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_api_bind_uses_loopback_default_sfu_candidate() {
+        let config = ServerConfig {
+            bind: "127.0.0.1".to_string(),
+            ..Default::default()
+        };
+        let sfu = sfu_config(&config).expect("sfu config");
+        assert_eq!(
+            sfu.bind,
+            "127.0.0.1:3579".parse::<SocketAddr>().expect("addr")
+        );
+        assert!(sfu.public_ip.is_none());
+    }
+
+    #[test]
+    fn explicit_sfu_public_ip_and_lan_bind_are_preserved() {
+        let explicit_ip = ServerConfig {
+            bind: "127.0.0.1".to_string(),
+            sfu_public_ip: Some("203.0.113.7".to_string()),
+            ..Default::default()
+        };
+        let sfu = sfu_config(&explicit_ip).expect("sfu config");
+        assert!(sfu.bind.ip().is_unspecified());
+        assert_eq!(sfu.public_ip, Some("203.0.113.7".parse().unwrap()));
+
+        let lan = ServerConfig {
+            bind: "192.168.1.5".to_string(),
+            ..Default::default()
+        };
+        let sfu = sfu_config(&lan).expect("sfu config");
+        assert!(sfu.bind.ip().is_unspecified());
+    }
+
+    #[test]
+    fn explicit_custom_sfu_bind_is_preserved_on_loopback_api() {
+        let config = ServerConfig {
+            bind: "127.0.0.1".to_string(),
+            sfu_bind_addr: Some("0.0.0.0:3589".to_string()),
+            sfu_bind_explicit: true,
+            ..Default::default()
+        };
+        let sfu = sfu_config(&config).expect("sfu config");
+        assert!(sfu.bind.ip().is_unspecified());
+        assert_eq!(sfu.bind.port(), 3589);
+
+        // Even the default-looking value is respected when the operator set
+        // `SFU_BIND_ADDR` explicitly (e.g. API on loopback behind nginx, LAN SFU).
+        let explicit_default = ServerConfig {
+            bind: "127.0.0.1".to_string(),
+            sfu_bind_explicit: true,
+            ..Default::default()
+        };
+        let sfu = sfu_config(&explicit_default).expect("sfu config");
+        assert!(sfu.bind.ip().is_unspecified());
+    }
 }

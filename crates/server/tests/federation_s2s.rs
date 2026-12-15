@@ -113,6 +113,9 @@ async fn claim_admin(client: &reqwest::Client, node: &TestNode) -> String {
             public_key: None,
             device_name: Some("federation-test".to_string()),
             device_id: None,
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
         })
         .send()
         .await

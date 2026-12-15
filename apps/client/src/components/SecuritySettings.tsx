@@ -16,7 +16,8 @@ import type {
   TotpEnableResponse,
   TotpSetupResponse,
 } from "../types";
-import { fetchNodeInfo, parseNodeAddress } from "../nodeSetup";
+import { parseNodeAddress, verifyNodeInfoPayload } from "../nodeSetup";
+import { errorMessage } from "../errorText";
 import Icon from "./Icon";
 
 function formatDate(ms: number | null | undefined): string {
@@ -70,7 +71,7 @@ function PasswordPrompt({
     try {
       await onConfirm(password);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -206,7 +207,7 @@ function ModeChangeModal({
       });
       onDone(status);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -356,7 +357,7 @@ function SnapshotExportModal({
       downloadTextFile("svyaz-account-snapshot.json", content);
       onDone();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -450,7 +451,7 @@ function SnapshotImportModal({
       setFileText(await file.text());
       setError(null);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -479,7 +480,7 @@ function SnapshotImportModal({
             });
       onDone(snapshot);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -605,7 +606,10 @@ function MigrationWizardModal({
   async function resolveNode(address: string) {
     const url = parseNodeAddress(address.trim());
     if (!url) throw new Error("Не удалось разобрать адрес узла (нужен https://…)");
-    const info = await fetchNodeInfo(url);
+    // The PWA CSP only allows same-origin fetches, so the node info is fetched
+    // through our authenticated server proxy and verified locally here.
+    const raw = await invoke<unknown>("probe_migration_node", { url });
+    const info = await verifyNodeInfoPayload(url, raw);
     return { url, info };
   }
 
@@ -621,7 +625,7 @@ function MigrationWizardModal({
     } catch (err) {
       setOldNodeId("");
       setOldFingerprint("");
-      setOldError(String(err));
+      setOldError(errorMessage(err));
     } finally {
       setOldChecking(false);
     }
@@ -653,7 +657,7 @@ function MigrationWizardModal({
       setOldDone(true);
       onNotice("Старый узел подписал и разослал сертификат переезда");
     } catch (err) {
-      setOldError(String(err));
+      setOldError(errorMessage(err));
     } finally {
       setOldBusy(false);
     }
@@ -670,7 +674,7 @@ function MigrationWizardModal({
       setNewNodeUrl(url);
       setNewFingerprint(info.fingerprint);
     } catch (err) {
-      setNewError(String(err));
+      setNewError(errorMessage(err));
     }
   }
 
@@ -704,7 +708,7 @@ function MigrationWizardModal({
       setNewDone(true);
       onNotice("Новый узел подтвердил переезд и уведомил пиров");
     } catch (err) {
-      setNewError(String(err));
+      setNewError(errorMessage(err));
     } finally {
       setNewBusy(false);
     }
@@ -858,9 +862,10 @@ function MigrationWizardModal({
           {step === "switch" && (
             <div className="migration-pane">
               <p className="muted small">
-                Подключитесь к новому узлу и войдите или зарегистрируйте аккаунт с тем
-                же корневым ключом личности. После входа снова откройте этот раздел и
-                перейдите к шагу «Импорт».
+                Подключитесь к новому узлу и при создании аккаунта откройте
+                «Переезжаю с другого узла — импортировать снимок» (или импортируйте
+                снимок до входа). После входа снова откройте этот раздел и перейдите
+                к шагу «Импорт».
               </p>
               <div className="notice warning">
                 <span>
@@ -1010,7 +1015,7 @@ function PortableIdentityCard({ onChangeNode }: { onChangeNode: () => void }) {
       }
       setLoadError(null);
     } catch (err) {
-      setLoadError(String(err));
+      setLoadError(errorMessage(err));
     }
   }, []);
 
@@ -1026,7 +1031,7 @@ function PortableIdentityCard({ onChangeNode }: { onChangeNode: () => void }) {
       setStatus(next);
       setNotice("Переносимая личность привязана к аккаунту");
     } catch (err) {
-      setLoadError(String(err));
+      setLoadError(errorMessage(err));
     } finally {
       setBindBusy(false);
     }
@@ -1189,7 +1194,7 @@ export default function SecuritySettings({ onChangeNode }: { onChangeNode: () =>
       setStatus(await invoke<SecurityStatus>("security_status"));
       setError(null);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }, []);
 
@@ -1225,7 +1230,7 @@ export default function SecuritySettings({ onChangeNode }: { onChangeNode: () =>
       setWizard({ step: "codes", codes: result.backup_codes });
       await load();
     } catch (err) {
-      setWizardError(String(err));
+      setWizardError(errorMessage(err));
     } finally {
       setWizardBusy(false);
     }

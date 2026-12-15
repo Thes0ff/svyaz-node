@@ -14798,3 +14798,29 @@ html.desktop-titlebar .login {
   font-size: 12px;
   color: var(--muted);
 }
+
+/* Pre-auth snapshot import (stage 4A PWA migration) */
+.snapshot-import {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #ffffff1f);
+  border-radius: 12px;
+  background: #ffffff08;
+}
+.snapshot-import-toggle {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+}
+.snapshot-import-body {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+.snapshot-import-body .segmented {
+  align-self: start;
+}
+.snapshot-import-status {
+  color: var(--ok, #6ddba2);
+}

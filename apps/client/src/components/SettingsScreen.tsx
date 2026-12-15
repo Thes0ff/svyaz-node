@@ -2,6 +2,7 @@ import BrandLogo from "./BrandLogo";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { invoke, isTauri } from "../bridge";
 import { diag } from "../diagnostics";
+import { errorMessage } from "../errorText";
 import { formatBytes } from "../format";
 import type {
   AdminStorageStats,
@@ -91,7 +92,7 @@ function PasswordAndDevices({ onLogout }: { onLogout: () => Promise<void> }) {
       setSessions(await invoke<SessionInfo[]>("list_sessions"));
       setSessionsError(null);
     } catch (err) {
-      setSessionsError(String(err));
+      setSessionsError(errorMessage(err));
     } finally {
       setSessionsBusy(false);
     }
@@ -129,7 +130,7 @@ function PasswordAndDevices({ onLogout }: { onLogout: () => Promise<void> }) {
       setConfirmNewPassword("");
       await loadSessions();
     } catch (err) {
-      setPasswordError(String(err));
+      setPasswordError(errorMessage(err));
     } finally {
       setPasswordBusy(false);
     }
@@ -140,7 +141,7 @@ function PasswordAndDevices({ onLogout }: { onLogout: () => Promise<void> }) {
       await invoke("revoke_session", { sessionId: session.id });
       await loadSessions();
     } catch (err) {
-      setSessionsError(String(err));
+      setSessionsError(errorMessage(err));
     }
   }
 
@@ -269,7 +270,7 @@ function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
       setBlocked(await invoke<BlockedUserDto[]>("list_blocked_users"));
       setBlockedError(null);
     } catch (err) {
-      setBlockedError(String(err));
+      setBlockedError(errorMessage(err));
     }
   };
 
@@ -300,7 +301,7 @@ function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
       setPinConfirm("");
       setPinMessage("ПИН-код установлен");
     } catch (err) {
-      setPinError(String(err));
+      setPinError(errorMessage(err));
     } finally {
       setPinBusy(false);
     }
@@ -320,7 +321,7 @@ function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
       setPinCurrent("");
       setPinMessage("ПИН-код отключён");
     } catch (err) {
-      setPinError(String(err));
+      setPinError(errorMessage(err));
     } finally {
       setPinBusy(false);
     }
@@ -332,7 +333,7 @@ function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
       await loadBlocked();
       onBlockedChanged();
     } catch (err) {
-      setBlockedError(String(err));
+      setBlockedError(errorMessage(err));
     }
   }
 
@@ -442,7 +443,7 @@ function DirectoryPrivacyCard() {
         if (!cancelled) setSettings(next);
       })
       .catch((err) => {
-        if (!cancelled) setError(String(err));
+        if (!cancelled) setError(errorMessage(err));
       });
     return () => {
       cancelled = true;
@@ -455,7 +456,7 @@ function DirectoryPrivacyCard() {
     try {
       setSettings(await invoke<PrivacySettings>("update_privacy", { discoverable, dmPrivacy }));
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -521,7 +522,7 @@ function DirectoryNodeCard() {
         if (!cancelled) setSettings(next);
       })
       .catch((err) => {
-        if (!cancelled) setError(String(err));
+        if (!cancelled) setError(errorMessage(err));
       });
     return () => {
       cancelled = true;
@@ -534,7 +535,7 @@ function DirectoryNodeCard() {
     try {
       setSettings(await invoke<NodeSettings>("admin_set_node_settings", { directoryPublic }));
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -599,7 +600,7 @@ function MediaStorageCard() {
         setError(null);
       })
       .catch((err) => {
-        if (!cancelled) setError(String(err));
+        if (!cancelled) setError(errorMessage(err));
       });
     return () => {
       cancelled = true;
@@ -620,7 +621,7 @@ function MediaStorageCard() {
       setStats(await invoke<AdminStorageStats>("admin_storage_stats"));
       setNotice("Политика хранения обновлена");
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -638,7 +639,7 @@ function MediaStorageCard() {
           `освобождено ${formatBytes(result.freed_bytes)}`,
       );
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -722,7 +723,7 @@ function MediaStorageCard() {
   );
 }
 
-function AdminAccess() {
+function AdminAccess({ meId }: { meId: string | null }) {
   const [invites, setInvites] = useState<InviteCodeInfo[]>([]);
   const [users, setUsers] = useState<AdminUserDto[]>([]);
   const [label, setLabel] = useState("");
@@ -751,7 +752,7 @@ function AdminAccess() {
       setUsers(people);
       setError(null);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   };
 
@@ -784,7 +785,7 @@ function AdminAccess() {
       setInvites(await invoke<InviteCodeInfo[]>("list_invites"));
       await copy(inviteLink(invite), invite.code);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -798,7 +799,7 @@ function AdminAccess() {
       setInvites(await invoke<InviteCodeInfo[]>("list_invites"));
       if (created?.code === code) setCreated(null);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -822,7 +823,7 @@ function AdminAccess() {
         expiresAt: response.expires_at,
       });
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -837,7 +838,7 @@ function AdminAccess() {
       setAdminNotice(`Двухфакторная защита сброшена для @${username}`);
       setUsers(await invoke<AdminUserDto[]>("admin_users"));
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -850,7 +851,29 @@ function AdminAccess() {
       setRecovery(null);
       setAdminNotice("Код восстановления отозван");
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function setUserBanned(user: AdminUserDto, banned: boolean) {
+    setBusy(true);
+    setError(null);
+    setAdminNotice(null);
+    try {
+      await stage5(
+        banned ? "POST" : "DELETE",
+        `/api/admin/users/${encodeURIComponent(user.user_id)}/ban`,
+      );
+      setUsers(await invoke<AdminUserDto[]>("admin_users"));
+      setAdminNotice(
+        banned
+          ? `Пользователь @${user.username} забанен`
+          : `Пользователь @${user.username} разбанен`,
+      );
+    } catch (err) {
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -982,6 +1005,9 @@ function AdminAccess() {
                 {user.backup_mode === "strict" && (
                   <span className="session-badge">Приватность</span>
                 )}
+                {user.banned && (
+                  <span className="session-badge danger-text">Забанен</span>
+                )}
               </div>
               <div className="admin-user-actions">
                 <span className="muted small">{formatDate(user.created_at)}</span>
@@ -1022,6 +1048,16 @@ function AdminAccess() {
                         onClick={() => setPendingTotp(user.user_id)}
                       >
                         Сбросить 2FA
+                      </button>
+                    )}
+                    {user.user_id !== meId && (
+                      <button
+                        type="button"
+                        className={`ghost small-btn${user.banned ? "" : " danger-text"}`}
+                        disabled={busy}
+                        onClick={() => void setUserBanned(user, !user.banned)}
+                      >
+                        {user.banned ? "Разбанить" : "Забанить"}
                       </button>
                     )}
                   </span>
@@ -1111,7 +1147,7 @@ function AdminNodePack() {
       const page = await stage5<AuditEntry[]>("GET", `/api/admin/audit-log?limit=20${before ? `&before=${before}` : ""}`);
       setEntries(old => before ? [...old, ...page] : page);
       setMore(page.length === 20);
-    } catch (err) { setError(String(err)); }
+    } catch (err) { setError(errorMessage(err)); }
   }, []);
 
   const load = useCallback(async () => {
@@ -1125,7 +1161,7 @@ function AdminNodePack() {
       setPack(normalizePack({ policies, branding, federation_rules: rules, legal }));
       setError(null);
       await readAudit();
-    } catch (err) { setError(String(err)); }
+    } catch (err) { setError(errorMessage(err)); }
   }, [readAudit]);
 
   const checkNodeUpdate = useCallback(async () => {
@@ -1135,7 +1171,7 @@ function AdminNodePack() {
     try {
       setNodeUpdate(await stage5<NodeUpdateCheck>("GET", "/api/admin/update-check"));
     } catch (err) {
-      setUpdateError(String(err));
+      setUpdateError(errorMessage(err));
     } finally {
       setUpdateBusy(false);
     }
@@ -1158,7 +1194,7 @@ function AdminNodePack() {
         pack.legal ? stage5("PATCH", "/api/admin/legal", pack.legal) : Promise.resolve(null),
       ]);
       await load();
-    } catch (err) { setError(String(err)); } finally { setBusy(false); }
+    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
   }
   async function addRule(event: React.FormEvent) {
     event.preventDefault();
@@ -1169,7 +1205,7 @@ function AdminNodePack() {
       setPack(old => ({ ...old, federation_rules: [...old.federation_rules.filter(r => r.target !== rule.target), rule] }));
       setTarget(""); setNote(""); await readAudit();
     }
-    catch (err) { setError(String(err)); } finally { setBusy(false); }
+    catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
   }
   async function removeRule(rule: FederationRule) {
     setBusy(true); setError(null);
@@ -1178,7 +1214,7 @@ function AdminNodePack() {
       setPack(old => ({ ...old, federation_rules: old.federation_rules.filter(r => r.target !== rule.target) }));
       await readAudit();
     }
-    catch (err) { setError(String(err)); } finally { setBusy(false); }
+    catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
   }
   async function exportPack() {
     setBusy(true); setError(null);
@@ -1187,7 +1223,7 @@ function AdminNodePack() {
       const blob = new Blob([JSON.stringify(profile, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob); const link = document.createElement("a");
       link.href = url; link.download = "svyaz-node-profile.json"; link.click(); URL.revokeObjectURL(url);
-    } catch (err) { setError(String(err)); } finally { setBusy(false); }
+    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
   }
   async function importPack(file?: File) {
     if (!file) return;
@@ -1196,10 +1232,11 @@ function AdminNodePack() {
       const parsed: unknown = JSON.parse(await file.text());
       await stage5("POST", "/api/admin/pack/import", parsed);
       await load();
-    } catch (err) { setError(`Не удалось импортировать набор настроек: ${String(err)}`); }
+    } catch (err) { setError(`Не удалось импортировать набор настроек: ${errorMessage(err)}`); }
   }
   async function uploadLogo(file?: File) {
     if (!file) return;
+    setError(null);
     if (!/^image\/(png|jpeg|webp)$/.test(file.type) || file.size > 2 * 1024 * 1024) { setError("Выберите PNG, JPEG или WebP до 2 МиБ."); return; }
     try {
       const base64 = await new Promise<string>((resolve, reject) => {
@@ -1208,7 +1245,8 @@ function AdminNodePack() {
       });
       await stage5("POST", "/api/admin/branding/logo", { mime: file.type, base64 });
       updateBrand("logo_url", "/api/node/logo");
-    } catch (err) { setError(String(err)); }
+      setError(null);
+    } catch (err) { setError(errorMessage(err)); }
   }
 
   return <div className="card admin-node-pack">
@@ -1356,7 +1394,7 @@ function UpdateSettings() {
       await invoke("set_setting", { key: "update_feed_url", value: trimmed });
       setNotice("Источник обновлений сохранён.");
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -1410,7 +1448,7 @@ function UpdateSettings() {
       setNotice("Установщик загружен и запущен. Приложение закроется для обновления.");
     } catch (err) {
       diag.error("updates", "download_app_update failed", { error: String(err) });
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setInstalling(false);
     }
@@ -1641,7 +1679,7 @@ export default function SettingsScreen({
       await refreshNotifyStatus();
       if (status === "granted" && isNativeAndroid()) setBackgroundServiceEnabled(true);
     } catch (err) {
-      setNotifyError(String(err));
+      setNotifyError(errorMessage(err));
     }
   }
 
@@ -1662,7 +1700,7 @@ export default function SettingsScreen({
       }
       setTestInfo("Тестовое уведомление отправлено. Если вы его не видите — проверьте настройки системы.");
     } catch (err) {
-      setNotifyError(String(err));
+      setNotifyError(errorMessage(err));
     }
   }
 
@@ -1676,7 +1714,7 @@ export default function SettingsScreen({
       setWebPush(next);
       void refreshWebPushDiag();
     } catch (err) {
-      setWebPushError(String(err));
+      setWebPushError(errorMessage(err));
     } finally {
       setWebPushBusy(false);
     }
@@ -1691,7 +1729,7 @@ export default function SettingsScreen({
       const effective = await invoke<boolean>("set_autostart_enabled", { enabled: next });
       setAutostart(effective);
     } catch (err) {
-      setNotifyError(`Не удалось изменить автозапуск: ${String(err)}`);
+      setNotifyError(`Не удалось изменить автозапуск: ${errorMessage(err)}`);
     } finally {
       setAutostartBusy(false);
     }
@@ -2347,7 +2385,7 @@ export default function SettingsScreen({
           <AdminNodePack />
           <MediaStorageCard />
           <BridgeSettings />
-          <AdminAccess />
+          <AdminAccess meId={me?.id ?? null} />
           <AdminFeedback />
         </>
       )}

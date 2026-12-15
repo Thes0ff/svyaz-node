@@ -77,6 +77,9 @@ async fn setup_info_file_is_written_and_cleared_after_claim() {
             public_key: None,
             device_name: None,
             device_id: None,
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
         })
         .send()
         .await
@@ -104,6 +107,9 @@ async fn setup_info_file_is_written_and_cleared_after_claim() {
             public_key: None,
             device_name: None,
             device_id: None,
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
         })
         .send()
         .await
@@ -154,6 +160,9 @@ async fn network_status_is_admin_only_and_honest() {
             public_key: None,
             device_name: None,
             device_id: None,
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
         })
         .send()
         .await
@@ -208,6 +217,9 @@ async fn setup_info_file_omits_the_token_on_an_established_node() {
             public_key: None,
             device_name: None,
             device_id: None,
+            identity_pubkey: None,
+            identity_bind_timestamp: None,
+            identity_bind_signature: None,
         })
         .send()
         .await

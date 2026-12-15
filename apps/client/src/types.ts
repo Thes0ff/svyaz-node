@@ -535,6 +535,7 @@ export interface AdminUserDto {
   is_server_admin: boolean;
   totp_enabled?: boolean;
   backup_mode?: RecoveryMode;
+  banned?: boolean;
 }
 
 export type RecoveryMode = "server" | "strict";

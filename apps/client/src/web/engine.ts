@@ -517,14 +517,17 @@ export class WebEngine {
   ): Promise<UserDto> {
     await this.init();
     const identity = this.requireIdentity();
+    const trimmed = username.trim();
+    const bind = await this.identityBindFields(trimmed);
     const data = await this.api.post<LoginResponseDto>("/api/setup/claim", {
       setup_token: setupToken.trim(),
-      username: username.trim(),
+      username: trimmed,
       password,
       display_name: displayName?.trim() || null,
       public_key: identity.public_b64,
       device_name: this.deviceName,
       device_id: this.deviceId,
+      ...bind,
     });
     return this.finishAuth(data);
   }
@@ -4112,6 +4115,7 @@ export class WebEngine {
   }
 
   async importAccountSnapshot(file: string, password: string): Promise<AccountSnapshotData> {
+    await this.init();
     const snapshot = (await crypto.decryptAccountSnapshot(file, password)) as unknown as AccountSnapshotData;
     return this.applyAccountSnapshot(snapshot);
   }
@@ -4120,11 +4124,16 @@ export class WebEngine {
     file: string,
     recoveryKey: string,
   ): Promise<AccountSnapshotData> {
+    await this.init();
     const snapshot = (await crypto.decryptAccountSnapshotWithRecovery(
       file,
       recoveryKey,
     )) as unknown as AccountSnapshotData;
     return this.applyAccountSnapshot(snapshot);
+  }
+
+  async probeMigrationNode(url: string): Promise<unknown> {
+    return this.api.post<unknown>("/api/account/migration/probe-node", { url: url.trim() });
   }
 
   migrationPeerHints(): MigrationPeerHint[] {
@@ -4208,6 +4217,7 @@ export class WebEngine {
   async migrateInWithHints(cert: MigrationCert): Promise<MigrateInResponse> {
     return this.migrateIn(cert, this.migrationPeerHints());
   }
+
 
   // -- admin / sessions ----------------------------------------------------
 

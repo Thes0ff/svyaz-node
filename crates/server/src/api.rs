@@ -47,19 +47,20 @@ use messeger_shared::{
     MigrateOutRequest, MigrateOutResponse, MigrationCert, MigrationNodeStatus, NodeCapabilities,
     NodeInfoResponse, NodeSettings, OfficialNewsRequest, OfficialNewsResponse,
     PasswordConfirmRequest, PinMessageRequest, PowParamsResponse, PowStamp, PresenceStatus,
-    PreviewUploadResponse, PrivacySettings, PublishDeviceKeyRequest, PushTokenRequest,
-    RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo,
-    RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo,
-    ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
-    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
-    StoragePruneResult, StorageStats, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
-    TotpEnableResponse, TotpSetupResponse, TransportInfo, UpdateChannelSettingsRequest,
-    UpdateChatRequest, UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest,
-    UserDto, UserSearchResult, VapidPublicKeyResponse, WebPushSubscribeRequest,
-    WebPushSubscribeResponse, DM_PRIVACY_CONTACTS_ONLY, DM_PRIVACY_TRUSTED_NODES, E2E_VERSION,
-    FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES,
-    MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS, REQUEST_STATE_INCOMING, REQUEST_STATE_NONE,
-    REQUEST_STATE_OUTGOING, SERVER_VERSION, TURN_TTL_SECS,
+    PreviewUploadResponse, PrivacySettings, ProbeMigrationNodeRequest, PublishDeviceKeyRequest,
+    PushTokenRequest, RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest,
+    RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest,
+    ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest,
+    ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest,
+    SetupClaimRequest, StoragePruneResult, StorageStats, SyncBundleDto, SyncBundleRequest,
+    TotpEnableRequest, TotpEnableResponse, TotpSetupResponse, TransportInfo,
+    UpdateChannelSettingsRequest, UpdateChatRequest, UpdateNodeSettingsRequest,
+    UpdatePrivacyRequest, UpdateProfileRequest, UserDto, UserSearchResult, VapidPublicKeyResponse,
+    WebPushSubscribeRequest, WebPushSubscribeResponse, DM_PRIVACY_CONTACTS_ONLY,
+    DM_PRIVACY_TRUSTED_NODES, E2E_VERSION, FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS,
+    FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS,
+    REQUEST_STATE_INCOMING, REQUEST_STATE_NONE, REQUEST_STATE_OUTGOING, SERVER_VERSION,
+    TURN_TTL_SECS,
 };
 use serde::Deserialize;
 use sha1::Sha1;
@@ -169,6 +170,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/account/identity/bind", post(bind_account_identity))
         .route("/api/account/migrate-out", post(account_migrate_out))
         .route("/api/account/migrate-in", post(account_migrate_in))
+        .route(
+            "/api/account/migration/probe-node",
+            post(account_probe_migration_node),
+        )
         .route("/api/account/recovery-mode", post(set_recovery_mode))
         .route("/api/account/accept-legal", post(accept_legal))
         .route(
@@ -2046,6 +2051,64 @@ async fn account_migrate_out(
         migration_seq: cert.migration_seq as i64,
         notified_nodes,
     }))
+}
+
+/// `POST /api/account/migration/probe-node` — server-side fetch of another
+/// node's `/api/node/info` for the migration wizard. The proxy only applies the
+/// federation URL/SSRF rules and returns the raw JSON; signature and `node_id`
+/// verification stays on the client (`nodeSetup.ts`).
+async fn account_probe_migration_node(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ProbeMigrationNodeRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _me = require_user(&state, &headers)?;
+    let base = federation::normalize_base_url(&req.url).map_err(federation_api_error)?;
+    let url = reqwest::Url::parse(&format!("{base}/api/node/info"))
+        .map_err(|error| ApiError::bad_request(format!("Некорректный адрес узла: {error}")))?;
+    federation::ensure_public_address(&url, state.config.federation_allow_private_net)
+        .await
+        .map_err(federation_api_error)?;
+    let client = federation::http_client().map_err(|_| ApiError::internal("HTTP-клиент"))?;
+    let response = client.get(url).send().await.map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "migration_probe_failed",
+            "Не удалось связаться с узлом",
+        )
+    })?;
+    if !response.status().is_success() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "migration_probe_failed",
+            format!("Узел ответил ошибкой {}", response.status().as_u16()),
+        ));
+    }
+    let bytes = response.bytes().await.map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "migration_probe_failed",
+            "Не удалось прочитать ответ узла",
+        )
+    })?;
+    if bytes.len() > 256 * 1024 {
+        return Err(ApiError::bad_request("Ответ узла слишком большой"));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "migration_probe_failed",
+            "Узел вернул некорректный JSON",
+        )
+    })?;
+    if !value.is_object() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "migration_probe_failed",
+            "Узел вернул некорректный ответ",
+        ));
+    }
+    Ok(Json(value))
 }
 
 /// `POST /api/account/migrate-in` — new node verifies the certificate against
@@ -6528,6 +6591,15 @@ async fn setup_claim(
         }
         None => {}
     }
+    // Validate the optional portable-identity proof before spending an Argon2
+    // hash on a malformed request.
+    precheck_identity_bind(
+        &state,
+        &username,
+        req.identity_pubkey.as_deref(),
+        req.identity_bind_timestamp,
+        req.identity_bind_signature.as_deref(),
+    )?;
     let password_hash = state
         .argon
         .hash(req.password)
@@ -6555,6 +6627,14 @@ async fn setup_claim(
             },
             other => ApiError::internal(other.to_string()),
         })?;
+    apply_identity_bind(
+        &state,
+        &user,
+        &username,
+        req.identity_pubkey.as_deref(),
+        req.identity_bind_timestamp,
+        req.identity_bind_signature.as_deref(),
+    )?;
     let device_name = req.device_name.as_deref().unwrap_or_default();
     let login = start_session(
         &state,
@@ -13526,6 +13606,7 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
         turn_relay_port_min: 49_152,
         turn_relay_port_max: 49_252,
         sfu_bind_addr: None,
+        sfu_bind_explicit: false,
         sfu_public_ip: None,
         sfu_max_participants: messeger_media_sfu::sfu::SFU_MAX_PARTICIPANTS,
         // Federation is off in tests unless a suite opts in. The outbox retries

@@ -579,8 +579,28 @@ export async function fetchNodeInfo(
   } catch {
     throw new NodeSetupError("bad_response", "Узел вернул не JSON.");
   }
+  return verifyNodeInfoPayload(base, raw, { now: options.now });
+}
+
+/**
+ * Normalise and verify a raw `/api/node/info` JSON answer obtained through the
+ * server-side migration proxy. Verification stays client-side: the proxy only
+ * applies URL/SSRF rules and returns the JSON untouched.
+ */
+export async function verifyNodeInfoPayload(
+  baseUrl: string,
+  raw: unknown,
+  options: { now?: number } = {},
+): Promise<NodeInfo> {
+  const base = baseUrl.trim().replace(/\/+$/, "");
   const info = normalizeNodeInfo(raw);
-  const expected = bridgePath(new URL(base).pathname);
+  let pathname = "";
+  try {
+    pathname = new URL(base).pathname;
+  } catch {
+    throw new NodeSetupError("bad_response", "Некорректный адрес узла.");
+  }
+  const expected = bridgePath(pathname);
   if (expected && expected !== `/bridge/${info.node_id}`) {
     throw new NodeSetupError("node_id_mismatch", "Идентификатор домашнего узла не совпадает с адресом моста.");
   }

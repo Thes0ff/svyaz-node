@@ -145,6 +145,22 @@ async fn admin_ban_revokes_sessions_and_unban_restores_login() {
         .unwrap()
         .error_for_status()
         .unwrap();
+    let listed: Value = client
+        .get(format!("{base}/api/admin/users"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let banned_row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["user_id"].as_str() == Some(target_id))
+        .expect("banned user in admin list");
+    assert_eq!(banned_row["banned"], true);
     assert_eq!(
         client
             .get(format!("{base}/api/chats"))
@@ -170,6 +186,22 @@ async fn admin_ban_revokes_sessions_and_unban_restores_login() {
         .unwrap()
         .error_for_status()
         .unwrap();
+    let listed: Value = client
+        .get(format!("{base}/api/admin/users"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let unbanned_row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["user_id"].as_str() == Some(target_id))
+        .expect("unbanned user in admin list");
+    assert_eq!(unbanned_row["banned"], false);
     let login: Value = client
         .post(format!("{base}/api/auth/login"))
         .json(&json!({"username":"ban-target","password":"password-123"}))

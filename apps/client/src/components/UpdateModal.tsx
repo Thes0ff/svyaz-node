@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import BrandLogo from "./BrandLogo";
 import { invoke, isTauri, listen } from "../bridge";
+import { errorMessage } from "../errorText";
 import { openDownloadPage } from "../downloadLink";
 import { formatBytes } from "../format";
 import type { EngineEvent, ReleaseInfo } from "../types";
@@ -111,7 +112,7 @@ export function UpdatePanel({
       setStep("ready");
       setStatus("Готово");
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
       setStep("idle");
     }
   }
@@ -131,7 +132,7 @@ export function UpdatePanel({
         setStatus("Установщик запущен");
       }
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -147,7 +148,7 @@ export function UpdatePanel({
     } catch (err) {
       // The Rust side already returns a Russian explanation (network, missing
       // manifest, signature mismatch); keep the manual installer one tap away.
-      setError(String(err));
+      setError(errorMessage(err));
       setStep("idle");
     }
   }

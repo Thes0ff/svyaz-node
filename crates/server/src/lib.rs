@@ -142,6 +142,9 @@ pub struct ServerConfig {
     pub turn_relay_port_max: u16,
     /// WebRTC SFU UDP address (`SFU_BIND_ADDR`). `None`/empty disables them.
     pub sfu_bind_addr: Option<String>,
+    /// True when `SFU_BIND_ADDR` was supplied by the operator; keeps that
+    /// choice even when the HTTP API is bound to loopback.
+    pub sfu_bind_explicit: bool,
     /// Public IP advertised by the SFU in ICE candidates (`SFU_PUBLIC_IP`).
     pub sfu_public_ip: Option<String>,
     /// Devices allowed in one group call (`SFU_MAX_PARTICIPANTS`).
@@ -235,6 +238,7 @@ impl Default for ServerConfig {
             turn_relay_port_min: messeger_shared::DEFAULT_TURN_RELAY_PORT_MIN,
             turn_relay_port_max: messeger_shared::DEFAULT_TURN_RELAY_PORT_MAX,
             sfu_bind_addr: Some(format!("0.0.0.0:{}", messeger_shared::DEFAULT_SFU_PORT)),
+            sfu_bind_explicit: false,
             sfu_public_ip: None,
             sfu_max_participants: messeger_media_sfu::sfu::SFU_MAX_PARTICIPANTS,
             federation_mode: federation::FederationMode::Off,
@@ -490,6 +494,7 @@ impl ServerConfig {
         // value (or `off`) disables group media.
         if let Ok(raw) = std::env::var("SFU_BIND_ADDR") {
             let raw = raw.trim();
+            cfg.sfu_bind_explicit = true;
             cfg.sfu_bind_addr = if raw.is_empty() || raw.eq_ignore_ascii_case("off") {
                 None
             } else {

@@ -34,6 +34,7 @@ import {
   savePinnedNode,
   signingPayload,
   verifyNodeInfo,
+  verifyNodeInfoPayload,
   NodeSetupError,
 } from "../src/nodeSetup.ts";
 
@@ -140,6 +141,20 @@ test("a valid node answer verifies at its own timestamp", async () => {
   const info = await verifyNodeInfo(vector(), { now: TIMESTAMP });
   assert.equal(info.node_id, NODE_ID);
   assert.equal(info.fingerprint, FINGERPRINT);
+});
+
+test("raw proxy JSON is verified client-side, including node_id", async () => {
+  const info = await verifyNodeInfoPayload("https://node.example/", vector(), { now: TIMESTAMP });
+  assert.equal(info.node_id, NODE_ID);
+  assert.equal(info.fingerprint, FINGERPRINT);
+  await assert.rejects(
+    verifyNodeInfoPayload(
+      "https://node.example",
+      vector({ node_id: "svyaz1aaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+      { now: TIMESTAMP },
+    ),
+    rejectsWith("node_id_mismatch"),
+  );
 });
 
 test("the public profile is signed separately and survives TOFU storage", async () => {

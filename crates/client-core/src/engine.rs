@@ -41,17 +41,17 @@ use messeger_shared::{
     MessageDeletionDto, MessageDto, MessageKind, MigrateInRequest, MigrateInResponse,
     MigrateOutRequest, MigrateOutResponse, MigrationCert, MigrationPeerHint, NodeInfoResponse,
     NodeSettings, PasswordConfirmRequest, PowParamsResponse, PowStamp, PresenceStatus,
-    PreviewUploadResponse, PrivacySettings, PublishDeviceKeyRequest, PushTokenRequest, ReactionDto,
-    RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest, RecoveryKeyInfo,
-    RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest, ReleaseInfo,
-    ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
-    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
-    SnapshotChat, SnapshotContact, SnapshotGroup, StoragePruneResult,
-    StorageStats as ServerStorageStats, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
-    TotpEnableResponse, TotpSetupResponse, UpdateChannelSettingsRequest, UpdateChatRequest,
-    UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest, UserDto,
-    UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES, E2E_VERSION,
-    MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
+    PreviewUploadResponse, PrivacySettings, ProbeMigrationNodeRequest, PublishDeviceKeyRequest,
+    PushTokenRequest, ReactionDto, RebindDeviceRequest, RecoverWithAdminCodeRequest,
+    RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
+    RegisterRequest, ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest,
+    SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest,
+    SetRoleRequest, SetupClaimRequest, SnapshotChat, SnapshotContact, SnapshotGroup,
+    StoragePruneResult, StorageStats as ServerStorageStats, SyncBundleDto, SyncBundleRequest,
+    TotpEnableRequest, TotpEnableResponse, TotpSetupResponse, UpdateChannelSettingsRequest,
+    UpdateChatRequest, UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest,
+    UserDto, UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES,
+    E2E_VERSION, MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1915,12 +1915,14 @@ impl Engine {
         password: &str,
         display_name: Option<&str>,
     ) -> Result<UserDto, EngineError> {
+        let username = username.trim();
+        let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
         let resp = self
             .http
             .post(self.url("/api/setup/claim"))
             .json(&SetupClaimRequest {
                 setup_token: setup_token.trim().to_string(),
-                username: username.trim().to_string(),
+                username: username.to_string(),
                 password: password.to_string(),
                 display_name: display_name
                     .map(str::trim)
@@ -1929,6 +1931,9 @@ impl Engine {
                 public_key: Some(self.identity().public_b64()),
                 device_name: Some(self.device_name()),
                 device_id: Some(self.device_id()),
+                identity_pubkey: pubkey,
+                identity_bind_timestamp: timestamp,
+                identity_bind_signature: signature,
             })
             .send()
             .await?;
@@ -2960,6 +2965,22 @@ impl Engine {
         parse_json(resp).await
     }
 
+    /// Server-side fetch of another node's `/api/node/info` for the migration
+    /// wizard. The client still verifies the signature and `node_id`.
+    pub async fn probe_migration_node(&self, url: &str) -> Result<serde_json::Value, EngineError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url("/api/account/migration/probe-node")),
+            )?
+            .json(&ProbeMigrationNodeRequest {
+                url: url.trim().to_string(),
+            })
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
     /// Only expose the node profile and guest-link operations to the WebView.
     pub async fn node_management(
         &self,
@@ -2984,6 +3005,7 @@ impl Engine {
                 "POST",
                 ["", "api", "admin", "pack", "import"] | ["", "api", "admin", "branding", "logo"],
             ) => true,
+            ("POST" | "DELETE", ["", "api", "admin", "users", user_id, "ban"]) => valid_id(user_id),
             ("GET", ["", "api", "admin", query]) => {
                 *query == "audit-log"
                     || query.strip_prefix("audit-log?").is_some_and(|q| {

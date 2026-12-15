@@ -2232,7 +2232,8 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT u.id, u.username, u.display_name, u.created_at, u.invited_by_code,
                     u.is_server_admin, COALESCE(s.totp_enabled, 0),
-                    COALESCE(s.backup_mode, 'server')
+                    COALESCE(s.backup_mode, 'server'),
+                    EXISTS(SELECT 1 FROM admin_user_bans b WHERE b.user_id = u.id)
              FROM users u LEFT JOIN user_security s ON s.user_id = u.id
              WHERE u.remote_node_id IS NULL
              ORDER BY u.created_at ASC",
@@ -2253,6 +2254,7 @@ impl Db {
                     } else {
                         messeger_shared::RecoveryMode::Server
                     },
+                    banned: r.get::<_, i64>(8)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

@@ -121,15 +121,13 @@ async fn claim_admin(client: &reqwest::Client, node: &TestNode) -> String {
         .expect("a fresh node has a setup token");
     let response = client
         .post(format!("{}/api/setup/claim", node.base))
-        .json(&SetupClaimRequest {
-            setup_token: token,
-            username: "owner".to_string(),
-            password: PASSWORD.to_string(),
-            display_name: None,
-            public_key: None,
-            device_name: Some("federation-dm".to_string()),
-            device_id: None,
-        })
+        .json(&SetupClaimRequest { setup_token: token,
+        username: "owner".to_string(),
+        password: PASSWORD.to_string(),
+        display_name: None,
+        public_key: None,
+        device_name: Some("federation-dm".to_string()),
+        device_id: None, identity_pubkey: None, identity_bind_timestamp: None, identity_bind_signature: None })
         .send()
         .await
         .expect("claim request");

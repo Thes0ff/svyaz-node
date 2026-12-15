@@ -12,7 +12,7 @@
 
 use messeger_client_core::{Engine, EngineConfig};
 use messeger_server::api::default_test_config;
-use messeger_server::spawn_test_server;
+use messeger_server::{spawn_test_server, spawn_test_server_with_state};
 use messeger_shared::{
     AccountSnapshotData, MigrationPeerHint, SnapshotChat, SnapshotContact, SnapshotGroup,
 };
@@ -213,10 +213,15 @@ async fn portable_identity_graceful_move_through_the_engine() {
         .expect("spawn old server");
     let old_url = format!("http://{old_addr}");
     let new_server_dir = tempfile::tempdir().expect("new server dir");
-    let (new_addr, _new_handle) = spawn_test_server(default_test_config(new_server_dir.path()))
-        .await
-        .expect("spawn new server");
+    let (new_addr, _new_handle, new_state) =
+        spawn_test_server_with_state(default_test_config(new_server_dir.path()))
+            .await
+            .expect("spawn new server");
     let new_url = format!("http://{new_addr}");
+    let setup_token = new_state
+        .setup_token
+        .clone()
+        .expect("fresh node has a setup token");
     let old_node_id = node_id_of(&old_url).await;
     let new_node_id = node_id_of(&new_url).await;
     assert_ne!(old_node_id, new_node_id);
@@ -241,7 +246,7 @@ async fn portable_identity_graceful_move_through_the_engine() {
         .await
         .expect("export snapshot");
 
-    // -- new node: import the snapshot, register with the same root ---------
+    // -- new node: import the snapshot before the first-admin setup claim ---
     let new_dir = tempfile::tempdir().expect("new dir");
     let fresh = engine(new_dir.path(), "alice_new", new_url.clone());
     fresh
@@ -249,14 +254,14 @@ async fn portable_identity_graceful_move_through_the_engine() {
         .expect("import snapshot");
     assert_eq!(fresh.identity_root_public_key(), root_public);
     fresh
-        .register("alice", PASSWORD, None, None)
+        .setup_claim(&setup_token, "alice", PASSWORD, Some("Alice"))
         .await
-        .expect("register on new node");
+        .expect("setup_claim on new node");
     let new_status = fresh.identity_status().await.expect("new status");
     assert_eq!(
         new_status.identity_pubkey.as_deref(),
         Some(root_public.as_str()),
-        "the new node pins the same permanent root via the bind proof"
+        "setup_claim binds the imported root, not a fresh key"
     );
 
     // -- graceful scenario A: sign the cert on the old node, migrate-out ----

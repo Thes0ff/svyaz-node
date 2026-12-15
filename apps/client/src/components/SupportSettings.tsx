@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { invoke } from "../bridge";
 import { diag } from "../diagnostics";
+import { errorMessage } from "../errorText";
 import { copyToClipboard, downloadText, exportDiagLog } from "../logExport";
 import type { FeedbackKind, FeedbackReportDto } from "../types";
 import FeedbackModal from "./FeedbackModal";
@@ -118,7 +119,7 @@ export function AdminFeedback() {
       setReports(await invoke<FeedbackReportDto[]>("admin_feedback"));
       setError(null);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   };
 
@@ -131,7 +132,7 @@ export function AdminFeedback() {
       await invoke("admin_set_feedback_status", { id, status });
       await load();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 

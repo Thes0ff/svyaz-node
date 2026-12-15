@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Module from "node:module";
 import ts from "typescript";
+import { isGuestSurface } from "../src/diagnostics.ts";
 
 const client = join(dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(join(client, "package.json"));
@@ -34,4 +35,13 @@ test("GuestCall renders a self-contained guest join screen", async () => {
   assert.match(source, /guest\/rooms/);
   assert.match(source, /guest:/);
   assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB|web\/engine/);
+});
+
+test("guest call surfaces never persist diagnostic logs to localStorage", () => {
+  assert.equal(isGuestSurface("/join/abc_DEF-123"), true);
+  assert.equal(isGuestSurface("/bridge/svyaz1aaaaaaaaaaaaaaaaaaaaaaaaaa/join/token"), true);
+  assert.equal(isGuestSurface("/"), false);
+  assert.equal(isGuestSurface("/settings"), false);
+  const diagnostics = readFileSync(join(client, "src/diagnostics.ts"), "utf8");
+  assert.match(diagnostics, /isGuestSurface\(window\.location\?\.pathname/);
 });

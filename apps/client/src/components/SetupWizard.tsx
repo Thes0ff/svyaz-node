@@ -4,6 +4,7 @@
 
 import { useState } from "react";
 import BrandLogo from "./BrandLogo";
+import SnapshotImportOption from "./SnapshotImportOption";
 
 export interface SetupAdminValues {
   username: string;
@@ -125,6 +126,8 @@ export default function SetupWizard({
               placeholder="как вас показывать в чатах"
             />
           </label>
+
+          <SnapshotImportOption />
 
           <button type="submit" className="primary login-submit" disabled={busy}>
             {busy ? "Создаём администратора…" : "Завершить настройку"}

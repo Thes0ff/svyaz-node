@@ -34,6 +34,9 @@ test("SecuritySettings exposes the portable identity card and migration wizard",
   assert.match(source, /account_migrate_out/);
   assert.match(source, /account_migrate_in/);
   assert.match(source, /migration_peer_hints/);
+  assert.match(source, /probe_migration_node/);
+  assert.match(source, /verifyNodeInfoPayload/);
+  assert.doesNotMatch(source, /fetchNodeInfo\(/);
   assert.match(source, /Подписать и уведомить/);
   assert.match(source, /Подписать и подтвердить/);
   assert.match(source, /подтверждено/);
@@ -84,9 +87,22 @@ test("shared frontend types carry the Stage 4A wire contract", () => {
   assert.match(types, /migration_seq: number/);
 });
 
+test("registration and setup wizard import a snapshot before creating an account", () => {
+  const login = read("components/LoginScreen.tsx");
+  const setup = read("components/SetupWizard.tsx");
+  const option = read("components/SnapshotImportOption.tsx");
+  assert.match(login, /SnapshotImportOption/);
+  assert.match(setup, /SnapshotImportOption/);
+  assert.match(option, /Переезжаю с другого узла — импортировать снимок/);
+  assert.match(option, /import_account_snapshot/);
+  assert.match(option, /import_account_snapshot_with_recovery_key/);
+  assert.match(option, /Ключ восстановления/);
+});
+
 test("PWA commands cover every Stage 4A Tauri command", () => {
   const commands = read("web/commands.ts");
   for (const name of [
+    "probe_migration_node",
     "portable_identity_root",
     "identity_status",
     "bind_identity",
@@ -114,6 +130,10 @@ test("PWA engine binds the permanent root and handles ContactMigrated", () => {
   assert.match(engine, /decryptAccountSnapshot/);
   assert.match(engine, /signMigrationCert/);
   assert.match(engine, /migration_old_username/);
+  assert.match(engine, /probeMigrationNode/);
+  assert.match(engine, /account\/migration\/probe-node/);
+  assert.match(engine, /async importAccountSnapshot[\s\S]*?await this\.init\(\)/);
+  assert.match(engine, /async setupClaim[\s\S]*?identityBindFields/);
   assert.match(engine, /account\/migrate-out/);
   assert.match(engine, /account\/migrate-in/);
   assert.match(engine, /case "contact_migrated"/);

@@ -5,7 +5,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { readFileSync } from "node:fs";
 import { DiagLog, DIAG_CAPACITY, sanitizeDetail, sanitizeText, sanitizeUrl } from "../src/diagnostics.ts";
+import { errorMessage } from "../src/errorText.ts";
 import { backoffDelay } from "../src/web/ws.ts";
 import { uploadLabel, uploadPercent } from "../src/uploadProgress.ts";
 import { AutoHideTimer, ERROR_AUTO_HIDE_MS, isStickyError } from "../src/autoHide.ts";
@@ -79,6 +81,24 @@ test("DiagLog is a bounded ring buffer that persists and clears", () => {
   assert.equal(log.list().length, 0);
   assert.equal(new DiagLog(storage, 5).list().length, 0);
   assert.equal(DIAG_CAPACITY, 400);
+});
+
+test("errorMessage strips the raw Error prefix", () => {
+  assert.equal(errorMessage(new Error("Error: файл больше 1.0 МБ")), "файл больше 1.0 МБ");
+  assert.equal(errorMessage("Error: нет связи"), "нет связи");
+  assert.equal(errorMessage("обычная ошибка"), "обычная ошибка");
+});
+
+test("admin access list exposes ban/unban through node_management", () => {
+  const settings = readFileSync(new URL("../src/components/SettingsScreen.tsx", import.meta.url), "utf8");
+  assert.match(settings, /\"Забанить\"|Забанить/);
+  assert.match(settings, /Разбанить/);
+  assert.match(settings, /admin\/users\//);
+  assert.match(settings, /user\.user_id !== meId/);
+  assert.match(settings, /user\.banned/);
+  assert.match(settings, /<AdminAccess meId=/);
+  const engine = readFileSync(new URL("../../../crates/client-core/src/engine.rs", import.meta.url), "utf8");
+  assert.match(engine, /\["", "api", "admin", "users", user_id, "ban"\]/);
 });
 
 test("DiagLog sanitizes what it stores", () => {

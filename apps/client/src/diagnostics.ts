@@ -180,9 +180,17 @@ export class DiagLog {
   }
 }
 
+/** Guest call routes must not persist any diagnostic artifacts. */
+export function isGuestSurface(pathname: string): boolean {
+  return /^(?:\/bridge\/svyaz1[a-z2-7]{26})?\/join\/[A-Za-z0-9_-]+\/?$/.test(pathname);
+}
+
 function browserStorage(): StorageLike | null {
   try {
-    if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+    if (typeof window !== "undefined" && window.localStorage) {
+      if (isGuestSurface(window.location?.pathname ?? "")) return null;
+      return window.localStorage;
+    }
   } catch {
     /* storage disabled (private mode) */
   }

@@ -1469,6 +1469,16 @@ async fn node_management(
 }
 
 #[tauri::command]
+async fn probe_migration_node(
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<serde_json::Value, String> {
+    let engine = state.engine.clone();
+    blocking(move || tauri::async_runtime::block_on(engine.probe_migration_node(&url)).map_err(err))
+        .await
+}
+
+#[tauri::command]
 async fn admin_bridge(
     state: tauri::State<'_, AppState>,
     action: String,
@@ -4899,6 +4909,7 @@ pub fn run() {
             validate_invite,
             revoke_invite,
             admin_users,
+            probe_migration_node,
             submit_feedback,
             admin_feedback,
             admin_set_feedback_status,
