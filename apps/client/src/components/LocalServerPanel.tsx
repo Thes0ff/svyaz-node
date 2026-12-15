@@ -19,6 +19,7 @@ import {
   localServerStatus,
   localServerStop,
   localServerUpdateConfig,
+  missingServerMessage,
   reachabilityInfo,
   type LocalServerConfig,
   type LocalServerStatus,
@@ -94,6 +95,7 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
   }, [status?.setup_link]);
 
   const network = status ? reachabilityInfo(status.reachability, status.external_url) : null;
+  const missing = status && !status.available ? missingServerMessage(status.is_dev_build) : null;
   const dirty =
     Boolean(config && status) &&
     (config!.port !== status!.config.port ||
@@ -170,7 +172,7 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
                     ? `работает · ${formatUptime(status.uptime_secs)} · порт ${status.config.port}`
                     : status.available
                       ? "остановлен"
-                      : "узел не найден рядом с приложением"}
+                      : "встроенный сервер не найден"}
                 </div>
               </div>
               <span className={status.running ? "node-badge open" : "node-badge"}>
@@ -212,9 +214,8 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
               </div>
             ) : (
               <div className="node-note warn">
-                Соберите узел (<code>cargo build -p messeger-server</code>) или
-                переустановите «Связь» из релиза — сервер ставится вместе с
-                приложением.
+                <strong>{missing?.title}</strong>
+                <p className="muted small">{missing?.text}</p>
               </div>
             )}
 

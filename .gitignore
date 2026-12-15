@@ -38,6 +38,8 @@ dist-ssr/
 # Tauri
 /apps/client/src-tauri/target
 /apps/client/src-tauri/gen
+# Staged release sidecar (svyaz-server-<triple>[.exe]), produced by release scripts
+/apps/client/src-tauri/binaries/
 
 # Editors / OS
 .vscode/

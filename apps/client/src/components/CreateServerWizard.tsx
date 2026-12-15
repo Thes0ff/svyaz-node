@@ -23,6 +23,7 @@ import {
   localServerStart,
   localServerStatus,
   localServerStop,
+  missingServerMessage,
   normalizeServerDomain,
   reachabilityInfo,
   type LocalServerStatus,
@@ -127,9 +128,11 @@ export default function CreateServerWizard({
         {mode === "vps" && <VpsSetup onConnectAddress={onConnectAddress} />}
         {mode === "boosty" && <TurnkeySetup />}
 
-        <button type="button" className="ghost login-help" onClick={onBack}>
-          Назад
-        </button>
+        {mode === "choose" && (
+          <button type="button" className="ghost login-help" onClick={onBack}>
+            Назад
+          </button>
+        )}
       </div>
     </div>
   );
@@ -146,6 +149,7 @@ function LocalServerSetup({
 }) {
   const [status, setStatus] = useState<LocalServerStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [qr, setQr] = useState<string | null>(null);
   const mounted = useRef(true);
@@ -213,20 +217,40 @@ function LocalServerSetup({
     }
   }
 
+  async function retryCheck() {
+    setChecking(true);
+    setError(null);
+    try {
+      apply(await localServerStatus());
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setChecking(false);
+    }
+  }
+
   const network = status ? reachabilityInfo(status.reachability, status.external_url) : null;
+  const missing = status && !status.available ? missingServerMessage(status.is_dev_build) : null;
 
   return (
     <div className="node-card create-local">
       {!status && <p className="muted small">Проверяем локальный узел…</p>}
 
-      {status && !status.available && (
+      {status && !status.available && missing && (
         <div className="node-note warn">
-          <strong>Узел не найден рядом с приложением.</strong>
-          <p className="muted small">
-            Обычная сборка «Связи» кладёт <code>svyaz-server</code> рядом с
-            приложением. В сборке из исходников сначала выполните{" "}
-            <code>cargo build -p messeger-server</code> в каталоге проекта.
-          </p>
+          <strong>{missing.title}</strong>
+          <p className="muted small">{missing.text}</p>
+          <div className="node-connect-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={checking}
+              onClick={() => void retryCheck()}
+            >
+              {checking ? "Проверяем…" : "Повторить проверку"}
+            </button>
+          </div>
+          {error && <div className="login-error">{error}</div>}
         </div>
       )}
 

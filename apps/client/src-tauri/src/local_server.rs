@@ -218,6 +218,8 @@ pub struct SetupFile {
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalServerStatus {
     pub available: bool,
+    /// `true` for a debug/`cargo run` build where developer hints are allowed.
+    pub is_dev_build: bool,
     pub binary_path: Option<String>,
     pub config: LocalServerConfig,
     pub running: bool,
@@ -249,6 +251,7 @@ impl LocalServerStatus {
         let data_dir = config.data_dir_path(profile);
         Self {
             available: binary.available,
+            is_dev_build: cfg!(debug_assertions),
             binary_path: binary.path,
             running: false,
             pid: None,
@@ -387,13 +390,82 @@ fn binary_name() -> &'static str {
     }
 }
 
+/// Tauri names a staged sidecar `svyaz-server-<target-triple>[.exe]`. Accept
+/// that spelling next to the client as well: dev/`tauri dev` may leave the
+/// triple-suffixed file there, while installers drop the suffix.
+fn is_sidecar_triple_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    let Some(stem) = name.strip_suffix(".exe") else {
+        return false;
+    };
+    #[cfg(not(windows))]
+    let stem = name;
+    stem.strip_prefix("svyaz-server-")
+        .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains('.'))
+}
+
+fn find_sidecar_in_dir(dir: &Path) -> Option<PathBuf> {
+    let exact = dir.join(binary_name());
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_sidecar_triple_name(path))
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+fn find_server_binary_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        if let Some(found) = find_sidecar_in_dir(dir) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn binary_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // Installed app: Tauri v2 puts the externalBin sidecar right next
+            // to the main executable without the target triple.
+            dirs.push(dir.to_path_buf());
+            // Tests and `cargo run` start from `target/<profile>/`; a sibling
+            // `svyaz-server` is exactly what `cargo build` produces.
+            for ancestor in dir.ancestors().take(6) {
+                dirs.push(ancestor.join("target").join("debug"));
+                dirs.push(ancestor.join("target").join("release"));
+            }
+        }
+    }
+    // Last resort during development: the workspace root next to the client.
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    dirs.push(manifest.join("binaries"));
+    dirs.push(manifest.join("target").join("debug"));
+    dirs.push(manifest.join("target").join("release"));
+    let mut unique = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        if !unique.contains(&dir) {
+            unique.push(dir);
+        }
+    }
+    unique
+}
+
 /// Find the node executable without relying on the Tauri shell plugin.
 ///
 /// Order matters: an explicit env override (tests, portable install), the
-/// sidecar copied next to the client by the installer, then a development
-/// checkout's cargo target directory.
+/// sidecar copied next to the client by the installer (plain or target-triple
+/// name), then a development checkout's cargo target directory.
 pub fn discover_binary() -> BinaryInfo {
-    let name = binary_name();
     if let Ok(raw) = std::env::var("SVYAZ_SERVER_BIN") {
         let candidate = PathBuf::from(raw.trim());
         if candidate.is_file() {
@@ -403,34 +475,15 @@ pub fn discover_binary() -> BinaryInfo {
             };
         }
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(name));
-            // Tests and `cargo run` start from `target/<profile>/`; a sibling
-            // `svyaz-server` is exactly what `cargo build` produces.
-            for ancestor in dir.ancestors().take(6) {
-                candidates.push(ancestor.join("target").join("debug").join(name));
-                candidates.push(ancestor.join("target").join("release").join(name));
-            }
-        }
-    }
-    // Last resort during development: the workspace root next to the client.
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest.join("target").join("debug").join(name));
-    candidates.push(manifest.join("target").join("release").join(name));
-
-    for candidate in candidates {
-        if candidate.is_file() {
-            return BinaryInfo {
-                path: Some(candidate.to_string_lossy().into_owned()),
-                available: true,
-            };
-        }
-    }
-    BinaryInfo {
-        path: None,
-        available: false,
+    match find_server_binary_in(&binary_search_dirs()) {
+        Some(candidate) => BinaryInfo {
+            path: Some(candidate.to_string_lossy().into_owned()),
+            available: true,
+        },
+        None => BinaryInfo {
+            path: None,
+            available: false,
+        },
     }
 }
 
@@ -703,9 +756,15 @@ pub async fn start(state: &LocalServerState) -> Result<LocalServerStatus, String
     let config = load_config(&profile);
     config.validate()?;
     if !discover_binary().available {
-        let message = "Не найден svyaz-server: соберите узел (`cargo build -p messeger-server`) \
-                       или установите релиз рядом с приложением."
-            .to_string();
+        let message = if cfg!(debug_assertions) {
+            "Не найден svyaz-server: соберите узел (`cargo build -p messeger-server`) \
+             или установите релиз рядом с приложением."
+                .to_string()
+        } else {
+            "Встроенный сервер не найден: компонент сервера отсутствует рядом с \
+             приложением. Переустановите «Связь» или выберите другой способ запуска."
+                .to_string()
+        };
         *lock(&state.last_error) = Some(message.clone());
         return Err(message);
     }
@@ -1154,6 +1213,77 @@ mod tests {
         std::env::remove_var("SVYAZ_SERVER_BIN");
         assert!(found.available);
         assert_eq!(found.path.as_deref(), Some(fake.to_string_lossy().as_ref()));
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn binary_discovery_finds_plain_sidecar_next_to_exe() {
+        let dir = temp_profile("sidecar-plain");
+        let fake = dir.join(binary_name());
+        std::fs::write(&fake, b"not a real server").expect("fake sidecar");
+        assert_eq!(find_sidecar_in_dir(&dir), Some(fake));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_discovery_finds_triple_sidecar_and_prefers_plain_name() {
+        let dir = temp_profile("sidecar-triple");
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        let triple = dir.join(format!("svyaz-server-x86_64-test-triple{ext}"));
+        std::fs::write(&triple, b"not a real server").expect("fake triple sidecar");
+        assert_eq!(find_sidecar_in_dir(&dir), Some(triple.clone()));
+
+        let plain = dir.join(binary_name());
+        std::fs::write(&plain, b"not a real server").expect("fake plain sidecar");
+        assert_eq!(
+            find_sidecar_in_dir(&dir),
+            Some(plain),
+            "plain installer name wins"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_triple_sidecar_requires_exe_suffix() {
+        assert!(is_sidecar_triple_name(Path::new(
+            "svyaz-server-x86_64-pc-windows-msvc.exe"
+        )));
+        assert!(!is_sidecar_triple_name(Path::new(
+            "svyaz-server-x86_64-pc-windows-msvc"
+        )));
+        assert!(!is_sidecar_triple_name(Path::new("svyaz-server-.exe")));
+        assert!(!is_sidecar_triple_name(Path::new("other-tool.exe")));
+    }
+
+    #[test]
+    fn binary_search_walks_directories_in_order() {
+        let first = temp_profile("sidecar-dir-first");
+        let second = temp_profile("sidecar-dir-second");
+        let fake = second.join(binary_name());
+        std::fs::write(&fake, b"not a real server").expect("fake sidecar");
+        assert_eq!(
+            find_server_binary_in(&[first.clone(), second.clone()]),
+            Some(fake)
+        );
+        assert_eq!(find_server_binary_in(std::slice::from_ref(&first)), None);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn status_reports_whether_this_is_a_dev_build() {
+        let profile = temp_profile("dev-flag");
+        let config = LocalServerConfig::for_profile(&profile);
+        let status = LocalServerStatus::stopped(
+            config,
+            &profile,
+            BinaryInfo {
+                path: None,
+                available: false,
+            },
+        );
+        assert_eq!(status.is_dev_build, cfg!(debug_assertions));
         let _ = std::fs::remove_dir_all(&profile);
     }
 

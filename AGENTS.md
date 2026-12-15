@@ -42,7 +42,7 @@
 * **Чистый выход:** перед `app.exit(0)` всегда ставить `IS_QUITTING`, чтобы `prevent_close()` не оставлял зомби-процесс и мёртвый трей; sidecar и аудио гасятся с таймаутом (бюджет 1.5 с + watchdog 5 с).
 * **Оверлей, фокус, инстансы:** не вызывать `show()/unminimize()/set_focus()` на уже видимом окне; `toast`-оверлей прячется на `Focused(true)`; один процесс на профиль через `src-tauri/src/instance.rs`; лог оболочки — `shell-desktop.log`.
 * **Трей:** tooltip принадлежит unread-бейджу; статус локального узла писать только в `tray_node_status`.
-* **Sidecar:** `bundle.externalBin` добавляется только через `build.rs` при `SVYAZ_BUNDLE_SIDECAR=1` — не прописывать в `tauri.conf.json`.
+* **Sidecar:** `bundle.externalBin` живёт только в overlay-конфиге `apps/client/src-tauri/tauri.sidecar.conf.json` и передаётся через `--config src-tauri/tauri.sidecar.conf.json` при релизной сборке (NSIS/AppImage/deb); базовый `tauri.conf.json` без `externalBin`, `build.rs` его не подмешивает, чтобы `cargo check`/`tauri dev` работали с пустой `src-tauri/binaries/`.
 
 ## 5. Окружение и обязательные гейты
 

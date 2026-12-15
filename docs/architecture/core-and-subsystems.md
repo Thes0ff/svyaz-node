@@ -160,19 +160,28 @@
   `#media-storage`, «Админ-пак на Boosty». На Android/PWA карточка не
   рендерится (`canRunLocalServer`).
 * Сборка релиза: `src-tauri/tauri.conf.json` не содержит `bundle.externalBin`;
-  `build.rs` добавляет его в `TAURI_CONFIG` только при
-  `SVYAZ_BUNDLE_SIDECAR=1`, поэтому `cargo check`/`dev` не падают на пустом
-  `src-tauri/binaries/`. `scripts/build-windows-release.ps1` собирает
-  `messeger-server`, кладёт `binaries/svyaz-server-<triple>.exe` и ставит
-  флаг.
+  он вынесен в overlay `src-tauri/tauri.sidecar.conf.json` и передаётся
+  `tauri build --config src-tauri/tauri.sidecar.conf.json` в
+  `scripts/build-windows-release.ps1` и `.github/workflows/release.yml`
+  (Windows NSIS и Linux AppImage/deb). `build.rs` `externalBin` не
+  подмешивает, поэтому `cargo check`/`dev` не падают на пустом
+  `src-tauri/binaries/`. Скрипты собирают `messeger-server`, раскладывают
+  `binaries/svyaz-server-<triple>[.exe]`, проверяют файл до/после сборки и
+  наличие sidecar в готовом NSIS-инсталляторе (а в CI — в AppImage/deb).
+  В установленном приложении Tauri v2 кладёт `svyaz-server[.exe]` рядом с
+  exe без triple; `discover_binary` ищет и это имя, и triple-вариант рядом с
+  exe, и `target/{debug,release}`. `local_server_status` отдаёт
+  `is_dev_build` (`cfg!(debug_assertions)`): подсказка про `cargo build`
+  показывается только в dev, а релиз объясняет отсутствие встроенного сервера
+  человеческим текстом с кнопкой «Повторить проверку».
 * Тесты: `crates/server/tests/setup_info_file.rs` (токен до/после claim,
   рестарт пишет файл без токена, админский network-эндпоинт,
   loopback `/api/node/local-network`), юнит-тесты `local_server.rs`
   (дефолты, нормализация, валидация, discovery, ротация лога, размер
   каталога) и игнорируемый smoke-тест с настоящим `svyaz-server`;
   `apps/client/tests/localServerStart.test.mjs` — 3 карточки, десктопный
-  гейт, `showStartScreen`, нормализация домена, reachability, единственный
-  `BOOSTY_URL`.
+  гейт, `showStartScreen`, нормализация домена, reachability, релизный текст
+  без `cargo build`, единственный `BOOSTY_URL`.
 
 ## 8. Подсистемы
 

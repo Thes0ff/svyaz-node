@@ -22,6 +22,7 @@ export type Reachability = "lan_only" | "public_upnp" | "cgnat_or_no_upnp" | str
 /** Answer of `local_server_status`; mirrors `local_server::LocalServerStatus`. */
 export interface LocalServerStatus {
   available: boolean;
+  is_dev_build: boolean;
   binary_path: string | null;
   config: LocalServerConfig;
   running: boolean;
@@ -163,6 +164,29 @@ export interface ReachabilityInfo {
   title: string;
   text: string;
   tone: "ok" | "warn" | "muted";
+}
+
+/**
+ * Copy for the «Встроенный сервер не найден» state. Developer build hints must
+ * never leak into a release installer: users only get a human explanation.
+ */
+export function missingServerMessage(isDevBuild: boolean): { title: string; text: string } {
+  const title = "Встроенный сервер не найден";
+  if (isDevBuild) {
+    return {
+      title,
+      text:
+        "Обычная сборка «Связи» кладёт svyaz-server рядом с приложением. " +
+        "В сборке из исходников сначала выполните cargo build -p messeger-server в каталоге проекта.",
+    };
+  }
+  return {
+    title,
+    text:
+      "Компонент сервера отсутствует рядом с приложением — возможно, его заблокировал " +
+      "антивирус или установка завершилась не полностью. Переустановите «Связь» или " +
+      "выберите другой способ запуска.",
+  };
 }
 
 /**

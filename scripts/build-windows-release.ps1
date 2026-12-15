@@ -56,11 +56,15 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 # --- embedded node (stage 1C) ---------------------------------------------
 # The installer carries `svyaz-server.exe` as a Tauri sidecar so «Запустить на
-# этом ПК» works out of the box. Tauri requires the file to be named with the
-# host target triple; `build.rs` adds `bundle.externalBin` only when this flag
-# is set, so an ordinary `cargo check`/`pnpm dev` never needs the binary and
-# never fails on the empty `binaries/` directory.
+# этом ПК» works out of the box. Tauri requires the staged file to be named
+# with the host target triple; `bundle.externalBin` lives in the dedicated
+# `src-tauri/tauri.sidecar.conf.json` overlay passed to `tauri build --config`
+# (tauri-cli cannot see TAURI_CONFIG mutated inside build.rs), while the base
+# `tauri.conf.json` stays free of `externalBin` so `cargo check`/`pnpm dev`
+# never need the binary and never fail on the empty `binaries/` directory.
 Write-Host "Building the embedded node (svyaz-server)..." -ForegroundColor Cyan
+$sidecarConfig = Join-Path $TauriDir "tauri.sidecar.conf.json"
+if (-not (Test-Path $sidecarConfig)) { throw "sidecar overlay config not found: $sidecarConfig" }
 cargo +stable build --release -p messeger-server
 if ($LASTEXITCODE -ne 0) { throw "svyaz-server build failed (exit $LASTEXITCODE)" }
 $triple = (& rustc +stable -vV | Select-String '^host:\s*(.+)$').Matches[0].Groups[1].Value.Trim()
@@ -69,9 +73,11 @@ $sidecarDir = Join-Path $TauriDir "binaries"
 New-Item -ItemType Directory -Force -Path $sidecarDir | Out-Null
 $sidecarSource = Join-Path $env:CARGO_TARGET_DIR "release\svyaz-server.exe"
 if (-not (Test-Path $sidecarSource)) { throw "svyaz-server.exe not found: $sidecarSource" }
+if ((Get-Item $sidecarSource).Length -le 0) { throw "svyaz-server.exe is empty: $sidecarSource" }
 $sidecar = Join-Path $sidecarDir "svyaz-server-$triple.exe"
 Copy-Item $sidecarSource $sidecar -Force
-$env:SVYAZ_BUNDLE_SIDECAR = "1"
+if (-not (Test-Path $sidecar)) { throw "staged sidecar not found: $sidecar" }
+if ((Get-Item $sidecar).Length -le 0) { throw "staged sidecar is empty: $sidecar" }
 Write-Host "  sidecar : $sidecar"
 
 Write-Host ""
@@ -86,7 +92,7 @@ Write-Host ""
 Push-Location $ClientDir
 try {
     if (-not (Test-Path "node_modules")) { pnpm install }
-    & pnpm exec tauri build --bundles nsis --ci
+    & pnpm exec tauri build --config src-tauri/tauri.sidecar.conf.json --bundles nsis --ci
     if ($LASTEXITCODE -ne 0) { throw "tauri build failed (exit $LASTEXITCODE)" }
 }
 finally {
@@ -100,6 +106,34 @@ $setup = Get-ChildItem $bundleDir -Filter "*.exe" -File |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
 if (-not $setup) { throw "No NSIS installer produced under $bundleDir" }
+
+# The staged sidecar must still exist after the build and must be referenced by
+# the generated NSIS script and packed into the produced installer.
+if (-not (Test-Path $sidecar)) { throw "staged sidecar disappeared during build: $sidecar" }
+$installerNsi = Join-Path $releaseDir "nsis\x64\installer.nsi"
+if (Test-Path $installerNsi) {
+    if (-not (Select-String -Path $installerNsi -Pattern 'svyaz-server\.exe' -Quiet)) {
+        throw "tauri build did not add svyaz-server.exe to the NSIS script ($installerNsi)"
+    }
+}
+$sevenZip = @(
+    "C:\Program Files\7-Zip\7z.exe",
+    "C:\Program Files (x86)\7-Zip\7z.exe"
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $sevenZip) {
+    $cmd = Get-Command 7z -ErrorAction SilentlyContinue
+    if ($cmd) { $sevenZip = $cmd.Source }
+}
+if ($sevenZip) {
+    $listing = & $sevenZip l $setup.FullName
+    if ($LASTEXITCODE -ne 0) { throw "7z could not inspect installer: $($setup.FullName)" }
+    if (-not (($listing -join "`n") -match 'svyaz-server\.exe')) {
+        throw "NSIS installer does not contain svyaz-server.exe: $($setup.FullName)"
+    }
+    Write-Host "  bundled : svyaz-server.exe inside installer"
+} else {
+    Write-Warning "7z not found; archive-level sidecar check skipped (installer.nsi checked)"
+}
 
 $target = Join-Path $DistDir "Svyaz-Setup-$Version.exe"
 Copy-Item $setup.FullName $target -Force

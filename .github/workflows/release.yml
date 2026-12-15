@@ -6,6 +6,7 @@ name: Release
 #   svyaz-web-dist.tar.gz                 PWA build for `SVYAZ_WEB_DIR`
 #   Svyaz_<version>_x64-setup.exe         signed Windows installer (+ .sig)
 #   Svyaz_<version>_amd64.AppImage        signed Linux AppImage (+ .sig)
+#   Svyaz_<version>_amd64.deb             Linux deb package
 #   app-universal-release.apk             Android build (when the keystore exists)
 #   SHA256SUMS.txt                        checksums of every file above
 #   latest.json                           independent update manifest
@@ -132,9 +133,39 @@ jobs:
         run: pnpm install --frozen-lockfile
       - working-directory: apps/client
         run: pnpm build
+      - name: Build embedded node (svyaz-server)
+        run: cargo build --release -p messeger-server
+      - name: Stage sidecar binary
+        shell: bash
+        run: |
+          triple=$(rustc -vV | sed -n 's/^host: //p')
+          test -n "$triple"
+          ext=""
+          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          src="target/release/svyaz-server${ext}"
+          dst="apps/client/src-tauri/binaries/svyaz-server-${triple}${ext}"
+          test -s "$src"
+          mkdir -p apps/client/src-tauri/binaries
+          cp "$src" "$dst"
+          test -s "$dst"
       - name: Tauri build
         working-directory: apps/client
-        run: pnpm exec tauri build
+        run: pnpm exec tauri build --config src-tauri/tauri.sidecar.conf.json
+      - name: Verify embedded sidecar in desktop bundles
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            installer=$(ls target/release/bundle/nsis/*-setup.exe | head -n1)
+            if [ -x "/c/Program Files/7-Zip/7z.exe" ]; then zip="/c/Program Files/7-Zip/7z.exe"; else zip=7z; fi
+            "$zip" l "$installer" | grep -q 'svyaz-server\.exe'
+          else
+            deb=$(ls target/release/bundle/deb/*.deb | head -n1)
+            dpkg-deb -c "$deb" | grep -q 'svyaz-server'
+            appimage=$(ls target/release/bundle/appimage/*.AppImage | head -n1)
+            chmod +x "$appimage"
+            (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract >/dev/null)
+            find "$RUNNER_TEMP/squashfs-root" -name 'svyaz-server*' -type f | grep -q .
+          fi
       - name: Collect signed bundles
         shell: bash
         run: |
@@ -145,6 +176,8 @@ jobs:
           else
             cp target/release/bundle/appimage/*.AppImage dist/ || true
             cp target/release/bundle/appimage/*.AppImage.sig dist/ || true
+            cp target/release/bundle/deb/*.deb dist/ || true
+            cp target/release/bundle/deb/*.deb.sig dist/ || true
           fi
       - uses: actions/upload-artifact@v4
         with:

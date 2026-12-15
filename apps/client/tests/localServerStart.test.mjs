@@ -16,6 +16,7 @@ import {
   buildInstallCommand,
   formatUptime,
   localServerSupported,
+  missingServerMessage,
   normalizeServerDomain,
   reachabilityInfo,
   showStartScreen,
@@ -145,6 +146,25 @@ test("uptime reads like a person wrote it", () => {
   assert.equal(formatUptime(30), "1 мин");
   assert.equal(formatUptime(3_600 + 60), "1 ч 1 мин");
   assert.equal(formatUptime(86_400 + 3_600), "1 д 1 ч");
+});
+
+test("release missing-server copy is human and never mentions cargo build", () => {
+  const release = missingServerMessage(false);
+  assert.equal(release.title, "Встроенный сервер не найден");
+  assert.match(release.text, /антивирус/);
+  assert.match(release.text, /Переустановите «Связь» или выберите другой способ запуска/);
+  assert.doesNotMatch(release.text, /cargo build/);
+  assert.doesNotMatch(release.text, /сборк[аеи] из исходников/i);
+
+  const dev = missingServerMessage(true);
+  assert.equal(dev.title, "Встроенный сервер не найден");
+  assert.match(dev.text, /cargo build -p messeger-server/);
+
+  const read = (path) => readFileSync(join(srcDir, path), "utf8");
+  const wizard = read("components/CreateServerWizard.tsx");
+  assert.match(wizard, /missingServerMessage\(status\.is_dev_build\)/);
+  assert.match(wizard, /Повторить проверку/);
+  assert.match(read("localServerModel.ts"), /is_dev_build: boolean/);
 });
 
 test("BOOSTY_URL is defined once and imported everywhere else", () => {
