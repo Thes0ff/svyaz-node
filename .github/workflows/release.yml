@@ -213,6 +213,20 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: android-actions/setup-android@v3
+        with:
+          # The `tools` package was removed from the Android repository; the
+          # runner already ships cmdline-tools, so install only current packages.
+          packages: platform-tools
+      - name: Install Android SDK and NDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          NDK_PKG="$(sdkmanager --list | sed -n 's/^[[:space:]]*\(ndk;27\.[^ |]*\).*/\1/p' | sort -V | tail -n1)"
+          test -n "$NDK_PKG"
+          sdkmanager "$NDK_PKG"
+          echo "NDK_HOME=$SDK_ROOT/ndk/${NDK_PKG#ndk;}" >> "$GITHUB_ENV"
       - uses: pnpm/action-setup@v4
         with:
           version: 10
