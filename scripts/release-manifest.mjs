@@ -9,13 +9,30 @@
 
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const dist = process.argv[2] ?? "dist";
-const version = String(process.env.VERSION ?? "")
-  .trim()
-  .replace(/^v/i, "")
-  .replace(/[^0-9A-Za-z.+-]/g, "") || "0.0.0";
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(scriptDir, "..");
+const normalizeVersion = (raw) => {
+  const value = String(raw ?? "").trim().replace(/^v/i, "");
+  return /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(value) ? value : "";
+};
+let version = normalizeVersion(process.env.VERSION);
+if (!version) {
+  // workflow_dispatch runs on `main`, not on a tag: derive the version from
+  // tauri.conf.json so the dry-run manifest is valid and reviewable.
+  try {
+    const conf = JSON.parse(
+      readFileSync(join(repoRoot, "apps", "client", "src-tauri", "tauri.conf.json"), "utf8"),
+    );
+    version = normalizeVersion(conf.version);
+  } catch {
+    version = "";
+  }
+}
+version = version || "0.0.0";
 const repo = String(process.env.REPO ?? "").trim();
 const base = repo ? `https://github.com/${repo}/releases/download/v${version}` : "";
 

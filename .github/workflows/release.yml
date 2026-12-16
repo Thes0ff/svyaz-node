@@ -173,14 +173,19 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then
             installer=$(ls "$bundle_root"/nsis/*-setup.exe | head -n1)
             if [ -x "/c/Program Files/7-Zip/7z.exe" ]; then zip="/c/Program Files/7-Zip/7z.exe"; else zip=7z; fi
-            "$zip" l "$installer" | grep -q 'svyaz-server\.exe'
+            "$zip" l "$installer" | grep 'svyaz-server\.exe' >/dev/null
           else
             deb=$(ls "$bundle_root"/deb/*.deb | head -n1)
-            dpkg-deb -c "$deb" | grep -q 'svyaz-server'
+            # Avoid `dpkg-deb | grep -q`: grep closes the pipe early, tar hits
+            # SIGPIPE and the step fails with exit status 2 under `-e`.
+            dpkg-deb -c "$deb" > "$RUNNER_TEMP/deb-contents.txt"
+            grep -q 'svyaz-server' "$RUNNER_TEMP/deb-contents.txt"
             appimage=$(ls "$bundle_root"/appimage/*.AppImage | head -n1)
             chmod +x "$appimage"
+            rm -rf "$RUNNER_TEMP/squashfs-root"
             (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract >/dev/null)
-            find "$RUNNER_TEMP/squashfs-root" -name 'svyaz-server*' -type f | grep -q .
+            found=$(find "$RUNNER_TEMP/squashfs-root" -name 'svyaz-server*' -type f -print -quit)
+            test -n "$found"
           fi
       - name: Collect signed bundles
         shell: bash
@@ -259,14 +264,36 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: pnpm exec tauri android build --apk --ci --target aarch64
-      - name: Collect APK
+      - name: Sign and collect APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p dist
           apk=$(find apps/client/src-tauri/gen/android/app/build/outputs/apk \
-            -type f -name '*.apk' ! -name '*unsigned*' ! -path '*androidTest*' \
+            -type f -name '*.apk' ! -path '*androidTest*' ! -path '*/debug/*' \
             | sort | tail -n1)
           test -n "$apk"
-          cp "$apk" dist/app-universal-release.apk
+          build_tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          test -x "$build_tools/apksigner"
+          if "$build_tools/apksigner" verify "$apk" >/dev/null 2>&1; then
+            cp "$apk" dist/app-universal-release.apk
+          else
+            "$build_tools/apksigner" sign \
+              --ks "$ANDROID_KEYSTORE_PATH" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --out dist/app-universal-release.apk \
+              "$apk"
+          fi
+          "$build_tools/apksigner" verify --verbose --print-certs dist/app-universal-release.apk
+          badging=$("$build_tools/aapt2" dump badging dist/app-universal-release.apk)
+          echo "$badging" | grep -E "^package:|^sdkVersion:|^targetSdkVersion:|^native-code:"
+          echo "$badging" | grep -q "package: name='app.svyaz.node'"
+          echo "$badging" | grep -q "sdkVersion:'28'"
+          echo "$badging" | grep -q "arm64-v8a"
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
@@ -290,7 +317,9 @@ jobs:
       - name: Write SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum * > SHA256SUMS.txt || true
+          files=$(find . -maxdepth 1 -type f ! -name SHA256SUMS.txt ! -name latest.json -printf '%f\n' | sort)
+          test -n "$files"
+          sha256sum $files > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Write latest.json
         env:
