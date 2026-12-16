@@ -195,6 +195,7 @@ jobs:
             dpkg-deb -c "$deb" > "$RUNNER_TEMP/deb-contents.txt"
             grep -q 'svyaz-server' "$RUNNER_TEMP/deb-contents.txt"
             appimage=$(ls "$bundle_root"/appimage/*.AppImage | head -n1)
+            appimage="$(realpath "$appimage")"
             chmod +x "$appimage"
             rm -rf "$RUNNER_TEMP/squashfs-root"
             (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract >/dev/null)
