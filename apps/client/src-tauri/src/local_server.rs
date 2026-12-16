@@ -1435,6 +1435,27 @@ mod tests {
     }
 
     #[test]
+    fn cyrillic_node_name_round_trips_as_utf8() {
+        let profile = temp_profile("cyrillic-name");
+        let mut config = LocalServerConfig::for_profile(&profile);
+        config.node_name = "Домашний узел".to_string();
+        save_config(&profile, &config).expect("save config");
+        let raw = std::fs::read(config_path(&profile)).expect("config bytes");
+        assert!(
+            std::str::from_utf8(&raw).is_ok(),
+            "config must be valid UTF-8"
+        );
+        assert!(
+            String::from_utf8(raw)
+                .expect("utf8")
+                .contains("Домашний узел"),
+            "node_name must be stored as UTF-8, not CP1252 mojibake"
+        );
+        assert_eq!(load_config(&profile).node_name, "Домашний узел");
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
     fn invalid_config_is_rejected() {
         let profile = temp_profile("invalid");
         let mut config = LocalServerConfig::for_profile(&profile);

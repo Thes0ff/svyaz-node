@@ -96,7 +96,7 @@ const LOGO: &str = r##"<svg class="logo" viewBox="0 0 512 512" width="64" height
 
 /// The one donation link of a node (see `AGENTS.md`, «Точки размещения
 /// BOOSTY_URL»). An operator replaces the placeholder with their own page.
-const BOOSTY_URL: &str = "https://boosty.to/svyaz";
+const BOOSTY_URL: &str = "https://boosty.to/svyaznode";
 const SUPPORT_TITLE: &str = "Наш Boosty";
 const SUPPORT_TEXT: &str = "«Связь» — независимый проект: серверы, звонки и разработка живут на добровольную поддержку. Рекламы и платных подписок внутри мессенджера нет. Если «Связь» вам полезна, поддержите её на Boosty.";
 const SUPPORT_CTA: &str = "Перейти на Boosty";

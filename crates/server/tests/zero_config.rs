@@ -105,6 +105,43 @@ async fn node_info_is_signed_and_verifiable() {
     ));
 }
 
+/// Cyrillic node names must be stored and returned as UTF-8 bytes, and the
+/// response must declare the JSON charset so Windows PowerShell and other
+/// strict clients do not decode UTF-8 as CP1252/Latin-1.
+#[tokio::test]
+async fn node_info_returns_cyrillic_name_as_utf8_with_charset() {
+    let dir = tempfile::tempdir().expect("server dir");
+    let mut cfg = config(dir.path());
+    cfg.node_name = "Домашний узел".to_string();
+    let (addr, _handle) = spawn_server(cfg).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("{addr}/api/node/info"))
+        .send()
+        .await
+        .expect("node info request");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(content_type, "application/json; charset=utf-8");
+    let bytes = response.bytes().await.expect("node info body");
+    assert!(
+        std::str::from_utf8(&bytes).is_ok(),
+        "body must be valid UTF-8"
+    );
+    assert!(
+        bytes
+            .windows("Домашний узел".len())
+            .any(|window| window == "Домашний узел".as_bytes()),
+        "raw body must contain the Cyrillic name in UTF-8"
+    );
+    let info: NodeInfoResponse = serde_json::from_slice(&bytes).expect("node info json");
+    assert_eq!(info.node_name, "Домашний узел");
+}
+
 /// The identity lives in `<data_dir>/node_identity.key` and survives a restart
 /// of the server on the same data directory.
 #[tokio::test]

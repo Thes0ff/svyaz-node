@@ -81,5 +81,5 @@ pnpm --dir apps/client build:web
 - [ ] Release notes перечисляют изменения и известные ограничения.
 - [ ] `SECURITY.md` и `docs/RELEASE_CHECKLIST.md` актуальны.
 - [ ] `AGENTS.md` обновлён (этап, инварианты, новые команды).
-- [ ] Ссылка «Наш Boosty» — единственная константа `BOOSTY_URL`, чужих
-      платёжных адресов нет.
+- [ ] Ссылка «Наш Boosty» — единственная константа `BOOSTY_URL` в
+      `apps/client/src/projectLinks.ts`, чужих платёжных адресов нет.

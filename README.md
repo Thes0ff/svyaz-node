@@ -38,8 +38,8 @@ G:\Messeger\
 Android `MediaRecorder` (камера/микрофон на телефоне), `x25519-dalek` +
 `chacha20poly1305` + `hkdf`/`sha2` (E2E), React 18 + Vite.
 
-> Поддержка проекта — «Наш Boosty»: <https://boosty.to/svyaz> (в коде это одна
-> константа `BOOSTY_URL`, см. `apps/client/src/support.ts`).
+> Поддержка проекта — «Наш Boosty»: <https://boosty.to/svyaznode> (в коде это одна
+> константа `BOOSTY_URL`, см. `apps/client/src/projectLinks.ts`).
 
 ---
 

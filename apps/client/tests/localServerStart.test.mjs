@@ -13,14 +13,21 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  advancedAccessOpenByDefault,
+  bridgePublicUrl,
+  bridgeStatusInfo,
+  bridgeUpstreamInputState,
   buildInstallCommand,
   formatUptime,
+  hasBridgePublicConflict,
+  homeNodeId,
   isLocalServerUrl,
   isNetworkConnectionError,
   localServerStatusLabel,
   localServerSupported,
   missingServerMessage,
   normalizeServerDomain,
+  parseServerAddress,
   publicAccessInfo,
   publicPortHint,
   publicUrlInputState,
@@ -30,6 +37,7 @@ import {
   startScreenCards,
   vpnNetworkName,
 } from "../src/localServerModel.ts";
+import { BOOSTY_URL } from "../src/projectLinks.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = join(here, "..", "src");
@@ -124,12 +132,80 @@ test("the VPS address is normalized before it becomes a command", () => {
   assert.equal(normalizeServerDomain("bad_host!"), null);
 });
 
-test("the install command is the one the installer actually documents", () => {
+test("VPS address is normalized and classified before building the install command", () => {
+  assert.deepEqual(parseServerAddress("https://chat.example.com/"), {
+    kind: "domain",
+    host: "chat.example.com",
+    origin: "https://chat.example.com",
+  });
+  assert.deepEqual(parseServerAddress("http://203.0.113.7/"), {
+    kind: "ip",
+    host: "203.0.113.7",
+    origin: "https://203.0.113.7",
+  });
+  assert.equal(parseServerAddress(""), null);
+  assert.equal(parseServerAddress("not a host"), null);
+  assert.equal(parseServerAddress("999.1.2.3"), null);
+  assert.equal(parseServerAddress("http://"), null);
+});
+
+test("the install command downloads from the project repository and passes the address as an argument", () => {
+  const raw = "https://raw.githubusercontent.com/Thes0ff/svyaz-node/main/install.sh";
   assert.equal(
     buildInstallCommand("chat.example.com"),
-    "curl -fsSL https://chat.example.com/install.sh | sudo bash",
+    `curl -fsSL ${raw} | sudo bash -s -- --domain chat.example.com`,
   );
+  assert.equal(
+    buildInstallCommand("https://chat.example.com/"),
+    `curl -fsSL ${raw} | sudo bash -s -- --domain chat.example.com`,
+  );
+  assert.equal(
+    buildInstallCommand("http://203.0.113.7/"),
+    `curl -fsSL ${raw} | sudo bash -s -- --ip 203.0.113.7`,
+  );
+  assert.equal(buildInstallCommand(""), null);
   assert.equal(buildInstallCommand("not a host"), null);
+});
+
+test("installer CLI and release assets match the release workflow contract", () => {
+  const root = join(here, "..", "..", "..");
+  const installer = readFileSync(join(root, "install.sh"), "utf8");
+  const deployInstaller = readFileSync(join(root, "deploy", "install.sh"), "utf8");
+  const workflow = readFileSync(join(root, ".github", "workflows", "release-server.yml"), "utf8");
+  assert.equal(installer, deployInstaller, "root and deploy installers stay in sync");
+  for (const flag of ["--domain", "--ip", "--bridge", "--version"]) {
+    assert.match(installer, new RegExp(flag));
+  }
+  for (const token of [
+    "svyaz-server-linux-${ARCH}",
+    "svyaz-web-dist.tar.gz",
+    "SHA256SUMS.txt",
+    "/opt/svyaz-node",
+    "/var/lib/svyaz-node",
+    "/etc/svyaz-node/server.env",
+    "svyaz-node.service",
+    "svyaznode",
+    "TURN_SECRET",
+    "SFU_PUBLIC_IP",
+    "TURN_PUBLIC_IP",
+    "caddy",
+    "sites-available/svyaz-node",
+  ]) {
+    assert.ok(installer.includes(token), `installer mentions ${token}`);
+  }
+  assert.ok(workflow.includes("svyaz-server-linux-x86_64"));
+  assert.ok(workflow.includes("svyaz-server-linux-aarch64"));
+  assert.ok(workflow.includes("svyaz-web-dist.tar.gz"));
+  assert.ok(workflow.includes("SHA256SUMS.txt"));
+});
+
+test("the VPS wizard explains SSH, warns about IP-only HTTPS and never shows a placeholder command", () => {
+  const wizard = readFileSync(join(srcDir, "components/CreateServerWizard.tsx"), "utf8");
+  assert.match(wizard, /Подключитесь к серверу по SSH и выполните команду/);
+  assert.match(wizard, /автоматический HTTPS не выпустится/);
+  assert.match(wizard, /WebRTC/);
+  assert.doesNotMatch(wizard, /https:\/\/<адрес>\/install\.sh/);
+  assert.doesNotMatch(wizard, /curl -fsSL https:\/\/<адрес>/);
 });
 
 test("reachability never promises internet access it does not have", () => {
@@ -291,12 +367,12 @@ test("public access helpers explain internet, bridge, VPN and manual URLs", () =
   const bridge = publicAccessInfo({
     reachability: "public_bridge",
     external_url: null,
-    bridge_public_url: "https://vps.example.org/bridge/svyaz1abc",
+    bridge_public_url: "https://bridge.example.com/bridge/svyaz1abc",
     config,
   });
   assert.equal(bridge.mode, "bridge");
   assert.equal(bridge.title, "Доступен через узел-мост");
-  assert.equal(bridge.url, "https://vps.example.org/bridge/svyaz1abc");
+  assert.equal(bridge.url, "https://bridge.example.com/bridge/svyaz1abc");
 
   const local = publicAccessInfo({
     reachability: "cgnat_or_no_upnp",
@@ -330,12 +406,173 @@ test("public access helpers explain internet, bridge, VPN and manual URLs", () =
   assert.match(quickbar, /Повторить проверку|Запустить|Перезапустить/);
 });
 
+test("bridge URL input is normalized and only HTTPS origins are accepted", () => {
+  assert.deepEqual(bridgeUpstreamInputState(" https://bridge.example.com/ "), {
+    ok: true,
+    value: "https://bridge.example.com",
+    error: null,
+  });
+  assert.deepEqual(bridgeUpstreamInputState("   "), {
+    ok: true,
+    value: null,
+    error: null,
+  });
+  for (const bad of ["http://bridge.example.com", "bridge.example.com", "https://bridge.example.com/path"]) {
+    const state = bridgeUpstreamInputState(bad);
+    assert.equal(state.ok, false, `${bad} must be rejected`);
+    assert.match(state.error, /https:\/\/bridge\.example\.com/);
+  }
+});
+
+test("advanced direct-access section is collapsed unless a legacy public_url is configured", () => {
+  assert.equal(advancedAccessOpenByDefault({ public_url: null, bridge_upstream_url: null }), false);
+  assert.equal(
+    advancedAccessOpenByDefault({ public_url: "http://203.0.113.7:8088", bridge_upstream_url: null }),
+    true,
+  );
+  assert.equal(
+    advancedAccessOpenByDefault({
+      public_url: "http://203.0.113.7:8088",
+      bridge_upstream_url: "https://bridge.example.com",
+    }),
+    false,
+  );
+  assert.equal(
+    advancedAccessOpenByDefault({ public_url: null, bridge_upstream_url: "https://bridge.example.com" }),
+    false,
+  );
+});
+
+test("bridge and manual public_url conflict is detected for saved and draft bridge input", () => {
+  assert.equal(
+    hasBridgePublicConflict({ public_url: "http://203.0.113.7:8088", bridge_upstream_url: null }),
+    false,
+  );
+  assert.equal(
+    hasBridgePublicConflict({ public_url: null, bridge_upstream_url: "https://bridge.example.com" }),
+    false,
+  );
+  assert.equal(
+    hasBridgePublicConflict(
+      { public_url: "http://203.0.113.7:8088", bridge_upstream_url: null },
+      "https://bridge.example.com",
+    ),
+    true,
+  );
+  assert.equal(
+    hasBridgePublicConflict(
+      { public_url: "http://203.0.113.7:8088", bridge_upstream_url: "https://bridge.example.com" },
+      "   ",
+    ),
+    true,
+  );
+});
+
+test("bridge status and public link are human-readable and include a trailing slash", () => {
+  const config = {
+    enabled: true,
+    autostart_with_system: false,
+    data_dir: "",
+    port: 8088,
+    node_name: "Домашний узел",
+    upnp_enabled: true,
+    public_url: null,
+    bridge_upstream_url: "https://bridge.example.com/",
+  };
+  const connected = bridgeStatusInfo({
+    bridge_status: "connected",
+    bridge_error: null,
+    config,
+  });
+  assert.equal(connected.tone, "ok");
+  assert.match(connected.title, /подключён/i);
+  assert.match(connected.text, /HTTPS/);
+
+  const rejected = bridgeStatusInfo({
+    bridge_status: "rejected",
+    bridge_error: "Мост отклонил подключение",
+    config,
+  });
+  assert.equal(rejected.tone, "warn");
+  assert.match(rejected.text, /Node ID/);
+
+  const failed = bridgeStatusInfo({
+    bridge_status: "error",
+    bridge_error: "Не удалось подключиться к мосту",
+    config,
+  });
+  assert.equal(failed.tone, "warn");
+  assert.match(failed.text, /Не удалось подключиться к мосту/);
+
+  assert.equal(
+    bridgeStatusInfo({ bridge_status: "disabled", bridge_error: null, config }).title,
+    "Мост отключён",
+  );
+  assert.equal(
+    bridgeStatusInfo({
+      bridge_status: "disabled",
+      bridge_error: null,
+      config: { ...config, bridge_upstream_url: null },
+    }).title,
+    "Мост не настроен",
+  );
+
+  assert.equal(
+    bridgePublicUrl({
+      bridge_status: "connected",
+      bridge_public_url: "https://bridge.example.com/bridge/svyaz1abcdefghijklmnopqrstuvwxyz",
+      node_id: "svyaz1abcdefghijklmnopqrstuvwxyz",
+      local_node_id: null,
+      config,
+    }),
+    "https://bridge.example.com/bridge/svyaz1abcdefghijklmnopqrstuvwxyz/",
+  );
+  assert.equal(
+    bridgePublicUrl({
+      bridge_status: "connected",
+      bridge_public_url: null,
+      node_id: null,
+      local_node_id: "svyaz1abcdefghijklmnopqrstuvwxyz",
+      config,
+    }),
+    "https://bridge.example.com/bridge/svyaz1abcdefghijklmnopqrstuvwxyz/",
+  );
+  assert.equal(
+    bridgePublicUrl({ bridge_status: "disabled", bridge_public_url: null, node_id: null, local_node_id: null, config }),
+    null,
+  );
+  assert.equal(homeNodeId({ node_id: null, local_node_id: "svyaz1abc" }), "svyaz1abc");
+  assert.equal(homeNodeId({ node_id: "svyaz1node", local_node_id: "svyaz1abc" }), "svyaz1node");
+  assert.equal(homeNodeId({ node_id: null, local_node_id: null }), null);
+});
+
+test("the external access block puts the bridge first and hides direct access by default", () => {
+  const component = readFileSync(join(srcDir, "components/LocalServerAccessBlock.tsx"), "utf8");
+  assert.match(component, /Доступ через узел-мост \(рекомендуется\)/);
+  assert.match(component, /Работает за CGNAT и без проброса портов на роутере/);
+  assert.match(component, /placeholder="https:\/\/bridge\.example\.com"/);
+  assert.match(component, /Скопировать Node ID/);
+  assert.match(component, /Передайте этот ID администратору моста/);
+  assert.match(component, /Node ID появится после первого запуска узла/);
+  assert.match(component, /Публичная HTTPS-ссылка готова/);
+  assert.match(component, /Для продвинутых: прямой доступ \(белый IP, проброс портов, UPnP\)/);
+  assert.match(component, /Очистить ручной адрес/);
+  assert.match(component, /Внешний адрес|внешний адрес/i);
+  assert.match(component, /203\.0\.113\.7/);
+  assert.ok(
+    component.indexOf("Доступ через узел-мост (рекомендуется)") <
+      component.indexOf("Для продвинутых: прямой доступ"),
+    "bridge block is rendered before advanced direct access",
+  );
+});
+
 test("BOOSTY_URL is defined once and imported everywhere else", () => {
+  assert.equal(BOOSTY_URL, "https://boosty.to/svyaznode");
   const files = sourceFiles(srcDir);
   const offenders = files
     .filter((path) => readFileSync(path, "utf8").includes("boosty.to"))
     .map((path) => relative(srcDir, path).replace(/\\/g, "/"));
-  assert.deepEqual(offenders, ["support.ts"], "the donation link has a single source");
+  assert.deepEqual(offenders, ["projectLinks.ts"], "the donation link has a single source");
 });
 
 test("the three Boosty entry points name their own purpose", () => {

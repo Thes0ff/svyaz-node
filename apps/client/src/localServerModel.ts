@@ -1,9 +1,12 @@
 // Pure model of the desktop sidecar panel (stage 1C).
 //
-// Everything here is DOM-free and import-free so `node --test` can cover the
-// decisions that are easy to get wrong: which devices may run a node, what the
-// three first-run cards say, and how the LAN/UPnP answer is worded. The Tauri
-// command wrappers live in `localServer.ts`, which re-exports this module.
+// Everything here is DOM-free (only pure project-link constants are imported)
+// so `node --test` can cover the decisions that are easy to get wrong: which
+// devices may run a node, what the three first-run cards say, and how the
+// LAN/UPnP answer is worded. The Tauri command wrappers live in `localServer.ts`,
+// which re-exports this module.
+
+import { INSTALL_SCRIPT_URL } from "./projectLinks.ts";
 
 /** Persisted configuration; mirrors `local_server::LocalServerConfig`. */
 export interface LocalServerConfig {
@@ -164,11 +167,55 @@ export function normalizeServerDomain(raw: string): string | null {
   return `https://${hostPort}`;
 }
 
+export type ServerAddressKind = "domain" | "ip";
+
+export interface ServerAddress {
+  kind: ServerAddressKind;
+  /** Normalized host without scheme/path/trailing slash. */
+  host: string;
+  origin: string;
+}
+
+function isIPv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every(
+    (part) => /^\d{1,3}$/.test(part) && Number(part) <= 255 && String(Number(part)) === part,
+  );
+}
+
+/**
+ * Normalize the VPS address field for the installer: strip `http://`,
+ * `https://`, any path and trailing `/`, then classify IPv4 vs domain.
+ */
+export function parseServerAddress(raw: string): ServerAddress | null {
+  let host = raw.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  if (!host || /\s/.test(host)) return null;
+  const slash = host.indexOf("/");
+  if (slash >= 0) host = host.slice(0, slash);
+  if (!host || host.includes(":")) return null;
+  if (isIPv4(host)) {
+    return { kind: "ip", host, origin: `https://${host}` };
+  }
+  const lower = host.toLowerCase();
+  if (lower.length > 253) return null;
+  const labels = lower.split(".");
+  if (labels.length < 2) return null;
+  if (labels.every((label) => /^\d+$/.test(label))) return null;
+  if (
+    !labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+  ) {
+    return null;
+  }
+  return { kind: "domain", host: lower, origin: `https://${lower}` };
+}
+
 /** The one command the operator copies on the VPS. */
-export function buildInstallCommand(domain: string): string | null {
-  const origin = normalizeServerDomain(domain);
-  if (!origin) return null;
-  return `curl -fsSL ${origin}/install.sh | sudo bash`;
+export function buildInstallCommand(address: string): string | null {
+  const target = parseServerAddress(address);
+  if (!target) return null;
+  const flag = target.kind === "ip" ? "--ip" : "--domain";
+  return `curl -fsSL ${INSTALL_SCRIPT_URL} | sudo bash -s -- ${flag} ${target.host}`;
 }
 
 // -- status model ------------------------------------------------------------
@@ -328,6 +375,138 @@ export function publicAccessInfo(
       "укажите белый IP или адрес VPN, либо подключите узел-мост.",
     tone: "muted",
   };
+}
+
+export interface BridgeStatusInfo {
+  title: string;
+  text: string;
+  tone: "ok" | "warn" | "muted";
+}
+
+/** Human wording for the existing bridge client status/error pair. */
+export function bridgeStatusInfo(
+  status: Pick<LocalServerStatus, "bridge_status" | "bridge_error" | "config">,
+): BridgeStatusInfo {
+  const error = status.bridge_error?.trim();
+  const configured = Boolean(status.config.bridge_upstream_url?.trim());
+  switch (status.bridge_status) {
+    case "connected":
+      return {
+        tone: "ok",
+        title: "Мост подключён",
+        text: "Публичная HTTPS-ссылка готова — её можно открыть с телефона и в браузере.",
+      };
+    case "connecting":
+      return {
+        tone: "muted",
+        title: "Подключение к мосту…",
+        text: "Узел устанавливает исходящее соединение с мостом. Обычно это занимает несколько секунд.",
+      };
+    case "rejected":
+      return {
+        tone: "warn",
+        title: "Мост отклонил подключение",
+        text:
+          "Проверьте, что Node ID добавлен в список разрешённых узлов на мосту." +
+          (error ? ` (${error})` : ""),
+      };
+    case "error":
+      return {
+        tone: "warn",
+        title: "Мост временно недоступен",
+        text:
+          `${error || "Не удалось подключиться к мосту"}. ` +
+          "Узел будет переподключаться автоматически.",
+      };
+    default:
+      return configured
+        ? {
+            tone: "muted",
+            title: "Мост отключён",
+            text: "Сохранённый адрес моста не используется. Включите мост, чтобы получить публичную HTTPS-ссылку.",
+          }
+        : {
+            tone: "muted",
+            title: "Мост не настроен",
+            text: "Введите HTTPS-адрес узла-моста, чтобы получить публичную ссылку без проброса портов.",
+          };
+  }
+}
+
+/** Normalize/validate the bridge upstream URL (`https://host`, no path or trailing /). */
+export function bridgeUpstreamInputState(raw: string): PublicUrlInputState {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return { ok: true, value: null, error: null };
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== "https:" ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash ||
+      (parsed.pathname && parsed.pathname !== "/")
+    ) {
+      throw new Error("invalid");
+    }
+    return { ok: true, value: trimmed, error: null };
+  } catch {
+    return {
+      ok: false,
+      value: null,
+      error: "Укажите HTTPS-адрес моста, например https://bridge.example.com (без пути и хвостового /)",
+    };
+  }
+}
+
+/** The home node public address through the bridge, with a trailing slash. */
+export function bridgePublicUrl(
+  status: Pick<
+    LocalServerStatus,
+    "bridge_status" | "bridge_public_url" | "node_id" | "local_node_id" | "config"
+  >,
+): string | null {
+  const nodeId = status.node_id ?? status.local_node_id;
+  const upstream = status.config.bridge_upstream_url?.trim().replace(/\/+$/, "");
+  const raw =
+    status.bridge_public_url?.trim() ||
+    (status.bridge_status === "connected" && upstream && nodeId ? `${upstream}/bridge/${nodeId}` : "");
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" || !parsed.hostname) return null;
+  } catch {
+    return null;
+  }
+  return `${raw.replace(/\/+$/, "")}/`;
+}
+
+/** Home node id shown in the bridge setup block, even while the node is stopped. */
+export function homeNodeId(
+  status: Pick<LocalServerStatus, "node_id" | "local_node_id">,
+): string | null {
+  const id = (status.node_id ?? status.local_node_id)?.trim();
+  return id ? id : null;
+}
+
+/** Keep an existing direct-access setup visible unless a bridge is configured. */
+export function advancedAccessOpenByDefault(
+  config: Pick<LocalServerConfig, "public_url" | "bridge_upstream_url">,
+): boolean {
+  const publicUrl = config.public_url?.trim() ?? "";
+  const bridge = config.bridge_upstream_url?.trim() ?? "";
+  return Boolean(publicUrl && !bridge);
+}
+
+/** A stale manual public_url next to a bridge address would shadow the bridge. */
+export function hasBridgePublicConflict(
+  config: Pick<LocalServerConfig, "public_url" | "bridge_upstream_url">,
+  bridgeDraft: string = config.bridge_upstream_url ?? "",
+): boolean {
+  const manual = config.public_url?.trim() ?? "";
+  const bridge = bridgeDraft.trim() || (config.bridge_upstream_url?.trim() ?? "");
+  return Boolean(manual && bridge);
 }
 
 /** Friendly name of a Radmin/Hamachi/Tailscale URL from the `vpn_urls` list. */

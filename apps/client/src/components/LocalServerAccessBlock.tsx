@@ -1,13 +1,19 @@
-// «Доступ из других сетей и городов»: honest public-access diagnosis plus the
-// three practical fixes (manual white IP / VPN address, discovered Radmin /
-// Hamachi / Tailscale URLs, and an HTTPS bridge). Shared by the pre-login
-// modal, the create-server wizard and the settings panel; every save goes
-// through `local_server_update_config`, which restarts the running node.
+// «Доступ из других сетей и городов»: the bridge is the primary scenario for
+// home nodes behind CGNAT, while manual white-IP / VPN / UPnP setup lives in a
+// collapsible «Для продвинутых» section. Shared by the pre-login modal, the
+// create-server wizard and the settings panel; every save goes through
+// `local_server_update_config`, which restarts the running node.
 
 import { useEffect, useState } from "react";
 import { copyToClipboard } from "../logExport";
 import { errorMessage } from "../errorText";
 import {
+  advancedAccessOpenByDefault,
+  bridgePublicUrl,
+  bridgeStatusInfo,
+  bridgeUpstreamInputState,
+  hasBridgePublicConflict,
+  homeNodeId,
   localServerUpdateConfig,
   publicAccessInfo,
   publicPortHint,
@@ -28,6 +34,9 @@ export default function LocalServerAccessBlock({
 }) {
   const [publicDraft, setPublicDraft] = useState(status.config.public_url ?? "");
   const [bridgeDraft, setBridgeDraft] = useState(status.config.bridge_upstream_url ?? "");
+  const [advancedOpen, setAdvancedOpen] = useState(() =>
+    advancedAccessOpenByDefault(status.config),
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -42,18 +51,25 @@ export default function LocalServerAccessBlock({
 
   const access = publicAccessInfo(status);
   const publicState = publicUrlInputState(publicDraft);
+  const bridgeState = bridgeUpstreamInputState(bridgeDraft);
   const savedPublic = status.config.public_url ?? "";
   const savedBridge = status.config.bridge_upstream_url ?? "";
   const publicDirty = publicState.ok && (publicState.value ?? "") !== savedPublic;
-  const bridgeValue = bridgeDraft.trim();
-  const bridgeDirty = bridgeValue !== savedBridge;
+  const bridgeDirty = bridgeState.ok && (bridgeState.value ?? "") !== savedBridge;
+  const nodeId = homeNodeId(status);
+  const publicBridgeLink = bridgePublicUrl(status);
+  const bridgeStatus = bridgeStatusInfo(status);
+  const conflict = hasBridgePublicConflict(status.config, bridgeDraft);
 
   async function copy(value: string) {
     const ok = await copyToClipboard(value);
     setCopied(ok ? value : null);
   }
 
-  async function savePatch(patch: Partial<LocalServerConfig>, message: string) {
+  async function savePatch(
+    patch: Partial<LocalServerConfig>,
+    message: string,
+  ): Promise<boolean> {
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -62,8 +78,10 @@ export default function LocalServerAccessBlock({
       onSaved?.(next);
       await onServerChanged?.();
       setNotice(message);
+      return true;
     } catch (err) {
       setError(errorMessage(err));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -80,6 +98,12 @@ export default function LocalServerAccessBlock({
     );
   }
 
+  async function clearPublic() {
+    if (await savePatch({ public_url: null }, "Ручной внешний адрес очищен")) {
+      setPublicDraft("");
+    }
+  }
+
   async function useVpn(url: string) {
     setPublicDraft(url);
     await savePatch(
@@ -89,104 +113,47 @@ export default function LocalServerAccessBlock({
   }
 
   async function saveBridge(disconnect = false) {
-    const value = disconnect ? null : bridgeValue || null;
-    await savePatch(
+    if (!disconnect && !bridgeState.ok) {
+      setError(bridgeState.error);
+      return;
+    }
+    const value = disconnect ? null : bridgeState.value;
+    const ok = await savePatch(
       { bridge_upstream_url: value },
       value ? "Узел-мост сохранён, узел перезапускается" : "Узел-мост отключён",
     );
-    if (disconnect) setBridgeDraft("");
+    if (ok) setBridgeDraft(value ?? "");
+  }
+
+  async function toggleUpnp() {
+    const next = !status.config.upnp_enabled;
+    await savePatch(
+      { upnp_enabled: next },
+      next ? "UPnP включён, узел перезапускается" : "UPnP выключен, узел перезапускается",
+    );
   }
 
   return (
     <section className="local-access-block" aria-label="Доступ из других сетей и городов">
       <div className="setting-title">Доступ из других сетей и городов</div>
 
-      <div
-        className={`node-note${
-          access.tone === "ok" ? " ok" : access.tone === "warn" ? " warn" : ""
-        }`}
-      >
-        <strong>{access.title}.</strong>
-        <p className="muted small">{access.text}</p>
-        {access.url && (
-          <div className="address-copy-row">
-            <code>{access.url}</code>
-            <button
-              type="button"
-              className="ghost small-btn"
-              onClick={() => void copy(access.url!)}
-            >
-              {copied === access.url ? "Скопировано" : "Копировать"}
-            </button>
-          </div>
-        )}
-      </div>
+      <div className="local-access-solution local-access-bridge">
+        <div className="setting-title">Доступ через узел-мост (рекомендуется)</div>
+        <p className="muted small">
+          Работает за CGNAT и без проброса портов на роутере. Сразу выдаёт HTTPS-ссылку
+          для браузера и звонков.
+        </p>
 
-      <div className="local-access-solution">
-        <div className="setting-title">1. Указать внешний адрес вручную</div>
-        <label className="field">
-          <span className="muted small">
-            Белый IP или адрес Radmin / Hamachi / Tailscale
-          </span>
-          <input
-            value={publicDraft}
-            onChange={(event) => {
-              setPublicDraft(event.target.value);
-              setError(null);
-              setNotice(null);
-            }}
-            placeholder="http://203.0.113.7:8088"
-            spellCheck={false}
-            autoCapitalize="none"
-            autoCorrect="off"
-            autoComplete="off"
-          />
-        </label>
-        <p className="muted small">{publicPortHint(status.config.port)}</p>
-        {publicDraft.trim() !== "" && !publicState.ok && (
-          <div className="login-error">{publicState.error}</div>
-        )}
-        <div className="node-connect-actions">
-          <button
-            type="button"
-            className="primary small-btn"
-            disabled={busy || !publicDirty}
-            onClick={() => void savePublic()}
-          >
-            {busy ? "Сохраняем…" : "Сохранить внешний адрес"}
-          </button>
+        <div
+          className={`node-note${
+            bridgeStatus.tone === "ok" ? " ok" : bridgeStatus.tone === "warn" ? " warn" : ""
+          }`}
+          role="status"
+        >
+          <strong>{bridgeStatus.title}.</strong>
+          <p className="muted small">{bridgeStatus.text}</p>
         </div>
-      </div>
 
-      {status.vpn_urls.length > 0 && (
-        <div className="local-access-solution">
-          <div className="setting-title">2. Готовые адреса виртуальных сетей</div>
-          {status.vpn_urls.map((url) => (
-            <div className="address-copy-row" key={url}>
-              <span className="muted small">{vpnNetworkName(url)}</span>
-              <code>{url}</code>
-              <button
-                type="button"
-                className="ghost small-btn"
-                onClick={() => void copy(url)}
-              >
-                {copied === url ? "Скопировано" : "Копировать"}
-              </button>
-              <button
-                type="button"
-                className="ghost small-btn"
-                disabled={busy || savedPublic === url}
-                onClick={() => void useVpn(url)}
-              >
-                Использовать как внешний адрес
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <div className="local-access-solution">
-        <div className="setting-title">3. Подключить узел-мост (если нет белого IP)</div>
         <label className="field">
           <span className="muted small">HTTPS-адрес узла-моста (VPS)</span>
           <input
@@ -196,25 +163,24 @@ export default function LocalServerAccessBlock({
               setError(null);
               setNotice(null);
             }}
-            placeholder="https://vps.example.com"
+            placeholder="https://bridge.example.com"
             spellCheck={false}
             autoCapitalize="none"
             autoCorrect="off"
             autoComplete="off"
           />
         </label>
-        <p className="muted small">
-          Домашний узел сам подключится к мосту по исходящему HTTPS/WSS — белый IP
-          и проброс портов не нужны.
-        </p>
+        {bridgeDraft.trim() !== "" && !bridgeState.ok && (
+          <div className="login-error">{bridgeState.error}</div>
+        )}
         <div className="node-connect-actions">
           <button
             type="button"
             className="primary small-btn"
-            disabled={busy || !bridgeDirty}
+            disabled={busy || !bridgeState.ok || !bridgeDirty || !bridgeState.value}
             onClick={() => void saveBridge(false)}
           >
-            {busy ? "Сохраняем…" : bridgeValue ? "Сохранить мост" : "Отключить мост"}
+            {busy ? "Сохраняем…" : savedBridge ? "Сохранить узел-мост" : "Подключить узел-мост"}
           </button>
           {savedBridge && (
             <button
@@ -227,6 +193,201 @@ export default function LocalServerAccessBlock({
             </button>
           )}
         </div>
+
+        {nodeId ? (
+          <>
+            <div className="node-fingerprint-row local-node-id-row">
+              <span className="muted small">Node ID этого узла</span>
+              <code className="node-fingerprint local-node-id">{nodeId}</code>
+              <button
+                type="button"
+                className="ghost small-btn"
+                onClick={() => void copy(nodeId)}
+              >
+                {copied === nodeId ? "Скопировано" : "Скопировать Node ID"}
+              </button>
+            </div>
+            <p className="muted small">
+              Передайте этот ID администратору моста, если на мосту включён список
+              разрешённых узлов.
+            </p>
+          </>
+        ) : (
+          <p className="muted small">
+            Node ID появится после первого запуска узла. Запустите узел на этом ПК, затем
+            вернитесь сюда, чтобы скопировать ID для администратора моста.
+          </p>
+        )}
+
+        {conflict && (
+          <div className="node-note warn">
+            <strong>Указан и узел-мост, и ручной внешний адрес.</strong>
+            <p className="muted small">
+              Для CGNAT лучше оставить только мост: старый ручной адрес может подменять
+              публичную HTTPS-ссылку в приглашениях.
+            </p>
+            <div className="node-connect-actions">
+              <button
+                type="button"
+                className="ghost small-btn"
+                disabled={busy}
+                onClick={() => void clearPublic()}
+              >
+                Очистить ручной адрес
+              </button>
+            </div>
+          </div>
+        )}
+
+        {publicBridgeLink && (
+          <div className="local-access-result">
+            <div className="setting-title">Публичная HTTPS-ссылка готова</div>
+            <div className="address-copy-row">
+              <code>{publicBridgeLink}</code>
+              <button
+                type="button"
+                className="ghost small-btn"
+                onClick={() => void copy(publicBridgeLink)}
+              >
+                {copied === publicBridgeLink ? "Скопировано" : "Копировать ссылку"}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="local-access-advanced">
+        <button
+          type="button"
+          className="local-access-toggle"
+          aria-expanded={advancedOpen}
+          onClick={() => setAdvancedOpen((open) => !open)}
+        >
+          <span>Для продвинутых: прямой доступ (белый IP, проброс портов, UPnP)</span>
+          <span aria-hidden="true">{advancedOpen ? "▾" : "▸"}</span>
+        </button>
+
+        {advancedOpen && (
+          <div className="local-access-advanced-body">
+            <div className="node-note warn">
+              <strong>Прямой доступ — только для белого IP.</strong>
+              <p className="muted small">
+                Он не работает за CGNAT и требует открытого порта на роутере. Без HTTPS
+                звонки в браузере (WebRTC) недоступны.
+              </p>
+            </div>
+
+            {(access.mode === "configured" || access.mode === "upnp") && (
+              <div
+                className={`node-note${
+                  access.tone === "ok" ? " ok" : access.tone === "warn" ? " warn" : ""
+                }`}
+              >
+                <strong>{access.title}.</strong>
+                <p className="muted small">{access.text}</p>
+                {access.url && (
+                  <div className="address-copy-row">
+                    <code>{access.url}</code>
+                    <button
+                      type="button"
+                      className="ghost small-btn"
+                      onClick={() => void copy(access.url!)}
+                    >
+                      {copied === access.url ? "Скопировано" : "Копировать"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="local-access-subsection">
+              <div className="setting-title">Указать внешний адрес вручную</div>
+              <label className="field">
+                <span className="muted small">
+                  Белый IP или адрес Radmin / Hamachi / Tailscale
+                </span>
+                <input
+                  value={publicDraft}
+                  onChange={(event) => {
+                    setPublicDraft(event.target.value);
+                    setError(null);
+                    setNotice(null);
+                  }}
+                  placeholder="http://203.0.113.7:8088"
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  autoComplete="off"
+                />
+              </label>
+              <p className="muted small">{publicPortHint(status.config.port)}</p>
+              {publicDraft.trim() !== "" && !publicState.ok && (
+                <div className="login-error">{publicState.error}</div>
+              )}
+              <div className="node-connect-actions">
+                <button
+                  type="button"
+                  className="primary small-btn"
+                  disabled={busy || !publicDirty}
+                  onClick={() => void savePublic()}
+                >
+                  {busy
+                    ? "Сохраняем…"
+                    : publicState.value
+                      ? "Сохранить внешний адрес"
+                      : "Очистить внешний адрес"}
+                </button>
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <div>
+                <div className="setting-title">Автоматический проброс портов (UPnP)</div>
+                <div className="muted small">
+                  Узел попробует открыть порты на роутере сам. Работает только при белом
+                  IP или корректном UPnP; за CGNAT всё равно нужен узел-мост.
+                </div>
+              </div>
+              <button
+                type="button"
+                className={`switch${status.config.upnp_enabled ? " on" : ""}`}
+                aria-pressed={status.config.upnp_enabled}
+                aria-label="Переключить UPnP"
+                disabled={busy}
+                onClick={() => void toggleUpnp()}
+              >
+                <span className="switch-knob" />
+              </button>
+            </div>
+
+            {status.vpn_urls.length > 0 && (
+              <div className="local-access-subsection">
+                <div className="setting-title">Готовые адреса виртуальных сетей</div>
+                {status.vpn_urls.map((url) => (
+                  <div className="address-copy-row" key={url}>
+                    <span className="muted small">{vpnNetworkName(url)}</span>
+                    <code>{url}</code>
+                    <button
+                      type="button"
+                      className="ghost small-btn"
+                      onClick={() => void copy(url)}
+                    >
+                      {copied === url ? "Скопировано" : "Копировать"}
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost small-btn"
+                      disabled={busy || savedPublic === url}
+                      onClick={() => void useVpn(url)}
+                    >
+                      Использовать как внешний адрес
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <p className="muted small">

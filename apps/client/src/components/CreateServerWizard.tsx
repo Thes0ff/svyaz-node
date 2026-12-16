@@ -25,6 +25,7 @@ import {
   localServerStop,
   missingServerMessage,
   normalizeServerDomain,
+  parseServerAddress,
   reachabilityInfo,
   type LocalServerStatus,
 } from "../localServer";
@@ -366,6 +367,7 @@ function VpsSetup({ onConnectAddress }: { onConnectAddress: (url: string) => voi
   const [domain, setDomain] = useState("");
   const [copied, setCopied] = useState(false);
   const origin = normalizeServerDomain(domain);
+  const target = parseServerAddress(domain);
   const command = buildInstallCommand(domain);
 
   return (
@@ -400,26 +402,35 @@ function VpsSetup({ onConnectAddress }: { onConnectAddress: (url: string) => voi
         <li>
           <strong>Одна команда на сервере.</strong> Ставит сервис, каталог данных
           и печатает QR первой настройки.
-          <div className="command-row">
-            <code>{command ?? "curl -fsSL https://<адрес>/install.sh | sudo bash"}</code>
-            <button
-              type="button"
-              className="ghost small-btn"
-              disabled={!command}
-              onClick={() => {
-                if (!command) return;
-                void copyToClipboard(command).then((ok) => setCopied(ok));
-              }}
-            >
-              {copied ? "Скопировано" : "Копировать"}
-            </button>
-          </div>
+          <p className="muted small">Подключитесь к серверу по SSH и выполните команду</p>
+          {command ? (
+            <div className="command-row">
+              <code>{command}</code>
+              <button
+                type="button"
+                className="ghost small-btn"
+                onClick={() => {
+                  void copyToClipboard(command).then((ok) => setCopied(ok));
+                }}
+              >
+                {copied ? "Скопировано" : "Копировать"}
+              </button>
+            </div>
+          ) : (
+            <p className="muted small">
+              Введите корректный домен или IPv4-адрес, чтобы получить команду установки.
+            </p>
+          )}
+          {target?.kind === "ip" && (
+            <p className="muted small">
+              Без домена с A-записью автоматический HTTPS не выпустится, и звонки в
+              браузере (WebRTC) работать не будут — нужен домен.
+            </p>
+          )}
           {origin && (
             <p className="muted small">
-              Скрипт установки — <code>deploy/install.sh</code> из релизов проекта;
-              он должен быть доступен по адресу <code>{origin}/install.sh</code>.
-              Если сайт ещё не поднят, скачайте скрипт на сервер и запустите его
-              от root — результат тот же.
+              Скрипт установки скачивается из репозитория проекта. Команда сама скачает
+              свежий релиз, настроит HTTPS, SFU и TURN и выведет ссылку настройки с QR-кодом.
             </p>
           )}
         </li>

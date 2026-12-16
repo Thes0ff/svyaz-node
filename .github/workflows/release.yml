@@ -215,6 +215,12 @@ jobs:
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/svyaz.keystore" >> "$GITHUB_ENV"
       - working-directory: apps/client
         run: pnpm install --frozen-lockfile
+      - name: Init Android project (gen/ is gitignored)
+        working-directory: apps/client
+        run: |
+          if [ ! -f src-tauri/gen/android/app/tauri.properties ]; then
+            pnpm exec tauri android init
+          fi
       - name: Tauri Android build
         working-directory: apps/client
         env:
@@ -236,7 +242,9 @@ jobs:
   manifest:
     name: Checksums and latest.json
     needs: [server, web, desktop, android]
-    if: always() && needs.server.result == 'success' && needs.web.result == 'success'
+    # Desktop/Android may be skipped on forks without signing secrets, but a
+    # failed build must never publish an incomplete release.
+    if: always() && needs.server.result == 'success' && needs.web.result == 'success' && (needs.desktop.result == 'success' || needs.desktop.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

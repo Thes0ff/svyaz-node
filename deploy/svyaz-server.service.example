@@ -31,7 +31,7 @@
 
 [Unit]
 Description=Svyaz node (messenger relay, embedded SFU/TURN)
-Documentation=https://boosty.to/svyaz
+Documentation=https://boosty.to/svyaznode
 After=network-online.target
 Wants=network-online.target
 

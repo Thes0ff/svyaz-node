@@ -1,6 +1,6 @@
 name: Server release
 
-# Builds the static Linux binaries the installer expects and publishes them.
+# Builds the static Linux binaries the installer expects (manual dry-run).
 #
 # Contract with `deploy/install.sh` (do not rename without updating it):
 #   svyaz-server-linux-x86_64      x86_64-unknown-linux-musl, bare executable
@@ -8,19 +8,17 @@ name: Server release
 #   svyaz-web-dist.tar.gz          `pnpm build:web` output, unpacked to /opt/svyaz/web
 #   SHA256SUMS.txt                 checksums of the three assets above
 #
-# A tag `v*` publishes them to the GitHub Release with the same name (which is
-# what `releases/latest/download/...` resolves to). `workflow_dispatch` is a
-# dry run: the very same files are attached to the Actions run instead, so the
-# pipeline can be validated before tagging.
+# Tagged releases (`v*`) are published by `release.yml` only: it builds the
+# same server/web assets together with desktop/Android bundles and latest.json,
+# so two workflows never race on the same GitHub Release. This workflow stays
+# as a manual dry run of the server/web portion; its files are attached to the
+# Actions run so the pipeline can be validated before tagging.
 #
 # Musl keeps the node dependency-free: no glibc version to match, no OpenSSL,
 # no shared libs. `cargo zigbuild` supplies the C compiler/linker that `ring`,
 # zlib and bundled SQLite still need on a foreign architecture.
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:

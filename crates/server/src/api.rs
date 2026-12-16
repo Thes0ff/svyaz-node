@@ -384,6 +384,20 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
         && !path.starts_with("/invite/");
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
+    // JSON is UTF-8 by definition, but Windows PowerShell 5.1 and some proxies
+    // fall back to CP1252/Latin-1 unless the charset is explicit (Cyrillic node
+    // names then arrive as mojibake).
+    if path == "/api/node/info"
+        && headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("application/json"))
+    {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+    }
     if path.contains("/join/") || path.contains("/api/guest/") || path.contains("/guest-links") {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }

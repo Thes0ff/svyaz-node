@@ -1,11 +1,11 @@
 import { useEffect } from "react";
 import type { ReactNode } from "react";
 import { isTauri } from "../bridge";
+import { BOOSTY_URL } from "../projectLinks";
 import {
   BOOSTY_PERKS,
   BOOSTY_PERKS_TEXT,
   BOOSTY_PERKS_TITLE,
-  BOOSTY_URL,
   SUPPORT_CTA,
   SUPPORT_TEXT,
   SUPPORT_TITLE,

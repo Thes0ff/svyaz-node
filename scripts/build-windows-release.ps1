@@ -37,13 +37,14 @@ New-Item -ItemType Directory -Force -Path $env:LOCALAPPDATA | Out-Null
 $env:MESSEGER_SERVER_URL = $ServerUrl
 Remove-Item Env:MESSEGER_DEV_SERVER_URL -ErrorAction SilentlyContinue
 
-# Updater signing key lives outside the repository (`.secrets/` is gitignored).
+# Updater signing key lives outside the repository (`~/.svyaz-keys`, never committed).
 # tauri build writes `<installer>.exe.sig` next to the NSIS bundle; the key and
 # password never appear in logs or in the repository.
-$SignKey = Join-Path $Root ".secrets\tauri-updater.key"
-$SignPasswordFile = Join-Path $Root ".secrets\tauri-updater.pass"
+$KeysDir = Join-Path $env:USERPROFILE ".svyaz-keys"
+$SignKey = Join-Path $KeysDir "updater.key"
+$SignPasswordFile = Join-Path $KeysDir "updater.pass"
 if (-not (Test-Path $SignKey)) {
-    throw "updater signing key not found: $SignKey (generate it with: pnpm --dir apps/client tauri signer generate -w .secrets\tauri-updater.key)"
+    throw "updater signing key not found: $SignKey (generate it outside the repo with: pnpm --dir apps/client tauri signer generate -w `"$SignKey`")"
 }
 $env:TAURI_SIGNING_PRIVATE_KEY = $SignKey
 if (Test-Path $SignPasswordFile) {

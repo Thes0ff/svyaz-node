@@ -113,7 +113,7 @@ async fn download_page_without_releases_shows_stubs_and_iphone_steps() {
     assert!(html.contains("/icons/icon-512.png?v=0.6.2"));
     assert!(html.contains("Открыть веб-версию в браузере"));
     assert!(html.contains("Наш Boosty"));
-    assert!(html.contains("https://boosty.to/svyaz"));
+    assert!(html.contains("https://boosty.to/svyaznode"));
     assert!(html.contains("rel=\"noopener noreferrer\""));
     assert!(!html.contains("/api/releases/download/"));
 }

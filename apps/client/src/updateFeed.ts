@@ -17,14 +17,13 @@
 // test runner can exercise the validation and the version decision.
 
 import { compareVersions, normalizeVersion } from "./updateCheck.ts";
+import { RELEASES_PAGE_URL, UPDATE_FEED_URL } from "./projectLinks.ts";
 
 /** Default feed: the newest GitHub Release of the upstream fork. */
-export const DEFAULT_UPDATE_FEED =
-  "https://github.com/Thes0ff/svyaz-node/releases/latest/download/latest.json";
+export const DEFAULT_UPDATE_FEED = UPDATE_FEED_URL;
 
 /** Release page offered when an asset cannot be installed automatically. */
-export const DEFAULT_RELEASES_PAGE =
-  "https://github.com/Thes0ff/svyaz-node/releases/latest";
+export const DEFAULT_RELEASES_PAGE = RELEASES_PAGE_URL;
 
 /** A manifest larger than this is not a release file. */
 export const MANIFEST_MAX_BYTES = 512 * 1024;

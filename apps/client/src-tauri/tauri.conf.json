@@ -59,7 +59,7 @@
       "endpoints": [
         "https://github.com/Thes0ff/svyaz-node/releases/latest/download/latest.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAwMDAwMDAwMDAwMDAwMDAKUldRQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE9PQo=",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIzQzIxNjY4RkVEQ0NDNzYKUldSMnpOeithQmJDczYzNk5EVkUvRmMzalN4QW9McUU5RW1IZXk1am01TFdIVVpLVm5LbnhtOEcK",
       "windows": {
         "installMode": "passive"
       }

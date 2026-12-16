@@ -14895,6 +14895,75 @@ html.desktop-titlebar .login {
   background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
+.local-access-bridge {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--line));
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+
+.local-access-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid color-mix(in srgb, #3aa76d 45%, var(--line));
+  border-radius: 12px;
+  background: color-mix(in srgb, #3aa76d 10%, transparent);
+}
+
+.local-access-advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.local-access-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-hover);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.local-access-toggle:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+
+.local-access-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 3%, transparent);
+}
+
+.local-access-subsection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.local-node-id-row {
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.local-node-id {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  letter-spacing: 0.02em;
+}
+
 .address-copy-row {
   display: flex;
   align-items: center;

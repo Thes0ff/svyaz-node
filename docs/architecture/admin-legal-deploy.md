@@ -88,9 +88,10 @@
   `apps/client/src/updateFeed.ts` чист: `parseUpdateManifest` (semver,
   HTTPS, sha256), `pickManifestAsset`, `resolveAppUpdate` (только строго
   новее), `isInstallableAsset`; тесты — `updateFeed.test.mjs`.
-* **Desktop.** `tauri.conf.json plugins.updater` содержит placeholder
-  `pubkey` и default `endpoints` (локальные build/check не падают; оператор
-  заменяет ключ). Tauri-команда `check_app_update` (`async`, GET манифеста) и
+* **Desktop.** `tauri.conf.json plugins.updater` содержит публичный ключ
+  оператора в `pubkey` и `endpoints` → `latest.json` релизов
+  `Thes0ff/svyaz-node` (приватный ключ и пароль хранятся вне репозитория,
+  `~/.svyaz-keys/`). Tauri-команда `check_app_update` (`async`, GET манифеста) и
   `download_app_update` (`Engine::download_update_from`: абсолютный URL,
   только HTTPS или loopback, безопасное имя, SHA-256). Настройки «О приложении
   и обновлениях»: тумблер автопроверки (`auto_update_check=0` — ноль фоновых
@@ -102,7 +103,9 @@
   `workflow_dispatch`): Linux x86_64/aarch64, PWA-архив, Desktop Tauri,
   Android APK, `SHA256SUMS.txt`, `latest.json`, публикация релиза. Desktop и
   Android пропускаются, если нет подписных секретов, — форк без них не
-  падает. `SECURITY.md` — раскрытие уязвимостей и модель угроз (включая
+  падает; упавшая сборка desktop/Android блокирует публикацию неполного
+  релиза. `release-server.yml` оставлен ручным dry-run серверной части и не
+  публикует теги (единственный публикатор — `release.yml`). `SECURITY.md` — раскрытие уязвимостей и модель угроз (включая
   границу моста §7.10 и DTLS-SRTP гостевых звонков);
   `docs/RELEASE_CHECKLIST.md` — единый чек-лист тега.
 * Проверки: `cargo test -p messeger-server --test stage6_legal_and_updates`,
@@ -114,13 +117,14 @@
 Ссылка на поддержку живёт **ровно в одной константе** и нигде не
 дублируется литералом:
 
-1. `apps/client/src/support.ts` — `export const BOOSTY_URL = "https://boosty.to/svyaz";`
-   (единственный источник; рядом `SUPPORT_TITLE` = «Наш Boosty»,
-   `SUPPORT_TEXT`, `SUPPORT_CTA`).
+1. `apps/client/src/projectLinks.ts` — `export const BOOSTY_URL = "https://boosty.to/svyaznode";`
+   (единственный источник рядом с `PROJECT_REPO_URL`; тексты
+   `SUPPORT_TITLE` = «Наш Boosty», `SUPPORT_TEXT`, `SUPPORT_CTA` — в
+   `support.ts`).
 2. `apps/client/src/components/SupportProject.tsx` — `SupportProjectLink`
-   (href и обработчик внешнего браузера), модалка «Наш Boosty», карточка
-   `SupportProjectCard` и `BoostyPerksCard` («Связь на Boosty») берут
-   URL/тексты из `support.ts`.
+   (href из `projectLinks.ts` и обработчик внешнего браузера), модалка «Наш
+   Boosty», карточка `SupportProjectCard` и `BoostyPerksCard` («Связь на
+   Boosty») берут URL из `projectLinks.ts`, тексты из `support.ts`.
 3. `apps/client/src/components/Sidebar.tsx` — кнопка-пилюля «Наш Boosty»
    внизу списка чатов (открывает модалку, наружу не ходит).
 4. `apps/client/src/components/SettingsScreen.tsx` — монтирует
@@ -141,7 +145,7 @@
 Сбера, банковских ссылок, попапов при старте и навязчивых напоминаний.
 Клиент открывает ссылку только через `openExternal` (системный браузер),
 WebView никуда не навигируется. `apps/client/tests/*` не должны содержать
-старых платёжных URL, а `boosty.to` встречается только в `support.ts`
+старых платёжных URL, а `boosty.to` встречается только в `projectLinks.ts`
 (проверяется `tests/localServerStart.test.mjs`).
 
 ## 10. Развёртывание узла (шаблон)
@@ -157,12 +161,13 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
 * Обновление/повторный запуск идемпотентны: env-файл не перезаписывается,
   порт и `SVYAZ_PUBLIC_URL` из него переиспользуются.
 * Формат серверных релизов (контракт `install.sh` и
-  `.github/workflows/release-server.yml`): голые musl-бинарники
-  `svyaz-server-linux-x86_64` и `svyaz-server-linux-aarch64`, архив PWA
-  `svyaz-web-dist.tar.gz` (распаковывается в корень веб-каталога) и
-  `SHA256SUMS.txt`. Workflow собирает их `cargo zigbuild`; по тегу `v*`
-  публикует в GitHub Release (`releases/latest/download`), по
-  `workflow_dispatch` — только артефакты прогона. `install.sh` не требует
+  `.github/workflows/release.yml`, ручной dry-run — `release-server.yml`):
+  голые musl-бинарники `svyaz-server-linux-x86_64` и
+  `svyaz-server-linux-aarch64`, архив PWA `svyaz-web-dist.tar.gz`
+  (распаковывается в корень веб-каталога) и `SHA256SUMS.txt`. Workflow
+  собирает их `cargo zigbuild`; по тегу `v*` публикует в GitHub Release
+  (`releases/latest/download`) `release.yml`, по `workflow_dispatch` — только
+  артефакты прогона. `install.sh` не требует
   веб-архив: без него ставится только бинарник, с ним — распаковывает в
   `/opt/svyaz/web` и дописывает `SVYAZ_WEB_DIR` в `server.env` (идемпотентно);
   если релиз отдаёт `SHA256SUMS.txt`, скачанные файлы проверяются по нему.
@@ -228,10 +233,12 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
 Релизы:
 
 * `scripts/build-windows-release.ps1 -ServerUrl https://<узел>` — NSIS +
-  `TAURI_SIGNING_*`; ключ апдейтера в `.secrets/` (не терять).
+  `TAURI_SIGNING_*`; ключ апдейтера в `~/.svyaz-keys/` вне репозитория
+  (не терять).
 * `scripts/build-android-release.ps1 -ServerUrl https://<узел>` — arm64
   APK, keystore в `.secrets/` (**не терять**).
-* В `tauri.conf.json` (`plugins.updater`) стоят placeholder `pubkey` и
-  default `endpoints` (локальные build/check не падают): после
-  `pnpm tauri signer generate` оператор заменяет `pubkey` своим и при
-  необходимости `endpoints` (`https://<узел>/api/releases/windows/latest.json`).
+* В `tauri.conf.json` (`plugins.updater`) вписан публичный `pubkey`
+  оператора и `endpoints` → `https://github.com/Thes0ff/svyaz-node/releases/latest/download/latest.json`;
+  приватный ключ и пароль (`~/.svyaz-keys/updater.key`, `updater.pass`)
+  никогда не коммитятся и задаются секретами GitHub Actions
+  `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.

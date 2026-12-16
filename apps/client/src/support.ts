@@ -2,13 +2,11 @@
 // navigates its own WebView to this URL: every entry point goes through
 // `openExternal` so Windows/Android hand the link to the system browser.
 import { openExternal } from "./links";
+import { BOOSTY_URL } from "./projectLinks";
 
-/**
- * The single source of truth for the donation link. A self-hosted node shows
- * its operator's own page here; the placeholder points at the upstream Boosty
- * and is never hard-coded anywhere else in the app.
- */
-export const BOOSTY_URL = "https://boosty.to/svyaz";
+// Re-exported for callers that already import the support helpers from here;
+// the URL itself lives in `projectLinks.ts` next to the repository links.
+export { BOOSTY_URL };
 
 export const SUPPORT_TITLE = "Наш Boosty";
 

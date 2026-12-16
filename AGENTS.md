@@ -28,11 +28,11 @@
 2. **E2E-слепота сервера:** у E2E-сообщений `messages.body = NULL`, relay отдаёт `application/octet-stream`, на сервере нет текстов, имён файлов и MIME.
 3. **E2E v2:** `msg_key` заворачивается на каждое устройство участников (`wrapped_keys`); конверт v1 читается; устройства без `public_key` пропускаются.
 4. **Только pure Rust:** без системного OpenSSL, CMake, `aws-lc-rs`, C++ (`RustCrypto`, `rustls`/`ring`, `rusqlite` bundled, патч `str0m`).
-5. **Секреты:** не логируются и не коммитятся (токены в логах — только префиксом); ключевой материал в `SecretBytes`/`SecretVec` с `zeroize`. Приватный `IdentityRootKey` и пароль снимка никогда не уходят на сервер.
+5. **Секреты:** не логируются и не коммитятся (токены в логах — только префиксом); ключевой материал в `SecretBytes`/`SecretVec` с `zeroize`. Приватный `IdentityRootKey` и пароль снимка никогда не уходят на сервер. Ключ подписи обновлений Tauri и пароль хранятся вне репозитория (`~/.svyaz-keys/updater.key`, `updater.pass`), в GitHub Actions — секреты `TAURI_SIGNING_PRIVATE_KEY` и `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 6. **SQLite:** миграции строго аддитивные (`CREATE TABLE IF NOT EXISTS`, `ensure_column`); `CREATE INDEX` по новой колонке — только после миграции. Мьютекс БД не реентрантный; не держать guard через `.await`/сеть.
 7. **Права и каналы:** чужой чат/сообщение → `404` (pending-приглашение → `403`); звонки в каналах (`is_channel || is_official`) запрещены (`group_call_unavailable`); гостевой JWT изолирован своей SFU-комнатой (`403 guest_forbidden` на остальных API).
 8. **Кодировка скриптов:** `.ps1` и `.nsh` с кириллицей — только UTF-8 **с BOM**.
-9. **`BOOSTY_URL`:** единственная JS-константа в `apps/client/src/support.ts` (и константа в `crates/server/src/download_page.rs`), подпись кнопки — «Наш Boosty», открытие только через `openExternal`.
+9. **`BOOSTY_URL`:** единственная JS-константа в `apps/client/src/projectLinks.ts` (и константа в `crates/server/src/download_page.rs`), значение `https://boosty.to/svyaznode`, подпись кнопки — «Наш Boosty», открытие только через `openExternal`.
 10. **Никаких чужих адресов:** адрес узла задаётся конфигом/env, релиз с dev-адресом не собирать.
 
 ## 4. Инварианты Desktop (Tauri / Windows)
