@@ -33,6 +33,35 @@ async fn wait_for_info(path: &Path, predicate: impl Fn(&SetupInfo) -> bool) -> S
 }
 
 #[tokio::test]
+async fn public_url_is_advertised_in_setup_info_and_local_network() {
+    let dir = tempfile::tempdir().expect("server dir");
+    let info_path = dir.path().join("profiles").join("local-server-setup.json");
+    let mut config = default_test_config(dir.path());
+    config.public_url = "http://203.0.113.7:8088/".to_string();
+    config.setup_info_file = Some(info_path.clone());
+    let (addr, _handle, _state) = spawn_test_server_with_state(config)
+        .await
+        .expect("spawn test server");
+
+    let info = wait_for_info(&info_path, |info| info.setup_required).await;
+    assert_eq!(info.url, "http://203.0.113.7:8088");
+
+    let body: serde_json::Value = reqwest::get(format!("http://{addr}/api/node/local-network"))
+        .await
+        .expect("local network")
+        .json()
+        .await
+        .expect("local network json");
+    assert_eq!(body["reachability"], "public_configured");
+    assert_eq!(body["public_url"], "http://203.0.113.7:8088");
+    assert_eq!(body["external_url"], "http://203.0.113.7:8088");
+    assert!(
+        body["vpn_urls"].is_array(),
+        "vpn_urls is additive in the JSON"
+    );
+}
+
+#[tokio::test]
 async fn setup_info_file_is_written_and_cleared_after_claim() {
     let dir = tempfile::tempdir().expect("server dir");
     let info_path = dir.path().join("profiles").join("local-server-setup.json");

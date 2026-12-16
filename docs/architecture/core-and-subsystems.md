@@ -107,25 +107,34 @@
   команд не знает вообще. Бинарник `svyaz-server` ищется: `SVYAZ_SERVER_BIN` →
   рядом с exe → `target/{debug,release}` среди предков (dev).
 * Конфиг `<profile>/local_server.json`: `enabled`, `autostart_with_system`,
-  `data_dir`, `port`, `node_name`, `upnp_enabled`. Дефолты: порт `8088`,
-  данные `<profile>/local-server-data`, имя «Домашний узел», UPnP включён.
-  Недостающие поля и относительный `data_dir` нормализуются при загрузке.
+  `data_dir`, `port`, `node_name`, `upnp_enabled`, `public_url` (опционально,
+  `http://`/`https://`, нормализуется без хвостового `/`), `bridge_upstream_url`.
+  Дефолты: порт `8088`, данные `<profile>/local-server-data`, имя «Домашний
+  узел», UPnP включён. Недостающие поля и относительный `data_dir`
+  нормализуются при загрузке.
 * Запуск: `--data-dir`, `--bind-host 0.0.0.0`, `--port`,
   `--setup-info-file`, env `SVYAZ_UPNP_ENABLED`, `SVYAZ_NODE_NAME`,
-  `SVYAZ_REGISTRATION_MODE=invite_only`; на Windows `CREATE_NO_WINDOW`
-  (GUI-приложение не мигает консолью). Лог — `<profile>/local-server.log`
-  с ротацией. Старт ждёт подписанный `/api/node/info` (≈10 с), иначе
-  останавливает процесс и сохраняет последние строки лога в `last_error`.
+  `SVYAZ_REGISTRATION_MODE=invite_only`, `SVYAZ_PUBLIC_URL` (если задан
+  `public_url`) и `SVYAZ_BRIDGE_UPSTREAM_URL`/`SVYAZ_BRIDGE_CLIENT_ENABLED`
+  для моста; на Windows `CREATE_NO_WINDOW` (GUI-приложение не мигает консолью).
+  Лог — `<profile>/local-server.log` с ротацией; `local_server_status` отдаёт
+  `log_tail` (последние 20 строк) для модалки до входа. Старт ждёт подписанный
+  `/api/node/info` (≈10 с), иначе останавливает процесс и сохраняет последние
+  строки лога в `last_error`.
 * Стоп: Unix — `kill -TERM` и ожидание до 6 с, затем `kill`; Windows —
   `Child::kill` (WAL восстанавливается при следующем старте).
   `stop_on_exit` вызывается из `tray_quit` и `RunEvent::Exit`, узел не
   переживает клиент.
 * Команды: `local_server_status|start|stop|restart|update_config|pick_data_dir`.
   `update_config` сам вызывает `autostart::set_enabled`, пишет файл и
-  перезапускает узел, если сменились порт/каталог/имя/UPnP. В трее —
-  disabled-строка «Мой сервер: работает/остановлен/не найден»
-  (`register_tray_item`, id `tray_node_status`); tooltip остаётся за
-  unread-бейджем, чтобы два писателя его не затирали.
+  перезапускает узел, если сменились порт/каталог/имя/UPnP/`public_url`/
+  `bridge_upstream_url`. В трее — disabled-строка «Мой сервер:
+  работает/остановлен/не найден» (`register_tray_item`, id
+  `tray_node_status`) и рабочие пункты `tray_node_start` «Запустить мой
+  сервер» / `tray_node_restart` «Перезапустить мой сервер» (запускаются в
+  фоне через `spawn_tray_start`/`spawn_tray_restart`, не блокируя главный
+  поток); tooltip остаётся за unread-бейджем, чтобы два писателя его не
+  затирали.
 * `--setup-info-file <PATH>` (env `SVYAZ_SETUP_INFO_FILE`): сервер пишет JSON
   `{url, node_id, setup_token, setup_required, node_name, version}` при старте
   и обновляет его на claim (`refresh_setup_info_file`), атомарно (`.part` →
@@ -141,10 +150,15 @@
   для публичного внешнего IP; CGNAT `100.64.0.0/10` и приватные диапазоны
   (`10/8`, `192.168/16`, `172.16/12`) → `cgnat_or_no_upnp`; иначе `lan_only`.
 * `GET /api/admin/node/network` (только `is_server_admin`) отдаёт
-  `NetworkStatus {lan_urls, external_url, reachability, upnp_error,
-  external_ip, port, upnp_enabled}`; `GET /api/node/local-network` — тот же
-  ответ без авторизации, но только для loopback-пира (иначе 404), чтобы
-  панель первого запуска показывала LAN/UPnP до появления аккаунта.
+  `NetworkStatus {lan_urls, vpn_urls, external_url, public_url, reachability,
+  upnp_error, external_ip, port, upnp_enabled, bridge_*}`;
+  `GET /api/node/local-network` — тот же ответ без авторизации, но только для
+  loopback-пира (иначе 404), чтобы панель первого запуска показывала LAN/UPnP
+  до появления аккаунта. `lan_urls` — обычные LAN-адреса, `vpn_urls` — адреса
+  виртуальных сетей на локальных интерфейсах (Radmin VPN `26/8`, Hamachi
+  `25/8`, Tailscale/CGNAT-VPN `100.64/10`). Явный `SVYAZ_PUBLIC_URL`
+  отражается в `public_url`/`external_url` и `public_configured`, а также
+  используется инвайтами и ссылкой настройки.
 * UI: `StartScreen` (3 карточки «Меня пригласили» / «Подключиться к серверу» /
   «Создать свой сервер») показывается только в установленном клиенте
   (`isTauri() || isNativeAndroid()`) и только когда нет сессии, пина, инвайта
@@ -158,7 +172,17 @@
   тумблеры UPnP и «запускать с системой», выбор каталога данных и занятое
   место, QR настройки, пока узел ждёт админа, «Срок хранения медиа» → якорь
   `#media-storage`, «Админ-пак на Boosty». На Android/PWA карточка не
-  рендерится (`canRunLocalServer`).
+  рендерится (`canRunLocalServer`). На экранах входа и подключения (desktop)
+  показывается компактная плашка `LocalServerQuickBar` («Мой сервер»), если
+  `local_server.json.enabled` или закреплённый узел указывает на loopback:
+  статус (`работает`/`остановлен`/`ошибка`), «Запустить»/«Перезапустить» и
+  модалка «Настроить сервер» (порт, внешний адрес, мост, `log_tail`) без входа;
+  после старта/перезапуска клиент заново читает `/api/node/info`. Общий блок
+  `LocalServerAccessBlock` («Доступ из других сетей и городов») в мастере,
+  панели и модалке показывает `public_upnp`/`public_bridge`/`configured` с
+  кнопкой копирования, ручной `public_url` с подсказкой портов
+  TCP `<port>`, UDP `3578`, UDP `3579`, быстрые `vpn_urls` (Radmin/Hamachi/
+  Tailscale) и поле `bridge_upstream_url`.
 * Сборка релиза: `src-tauri/tauri.conf.json` не содержит `bundle.externalBin`;
   он вынесен в overlay `src-tauri/tauri.sidecar.conf.json` и передаётся
   `tauri build --config src-tauri/tauri.sidecar.conf.json` в
@@ -181,7 +205,11 @@
   каталога) и игнорируемый smoke-тест с настоящим `svyaz-server`;
   `apps/client/tests/localServerStart.test.mjs` — 3 карточки, десктопный
   гейт, `showStartScreen`, нормализация домена, reachability, релизный текст
-  без `cargo build`, единственный `BOOSTY_URL`.
+  без `cargo build`, плашка до входа, `public_url`/VPN/bridge-хелперы,
+  единственный `BOOSTY_URL`. NSIS-хук `nsis/hooks.nsh` при установке
+  идемпотентно добавляет правило Windows Firewall для `svyaz-server.exe`
+  (`netsh advfirewall firewall`, ошибки без прав игнорируются), а при
+  удалении — убирает его.
 
 ## 8. Подсистемы
 

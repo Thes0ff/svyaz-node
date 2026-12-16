@@ -25,6 +25,7 @@ import {
   type LocalServerStatus,
 } from "../localServer";
 import { formatBytes } from "../format";
+import LocalServerAccessBlock from "./LocalServerAccessBlock";
 
 export default function LocalServerPanel({ isAdmin }: { isAdmin: boolean }) {
   // The Rust commands refuse on mobile anyway; skipping the whole card also
@@ -250,6 +251,14 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
               </div>
             )}
 
+            <LocalServerAccessBlock
+              status={status}
+              onSaved={(next) => {
+                setStatus(next);
+                setDraft((old) => old && ({ ...old, ...next.config }));
+              }}
+            />
+
             {status.setup_required && status.setup_link && (
               <div className="node-note">
                 <p className="muted small">
@@ -378,7 +387,8 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
                 </div>
                 {dirty && status.running && (
                   <p className="muted small">
-                    Смена порта, каталога, имени или UPnP перезапустит узел.
+                    Смена порта, каталога, имени, внешнего адреса, моста или UPnP
+                    перезапустит узел.
                   </p>
                 )}
               </div>

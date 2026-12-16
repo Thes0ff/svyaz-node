@@ -15,12 +15,19 @@ import { fileURLToPath } from "node:url";
 import {
   buildInstallCommand,
   formatUptime,
+  isLocalServerUrl,
+  localServerStatusLabel,
   localServerSupported,
   missingServerMessage,
   normalizeServerDomain,
+  publicAccessInfo,
+  publicPortHint,
+  publicUrlInputState,
   reachabilityInfo,
+  shouldShowLocalServerBar,
   showStartScreen,
   startScreenCards,
+  vpnNetworkName,
 } from "../src/localServerModel.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -165,6 +172,98 @@ test("release missing-server copy is human and never mentions cargo build", () =
   assert.match(wizard, /missingServerMessage\(status\.is_dev_build\)/);
   assert.match(wizard, /Повторить проверку/);
   assert.match(read("localServerModel.ts"), /is_dev_build: boolean/);
+});
+
+test("pre-login local server bar shows for enabled nodes and loopback pins", () => {
+  const config = {
+    enabled: false,
+    autostart_with_system: false,
+    data_dir: "",
+    port: 8088,
+    node_name: "Домашний узел",
+    upnp_enabled: true,
+    public_url: null,
+    bridge_upstream_url: null,
+  };
+  assert.equal(shouldShowLocalServerBar({ config }, "https://chat.example.org"), false);
+  assert.equal(shouldShowLocalServerBar({ config }, "http://127.0.0.1:8088"), true);
+  assert.equal(shouldShowLocalServerBar({ config }, "http://localhost:8088"), true);
+  assert.equal(shouldShowLocalServerBar({ config: { ...config, enabled: true } }, null), true);
+  assert.equal(shouldShowLocalServerBar(null, "http://127.0.0.1:8088"), false);
+
+  assert.equal(isLocalServerUrl("http://127.0.0.1:8088"), true);
+  assert.equal(isLocalServerUrl("http://[::1]:8088"), true);
+  assert.equal(isLocalServerUrl("http://192.168.1.5:8088"), false);
+  assert.equal(isLocalServerUrl("https://chat.example.org"), false);
+  assert.equal(isLocalServerUrl(null), false);
+
+  assert.equal(localServerStatusLabel({ running: true, available: true, last_error: null }), "работает");
+  assert.equal(localServerStatusLabel({ running: false, available: true, last_error: null }), "остановлен");
+  assert.equal(localServerStatusLabel({ running: false, available: true, last_error: "boom" }), "ошибка");
+  assert.equal(localServerStatusLabel({ running: false, available: false, last_error: null }), "ошибка");
+});
+
+test("public access helpers explain internet, bridge, VPN and manual URLs", () => {
+  const config = {
+    enabled: true,
+    autostart_with_system: false,
+    data_dir: "",
+    port: 8088,
+    node_name: "Домашний узел",
+    upnp_enabled: true,
+    public_url: null,
+    bridge_upstream_url: null,
+  };
+  const upnp = publicAccessInfo({
+    reachability: "public_upnp",
+    external_url: "http://203.0.113.7:8088",
+    bridge_public_url: null,
+    config,
+  });
+  assert.equal(upnp.mode, "upnp");
+  assert.equal(upnp.title, "Доступен из интернета");
+  assert.equal(upnp.url, "http://203.0.113.7:8088");
+
+  const bridge = publicAccessInfo({
+    reachability: "public_bridge",
+    external_url: null,
+    bridge_public_url: "https://vps.example.org/bridge/svyaz1abc",
+    config,
+  });
+  assert.equal(bridge.mode, "bridge");
+  assert.equal(bridge.title, "Доступен через узел-мост");
+  assert.equal(bridge.url, "https://vps.example.org/bridge/svyaz1abc");
+
+  const local = publicAccessInfo({
+    reachability: "cgnat_or_no_upnp",
+    external_url: null,
+    bridge_public_url: null,
+    config,
+  });
+  assert.equal(local.mode, "local");
+  assert.match(local.text, /белый IP или адрес VPN|узел-мост/);
+
+  assert.equal(vpnNetworkName("http://26.1.2.3:8088"), "Radmin VPN");
+  assert.equal(vpnNetworkName("http://25.4.5.6:8088"), "Hamachi");
+  assert.equal(vpnNetworkName("http://100.64.1.2:8088"), "Tailscale / CGNAT VPN");
+  assert.match(publicPortHint(8088), /TCP 8088.*UDP 3578.*UDP 3579/);
+
+  assert.deepEqual(publicUrlInputState("http://203.0.113.7:8088/"), {
+    ok: true,
+    value: "http://203.0.113.7:8088",
+    error: null,
+  });
+  assert.deepEqual(publicUrlInputState("  "), { ok: true, value: null, error: null });
+  assert.equal(publicUrlInputState("ftp://example.org").ok, false);
+  assert.equal(publicUrlInputState("chat.example.org").ok, false);
+
+  const wizard = readFileSync(join(srcDir, "components/CreateServerWizard.tsx"), "utf8");
+  const panel = readFileSync(join(srcDir, "components/LocalServerPanel.tsx"), "utf8");
+  const quickbar = readFileSync(join(srcDir, "components/LocalServerQuickBar.tsx"), "utf8");
+  assert.match(wizard, /LocalServerAccessBlock/);
+  assert.match(panel, /LocalServerAccessBlock/);
+  assert.match(quickbar, /Настроить сервер/);
+  assert.match(quickbar, /Повторить проверку|Запустить|Перезапустить/);
 });
 
 test("BOOSTY_URL is defined once and imported everywhere else", () => {

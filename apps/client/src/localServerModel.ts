@@ -13,6 +13,8 @@ export interface LocalServerConfig {
   port: number;
   node_name: string;
   upnp_enabled: boolean;
+  /** Explicit external address (white IP or VPN address), without trailing `/`. */
+  public_url: string | null;
   bridge_upstream_url: string | null;
 }
 
@@ -34,7 +36,10 @@ export interface LocalServerStatus {
   node_name: string | null;
   node_version: string | null;
   lan_urls: string[];
+  /** Virtual networks (Radmin VPN / Hamachi / Tailscale) discovered on this PC. */
+  vpn_urls: string[];
   external_url: string | null;
+  public_url: string | null;
   reachability: Reachability;
   upnp_error: string | null;
   external_ip: string | null;
@@ -44,6 +49,8 @@ export interface LocalServerStatus {
   data_dir: string;
   data_bytes: number;
   log_path: string;
+  /** Last lines of local-server.log for the pre-login setup modal. */
+  log_tail: string[];
   last_error: string | null;
 }
 
@@ -170,6 +177,151 @@ export interface ReachabilityInfo {
  * Copy for the «Встроенный сервер не найден» state. Developer build hints must
  * never leak into a release installer: users only get a human explanation.
  */
+// -- pre-login local server controls -----------------------------------------
+
+/** Loopback URL (current pinned node points at the embedded node on this PC). */
+export function isLocalServerUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host === "0.0.0.0" ||
+      host.startsWith("127.")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Human status of the embedded node for the compact login-screen bar. */
+export function localServerStatusLabel(
+  status: Pick<LocalServerStatus, "running" | "available" | "last_error">,
+): "работает" | "остановлен" | "ошибка" {
+  if (status.running) return "работает";
+  if (!status.available || status.last_error) return "ошибка";
+  return "остановлен";
+}
+
+/** Show the «Мой сервер» bar when the node was enabled or the pinned node is local. */
+export function shouldShowLocalServerBar(
+  status: Pick<LocalServerStatus, "config"> | null | undefined,
+  pinnedUrl: string | null | undefined,
+): boolean {
+  return Boolean(status && (status.config.enabled || isLocalServerUrl(pinnedUrl)));
+}
+
+export interface PublicAccessInfo {
+  mode: "upnp" | "bridge" | "configured" | "local";
+  url: string | null;
+  title: string;
+  text: string;
+  tone: "ok" | "warn" | "muted";
+}
+
+/** Honest summary for the «Доступ из других сетей и городов» block. */
+export function publicAccessInfo(
+  status: Pick<
+    LocalServerStatus,
+    "reachability" | "external_url" | "bridge_public_url" | "config"
+  >,
+): PublicAccessInfo {
+  if (status.reachability === "public_upnp" && status.external_url) {
+    return {
+      mode: "upnp",
+      url: status.external_url,
+      title: "Доступен из интернета",
+      text: "Роутер открыл порт, узел доступен из других сетей и городов.",
+      tone: "ok",
+    };
+  }
+  if (status.bridge_public_url && (status.reachability === "public_bridge" || !status.external_url)) {
+    return {
+      mode: "bridge",
+      url: status.bridge_public_url,
+      title: "Доступен через узел-мост",
+      text: "Публичный адрес моста можно отправить друзьям или открыть с телефона.",
+      tone: "ok",
+    };
+  }
+  if (status.reachability === "public_configured" || status.config.public_url) {
+    const url = status.external_url ?? status.config.public_url;
+    return {
+      mode: "configured",
+      url,
+      title: "Указан внешний адрес",
+      text: "Узел сообщает этот адрес в ссылках приглашения и настройки.",
+      tone: "ok",
+    };
+  }
+  return {
+    mode: "local",
+    url: null,
+    title: "Только локальные адреса",
+    text:
+      "Сейчас узел виден только в этой сети. Чтобы подключаться из другого города, " +
+      "укажите белый IP или адрес VPN, либо подключите узел-мост.",
+    tone: "muted",
+  };
+}
+
+/** Friendly name of a Radmin/Hamachi/Tailscale URL from the `vpn_urls` list. */
+export function vpnNetworkName(url: string): string {
+  try {
+    const host = new URL(url).hostname;
+    const first = Number.parseInt(host.split(".")[0] ?? "", 10);
+    if (first === 26) return "Radmin VPN";
+    if (first === 25) return "Hamachi";
+    if (first === 100) {
+      const second = Number.parseInt(host.split(".")[1] ?? "", 10);
+      if (second >= 64 && second <= 127) return "Tailscale / CGNAT VPN";
+    }
+  } catch {
+    /* fall through */
+  }
+  return "VPN-сеть";
+}
+
+/** Port hint under the manual public address field. */
+export function publicPortHint(port: number): string {
+  return `Для белого IP пробросьте на роутере TCP ${port}, UDP 3578, UDP 3579.`;
+}
+
+export interface PublicUrlInputState {
+  ok: boolean;
+  value: string | null;
+  error: string | null;
+}
+
+/** Validate/normalize a manual external URL before saving `local_server.json`. */
+export function publicUrlInputState(raw: string): PublicUrlInputState {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return { ok: true, value: null, error: null };
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      throw new Error("invalid");
+    }
+    return { ok: true, value: trimmed, error: null };
+  } catch {
+    return {
+      ok: false,
+      value: null,
+      error: "Укажите адрес в формате http://… или https://… без хвостового /",
+    };
+  }
+}
+
 export function missingServerMessage(isDevBuild: boolean): { title: string; text: string } {
   const title = "Встроенный сервер не найден";
   if (isDevBuild) {

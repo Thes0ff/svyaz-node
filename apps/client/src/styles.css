@@ -14824,3 +14824,103 @@ html.desktop-titlebar .login {
 .snapshot-import-status {
   color: var(--ok, #6ddba2);
 }
+
+/* -- pre-login local server bar + public access block --------------------- */
+
+.local-quickbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+  font-size: 12px;
+}
+
+.local-quickbar-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.local-quickbar .node-badge.warn {
+  border-color: color-mix(in srgb, #d97706 45%, var(--line));
+  color: #d97706;
+}
+
+.local-quickbar-error {
+  color: #d97706;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.local-quickbar .node-connect-actions > button {
+  flex: 1 1 auto;
+}
+
+.local-config-modal {
+  width: min(94vw, 680px);
+}
+
+.local-port-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.local-port-row input {
+  max-width: 150px;
+}
+
+.local-access-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.local-access-solution {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+
+.address-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.address-copy-row code {
+  padding: 4px 7px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-hover);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.local-log-tail pre {
+  max-height: 180px;
+  overflow: auto;
+  margin: 6px 0 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-hover);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

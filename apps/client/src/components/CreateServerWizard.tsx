@@ -29,6 +29,7 @@ import {
   type LocalServerStatus,
 } from "../localServer";
 import { formatBytes } from "../format";
+import LocalServerAccessBlock from "./LocalServerAccessBlock";
 import QRCode from "qrcode";
 
 type Mode = "choose" | "local" | "vps" | "boosty";
@@ -38,6 +39,7 @@ export default function CreateServerWizard({
   onBack,
   onConnectSetup,
   onConnectAddress,
+  onLocalServerChanged,
 }: {
   desktop: boolean;
   onBack: () => void;
@@ -45,6 +47,7 @@ export default function CreateServerWizard({
   onConnectSetup: (link: string) => void;
   /** Plain node address (`https://…` or `http://…`). */
   onConnectAddress: (url: string) => void;
+  onLocalServerChanged?: () => Promise<void> | void;
 }) {
   const [mode, setMode] = useState<Mode>("choose");
 
@@ -123,6 +126,7 @@ export default function CreateServerWizard({
           <LocalServerSetup
             onConnectSetup={onConnectSetup}
             onConnectAddress={onConnectAddress}
+            onLocalServerChanged={onLocalServerChanged}
           />
         )}
         {mode === "vps" && <VpsSetup onConnectAddress={onConnectAddress} />}
@@ -143,9 +147,11 @@ export default function CreateServerWizard({
 function LocalServerSetup({
   onConnectSetup,
   onConnectAddress,
+  onLocalServerChanged,
 }: {
   onConnectSetup: (link: string) => void;
   onConnectAddress: (url: string) => void;
+  onLocalServerChanged?: () => Promise<void> | void;
 }) {
   const [status, setStatus] = useState<LocalServerStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -285,6 +291,12 @@ function LocalServerSetup({
               <p className="muted small">{network.text}</p>
             </div>
           )}
+
+          <LocalServerAccessBlock
+            status={status}
+            onSaved={apply}
+            onServerChanged={onLocalServerChanged}
+          />
 
           {status.running && status.setup_required && qr && (
             <div className="local-qr">

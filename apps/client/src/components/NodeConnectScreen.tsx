@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState } from "react";
 import BrandLogo from "./BrandLogo";
 import NodePackSummary from "./NodePackSummary";
+import LocalServerQuickBar from "./LocalServerQuickBar";
 import { invoke, isTauri } from "../bridge";
 import type { ProfileInfo } from "../types";
 import {
@@ -62,6 +63,7 @@ export default function NodeConnectScreen({
   pinned,
   onClose,
   onConnected,
+  onLocalServerChanged,
 }: {
   initialLink: SetupLink | null;
   initialUrl?: string | null;
@@ -75,6 +77,7 @@ export default function NodeConnectScreen({
     info: NodeInfo;
     setup: SetupLink | null;
   }) => Promise<void> | void;
+  onLocalServerChanged?: () => Promise<void> | void;
 }) {
   const [input, setInput] = useState(initialLink?.url ?? initialUrl ?? "");
   const [busy, setBusy] = useState(false);
@@ -291,6 +294,10 @@ export default function NodeConnectScreen({
             </p>
           </div>
         </div>
+        <LocalServerQuickBar
+          pinnedUrl={result?.url ?? pinned?.url ?? null}
+          onServerChanged={onLocalServerChanged}
+        />
         {!result && (
           <form
             className="login-form"

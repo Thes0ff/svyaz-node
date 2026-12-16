@@ -7,6 +7,7 @@ import { isTauri } from "../bridge";
 import { openDownloadPage } from "../downloadLink";
 import FeedbackModal from "./FeedbackModal";
 import SnapshotImportOption from "./SnapshotImportOption";
+import LocalServerQuickBar from "./LocalServerQuickBar";
 import { EyeIcon, EyeOffIcon, LockIcon, UserIcon } from "./icons";
 
 export type AuthMode = "login" | "register";
@@ -83,6 +84,7 @@ export default function LoginScreen({
   onLegalAccepted,
   registrationClosed = false,
   onChangeNode,
+  onLocalServerChanged,
   busy,
   error,
   twoFactor,
@@ -117,6 +119,7 @@ export default function LoginScreen({
   onLegalAccepted?: (value: boolean) => void;
   registrationClosed?: boolean;
   onChangeNode: () => void;
+  onLocalServerChanged?: () => Promise<void> | void;
   busy: boolean;
   error: string | null;
   twoFactor: boolean;
@@ -225,6 +228,11 @@ export default function LoginScreen({
             {nodeFingerprint ? "Сменить узел" : "Подключить узел"}
           </button>
         </div>
+
+        <LocalServerQuickBar
+          pinnedUrl={nodeUrl}
+          onServerChanged={onLocalServerChanged}
+        />
 
         <div className="segmented auth-tabs" role="tablist" aria-label="Вход или регистрация">
           {!registrationClosed && <button

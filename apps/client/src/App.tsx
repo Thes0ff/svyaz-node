@@ -2081,6 +2081,26 @@ export default function App() {
     setAuthMode(node.setup_required || inviteCode ? "register" : "login");
   }
 
+  /** After a pre-login local-server start/restart/config save, re-check
+   *  `/api/node/info` so the login/connect screen reflects the fresh node. */
+  async function handleLocalServerChanged() {
+    const current = pinnedNode;
+    if (!current?.url) return;
+    try {
+      const fresh = await fetchNodeInfo(current.url, { timeoutMs: 6000 });
+      if (fresh.public_key !== current.publicKey) return;
+      const refreshed = pinnedFromInfo(current.url, fresh, current.pinnedAt);
+      savePinnedNode(localStoragePinStorage(), refreshed);
+      setPinnedNode(refreshed);
+    } catch {
+      /* node may still be booting; the next manual check will retry */
+    }
+    const freshServer = await invoke<ServerInfoResponse>("server_info").catch(
+      () => null,
+    );
+    if (freshServer) setServerInfo(freshServer);
+  }
+
   /** Submit the first-admin wizard (`POST /api/setup/claim`). */
   async function doSetupClaim(values: SetupAdminValues) {
     if (!setupWizard) return;
@@ -3392,6 +3412,7 @@ export default function App() {
             setNodeConnectIntro(null);
           }}
           onConnected={handleNodeConnected}
+          onLocalServerChanged={handleLocalServerChanged}
         />
       </div>
     );
@@ -3410,6 +3431,7 @@ export default function App() {
             else openNodeConnect(null);
           }}
           onConnectAddress={(url) => openNodeConnect(null, url)}
+          onLocalServerChanged={handleLocalServerChanged}
         />
       </div>
     );
@@ -3498,6 +3520,7 @@ export default function App() {
         onLegalAccepted={setLegalAccepted}
         registrationClosed={pinnedNode?.policies?.registration_mode === "closed"}
         onChangeNode={() => openNodeConnect(null)}
+        onLocalServerChanged={handleLocalServerChanged}
         busy={busy}
         error={error}
         twoFactor={twoFactorChallenge !== null}

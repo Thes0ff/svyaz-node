@@ -4288,9 +4288,26 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         None::<&str>,
     )?;
     local_server::register_tray_item(node.clone());
+    let node_start = MenuItem::with_id(
+        app,
+        "tray_node_start",
+        "Запустить мой сервер",
+        true,
+        None::<&str>,
+    )?;
+    let node_restart = MenuItem::with_id(
+        app,
+        "tray_node_restart",
+        "Перезапустить мой сервер",
+        true,
+        None::<&str>,
+    )?;
     let collapse = MenuItem::with_id(app, "tray_collapse", "Свернуть в трей", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "tray_quit", "Выйти", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &node, &collapse, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[&open, &node, &node_start, &node_restart, &collapse, &quit],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id("messeger-tray")
         .menu(&menu)
@@ -4298,6 +4315,8 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .tooltip("Связь")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray_open" => show_main_window(app),
+            "tray_node_start" => local_server::spawn_tray_start(app.clone()),
+            "tray_node_restart" => local_server::spawn_tray_restart(app.clone()),
             "tray_collapse" => collapse_main_window(app),
             "tray_quit" => {
                 // `begin_quit` removes the tray icon and guarantees the exit

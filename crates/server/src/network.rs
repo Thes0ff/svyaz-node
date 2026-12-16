@@ -24,7 +24,62 @@ use crate::ServerConfig;
 
 pub const REACHABILITY_LAN_ONLY: &str = "lan_only";
 pub const REACHABILITY_PUBLIC_UPNP: &str = "public_upnp";
+pub const REACHABILITY_PUBLIC_CONFIGURED: &str = "public_configured";
 pub const REACHABILITY_CGNAT_OR_NO_UPNP: &str = "cgnat_or_no_upnp";
+
+/// Virtual-LAN ranges that a home PC may expose next to its Wi-Fi/Ethernet
+/// address: Radmin VPN (`26.0.0.0/8`), Hamachi (`25.0.0.0/8`) and
+/// Tailscale/ZeroTier-style CGNAT VPNs (`100.64.0.0/10`). They are returned in
+/// a separate `vpn_urls` list so the UI can offer one-click copy for remote
+/// family/friends without mixing them into LAN addresses.
+pub fn is_vpn_interface_ipv4(ip: Ipv4Addr) -> bool {
+    let first = ip.octets()[0];
+    first == 26 || first == 25 || is_cgnat(ip)
+}
+
+/// Split local interface addresses into ordinary LAN URLs and virtual network
+/// URLs. Pure so unit tests can pin every range without a VPN adapter installed.
+pub fn split_local_urls(addresses: &[Ipv4Addr], port: u16) -> (Vec<String>, Vec<String>) {
+    let mut lan = Vec::new();
+    let mut vpn = Vec::new();
+    for ip in addresses {
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() {
+            continue;
+        }
+        let url = format!("http://{ip}:{port}");
+        if is_vpn_interface_ipv4(*ip) {
+            if !vpn.contains(&url) {
+                vpn.push(url);
+            }
+        } else if !lan.contains(&url) {
+            lan.push(url);
+        }
+    }
+    (lan, vpn)
+}
+
+/// Explicit `SVYAZ_PUBLIC_URL` that is useful outside this machine (loopback
+/// and wildcard are ignored, matching the setup-link logic).
+pub fn configured_public_url(config: &ServerConfig) -> Option<String> {
+    let raw = config.public_url.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return None;
+    }
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return None;
+        }
+    }
+    Some(raw.to_string())
+}
 
 /// How the router-provided address classifies from the internet's point of view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,11 +178,18 @@ fn public_url(ip: IpAddr, port: u16) -> String {
 pub struct NetworkStatus {
     /// Real LAN IPv4 addresses, ready to paste into a phone or QR code.
     pub lan_urls: Vec<String>,
+    /// Virtual LAN addresses (Radmin VPN / Hamachi / Tailscale), separate from
+    /// the home Wi-Fi list so the UI can offer them as remote-access options.
+    #[serde(default)]
+    pub vpn_urls: Vec<String>,
     /// Public `http://…` address when UPnP mapped the port and the WAN IP is
-    /// public. `None` in every other case (never a private address).
+    /// public, or the explicit `SVYAZ_PUBLIC_URL` configured by the operator.
     pub external_url: Option<String>,
-    /// [`REACHABILITY_LAN_ONLY`], [`REACHABILITY_PUBLIC_UPNP`] or
-    /// [`REACHABILITY_CGNAT_OR_NO_UPNP`].
+    /// Explicit `SVYAZ_PUBLIC_URL` (non-loopback) when configured.
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// [`REACHABILITY_LAN_ONLY`], [`REACHABILITY_PUBLIC_UPNP`],
+    /// [`REACHABILITY_PUBLIC_CONFIGURED`] or [`REACHABILITY_CGNAT_OR_NO_UPNP`].
     pub reachability: String,
     /// Friendly reason when UPnP could not give internet access.
     pub upnp_error: Option<String>,
@@ -145,10 +207,19 @@ pub struct NetworkStatus {
 
 impl NetworkStatus {
     fn lan_only(config: &ServerConfig) -> Self {
+        let (lan_urls, vpn_urls) = split_local_urls(&local_ipv4_addresses(), config.port);
+        let public_url = configured_public_url(config);
+        let reachability = if public_url.is_some() {
+            REACHABILITY_PUBLIC_CONFIGURED
+        } else {
+            REACHABILITY_LAN_ONLY
+        };
         Self {
-            lan_urls: lan_urls(config.port),
-            external_url: None,
-            reachability: REACHABILITY_LAN_ONLY.to_string(),
+            lan_urls,
+            vpn_urls,
+            external_url: public_url.clone(),
+            public_url,
+            reachability: reachability.to_string(),
             upnp_error: None,
             upnp_enabled: config.upnp_enabled,
             port: config.port,
@@ -161,11 +232,105 @@ impl NetworkStatus {
     }
 }
 
-fn lan_urls(port: u16) -> Vec<String> {
-    crate::lan_ipv4_addresses()
-        .into_iter()
-        .map(|ip| format!("http://{ip}:{port}"))
-        .collect()
+fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
+    let mut out = crate::lan_ipv4_addresses();
+    for ip in interface_ipv4_addresses() {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn interface_ipv4_addresses() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut current = head;
+        while !current.is_null() {
+            let ifa = &*current;
+            if !ifa.ifa_addr.is_null() {
+                let addr = &*ifa.ifa_addr;
+                if addr.sa_family as i32 == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+            current = ifa.ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn interface_ipv4_addresses() -> Vec<Ipv4Addr> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_SKIP_FRIENDLY_NAME
+        | GAA_FLAG_SKIP_MULTICAST;
+    let mut size: u32 = 15 * 1024;
+    let mut buffer: Vec<u64> = vec![0; (size as usize).div_ceil(8)];
+    let result = loop {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if rc == ERROR_BUFFER_OVERFLOW {
+            buffer.resize((size as usize).div_ceil(8), 0);
+            continue;
+        }
+        break rc;
+    };
+    if result != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let mut current = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !current.is_null() {
+            let adapter = &*current;
+            let mut unicast = adapter.FirstUnicastAddress;
+            while !unicast.is_null() {
+                let entry = &*unicast;
+                let sockaddr = entry.Address.lpSockaddr;
+                if !sockaddr.is_null() && (*sockaddr).sa_family == AF_INET {
+                    let sin = &*sockaddr.cast::<SOCKADDR_IN>();
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+                unicast = entry.Next;
+            }
+            current = adapter.Next;
+        }
+    }
+    out
+}
+
+#[cfg(not(any(unix, windows)))]
+fn interface_ipv4_addresses() -> Vec<Ipv4Addr> {
+    Vec::new()
 }
 
 /// Shared, lock-guarded last answer. Cheap to clone; written by the UPnP task
@@ -184,7 +349,10 @@ impl NetworkState {
             .lock()
             .map(|status| status.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-        if result.bridge_public_url.is_some() && result.external_url.is_none() {
+        if let Some(url) = result.public_url.clone() {
+            result.external_url = Some(url);
+            result.reachability = REACHABILITY_PUBLIC_CONFIGURED.into();
+        } else if result.bridge_public_url.is_some() && result.external_url.is_none() {
             result.reachability = "public_bridge".into();
         }
         result
@@ -208,8 +376,10 @@ impl NetworkState {
     /// Refresh only the LAN list, keeping the UPnP verdict. Called when the
     /// admin asks for network status (Wi-Fi may have changed since startup).
     pub fn refresh_lan(&self, port: u16) {
-        let next = lan_urls(port);
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).lan_urls = next;
+        let (lan_urls, vpn_urls) = split_local_urls(&local_ipv4_addresses(), port);
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.lan_urls = lan_urls;
+        guard.vpn_urls = vpn_urls;
     }
 }
 
@@ -275,6 +445,7 @@ async fn probe(config: &ServerConfig) -> Result<NetworkStatus, String> {
         .map_err(|error| format!("роутер не сообщает внешний адрес ({error})"))?;
 
     let lan = crate::lan_ipv4_addresses();
+    let (lan_urls, vpn_urls) = split_local_urls(&local_ipv4_addresses(), config.port);
     let local: IpAddr = lan.first().copied().unwrap_or(Ipv4Addr::UNSPECIFIED).into();
     // Best effort: a router that maps the HTTP port but refuses the SFU one
     // still gives a usable chat node, so one failure must not discard the rest.
@@ -303,18 +474,23 @@ async fn probe(config: &ServerConfig) -> Result<NetworkStatus, String> {
         }
     }
 
-    let (reachability, external_url, mut upnp_error) = classify_external(external, config.port);
+    let (mut reachability, mut external_url, mut upnp_error) =
+        classify_external(external, config.port);
+    let public_url = configured_public_url(config);
+    if public_url.is_some() {
+        reachability = REACHABILITY_PUBLIC_CONFIGURED.to_string();
+        external_url = public_url.clone();
+    }
     if reachability != REACHABILITY_PUBLIC_UPNP {
         if let Some(reason) = last_error {
             upnp_error = upnp_error.or(Some(reason));
         }
     }
     Ok(NetworkStatus {
-        lan_urls: lan
-            .iter()
-            .map(|ip| format!("http://{ip}:{}", config.port))
-            .collect(),
+        lan_urls,
+        vpn_urls,
         external_url,
+        public_url,
         reachability,
         upnp_error,
         upnp_enabled: true,
@@ -388,7 +564,70 @@ mod tests {
         let status = NetworkState::initial(&config).snapshot();
         assert_eq!(status.reachability, REACHABILITY_LAN_ONLY);
         assert!(status.external_url.is_none());
+        assert!(status.public_url.is_none());
+        assert!(status.vpn_urls.is_empty());
         assert_eq!(status.port, config.port);
         assert!(!status.upnp_enabled);
+    }
+
+    #[test]
+    fn vpn_interfaces_are_partitioned_into_vpn_urls() {
+        let addresses = [
+            Ipv4Addr::new(192, 168, 1, 20),
+            Ipv4Addr::new(10, 0, 0, 7),
+            Ipv4Addr::new(172, 16, 5, 4),
+            Ipv4Addr::new(26, 123, 4, 5),    // Radmin VPN
+            Ipv4Addr::new(25, 44, 1, 2),     // Hamachi
+            Ipv4Addr::new(100, 64, 12, 34),  // Tailscale / CGNAT VPN
+            Ipv4Addr::new(100, 127, 255, 1), // still 100.64/10
+            Ipv4Addr::new(127, 0, 0, 1),     // loopback ignored
+            Ipv4Addr::new(169, 254, 10, 11), // link-local ignored
+        ];
+        let (lan, vpn) = split_local_urls(&addresses, 8088);
+        assert_eq!(
+            lan,
+            vec![
+                "http://192.168.1.20:8088",
+                "http://10.0.0.7:8088",
+                "http://172.16.5.4:8088",
+            ]
+        );
+        assert_eq!(
+            vpn,
+            vec![
+                "http://26.123.4.5:8088",
+                "http://25.44.1.2:8088",
+                "http://100.64.12.34:8088",
+                "http://100.127.255.1:8088",
+            ]
+        );
+        assert!(!is_vpn_interface_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
+    }
+
+    #[test]
+    fn explicit_public_url_is_reported_and_wins_over_local_defaults() {
+        let config = ServerConfig {
+            public_url: "https://chat.example.org/".to_string(),
+            ..ServerConfig::default()
+        };
+        let status = NetworkState::initial(&config).snapshot();
+        assert_eq!(
+            status.public_url.as_deref(),
+            Some("https://chat.example.org")
+        );
+        assert_eq!(
+            status.external_url.as_deref(),
+            Some("https://chat.example.org")
+        );
+        assert_eq!(status.reachability, REACHABILITY_PUBLIC_CONFIGURED);
+
+        // Loopback explicit URLs stay hidden, same as the setup-link logic.
+        let loopback_config = ServerConfig {
+            public_url: "http://127.0.0.1:8088".to_string(),
+            ..ServerConfig::default()
+        };
+        let loopback = NetworkState::initial(&loopback_config).snapshot();
+        assert!(loopback.public_url.is_none());
+        assert_eq!(loopback.reachability, REACHABILITY_LAN_ONLY);
     }
 }

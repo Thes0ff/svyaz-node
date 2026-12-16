@@ -70,6 +70,10 @@ pub struct LocalServerConfig {
     pub node_name: String,
     /// Try UPnP on the home router; off by default for a VPS deployment.
     pub upnp_enabled: bool,
+    /// Optional manual public address (`http://` or `https://`, no trailing `/`),
+    /// e.g. a white IP or a Radmin/Hamachi/Tailscale address.
+    #[serde(default)]
+    pub public_url: Option<String>,
     pub bridge_upstream_url: Option<String>,
 }
 
@@ -82,6 +86,7 @@ impl Default for LocalServerConfig {
             port: DEFAULT_PORT,
             node_name: DEFAULT_NODE_NAME.to_string(),
             upnp_enabled: true,
+            public_url: None,
             bridge_upstream_url: None,
         }
     }
@@ -113,11 +118,47 @@ impl LocalServerConfig {
             let trimmed = self.node_name.trim().to_string();
             self.node_name = trimmed;
         }
+        if let Some(raw) = self.public_url.take() {
+            let trimmed = raw.trim().trim_end_matches('/').to_string();
+            self.public_url = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(raw) = self.bridge_upstream_url.take() {
+            let trimmed = raw.trim().to_string();
+            self.bridge_upstream_url = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
     }
 
     /// Reject values that would make the node fail at startup with a cryptic
     /// error (`port 0`, an empty name, a filesystem root as data dir).
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(raw) = &self.public_url {
+            let url = reqwest::Url::parse(raw).map_err(|_| {
+                "Укажите внешний адрес в формате http://… или https://…".to_string()
+            })?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || url.username() != ""
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(
+                    "Укажите внешний адрес в формате http://… или https://… без хвостового /"
+                        .to_string(),
+                );
+            }
+            if raw.ends_with('/') {
+                return Err("Внешний адрес должен быть без хвостового /".to_string());
+            }
+        }
         if let Some(raw) = &self.bridge_upstream_url {
             if !reqwest::Url::parse(raw).is_ok_and(|url| {
                 url.scheme() == "https"
@@ -176,7 +217,11 @@ struct NetworkAnswer {
     #[serde(default)]
     lan_urls: Vec<String>,
     #[serde(default)]
+    vpn_urls: Vec<String>,
+    #[serde(default)]
     external_url: Option<String>,
+    #[serde(default)]
+    public_url: Option<String>,
     #[serde(default)]
     reachability: Option<String>,
     #[serde(default)]
@@ -232,7 +277,11 @@ pub struct LocalServerStatus {
     pub node_name: Option<String>,
     pub node_version: Option<String>,
     pub lan_urls: Vec<String>,
+    /// Virtual-LAN addresses (Radmin VPN / Hamachi / Tailscale) reported by the node.
+    pub vpn_urls: Vec<String>,
     pub external_url: Option<String>,
+    /// Explicit public URL reported by the node (non-loopback only).
+    pub public_url: Option<String>,
     /// `lan_only` | `public_upnp` | `cgnat_or_no_upnp`.
     pub reachability: String,
     pub upnp_error: Option<String>,
@@ -243,6 +292,8 @@ pub struct LocalServerStatus {
     pub data_dir: String,
     pub data_bytes: u64,
     pub log_path: String,
+    /// Last lines of `local-server.log`, shown in the pre-login setup modal.
+    pub log_tail: Vec<String>,
     pub last_error: Option<String>,
 }
 
@@ -262,7 +313,9 @@ impl LocalServerStatus {
             node_name: None,
             node_version: None,
             lan_urls: Vec::new(),
+            vpn_urls: Vec::new(),
             external_url: None,
+            public_url: config.public_url.clone(),
             reachability: "lan_only".to_string(),
             upnp_error: None,
             external_ip: None,
@@ -272,6 +325,7 @@ impl LocalServerStatus {
             data_dir: data_dir.to_string_lossy().into_owned(),
             data_bytes: 0,
             log_path: profile.join(LOG_FILE).to_string_lossy().into_owned(),
+            log_tail: Vec::new(),
             last_error: None,
             config,
         }
@@ -641,20 +695,30 @@ fn cached_dir_size(state: &LocalServerState, root: &Path) -> u64 {
 }
 
 fn tail_log(path: &Path) -> Option<String> {
-    let raw = std::fs::read(path).ok()?;
-    let start = raw.len().saturating_sub(4 * 1024);
-    let text = String::from_utf8_lossy(&raw[start..]);
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .rev()
-        .take(3)
-        .collect();
+    let lines = read_log_tail(path, 3);
     if lines.is_empty() {
         None
     } else {
-        Some(lines.into_iter().rev().collect::<Vec<&str>>().join(" · "))
+        Some(lines.join(" · "))
     }
+}
+
+fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
+    let Ok(raw) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let start = raw.len().saturating_sub(8 * 1024);
+    let text = String::from_utf8_lossy(&raw[start..]);
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.len() > max_lines {
+        lines.drain(0..lines.len() - max_lines);
+    }
+    lines
 }
 
 fn rotate_log(path: &Path) {
@@ -704,7 +768,9 @@ pub async fn status(state: &LocalServerState) -> Result<LocalServerStatus, Strin
             if !network.lan_urls.is_empty() {
                 status.lan_urls = network.lan_urls;
             }
+            status.vpn_urls = network.vpn_urls;
             status.external_url = network.external_url;
+            status.public_url = network.public_url;
             status.reachability = network
                 .reachability
                 .unwrap_or_else(|| "lan_only".to_string());
@@ -741,6 +807,7 @@ pub async fn status(state: &LocalServerState) -> Result<LocalServerStatus, Strin
     }
     status.data_dir = config.data_dir_path(profile).to_string_lossy().into_owned();
     status.data_bytes = cached_dir_size(state, Path::new(&status.data_dir));
+    status.log_tail = read_log_tail(Path::new(&status.log_path), 20);
     status.last_error = lock(&state.last_error).clone();
     Ok(status)
 }
@@ -788,6 +855,9 @@ pub async fn start(state: &LocalServerState) -> Result<LocalServerStatus, String
         .ok_or_else(|| "Не найден svyaz-server".to_string())?;
 
     let mut command = Command::new(&binary);
+    if let Some(public_url) = &config.public_url {
+        command.env("SVYAZ_PUBLIC_URL", public_url);
+    }
     if let Some(url) = &config.bridge_upstream_url {
         command
             .env("SVYAZ_BRIDGE_UPSTREAM_URL", url)
@@ -1005,6 +1075,33 @@ pub fn refresh_tray(app: &tauri::AppHandle) {
     }));
 }
 
+/// Tray menu “Запустить мой сервер”: runs in the async runtime so the menu
+/// handler never blocks the UI/EventLoop thread.
+pub fn spawn_tray_start(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<LocalServerState>() else {
+            return;
+        };
+        if let Err(error) = start(state.inner()).await {
+            warn!("local server tray start failed: {error}");
+        }
+        refresh_tray(&app);
+    });
+}
+
+/// Tray menu “Перезапустить мой сервер”: stop + start in the background.
+pub fn spawn_tray_restart(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<LocalServerState>() else {
+            return;
+        };
+        if let Err(error) = restart(state.inner()).await {
+            warn!("local server tray restart failed: {error}");
+        }
+        refresh_tray(&app);
+    });
+}
+
 // -- Tauri commands ----------------------------------------------------------
 
 #[tauri::command]
@@ -1077,8 +1174,8 @@ pub async fn local_server_update_config(
         && (previous.port != next.port
             || previous.data_dir != next.data_dir
             || previous.node_name != next.node_name
-            || (previous.bridge_upstream_url != next.bridge_upstream_url
-                && read_setup_file(&profile).is_some_and(|file| file.setup_required))
+            || previous.public_url != next.public_url
+            || previous.bridge_upstream_url != next.bridge_upstream_url
             || previous.upnp_enabled != next.upnp_enabled);
     if needs_restart {
         let result = restart(state).await;
@@ -1165,6 +1262,54 @@ mod tests {
         config = LocalServerConfig::for_profile(&profile);
         config.data_dir = String::new();
         assert!(config.validate().is_err());
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn public_url_is_normalized_and_validated() {
+        let profile = temp_profile("public-url");
+        let mut config = LocalServerConfig::for_profile(&profile);
+        assert!(config.public_url.is_none());
+
+        config.public_url = Some(" https://chat.example.org/ ".to_string());
+        config.normalize(&profile);
+        assert_eq!(
+            config.public_url.as_deref(),
+            Some("https://chat.example.org")
+        );
+        assert!(config.validate().is_ok());
+
+        config.public_url = Some("http://203.0.113.7:8088".to_string());
+        assert!(config.validate().is_ok());
+        config.public_url = Some("https://26.12.34.56:8088".to_string());
+        assert!(
+            config.validate().is_ok(),
+            "Radmin/Hamachi/Tailscale URLs are allowed"
+        );
+
+        for bad in [
+            "ftp://chat.example.org",
+            "chat.example.org",
+            "http://",
+            "https://user:pass@example.org",
+        ] {
+            config.public_url = Some(bad.to_string());
+            assert!(config.validate().is_err(), "{bad} must be rejected");
+        }
+
+        config.public_url = Some("https://example.org/".to_string());
+        assert!(config.validate().is_err(), "raw trailing slash is rejected");
+        config.normalize(&profile);
+        assert_eq!(config.public_url.as_deref(), Some("https://example.org"));
+        assert!(config.validate().is_ok());
+
+        config.public_url = Some("   ".to_string());
+        config.normalize(&profile);
+        assert!(config.public_url.is_none());
+
+        save_config(&profile, &config).expect("save");
+        let raw = std::fs::read_to_string(config_path(&profile)).expect("config json");
+        assert!(raw.contains("\"public_url\": null"));
         let _ = std::fs::remove_dir_all(&profile);
     }
 
