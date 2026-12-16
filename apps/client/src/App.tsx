@@ -30,7 +30,13 @@ import LoginScreen, { type AuthMode, type InviteCheck } from "./components/Login
 import NodeConnectScreen from "./components/NodeConnectScreen";
 import StartScreen from "./components/StartScreen";
 import CreateServerWizard from "./components/CreateServerWizard";
-import { canRunLocalServer, showStartScreen, type StartPath } from "./localServer";
+import {
+  LOCAL_SERVER_RECHECK_EVENT,
+  canRunLocalServer,
+  isNetworkConnectionError,
+  showStartScreen,
+  type StartPath,
+} from "./localServer";
 import SetupWizard, { type SetupAdminValues } from "./components/SetupWizard";
 import AndroidPermissionsWizard from "./components/AndroidPermissionsWizard";
 import NotificationOnboardingModal from "./components/NotificationOnboardingModal";
@@ -2201,7 +2207,11 @@ export default function App() {
       }
       await finishLogin(outcome.user);
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      setError(message);
+      if (isNetworkConnectionError(message)) {
+        window.dispatchEvent(new CustomEvent(LOCAL_SERVER_RECHECK_EVENT));
+      }
     } finally {
       setBusy(false);
     }
@@ -3511,6 +3521,7 @@ export default function App() {
         inviteRequired={inviteRequired}
         inviteCheck={inviteCheck}
         nodeName={pinnedNode?.nodeName ?? null}
+        nodeId={pinnedNode?.nodeId ?? null}
         nodeFingerprint={pinnedNode?.fingerprint ?? null}
         branding={pinnedNode?.branding}
         nodeUrl={pinnedNode?.url}

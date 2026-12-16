@@ -26,6 +26,12 @@ export interface LocalServerStatus {
   available: boolean;
   is_dev_build: boolean;
   binary_path: string | null;
+  /** Node id derived from `<data_dir>/node_identity.key` while stopped. */
+  local_node_id: string | null;
+  /** `node_identity.key` or `server.db` exists in the node data directory. */
+  data_dir_initialized: boolean;
+  /** Non-loopback IPv4 addresses of this PC (LAN + VPN interfaces). */
+  local_ips: string[];
   config: LocalServerConfig;
   running: boolean;
   pid: number | null;
@@ -179,19 +185,37 @@ export interface ReachabilityInfo {
  */
 // -- pre-login local server controls -----------------------------------------
 
-/** Loopback URL (current pinned node points at the embedded node on this PC). */
-export function isLocalServerUrl(url: string | null | undefined): boolean {
+/** Tauri event emitted by `local_server.rs` on start/stop/restart. */
+export const LOCAL_SERVER_STATUS_EVENT = "local-server-status-changed";
+/** Window event dispatched when a login/connect network error should re-check the node. */
+export const LOCAL_SERVER_RECHECK_EVENT = "svyaz-node-local-server-recheck";
+
+function hostOfUrl(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  } catch {
+    return "";
+  }
+}
+
+/** Loopback or one of this PC's LAN/VPN addresses. */
+export function isLocalServerUrl(
+  url: string | null | undefined,
+  localIps: string[] = [],
+): boolean {
   if (!url) return false;
   try {
     const parsed = new URL(url);
-    const host = parsed.hostname.toLowerCase();
-    return (
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (
       host === "localhost" ||
       host === "::1" ||
-      host === "[::1]" ||
       host === "0.0.0.0" ||
       host.startsWith("127.")
-    );
+    ) {
+      return true;
+    }
+    return localIps.some((ip) => ip.trim().toLowerCase().replace(/^\[|\]$/g, "") === host);
   } catch {
     return false;
   }
@@ -206,12 +230,50 @@ export function localServerStatusLabel(
   return "остановлен";
 }
 
-/** Show the «Мой сервер» bar when the node was enabled or the pinned node is local. */
+type QuickBarStatus = Pick<LocalServerStatus, "config"> &
+  Partial<
+    Pick<
+      LocalServerStatus,
+      | "running"
+      | "local_ips"
+      | "local_node_id"
+      | "data_dir_initialized"
+      | "lan_urls"
+      | "vpn_urls"
+    >
+  >;
+
+/**
+ * Show the «Мой сервер» bar when the embedded node is alive/enabled, or when the
+ * pinned node points to loopback / any LAN or VPN IP of this PC, or matches the
+ * local node identity/data directory even while the server is stopped.
+ */
 export function shouldShowLocalServerBar(
-  status: Pick<LocalServerStatus, "config"> | null | undefined,
+  status: QuickBarStatus | null | undefined,
   pinnedUrl: string | null | undefined,
+  pinnedNodeId?: string | null,
 ): boolean {
-  return Boolean(status && (status.config.enabled || isLocalServerUrl(pinnedUrl)));
+  if (!status) return false;
+  if (status.running === true || status.config.enabled) return true;
+  const localIps = [
+    ...(status.local_ips ?? []),
+    ...(status.lan_urls ?? []).map(hostOfUrl),
+    ...(status.vpn_urls ?? []).map(hostOfUrl),
+  ].filter(Boolean);
+  if (isLocalServerUrl(pinnedUrl, localIps)) return true;
+  if (pinnedNodeId && status.local_node_id && pinnedNodeId === status.local_node_id) {
+    return true;
+  }
+  if (status.data_dir_initialized === true) return true;
+  return false;
+}
+
+/** Was this login/connect failure a dead local node rather than bad credentials? */
+export function isNetworkConnectionError(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return /failed to fetch|connection refused|econnrefused|err_connection_refused|networkerror|load failed|fetch failed|connection reset|network request failed|не удалось связаться|сетевая ошибка/i.test(
+    message,
+  );
 }
 
 export interface PublicAccessInfo {

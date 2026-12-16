@@ -5,7 +5,10 @@
 // bridge, log tail) is available without signing in.
 
 import { useCallback, useEffect, useState } from "react";
+import { listen } from "../bridge";
 import {
+  LOCAL_SERVER_RECHECK_EVENT,
+  LOCAL_SERVER_STATUS_EVENT,
   canRunLocalServer,
   localServerRestart,
   localServerStart,
@@ -20,9 +23,11 @@ import LocalServerAccessBlock from "./LocalServerAccessBlock";
 
 export default function LocalServerQuickBar({
   pinnedUrl,
+  pinnedNodeId,
   onServerChanged,
 }: {
   pinnedUrl?: string | null;
+  pinnedNodeId?: string | null;
   onServerChanged?: () => Promise<void> | void;
 }) {
   const [status, setStatus] = useState<LocalServerStatus | null>(null);
@@ -45,8 +50,33 @@ export default function LocalServerQuickBar({
 
   useEffect(() => {
     void load();
-    const timer = window.setInterval(() => void load(), 5_000);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => void load(), 3_500);
+    const onFocus = () => void load();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    const onRecheck = () => void load();
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener(LOCAL_SERVER_RECHECK_EVENT, onRecheck);
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen(LOCAL_SERVER_STATUS_EVENT, () => {
+      if (!disposed) void load();
+    })
+      .then((off) => {
+        if (disposed) off();
+        else unlisten = off;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener(LOCAL_SERVER_RECHECK_EVENT, onRecheck);
+      unlisten?.();
+    };
   }, [load]);
 
   useEffect(() => {
@@ -54,7 +84,7 @@ export default function LocalServerQuickBar({
   }, [status?.config.port]);
 
   if (!canRunLocalServer()) return null;
-  if (!shouldShowLocalServerBar(status, pinnedUrl)) return null;
+  if (!shouldShowLocalServerBar(status, pinnedUrl, pinnedNodeId)) return null;
   const current = status!;
   const label = localServerStatusLabel(current);
 

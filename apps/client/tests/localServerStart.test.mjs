@@ -16,6 +16,7 @@ import {
   buildInstallCommand,
   formatUptime,
   isLocalServerUrl,
+  isNetworkConnectionError,
   localServerStatusLabel,
   localServerSupported,
   missingServerMessage,
@@ -196,11 +197,74 @@ test("pre-login local server bar shows for enabled nodes and loopback pins", () 
   assert.equal(isLocalServerUrl("http://192.168.1.5:8088"), false);
   assert.equal(isLocalServerUrl("https://chat.example.org"), false);
   assert.equal(isLocalServerUrl(null), false);
+  assert.equal(isLocalServerUrl("http://192.168.1.5:18088", ["192.168.1.5"]), true);
+  assert.equal(isLocalServerUrl("http://26.12.34.56:18088", ["26.12.34.56"]), true);
+  assert.equal(isLocalServerUrl("http://100.64.1.2:18088", ["10.0.0.2"]), false);
 
   assert.equal(localServerStatusLabel({ running: true, available: true, last_error: null }), "работает");
   assert.equal(localServerStatusLabel({ running: false, available: true, last_error: null }), "остановлен");
   assert.equal(localServerStatusLabel({ running: false, available: true, last_error: "boom" }), "ошибка");
   assert.equal(localServerStatusLabel({ running: false, available: false, last_error: null }), "ошибка");
+});
+
+test("stopped local server bar still shows for LAN URL, node_id match and data_dir", () => {
+  const config = {
+    enabled: false,
+    autostart_with_system: false,
+    data_dir: "",
+    port: 18088,
+    node_name: "Домашний узел",
+    upnp_enabled: true,
+    public_url: null,
+    bridge_upstream_url: null,
+  };
+  const nodeId = "svyaz1abcdefghijklmnopqrstuvwxyz";
+  const stopped = {
+    config,
+    running: false,
+    available: true,
+    last_error: null,
+    local_ips: ["192.168.1.77", "26.5.6.7"],
+    local_node_id: nodeId,
+    data_dir_initialized: false,
+    lan_urls: [],
+    vpn_urls: [],
+  };
+  // LAN URL of this PC even when local_server.json.enabled is false.
+  assert.equal(shouldShowLocalServerBar(stopped, "http://192.168.1.77:18088"), true);
+  // Radmin/Hamachi/Tailscale address of this PC.
+  assert.equal(shouldShowLocalServerBar(stopped, "http://26.5.6.7:18088"), true);
+  // Pinned node id matches the local node key while the server is stopped.
+  assert.equal(
+    shouldShowLocalServerBar(stopped, "https://my-public.example.org", nodeId),
+    true,
+  );
+  // Local node DB/key already exists in data_dir.
+  assert.equal(
+    shouldShowLocalServerBar({ ...stopped, data_dir_initialized: true }, "https://remote.example.org"),
+    true,
+  );
+  // A different remote node with fresh local data stays hidden.
+  assert.equal(
+    shouldShowLocalServerBar(stopped, "https://remote.example.org", "svyaz1zzzzzzzzzzzzzzzzzzzzzzzzzz"),
+    false,
+  );
+  // Running node is shown even before the URL is recognised.
+  assert.equal(shouldShowLocalServerBar({ ...stopped, running: true }, "https://remote.example.org"), true);
+
+  assert.equal(isNetworkConnectionError("Failed to fetch"), true);
+  assert.equal(isNetworkConnectionError("net::ERR_CONNECTION_REFUSED"), true);
+  assert.equal(isNetworkConnectionError("connection refused"), true);
+  assert.equal(isNetworkConnectionError("Неверный логин или пароль"), false);
+
+  const quickbar = readFileSync(join(srcDir, "components/LocalServerQuickBar.tsx"), "utf8");
+  assert.match(quickbar, /3_500/);
+  assert.match(quickbar, /LOCAL_SERVER_STATUS_EVENT/);
+  assert.match(quickbar, /LOCAL_SERVER_RECHECK_EVENT/);
+  assert.match(quickbar, /addEventListener\("focus"/);
+  assert.match(quickbar, /pinnedNodeId/);
+  const login = readFileSync(join(srcDir, "components/LoginScreen.tsx"), "utf8");
+  assert.match(login, /pinnedNodeId=\{nodeId\}/);
 });
 
 test("public access helpers explain internet, bridge, VPN and manual URLs", () => {

@@ -259,6 +259,10 @@ pub struct SetupFile {
     pub version: String,
 }
 
+/// Tauri event emitted whenever the supervisor starts/stops/restarts the node.
+/// The login screen listens to it for instant updates in addition to polling.
+pub const STATUS_CHANGED_EVENT: &str = "local-server-status-changed";
+
 /// Answer of `local_server_status`; the UI renders it as-is.
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalServerStatus {
@@ -266,6 +270,14 @@ pub struct LocalServerStatus {
     /// `true` for a debug/`cargo run` build where developer hints are allowed.
     pub is_dev_build: bool,
     pub binary_path: Option<String>,
+    /// Stable node id derived from `<data_dir>/node_identity.key` even while
+    /// the server is stopped (lets the login screen recognise its own node).
+    pub local_node_id: Option<String>,
+    /// `node_identity.key` or `server.db` already exists in the data directory.
+    pub data_dir_initialized: bool,
+    /// Non-loopback IPv4 addresses of this PC (LAN plus Radmin/Hamachi/Tailscale
+    /// interfaces), used to recognise a pinned LAN/VPN URL while stopped.
+    pub local_ips: Vec<String>,
     pub config: LocalServerConfig,
     pub running: bool,
     pub pid: Option<u32>,
@@ -300,10 +312,16 @@ pub struct LocalServerStatus {
 impl LocalServerStatus {
     fn stopped(config: LocalServerConfig, profile: &Path, binary: BinaryInfo) -> Self {
         let data_dir = config.data_dir_path(profile);
+        let local_node_id = read_local_node_id(&data_dir);
+        let data_dir_initialized =
+            data_dir.join("node_identity.key").is_file() || data_dir.join("server.db").is_file();
         Self {
             available: binary.available,
             is_dev_build: cfg!(debug_assertions),
             binary_path: binary.path,
+            local_node_id,
+            data_dir_initialized,
+            local_ips: local_ip_strings(),
             running: false,
             pid: None,
             uptime_secs: None,
@@ -604,6 +622,153 @@ fn lan_ipv4_addresses() -> Vec<Ipv4Addr> {
     out
 }
 
+fn base32_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in bytes {
+        buffer = (buffer << 8) | u32::from(*byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buffer >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize] as char);
+    }
+    out
+}
+
+/// Same commitment as `svyaz-server` (`crates/server/src/node.rs`): read the
+/// persisted Ed25519 seed and derive the public `svyaz1…` node id without
+/// creating or modifying anything in the data directory.
+fn read_local_node_id(data_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(data_dir.join("node_identity.key")).ok()?;
+    let bytes = hex::decode(raw.trim()).ok()?;
+    let seed: [u8; 32] = bytes.as_slice().try_into().ok()?;
+    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let public = signing.verifying_key().to_bytes();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"svyaz-node-id-v1");
+    hasher.update(&public);
+    let digest = hasher.finalize();
+    let encoded = base32_encode(&digest.as_bytes()[..16]).to_ascii_lowercase();
+    Some(format!("svyaz1{encoded}"))
+}
+
+#[cfg(unix)]
+fn interface_ipv4_addresses() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut current = head;
+        while !current.is_null() {
+            let ifa = &*current;
+            if !ifa.ifa_addr.is_null() {
+                let addr = &*ifa.ifa_addr;
+                if addr.sa_family as i32 == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+            current = ifa.ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn interface_ipv4_addresses() -> Vec<Ipv4Addr> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_SKIP_FRIENDLY_NAME
+        | GAA_FLAG_SKIP_MULTICAST;
+    let mut size: u32 = 15 * 1024;
+    let mut buffer: Vec<u64> = vec![0; (size as usize).div_ceil(8)];
+    let result = loop {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if rc == ERROR_BUFFER_OVERFLOW {
+            buffer.resize((size as usize).div_ceil(8), 0);
+            continue;
+        }
+        break rc;
+    };
+    if result != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let mut current = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !current.is_null() {
+            let adapter = &*current;
+            let mut unicast = adapter.FirstUnicastAddress;
+            while !unicast.is_null() {
+                let entry = &*unicast;
+                let sockaddr = entry.Address.lpSockaddr;
+                if !sockaddr.is_null() && (*sockaddr).sa_family == AF_INET {
+                    let sin = &*sockaddr.cast::<SOCKADDR_IN>();
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+                unicast = entry.Next;
+            }
+            current = adapter.Next;
+        }
+    }
+    out
+}
+
+#[cfg(not(any(unix, windows)))]
+fn interface_ipv4_addresses() -> Vec<Ipv4Addr> {
+    Vec::new()
+}
+
+fn local_ip_strings() -> Vec<String> {
+    let mut ips = lan_ipv4_addresses();
+    for ip in interface_ipv4_addresses() {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    let mut out = Vec::new();
+    for ip in ips {
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() {
+            continue;
+        }
+        let text = ip.to_string();
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
 async fn fetch_network(port: u16) -> Option<NetworkAnswer> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(1_500))
@@ -648,7 +813,11 @@ fn running_pid(state: &LocalServerState) -> (Option<u32>, Option<String>) {
         Ok(Some(status)) => {
             *guard = None;
             *lock(&state.started_at) = None;
-            (None, Some(format!("узел завершился ({status})")))
+            // The process was stopped externally (Task Manager, killed child):
+            // the node is simply stopped, not a configuration error. Keep the
+            // bar's «остановлен» + «Запустить» state instead of an error badge.
+            warn!("local server: process exited ({status})");
+            (None, None)
         }
         Err(error) => (Some(child.id()), Some(error.to_string())),
     }
@@ -757,11 +926,17 @@ pub async fn status(state: &LocalServerState) -> Result<LocalServerStatus, Strin
         status.setup_required = file.setup_required && file.setup_token.is_some();
         status.setup_link = setup_link(file);
         status.node_id = Some(file.node_id.clone());
+        if status.local_node_id.is_none() {
+            status.local_node_id = Some(file.node_id.clone());
+        }
         status.node_name = Some(file.node_name.clone());
         status.node_version = Some(file.version.clone());
         if !file.url.trim().is_empty() {
             status.lan_urls = vec![file.url.clone()];
         }
+    }
+    if status.node_id.is_none() {
+        status.node_id = status.local_node_id.clone();
     }
     if status.running {
         if let Some(network) = fetch_network(config.port).await {
@@ -1035,7 +1210,15 @@ pub fn spawn_autostart(app: tauri::AppHandle) {
             warn!("local server autostart failed: {error}");
         }
         refresh_tray(&app);
+        notify_status_changed(&app);
     });
+}
+
+/// Notify the login/settings UI that the supervisor state changed. Fire-and-forget:
+/// the event is only a hint to re-read `local_server_status`.
+fn notify_status_changed(app: &tauri::AppHandle) {
+    use tauri::Emitter;
+    let _ = app.emit(STATUS_CHANGED_EVENT, ());
 }
 
 /// Tray menu line that reports the embedded node (stage 1C). It is its own
@@ -1086,6 +1269,7 @@ pub fn spawn_tray_start(app: tauri::AppHandle) {
             warn!("local server tray start failed: {error}");
         }
         refresh_tray(&app);
+        notify_status_changed(&app);
     });
 }
 
@@ -1099,6 +1283,7 @@ pub fn spawn_tray_restart(app: tauri::AppHandle) {
             warn!("local server tray restart failed: {error}");
         }
         refresh_tray(&app);
+        notify_status_changed(&app);
     });
 }
 
@@ -1120,6 +1305,7 @@ pub async fn local_server_start(
 ) -> Result<LocalServerStatus, String> {
     let result = start(state.inner()).await;
     refresh_tray(&app);
+    notify_status_changed(&app);
     result
 }
 
@@ -1132,6 +1318,7 @@ pub async fn local_server_stop(
     stop(state).await?;
     *lock(&state.last_error) = None;
     refresh_tray(&app);
+    notify_status_changed(&app);
     status(state).await
 }
 
@@ -1149,6 +1336,7 @@ pub async fn local_server_restart(
 ) -> Result<LocalServerStatus, String> {
     let result = restart(state.inner()).await;
     refresh_tray(&app);
+    notify_status_changed(&app);
     result
 }
 
@@ -1180,8 +1368,10 @@ pub async fn local_server_update_config(
     if needs_restart {
         let result = restart(state).await;
         refresh_tray(&app);
+        notify_status_changed(&app);
         return result;
     }
+    notify_status_changed(&app);
     status(state).await
 }
 
@@ -1414,6 +1604,38 @@ mod tests {
         assert_eq!(find_server_binary_in(std::slice::from_ref(&first)), None);
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn local_node_identity_and_data_dir_are_recognised_while_stopped() {
+        let profile = temp_profile("local-node-id");
+        let config = LocalServerConfig::for_profile(&profile);
+        let data_dir = config.data_dir_path(&profile);
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        assert!(read_local_node_id(&data_dir).is_none());
+        std::fs::write(
+            data_dir.join("node_identity.key"),
+            format!("{}\n", "07".repeat(32)),
+        )
+        .expect("key file");
+        let id = read_local_node_id(&data_dir).expect("derived node id");
+        assert_eq!(id.len(), 32, "svyaz1 + 26 base32 chars");
+        assert!(id.starts_with("svyaz1"));
+        assert!(id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        let status = LocalServerStatus::stopped(
+            config,
+            &profile,
+            BinaryInfo {
+                path: None,
+                available: false,
+            },
+        );
+        assert!(status.data_dir_initialized);
+        assert_eq!(status.local_node_id.as_deref(), Some(id.as_str()));
+        assert!(status.node_id.is_none());
+        let _ = std::fs::remove_dir_all(&profile);
     }
 
     #[test]

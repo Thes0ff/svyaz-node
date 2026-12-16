@@ -7,6 +7,7 @@ import BrandLogo from "./BrandLogo";
 import NodePackSummary from "./NodePackSummary";
 import LocalServerQuickBar from "./LocalServerQuickBar";
 import { invoke, isTauri } from "../bridge";
+import { isNetworkConnectionError, LOCAL_SERVER_RECHECK_EVENT } from "../localServer";
 import type { ProfileInfo } from "../types";
 import {
   NodeSetupError,
@@ -150,7 +151,11 @@ export default function NodeConnectScreen({
         setBrowserOpenUrl(url);
       }
     } catch (err) {
-      setError(errorText(err));
+      const message = errorText(err);
+      setError(message);
+      if (isNetworkConnectionError(message)) {
+        window.dispatchEvent(new CustomEvent(LOCAL_SERVER_RECHECK_EVENT));
+      }
       if (!isTauri()) {
         const profile = await invoke<ProfileInfo>("engine_info").catch(() => null);
         const currentOrigin = parseNodeAddress(profile?.server_url ?? "");
@@ -296,6 +301,7 @@ export default function NodeConnectScreen({
         </div>
         <LocalServerQuickBar
           pinnedUrl={result?.url ?? pinned?.url ?? null}
+          pinnedNodeId={pinned?.nodeId ?? result?.info.node_id ?? null}
           onServerChanged={onLocalServerChanged}
         />
         {!result && (

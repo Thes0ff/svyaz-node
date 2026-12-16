@@ -76,6 +76,7 @@ export default function LoginScreen({
   inviteCheck,
   nodeName,
   nodeUrl,
+  nodeId,
   nodeFingerprint,
   branding,
   policies,
@@ -111,6 +112,7 @@ export default function LoginScreen({
   inviteCheck: InviteCheck;
   nodeName: string | null;
   nodeUrl?: string;
+  nodeId?: string | null;
   nodeFingerprint: string | null;
   branding?: Branding;
   policies?: PublicPolicies;
@@ -231,6 +233,7 @@ export default function LoginScreen({
 
         <LocalServerQuickBar
           pinnedUrl={nodeUrl}
+          pinnedNodeId={nodeId}
           onServerChanged={onLocalServerChanged}
         />
 

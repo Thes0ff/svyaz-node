@@ -26,7 +26,10 @@ async function loadDispatch(): Promise<Dispatch> {
 
 /** True when the page is hosted by the Tauri shell rather than a browser tab. */
 export function isTauri(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
 }
 
 /** Browser engine instance (only after the web build has loaded it). */
