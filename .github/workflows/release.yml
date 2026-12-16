@@ -15,9 +15,9 @@ name: Release
 # files land in the Actions run, so the manifest and the checksums can be
 # reviewed before tagging.
 #
-# Forks without signing secrets must not fail: the desktop and Android jobs are
-# skipped unless the corresponding secret is configured (`env` is readable in a
-# job-level `if`, the `secrets` context is not).
+# Forks without signing secrets must not fail: the `prepare` job exposes secret
+# presence as job outputs (job-level `if` cannot read `secrets` or `env`), and
+# desktop/Android are skipped when their signing material is missing.
 
 on:
   push:
@@ -37,6 +37,21 @@ env:
   ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
 
 jobs:
+  prepare:
+    name: Detect signing secrets
+    runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.check.outputs.desktop }}
+      android: ${{ steps.check.outputs.android }}
+    steps:
+      - id: check
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then echo "desktop=true" >> "$GITHUB_OUTPUT"; else echo "desktop=false" >> "$GITHUB_OUTPUT"; fi
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then echo "android=true" >> "$GITHUB_OUTPUT"; else echo "android=false" >> "$GITHUB_OUTPUT"; fi
+
   server:
     name: Server ${{ matrix.asset }}
     runs-on: ubuntu-latest
@@ -101,8 +116,8 @@ jobs:
 
   desktop:
     name: Desktop ${{ matrix.os }}
-    needs: [web]
-    if: ${{ env.TAURI_SIGNING_PRIVATE_KEY != '' }}
+    needs: [prepare, web]
+    if: ${{ needs.prepare.outputs.desktop == 'true' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -187,8 +202,8 @@ jobs:
 
   android:
     name: Android APK
-    needs: [web]
-    if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' }}
+    needs: [prepare, web]
+    if: ${{ needs.prepare.outputs.android == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
