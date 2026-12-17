@@ -3606,6 +3606,7 @@ dependencies = [
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "igd-next",

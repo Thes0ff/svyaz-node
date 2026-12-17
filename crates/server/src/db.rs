@@ -4891,6 +4891,95 @@ impl Db {
         Ok(seq)
     }
 
+    /// The message id is the submit deduplication marker. Publish it only with
+    /// its media reference and every delivery, including the origin's echo.
+    pub(crate) fn commit_group_submit(
+        &self,
+        sender: &str,
+        payload: &crate::federation::GroupFanoutPayload,
+        now: i64,
+    ) -> DbResult<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut fanout = payload.clone();
+        let id = &payload.message_id;
+        let chat = &payload.chat_id;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+        let media_id = match (&payload.media, &payload.media_origin_id) {
+            (Some(media), Some(origin)) => {
+                let info = MediaInfo {
+                    media_id: uuid::Uuid::new_v4().to_string(),
+                    kind: media.kind,
+                    mime: media.mime.clone(),
+                    size_bytes: media.size_bytes,
+                    sha256: media.sha256.clone(),
+                    width: media.width,
+                    height: media.height,
+                    duration_ms: media.duration_ms,
+                };
+                Self::insert_remote_media_tx(
+                    &tx,
+                    &info,
+                    id,
+                    chat,
+                    sender,
+                    payload
+                        .media_origin_node_id
+                        .as_ref()
+                        .unwrap_or(&payload.sender_node_id),
+                    origin,
+                    media.blake3.as_deref(),
+                    payload.created_at,
+                )?;
+                Some(info.media_id)
+            }
+            _ => None,
+        };
+        let envelope = payload
+            .e2e
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| DbError::Invalid(e.to_string()))?;
+        fanout.seq = Self::insert_federated_group_message_tx(
+            &tx,
+            id,
+            chat,
+            sender,
+            MessageKind::from_str_opt(&payload.kind).unwrap_or(MessageKind::Text),
+            None,
+            media_id.as_deref(),
+            envelope.as_deref(),
+            payload.created_at,
+            payload.reply_to_message_id.as_deref(),
+            payload.thread_root_id.as_deref(),
+            None,
+        )?;
+        let json = serde_json::to_string(&fanout).map_err(|e| DbError::Invalid(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO federation_outbox
+                (event_id, target_node_id, event_type, payload_json, next_retry_at, created_at)
+             SELECT DISTINCT ?1, u.remote_node_id, ?2, ?3, ?4, ?4
+             FROM chat_members m JOIN users u ON u.id = m.user_id
+             WHERE m.chat_id = ?5 AND u.remote_node_id IS NOT NULL",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                crate::federation::EVENT_GROUP_FANOUT,
+                json,
+                now,
+                chat
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Stage 3A: insert a message with the sequence number chosen by the group
     /// owner. `canonical_seq = Some(seq)` stores exactly the owner's number (the
     /// fanout path); `None` means this node *is* the owner and assigns the next
@@ -4946,21 +5035,15 @@ impl Db {
         thread_root_id: Option<&str>,
         canonical_seq: Option<i64>,
     ) -> DbResult<i64> {
-        let next_seq = match canonical_seq {
-            Some(seq) => seq,
-            None => tx.query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages
-                  WHERE chat_id = ?1 AND id <> ?2",
-                params![chat_id, id],
-                |r| r.get(0),
-            )?,
-        };
         let existing: Option<i64> = tx
             .query_row("SELECT seq FROM messages WHERE id = ?1", params![id], |r| {
                 r.get(0)
             })
             .optional()?;
-        if existing.is_some() {
+        if let Some(seq) = existing {
+            let Some(next_seq) = canonical_seq else {
+                return Ok(seq);
+            };
             // The origin stored an optimistic copy before submitting it; moving
             // it onto the owner's seq is what makes all nodes converge.
             tx.execute(
@@ -4969,6 +5052,14 @@ impl Db {
             )?;
             return Ok(next_seq);
         }
+        let next_seq = match canonical_seq {
+            Some(seq) => seq,
+            None => tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE chat_id = ?1",
+                [chat_id],
+                |r| r.get(0),
+            )?,
+        };
         tx.execute(
             "INSERT INTO messages
                 (id, chat_id, sender_id, seq, kind, body, media_id, e2e_envelope, created_at,
@@ -5701,7 +5792,31 @@ impl Db {
         remote_blake3: Option<&str>,
         created_at: i64,
     ) -> DbResult<()> {
-        let conn = self.conn();
+        Self::insert_remote_media_tx(
+            &self.conn(),
+            media,
+            message_id,
+            chat_id,
+            sender_id,
+            remote_node_id,
+            remote_media_id,
+            remote_blake3,
+            created_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_remote_media_tx(
+        conn: &Connection,
+        media: &MediaInfo,
+        message_id: &str,
+        chat_id: &str,
+        sender_id: &str,
+        remote_node_id: &str,
+        remote_media_id: &str,
+        remote_blake3: Option<&str>,
+        created_at: i64,
+    ) -> DbResult<()> {
         conn.execute(
             "INSERT INTO media_blobs
                 (media_id, message_id, chat_id, sender_id, type, mime, size_bytes, tmp_path,
@@ -6913,6 +7028,22 @@ impl Db {
         Ok(())
     }
 
+    /// Retry the original ciphertext and event id only. Acknowledged or still
+    /// pending deliveries must not be duplicated or have their backoff reset.
+    pub(crate) fn retry_intro(&self, chat: &str, message: &str, now: i64) -> DbResult<()> {
+        self.conn().execute(
+            "UPDATE federation_outbox SET status = 'pending', next_retry_at = ?1,
+                attempts = 0, last_error = NULL,
+                payload_json = json_set(payload_json, '$.pow', json((SELECT request_pow FROM chats WHERE id = ?2)))
+             WHERE event_type = 'dm.message' AND status = 'dead'
+               AND json_extract(payload_json, '$.message_id') = ?3
+               AND target_node_id IN (SELECT u.remote_node_id FROM users u
+                 JOIN chat_members m ON m.user_id = u.id WHERE m.chat_id = ?2)",
+            params![now, chat, message],
+        )?;
+        Ok(())
+    }
+
     pub fn set_chat_request_pow(&self, chat_id: &str, pow: Option<&str>) -> DbResult<()> {
         let conn = self.conn();
         conn.execute(
@@ -7211,6 +7342,81 @@ fn map_message(r: &Row<'_>) -> rusqlite::Result<MessageDto> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave3b_submit_atomic() {
+        let db = Db::open_in_memory().unwrap();
+        let chat = db.create_group_chat("test").unwrap();
+        let mut sender = String::new();
+        for node in ["a", "b"] {
+            let user = db
+                .ensure_remote_user(node, "alice", "Alice", None, node, "", 1)
+                .unwrap();
+            db.add_chat_member(&chat, &user.id).unwrap();
+            sender = user.id;
+        }
+        let payload = serde_json::from_value(serde_json::json!({
+            "chat_id": chat, "owner_node_id": "owner", "seq": 0, "message_id": "m",
+            "sender_node_id": "b", "sender_username": "alice", "kind": "text", "created_at": 1
+        }))
+        .unwrap();
+        db.conn().execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON federation_outbox
+            WHEN (SELECT count(*) FROM federation_outbox) = 1 BEGIN SELECT RAISE(ABORT,'fail'); END;").unwrap();
+        let submit = || db.commit_group_submit(&sender, &payload, 1);
+        assert!(submit().is_err());
+        assert!(db.message_by_id("m").unwrap().is_none());
+        assert!(db.federation_outbox_due(1, 5).unwrap().is_empty());
+        db.conn().execute_batch("DROP TRIGGER fail_second").unwrap();
+        assert!(submit().unwrap());
+        assert!(!submit().unwrap());
+        let rows = db.federation_outbox_due(1, 5).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let data: serde_json::Value = serde_json::from_str(&row.payload_json).unwrap();
+            assert_eq!(data["seq"], db.message_by_id("m").unwrap().unwrap().seq);
+        }
+    }
+
+    #[test]
+    fn wave3b_owner_seq() {
+        let db = Db::open_in_memory().unwrap();
+        let chat = db.create_group_chat("test").unwrap();
+        let user = db.get_or_create_user("alice").unwrap();
+        db.add_chat_member(&chat, &user.id).unwrap();
+        let insert = |id| {
+            db.insert_message(
+                id,
+                &chat,
+                &user.id,
+                MessageKind::Text,
+                Some("text"),
+                None,
+                None,
+                1,
+                None,
+            )
+            .unwrap()
+        };
+        let first = insert("first");
+        insert("second");
+        let seq = db
+            .insert_federated_group_message(
+                "first",
+                &chat,
+                &user.id,
+                MessageKind::Text,
+                Some("text"),
+                None,
+                None,
+                1,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(seq, first);
+        assert_eq!(db.message_seq(&chat, "first").unwrap(), Some(first));
+    }
 
     #[test]
     fn wave2b_inbox_atomic_with_message() {

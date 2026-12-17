@@ -540,24 +540,23 @@ impl RelayStore {
     }
 
     /// Store a blob fetched from a peer into the local store and arm the acks of
-    /// every local device that still needs it. Returns the computed BLAKE3 root.
+    /// every local device that still needs it. The caller verified the file.
     pub fn cache_remote_blob(
         &self,
         media_id: &str,
-        bytes: &[u8],
+        source: &Path,
         recipients: &[(String, String)],
-    ) -> DbResult<String> {
+    ) -> DbResult<()> {
         // A losing fetch must never overwrite or unlink the winner's file.
         let _publication = self.publication.write().unwrap_or_else(|e| e.into_inner());
-        let hash = blake3::hash(bytes).to_hex().to_string();
         let location = self.db.media_location(media_id)?;
         match location.as_ref().map(|row| row.1.as_str()) {
-            Some("relay") => return Ok(hash),
+            Some("relay") => return Ok(()),
             Some("remote") => {}
             _ => return Err(DbError::Gone(format!("media {media_id}"))),
         }
         self.blobs
-            .put_blocking(media_id, bytes)
+            .put_file_blocking(media_id, source)
             .map_err(map_blob_error)?;
         let path = self.blob_path(media_id);
         if let Err(error) = self.db.mark_remote_media_cached(
@@ -571,7 +570,7 @@ impl RelayStore {
                 .map_err(map_blob_error)?;
             return Err(error);
         }
-        Ok(hash)
+        Ok(())
     }
 
     /// A peer node confirmed it stored the blob. Delivery no longer unlinks the
@@ -1196,8 +1195,10 @@ mod tests {
         .unwrap();
         db.delete_message_for_all(&uploaded.message.id).unwrap();
         let id = &media.media_id;
+        let late = _dir.path().join("late");
+        std::fs::write(&late, b"late").unwrap();
         assert!(relay
-            .cache_remote_blob(id, b"late", &[("device".into(), bob)])
+            .cache_remote_blob(id, &late, &[("device".into(), bob)])
             .is_err());
         assert!(!relay.blob_path(id).exists());
         assert_ne!(db.media_location(id).unwrap().unwrap().1, "relay");

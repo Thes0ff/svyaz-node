@@ -746,6 +746,12 @@ pub enum FederationError {
     Network(String),
     #[error("узел {base_url} ответил ошибкой {status}")]
     BadStatus { base_url: String, status: u16 },
+    #[error("узел {base_url} временно недоступен: {status}")]
+    TemporaryStatus {
+        base_url: String,
+        status: u16,
+        retry_ms: u64,
+    },
     #[error("ответ /api/node/info не прошёл проверку: {0}")]
     InvalidNodeInfo(String),
     #[error("node_id не соответствует публичному ключу")]
@@ -1501,6 +1507,90 @@ fn backoff_ms(base_ms: u64, attempts: i64) -> u64 {
         .min(3_600_000)
 }
 
+fn delivery_error(
+    base_url: String,
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+) -> FederationError {
+    if !matches!(status, 408 | 425 | 429 | 500..=599) {
+        return FederationError::BadStatus { base_url, status };
+    }
+    let retry_ms = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.parse::<u64>()
+                .ok()
+                .map(|s| s.saturating_mul(1000))
+                .or_else(|| {
+                    let at = httpdate::parse_http_date(v).ok()?;
+                    Some(
+                        at.duration_since(std::time::SystemTime::now())
+                            .ok()?
+                            .as_millis() as u64,
+                    )
+                })
+        })
+        .unwrap_or(0);
+    FederationError::TemporaryStatus {
+        base_url,
+        status,
+        retry_ms,
+    }
+}
+
+fn retry_delay(error: &FederationError, backoff: u64) -> Option<u64> {
+    match error {
+        FederationError::TemporaryStatus { retry_ms, .. } => Some(backoff.max(*retry_ms)),
+        FederationError::BadStatus {
+            status: 400..=499, ..
+        } => None,
+        _ => Some(backoff),
+    }
+}
+
+/// Refresh only a previously validated introduction. Bound CPU work per attempt
+/// and never use an untrusted difficulty as a loop bound.
+async fn refresh_intro_pow(
+    payload: &mut Value,
+    target: &str,
+    required: u32,
+    retry: bool,
+) -> Result<(), FederationError> {
+    let Some(raw) = payload.get("pow").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let mut stamp: PowStamp = serde_json::from_value(raw.clone())
+        .map_err(|e| FederationError::PowInvalid(e.to_string()))?;
+    let now = now_ms();
+    if !retry && now.abs_diff(stamp.timestamp) < (POW_CLOCK_SKEW_MS - 30_000) as u64 {
+        return Ok(());
+    }
+    let field = |key: &str| payload[key].as_str().ok_or(FederationError::PowRequired);
+    let sender = format!("{}@{}", field("sender_username")?, field("sender_node_id")?);
+    let recipient = format!("{}@{target}", field("recipient_username")?);
+    stamp.timestamp = now;
+    stamp.difficulty = required.clamp(1, 32);
+    let fresh = tokio::task::spawn_blocking(move || {
+        let prefix = uuid::Uuid::new_v4();
+        for i in 0..4_194_304 {
+            stamp.nonce = format!("{prefix}-{i}");
+            let input = PowStamp::payload(&sender, &recipient, now, &stamp.nonce);
+            let digest = blake3::hash(input.as_bytes());
+            let mut first = [0; 4];
+            first.copy_from_slice(&digest.as_bytes()[..4]);
+            if u32::from_be_bytes(first).leading_zeros() >= stamp.difficulty {
+                return Ok(stamp);
+            }
+        }
+        Err(FederationError::PowInvalid("refresh budget".into()))
+    })
+    .await
+    .map_err(|e| FederationError::Internal(e.to_string()))??;
+    payload["pow"] = serde_json::json!(fresh);
+    Ok(())
+}
+
 /// Deliver one queued event now. Shared by the worker and the admin “test
 /// event” path so both use the same signing and error handling.
 pub async fn deliver_outbox_event(
@@ -1515,7 +1605,16 @@ pub async fn deliver_outbox_event(
     if peer.trust_state == TRUST_BLOCKED {
         return Err(FederationError::Blocked(peer.node_id));
     }
-    let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
+    let mut payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
+    if row.event_type == EVENT_DM_MESSAGE {
+        refresh_intro_pow(
+            &mut payload,
+            &row.target_node_id,
+            state.config.pow_difficulty_bits,
+            row.attempts > 0,
+        )
+        .await?;
+    }
     let envelope = FederationEventEnvelope {
         event_id: row.event_id.clone(),
         event_type: row.event_type.clone(),
@@ -1541,10 +1640,11 @@ pub async fn deliver_outbox_event(
         .await
         .map_err(|e| FederationError::Network(e.to_string()))?;
     if !response.status().is_success() {
-        return Err(FederationError::BadStatus {
-            base_url: peer.base_url,
-            status: response.status().as_u16(),
-        });
+        return Err(delivery_error(
+            peer.base_url,
+            response.status().as_u16(),
+            response.headers(),
+        ));
     }
     Ok(())
 }
@@ -2064,13 +2164,40 @@ pub async fn fetch_user_keys(
     Ok(keys)
 }
 
-/// Download a relay blob from the node that owns it. Only the bytes and the
-/// advertised BLAKE3 root travel; the caller verifies the hash before caching.
+async fn stream_blob(
+    mut response: reqwest::Response,
+    dir: &std::path::Path,
+    limit: u64,
+) -> Result<(tempfile::TempPath, String), FederationError> {
+    use tokio::io::AsyncWriteExt;
+    let io_error = |e: std::io::Error| FederationError::Internal(e.to_string());
+    let (file, path) = tempfile::NamedTempFile::new_in(dir)
+        .map_err(io_error)?
+        .into_parts();
+    let mut out = tokio::fs::File::from_std(file);
+    let mut hasher = blake3::Hasher::new();
+    let mut remaining = limit;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| FederationError::Network(e.to_string()))?
+    {
+        remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
+            FederationError::Network("полученный файл больше допустимого размера".into())
+        })?;
+        hasher.update(&chunk);
+        out.write_all(&chunk).await.map_err(io_error)?;
+    }
+    out.flush().await.map_err(io_error)?;
+    Ok((path, hasher.finalize().to_hex().to_string()))
+}
+
+/// The caller checks both roots before moving the temporary file into BlobStore.
 pub async fn fetch_blob(
     state: &AppState,
     peer: &FederationPeer,
     media_id: &str,
-) -> Result<(Vec<u8>, Option<String>), FederationError> {
+) -> Result<(tempfile::TempPath, String, Option<String>), FederationError> {
     enforce_outbound_policy(state, peer)?;
     let path = format!("{BLOBS_PATH}/{media_id}");
     let headers = sign_s2s_request(&state.node, "GET", &path, b"", &state.advertised_url());
@@ -2093,11 +2220,13 @@ pub async fn fetch_blob(
         .get("x-media-blake3")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| FederationError::Network(e.to_string()))?;
-    Ok((bytes.to_vec(), blake3))
+    let (file, actual) = stream_blob(
+        response,
+        &state.relay.uploads_dir(),
+        messeger_shared::MAX_MEDIA_BYTES,
+    )
+    .await?;
+    Ok((file, actual, blake3))
 }
 
 /// Tell the owning node that this node stored the blob, so its Zero-Server
@@ -2171,12 +2300,11 @@ pub fn spawn(state: Arc<AppState>) {
                     Err(error) => {
                         let attempts = row.attempts + 1;
                         let message = error.to_string();
-                        let rejected = matches!(
+                        let delay = retry_delay(
                             &error,
-                            FederationError::BadStatus { status: code, .. }
-                                if (400..500).contains(code)
+                            backoff_ms(state.config.federation_outbox_retry_base_ms, attempts),
                         );
-                        if rejected {
+                        if delay.is_none() {
                             if let Err(mark_error) = state.db.mark_federation_outbox_dead(
                                 &row.event_id,
                                 &row.target_node_id,
@@ -2214,9 +2342,8 @@ pub fn spawn(state: Arc<AppState>) {
                                 row.event_id, row.target_node_id
                             );
                         } else {
-                            let next_retry_at = now_ms()
-                                + backoff_ms(state.config.federation_outbox_retry_base_ms, attempts)
-                                    as i64;
+                            let next_retry_at =
+                                now_ms().saturating_add_unsigned(delay.unwrap_or_default());
                             if let Err(mark_error) = state.db.mark_federation_outbox_failed(
                                 &row.event_id,
                                 &row.target_node_id,
@@ -2430,6 +2557,79 @@ pub fn queue_test_event(
 mod tests {
     use super::*;
     use crate::node::NodeIdentity;
+
+    #[test]
+    fn wave3b_retry_after() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", "17".parse().unwrap());
+        for code in [408, 429, 503] {
+            let error = delivery_error("peer".into(), code, &headers);
+            assert_eq!(retry_delay(&error, 200), Some(17_000));
+        }
+        assert_eq!(
+            retry_delay(&delivery_error("peer".into(), 403, &headers), 200),
+            None
+        );
+        headers.clear();
+        assert_eq!(
+            retry_delay(&delivery_error("peer".into(), 429, &headers), 200),
+            Some(200)
+        );
+    }
+
+    #[tokio::test]
+    async fn wave3b_refresh_pow() {
+        let mut payload = serde_json::json!({"message_id":"intro", "sender_username":"alice",
+            "sender_node_id":"a", "recipient_username":"bob", "pow": {"timestamp":1,"difficulty":8,"nonce":"old"}});
+        refresh_intro_pow(&mut payload, "b", 8, false)
+            .await
+            .unwrap();
+        let stamp: PowStamp = serde_json::from_value(payload["pow"].clone()).unwrap();
+        assert_eq!(payload["message_id"], "intro");
+        assert!(now_ms().abs_diff(stamp.timestamp) < POW_CLOCK_SKEW_MS as u64);
+        assert!(leading_zero_bits(&pow_digest("alice@a", "bob@b", &stamp)) >= 8);
+
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let alice = db.get_or_create_user("alice").unwrap();
+        let bob = db
+            .ensure_remote_user("b", "bob", "Bob", None, "b", "", 1)
+            .unwrap();
+        let chat = db.get_or_create_direct_chat(&alice.id, &bob.id).unwrap();
+        db.set_chat_request_pow(&chat, Some(&payload["pow"].to_string()))
+            .unwrap();
+        db.enqueue_federation_event(
+            "event",
+            "b",
+            EVENT_DM_MESSAGE,
+            r#"{"message_id":"intro"}"#,
+            1,
+            1,
+        )
+        .unwrap();
+        db.mark_federation_outbox_dead("event", "b", 1, "403")
+            .unwrap();
+        db.retry_intro(&chat, "other", 2).unwrap();
+        assert!(db.federation_outbox_due(2, 2).unwrap().is_empty());
+        db.retry_intro(&chat, "intro", 2).unwrap();
+        let rows = db.federation_outbox_due(2, 2).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_id, "event");
+        let retried: Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(retried["pow"], payload["pow"]);
+    }
+
+    #[tokio::test]
+    async fn wave3b_stream_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let response = || reqwest::Response::from(axum::http::Response::new(vec![7u8; 100_000]));
+        assert!(stream_blob(response(), dir.path(), 99_999).await.is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        let (file, hash) = stream_blob(response(), dir.path(), 100_000).await.unwrap();
+        assert_eq!(hash, blake3::hash(&[7; 100_000]).to_hex().to_string());
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 100_000);
+        drop(file);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
 
     #[test]
     fn mode_parser_accepts_the_documented_values() {

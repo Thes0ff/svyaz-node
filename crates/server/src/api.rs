@@ -1177,7 +1177,9 @@ fn federation_api_error(error: federation::FederationError) -> ApiError {
         F::UnsupportedEvent(_) => (StatusCode::BAD_REQUEST, "federation_unsupported_event"),
         F::InvalidUrl(_) => (StatusCode::BAD_REQUEST, "federation_invalid_url"),
         F::PrivateAddress(_) => (StatusCode::BAD_REQUEST, "federation_private_address"),
-        F::Network(_) | F::BadStatus { .. } => (StatusCode::BAD_GATEWAY, "federation_unreachable"),
+        F::Network(_) | F::BadStatus { .. } | F::TemporaryStatus { .. } => {
+            (StatusCode::BAD_GATEWAY, "federation_unreachable")
+        }
         F::RemoteUnreachable(_) => (StatusCode::BAD_GATEWAY, "remote_node_unreachable"),
         F::RemoteRejected { .. } => (StatusCode::BAD_GATEWAY, "remote_node_rejected"),
         F::InvalidNodeInfo(_)
@@ -4434,28 +4436,35 @@ fn fanout_group_message(
     for node in group_remote_nodes(state, chat_id)? {
         enqueue_group_event(state, &node, federation::EVENT_GROUP_FANOUT, &payload)?;
     }
-    // Local members get the same live frame; a system line carries plaintext
-    // only for membership events, never for user content. The local API path
-    // already delivered its own frame, so it asks not to repeat it.
     if notify_local {
-        for member in group_local_members(state, chat_id)? {
-            state.hub.send(
+        notify_group_message(state, chat_id, message, &sender_display_name)?;
+    }
+    Ok(())
+}
+
+fn notify_group_message(
+    state: &Arc<AppState>,
+    chat_id: &str,
+    message: &MessageDto,
+    sender_display_name: &str,
+) -> Result<(), ApiError> {
+    for member in group_local_members(state, chat_id)? {
+        state.hub.send(
+            &member,
+            &ServerEvent::NewMessage {
+                message: message.clone(),
+                chat: chat_session_chat(state, chat_id, &member),
+            },
+        );
+        if message.kind != MessageKind::System {
+            push_offline(
+                state,
                 &member,
-                &ServerEvent::NewMessage {
-                    message: message.clone(),
-                    chat: chat_session_chat(state, chat_id, &member),
-                },
+                PushKind::Message,
+                chat_id,
+                sender_display_name,
             );
-            if message.kind != MessageKind::System {
-                push_offline(
-                    state,
-                    &member,
-                    PushKind::Message,
-                    chat_id,
-                    &sender_display_name,
-                );
-                push_web_offline(state, &member, "message", chat_id);
-            }
+            push_web_offline(state, &member, "message", chat_id);
         }
     }
     Ok(())
@@ -4497,36 +4506,12 @@ fn dispatch_group_message(
         None => None,
     };
     if owner == state.node.node_id() {
-        // Recompute the canonical seq without counting the row we just wrote,
-        // then fan out. The local row keeps its id and envelope.
-        let seq = state.db.insert_federated_group_message(
-            &message.id,
-            chat_id,
-            &message.sender_id,
-            message.kind,
-            message.body.as_deref(),
-            message.media.as_ref().map(|m| m.media_id.as_str()),
-            message
-                .e2e
-                .as_ref()
-                .and_then(|e| serde_json::to_string(e).ok())
-                .as_deref(),
-            message.created_at,
-            message.reply_to_message_id.as_deref(),
-            message.thread_root_id.as_deref(),
-            None,
-        )?;
-        let stored = state
-            .db
-            .message_by_id(&message.id)?
-            .ok_or_else(|| ApiError::internal("message vanished"))?;
-        let mut stored = stored;
-        stored.seq = seq;
+        // HTTP and local WS already use the sequence assigned at insertion.
         let origin_id = message.media.as_ref().map(|m| m.media_id.clone());
         return fanout_group_message(
             state,
             chat_id,
-            &stored,
+            message,
             media,
             None,
             origin_id,
@@ -4636,67 +4621,47 @@ fn handle_group_submit(
             _ => return Err(ApiError::bad_request("цитата вне группы")),
         }
     }
-    let local_media_id = match (&payload.media, &payload.media_origin_id) {
-        (Some(media), Some(origin_id)) => {
-            let media_id = uuid::Uuid::new_v4().to_string();
-            let info = MediaInfo {
-                media_id: media_id.clone(),
-                kind: media.kind,
-                mime: media.mime.clone(),
-                size_bytes: media.size_bytes,
-                sha256: media.sha256.clone(),
-                width: media.width,
-                height: media.height,
-                duration_ms: media.duration_ms,
-            };
-            let origin_node = payload
-                .media_origin_node_id
-                .clone()
-                .unwrap_or_else(|| sender.node_id.clone());
-            state.db.insert_remote_media_blob(
-                &info,
-                &payload.message_id,
-                &payload.chat_id,
-                &member.id,
-                &origin_node,
-                origin_id,
-                media.blake3.as_deref(),
-                payload.created_at,
-            )?;
-            Some(media_id)
-        }
-        _ => None,
+    let remote = state
+        .db
+        .remote_user_row(&member.id)?
+        .ok_or_else(|| ApiError::internal("sender vanished"))?;
+    let fanout = GroupFanoutPayload {
+        chat_id: payload.chat_id.clone(),
+        owner_node_id: payload.owner_node_id.clone(),
+        seq: 0, // assigned inside the transaction
+        message_id: payload.message_id.clone(),
+        sender_node_id: remote.node_id,
+        sender_username: remote.username,
+        sender_display_name: remote.display_name,
+        sender_avatar_hash: remote.avatar_hash,
+        kind: kind.as_str().to_string(),
+        created_at: payload.created_at,
+        e2e: Some(payload.e2e.clone()),
+        body: None,
+        reply_to_message_id: payload.reply_to_message_id.clone(),
+        thread_root_id: payload.thread_root_id.clone(),
+        media: payload.media.clone(),
+        media_origin_node_id: payload
+            .media_origin_node_id
+            .clone()
+            .or_else(|| Some(sender.node_id.clone())),
+        media_origin_id: payload.media_origin_id.clone(),
     };
-    let e2e = serde_json::to_string(&payload.e2e)
-        .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?;
-    state.db.insert_federated_group_message(
-        &payload.message_id,
-        &payload.chat_id,
-        &member.id,
-        kind,
-        None,
-        local_media_id.as_deref(),
-        Some(&e2e),
-        payload.created_at,
-        payload.reply_to_message_id.as_deref(),
-        payload.thread_root_id.as_deref(),
-        None,
-    )?;
+    if !state
+        .db
+        .commit_group_submit(&member.id, &fanout, now_ms())?
+    {
+        return Ok(());
+    }
     let message = state
         .db
         .message_by_id(&payload.message_id)?
         .ok_or_else(|| ApiError::internal("сообщение исчезло после вставки"))?;
-    fanout_group_message(
+    notify_group_message(
         state,
         &payload.chat_id,
         &message,
-        payload.media.clone(),
-        payload
-            .media_origin_node_id
-            .clone()
-            .or_else(|| Some(sender.node_id.clone())),
-        payload.media_origin_id.clone(),
-        true,
+        &fanout.sender_display_name,
     )
 }
 
@@ -9996,6 +9961,12 @@ async fn create_chat(
                 // The remote account's own policy is checked here so the UI
                 // can show a real `recipient_private` instead of a failed send.
                 peer_privacy_allows(&state, &me, &peer, &keys.dm_privacy, &shadow.id)?;
+            }
+            let refresh = !is_new
+                && req.pow.is_some()
+                && state.db.request_state(&chat_id, &me.id)?.as_deref()
+                    == Some(REQUEST_STATE_OUTGOING);
+            if is_new || refresh {
                 let stamp = req.pow.as_ref().ok_or_else(|| {
                     ApiError::new(
                         StatusCode::FORBIDDEN,
@@ -10030,6 +10001,8 @@ async fn create_chat(
                 state
                     .db
                     .set_request_state(&chat_id, &shadow.id, REQUEST_STATE_INCOMING)?;
+            }
+            if is_new || refresh {
                 if let Some(stamp) = &req.pow {
                     if let Ok(raw) = serde_json::to_string(stamp) {
                         state.db.set_chat_request_pow(&chat_id, Some(&raw))?;
@@ -11869,6 +11842,18 @@ async fn send_text(
     }
     // A pending message request carries exactly one introduction and nothing
     // else; the recipient may not answer before accepting.
+    if let Some(id) = req.client_id.as_deref() {
+        if state.db.request_state(&req.chat_id, &me.id)?.as_deref() == Some(REQUEST_STATE_OUTGOING)
+        {
+            if let Some(existing) = state.db.message_by_id(id)? {
+                if existing.chat_id != req.chat_id || existing.sender_id != me.id {
+                    return Err(request_pending_error());
+                }
+                state.db.retry_intro(&req.chat_id, id, now_ms())?;
+                return Ok(Json(existing));
+            }
+        }
+    }
     request_send_guard(&state, &req.chat_id, &me)?;
     let target = resolve_send_target(
         &state,
@@ -12766,7 +12751,7 @@ async fn ensure_remote_blob_cached(
                 "узел-источник медиа недоступен",
             )
         })?;
-    let (bytes, advertised) = federation::fetch_blob(state, &peer, &row.remote_media_id)
+    let (file, actual, advertised) = federation::fetch_blob(state, &peer, &row.remote_media_id)
         .await
         .map_err(|e| {
             ApiError::new(
@@ -12775,14 +12760,7 @@ async fn ensure_remote_blob_cached(
                 e.to_string(),
             )
         })?;
-    if bytes.len() as u64 > MAX_MEDIA_BYTES {
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "federation_blob_too_large",
-            "полученный файл больше допустимого размера",
-        ));
-    }
-    let actual = blake3::hash(&bytes).to_hex().to_string();
+    // The stream was size-limited and hashed before publication.
     for expected in [row.remote_blake3.as_deref(), advertised.as_deref()]
         .into_iter()
         .flatten()
@@ -12807,8 +12785,7 @@ async fn ensure_remote_blob_cached(
     }
     let relay = state.relay.clone();
     let media = media_id.to_string();
-    let bytes_for_cache = bytes.clone();
-    blocking(move || relay.cache_remote_blob(&media, &bytes_for_cache, &recipients)).await?;
+    blocking(move || relay.cache_remote_blob(&media, &file, &recipients)).await?;
     state.db.set_media_blake3(media_id, &actual)?;
     // Tell the owning node that this copy is stored, so its relay can release
     // the blob once every recipient confirmed (Zero-Server Media).

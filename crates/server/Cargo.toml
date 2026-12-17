@@ -14,6 +14,8 @@ name = "svyaz-server"
 path = "src/main.rs"
 
 [dependencies]
+httpdate = "1"
+tempfile = { workspace = true }
 messeger-shared = { workspace = true }
 messeger-media-sfu = { workspace = true }
 messeger-media-sanitize = { workspace = true }
@@ -84,7 +86,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 reqwest = { workspace = true }
 base64 = { workspace = true }
 # Real X25519/XChaCha20 envelopes in the federation DM tests: the wire must
