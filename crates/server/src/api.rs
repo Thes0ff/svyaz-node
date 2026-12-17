@@ -8006,8 +8006,7 @@ async fn recover_with_admin_code(
 }
 
 /// “I still have my personal recovery key.” The server verifies the key with an
-/// Argon2 hash, returns the opaque ciphertext and then invalidates that key: the
-/// client decrypts locally, mints a new key and uploads it.
+/// Argon2 hash and keeps the ciphertext until the recovering session rebinds.
 async fn recover_with_key(
     State(state): State<Arc<AppState>>,
     Extension(ClientIp(ip)): Extension<ClientIp>,
@@ -8044,7 +8043,7 @@ async fn recover_with_key(
     }
     let ok = state
         .argon
-        .verify(verifier, auth_hash)
+        .verify(verifier, auth_hash.clone())
         .await
         .map_err(ApiError::internal)?;
     if !ok {
@@ -8053,18 +8052,35 @@ async fn recover_with_key(
         }
         return Err(ApiError::unauthorized(BAD));
     }
+    let previous = security.recovery_session_id.as_deref();
+    let password_hash = if previous.is_some() {
+        let Some((_, Some(hash))) = state.db.find_account_by_username(&username)? else {
+            return Err(ApiError::bad_request(BAD));
+        };
+        if !state
+            .argon
+            .verify(req.new_password, hash.clone())
+            .await
+            .map_err(ApiError::internal)?
+        {
+            if let Some(retry) = state.attempts.failure(&key, now, AttemptKind::Password) {
+                return Err(ApiError::rate_limited(retry));
+            }
+            return Err(ApiError::bad_request(BAD));
+        }
+        hash
+    } else {
+        state
+            .argon
+            .hash(req.new_password)
+            .await
+            .map_err(ApiError::internal)?
+    };
+    let attempt = state
+        .db
+        .begin_key_recovery(&user.id, &auth_hash, previous, &password_hash)?;
     state.attempts.success(&key);
-    let wrapped = security.recovery_wrapped.clone();
-
-    let new_hash = state
-        .argon
-        .hash(req.new_password)
-        .await
-        .map_err(ApiError::internal)?;
-    state.db.set_password_hash(&user.id, &new_hash)?;
     let revoked = revoke_all_sessions(&state, &user.id);
-    // The used recovery key is spent: the client must upload a fresh one.
-    state.db.clear_recovery_key(&user.id)?;
 
     let session = start_session(
         &state,
@@ -8076,13 +8092,16 @@ async fn recover_with_key(
         // restores the real key; publishing it would briefly block peer sends.
         true,
     )?;
+    state
+        .db
+        .bind_key_recovery(&user.id, &attempt, &session.token)?;
     info!(
         "[auth] recovery by personal key user={} revoked_sessions={revoked}",
         user.username
     );
     Ok(Json(RecoveryResult {
         session,
-        wrapped_backup: wrapped,
+        wrapped_backup: security.recovery_wrapped,
         identity_backup: None,
         server_backup_available: false,
         strict: security.backup_mode == RecoveryMode::Strict,
@@ -8140,7 +8159,7 @@ async fn totp_enable(
         return Err(ApiError::rate_limited(retry));
     }
     let row = state.db.security_row(&me.id)?;
-    let Some(sealed) = row.totp_secret.clone() else {
+    let Some(sealed) = row.pending_totp_secret else {
         return Err(ApiError::bad_request("сначала начните настройку 2FA"));
     };
     let raw = state
@@ -8154,7 +8173,6 @@ async fn totp_enable(
         return Err(ApiError::unauthorized(BAD));
     };
     state.attempts.success(&key);
-    state.db.enable_totp(&me.id, step)?;
     let codes: Vec<String> = (0..security::BACKUP_CODE_COUNT)
         .map(|_| security::generate_backup_code())
         .collect();
@@ -8162,7 +8180,9 @@ async fn totp_enable(
         .iter()
         .map(|code| security::sha256_hex(&security::normalize_backup_code(code)))
         .collect();
-    state.db.replace_backup_codes(&me.id, &hashes)?;
+    if !state.db.enable_totp(&me.id, &sealed, step, &hashes)? {
+        return Err(ApiError::bad_request("настройка 2FA изменилась"));
+    }
     info!("[auth] 2fa enabled user={}", me.username);
     Ok(Json(TotpEnableResponse {
         backup_codes: codes,
@@ -8260,7 +8280,14 @@ async fn put_identity_backup(
         "identity_secret": secret,
     });
     let sealed = state.secrets.seal(payload.to_string().as_bytes());
-    state.db.set_identity_backup(&me.id, Some(&sealed))?;
+    if !state.db.set_identity_backup(&me.id, &sealed)? {
+        if state.db.security_row(&me.id)?.backup_mode == RecoveryMode::Strict {
+            return Err(ApiError::forbidden("серверная копия отключена"));
+        }
+        return Ok(Json(
+            serde_json::json!({ "stored": false, "existing": true }),
+        ));
+    }
     info!("[auth] identity escrow stored user={}", me.username);
     Ok(Json(
         serde_json::json!({ "stored": true, "existing": false }),

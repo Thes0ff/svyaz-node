@@ -224,6 +224,8 @@ pub struct EvictionCandidate {
 pub struct SecurityRow {
     /// AEAD-sealed TOTP secret (`None` = never enrolled).
     pub totp_secret: Option<String>,
+    pub pending_totp_secret: Option<String>,
+    pub recovery_session_id: Option<String>,
     pub totp_enabled: bool,
     pub totp_last_step: i64,
     pub backup_mode: messeger_shared::RecoveryMode,
@@ -658,6 +660,8 @@ impl Db {
              CREATE INDEX IF NOT EXISTS idx_account_recovery_user
                  ON account_recovery_codes(user_id, revoked);",
         )?;
+        ensure_column(&conn, "user_security", "pending_totp_secret", "TEXT")?;
+        ensure_column(&conn, "user_security", "recovery_session_id", "TEXT")?;
         // Release 0.1.3: «Жалобы и предложения». `user_id` is NULL for anonymous
         // reports from the login screen; the index follows the table.
         conn.execute_batch(
@@ -2363,7 +2367,8 @@ impl Db {
                         identity_backup, recovery_auth_hash, recovery_wrapped,
                         recovery_created_at,
                         (SELECT COUNT(*) FROM totp_backup_codes c
-                          WHERE c.user_id = s.user_id AND c.used_at IS NULL)
+                          WHERE c.user_id = s.user_id AND c.used_at IS NULL),
+                        pending_totp_secret, recovery_session_id
                  FROM user_security s WHERE s.user_id = ?1",
                 params![user_id],
                 |r| {
@@ -2382,6 +2387,8 @@ impl Db {
                         recovery_wrapped: r.get(6)?,
                         recovery_created_at: r.get(7)?,
                         backup_codes_left: r.get(8)?,
+                        pending_totp_secret: r.get(9)?,
+                        recovery_session_id: r.get(10)?,
                     })
                 },
             )
@@ -2394,8 +2401,7 @@ impl Db {
         let conn = self.conn();
         Self::ensure_security_row(&conn, user_id)?;
         conn.execute(
-            "UPDATE user_security SET totp_secret = ?2, totp_enabled = 0,
-                    totp_last_step = 0, updated_at = ?3 WHERE user_id = ?1",
+            "UPDATE user_security SET pending_totp_secret = ?2, updated_at = ?3 WHERE user_id = ?1",
             params![user_id, sealed, now_ms()],
         )?;
         Ok(())
@@ -2403,21 +2409,34 @@ impl Db {
 
     /// Turn TOTP on. The caller stores the code consumed for confirmation so a
     /// replay of that same code cannot log in later.
-    pub fn enable_totp(&self, user_id: &str, last_step: i64) -> DbResult<()> {
+    pub fn enable_totp(
+        &self,
+        user_id: &str,
+        sealed: &str,
+        last_step: i64,
+        hashes: &[String],
+    ) -> DbResult<bool> {
         let conn = self.conn();
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        let changed = tx.execute(
             "UPDATE user_security SET totp_enabled = 1, totp_last_step = ?2,
-                    updated_at = ?3 WHERE user_id = ?1",
-            params![user_id, last_step, now_ms()],
+                    totp_secret = pending_totp_secret, pending_totp_secret = NULL, updated_at = ?3
+             WHERE user_id = ?1 AND pending_totp_secret = ?4",
+            params![user_id, last_step, now_ms(), sealed],
         )?;
-        Ok(())
+        if changed == 0 {
+            return Ok(false);
+        }
+        Self::write_backup_codes(&tx, user_id, hashes)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Turn TOTP off and wipe both the secret and the backup codes.
     pub fn disable_totp(&self, user_id: &str) -> DbResult<()> {
         let conn = self.conn();
         conn.execute(
-            "UPDATE user_security SET totp_secret = NULL, totp_enabled = 0,
+            "UPDATE user_security SET totp_secret = NULL, pending_totp_secret = NULL, totp_enabled = 0,
                     totp_last_step = 0, updated_at = ?2 WHERE user_id = ?1",
             params![user_id, now_ms()],
         )?;
@@ -2444,6 +2463,10 @@ impl Db {
     pub fn replace_backup_codes(&self, user_id: &str, hashes: &[String]) -> DbResult<()> {
         let conn = self.conn();
         Self::ensure_security_row(&conn, user_id)?;
+        Self::write_backup_codes(&conn, user_id, hashes)
+    }
+
+    fn write_backup_codes(conn: &Connection, user_id: &str, hashes: &[String]) -> DbResult<()> {
         conn.execute(
             "DELETE FROM totp_backup_codes WHERE user_id = ?1",
             params![user_id],
@@ -2468,15 +2491,16 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Store (or clear) the server-side identity escrow.
-    pub fn set_identity_backup(&self, user_id: &str, sealed: Option<&str>) -> DbResult<()> {
+    /// Only the first server-mode upload may populate escrow.
+    pub fn set_identity_backup(&self, user_id: &str, sealed: &str) -> DbResult<bool> {
         let conn = self.conn();
         Self::ensure_security_row(&conn, user_id)?;
-        conn.execute(
-            "UPDATE user_security SET identity_backup = ?2, updated_at = ?3 WHERE user_id = ?1",
+        let changed = conn.execute(
+            "UPDATE user_security SET identity_backup = ?2, updated_at = ?3
+             WHERE user_id = ?1 AND backup_mode = 'server' AND identity_backup IS NULL",
             params![user_id, sealed, now_ms()],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     pub fn identity_backup(&self, user_id: &str) -> DbResult<Option<String>> {
@@ -2522,18 +2546,69 @@ impl Db {
         Self::ensure_security_row(&conn, user_id)?;
         conn.execute(
             "UPDATE user_security SET recovery_auth_hash = ?2, recovery_wrapped = ?3,
-                    recovery_created_at = ?4, updated_at = ?4 WHERE user_id = ?1",
+                    recovery_created_at = ?4, recovery_session_id = NULL, updated_at = ?4 WHERE user_id = ?1",
             params![user_id, auth_hash, wrapped, now],
         )?;
         Ok(())
     }
 
+    /// Reserve the verified key and change the password together. A lost response
+    /// can only be retried against the same key, attempt and password hash.
+    pub fn begin_key_recovery(
+        &self,
+        user_id: &str,
+        auth_hash: &str,
+        previous: Option<&str>,
+        password_hash: &str,
+    ) -> DbResult<String> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let changed = tx.execute(
+            "UPDATE user_security SET recovery_session_id = ?4, updated_at = ?5
+             WHERE user_id = ?1 AND recovery_auth_hash = ?2 AND recovery_session_id IS ?3
+               AND (?3 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?1 AND password_hash = ?6))",
+            params![user_id, auth_hash, previous, attempt, now_ms(), password_hash],
+        )?;
+        if changed == 0 {
+            return Err(DbError::Invalid("recovery changed".into()));
+        }
+        if previous.is_none() {
+            tx.execute(
+                "UPDATE users SET password_hash = ?2 WHERE id = ?1",
+                params![user_id, password_hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(attempt)
+    }
+
+    pub fn bind_key_recovery(&self, user_id: &str, attempt: &str, token: &str) -> DbResult<()> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE user_security SET recovery_session_id =
+                (SELECT id FROM sessions WHERE user_id = ?1 AND token = ?3)
+             WHERE user_id = ?1 AND recovery_session_id = ?2
+               AND EXISTS (SELECT 1 FROM sessions WHERE user_id = ?1 AND token = ?3)",
+            params![user_id, attempt, token],
+        )?;
+        if changed == 0 {
+            return Err(DbError::Invalid("recovery changed".into()));
+        }
+        Ok(())
+    }
+
     pub fn clear_recovery_key(&self, user_id: &str) -> DbResult<()> {
+        self.clear_recovery_for_session(user_id, None)
+    }
+
+    fn clear_recovery_for_session(&self, user_id: &str, session_id: Option<&str>) -> DbResult<()> {
         let conn = self.conn();
         conn.execute(
             "UPDATE user_security SET recovery_auth_hash = NULL, recovery_wrapped = NULL,
-                    recovery_created_at = NULL, updated_at = ?2 WHERE user_id = ?1",
-            params![user_id, now_ms()],
+                    recovery_created_at = NULL, recovery_session_id = NULL, updated_at = ?2
+             WHERE user_id = ?1 AND (?3 IS NULL OR recovery_session_id = ?3)",
+            params![user_id, now_ms(), session_id],
         )?;
         Ok(())
     }
@@ -3630,13 +3705,16 @@ impl Db {
             // Only drop the throwaway row this very session created.
             self.remove_device_of_session(&previous, session_id)?;
         }
-        self.upsert_device(
+        let created = self.upsert_device(
             user_id,
             device_id,
             session_id,
             device_name,
             Some(public_key),
-        )
+        )?;
+        // Only the session that imported this backup can acknowledge it.
+        self.clear_recovery_for_session(user_id, Some(session_id))?;
+        Ok(created)
     }
 
     fn remove_device_of_session(&self, device_id: &str, session_id: &str) -> DbResult<()> {
@@ -4838,11 +4916,11 @@ impl Db {
     }
 
     /// Author edit: replace the ciphertext and stamp `edited_at`. The plaintext
-    /// `body` column is never written for E2E messages.
+    /// `body` must also be cleared when upgrading a legacy message.
     pub fn edit_message(&self, id: &str, e2e_envelope: &str, edited_at: i64) -> DbResult<()> {
         let conn = self.conn();
         conn.execute(
-            "UPDATE messages SET e2e_envelope = ?2, edited_at = ?3
+            "UPDATE messages SET e2e_envelope = ?2, edited_at = ?3, body = NULL
              WHERE id = ?1 AND deleted = 0 AND kind = 'text'",
             params![id, e2e_envelope, edited_at],
         )?;
@@ -6794,6 +6872,63 @@ fn map_message(r: &Row<'_>) -> rusqlite::Result<MessageDto> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave2a_first_backup_only_in_server_mode() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db.get_or_create_user("alice").unwrap().id;
+        db.set_identity_backup(&id, "first").unwrap();
+        assert!(!db.set_identity_backup(&id, "second").unwrap());
+        assert_eq!(db.identity_backup(&id).unwrap().as_deref(), Some("first"));
+        db.set_backup_mode(&id, messeger_shared::RecoveryMode::Strict)
+            .unwrap();
+        assert!(!db.set_identity_backup(&id, "late").unwrap());
+        assert!(db.identity_backup(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn wave2a_totp_rotation_requires_confirmation() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db.get_or_create_user("alice").unwrap().id;
+        db.set_totp_secret(&id, "old").unwrap();
+        db.enable_totp(&id, "old", 5, &["code".into()]).unwrap();
+        db.set_totp_secret(&id, "new").unwrap();
+        assert!(!db.enable_totp(&id, "stale", 6, &[]).unwrap());
+        let row = db.security_row(&id).unwrap();
+        assert!(row.totp_enabled);
+        assert_eq!(row.totp_secret.as_deref(), Some("old"));
+        assert_eq!(row.totp_last_step, 5);
+        assert_eq!(row.backup_codes_left, 1);
+        assert!(db.enable_totp(&id, "new", 6, &["next".into()]).unwrap());
+        let row = db.security_row(&id).unwrap();
+        assert_eq!(row.totp_secret.as_deref(), Some("new"));
+        assert!(!db.take_backup_code(&id, "code", 7).unwrap());
+        assert!(db.take_backup_code(&id, "next", 7).unwrap());
+    }
+
+    #[test]
+    fn wave2a_e2e_edit_clears_body() {
+        let db = Db::open_in_memory().unwrap();
+        let alice = db.get_or_create_user("alice").unwrap();
+        let bob = db.get_or_create_user("bob").unwrap();
+        let chat = db.get_or_create_direct_chat(&alice.id, &bob.id).unwrap();
+        db.insert_message(
+            "m",
+            &chat,
+            &alice.id,
+            MessageKind::Text,
+            Some("old"),
+            None,
+            None,
+            1,
+            None,
+        )
+        .unwrap();
+        db.edit_message("m", "sealed", 2).unwrap();
+        let messages = db.messages_after(&chat, 0, 10).unwrap();
+        assert_eq!(messages[0].edited_at, Some(2));
+        assert!(messages[0].body.is_none());
+    }
 
     #[test]
     fn creates_users_chats_and_messages() {

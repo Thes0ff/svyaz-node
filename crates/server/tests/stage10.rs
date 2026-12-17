@@ -768,7 +768,7 @@ async fn strict_mode_requires_the_personal_key_and_hides_the_server_copy() {
     assert!(!result.server_backup_available);
     assert!(result.identity_backup.is_none());
 
-    // The personal key does open the history and is burned afterwards.
+    // The personal key opens history; a retry cannot choose another password.
     let by_key = client
         .post(format!("{base}/api/auth/recover/key"))
         .json(&RecoverWithKeyRequest {
@@ -805,6 +805,65 @@ async fn strict_mode_requires_the_personal_key_and_hides_the_server_copy() {
         .await
         .expect("key reuse");
     assert_eq!(reused.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn wave2a_recovery_retry_until_rebind() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _handle) = start(default_test_config(dir.path())).await;
+    let client = reqwest::Client::new();
+    let user = register(&client, &base, "carol").await;
+    let verifier = "recovery-verifier-0123456789abcdef0123456789abcdef";
+    let wrapped = "opaque-wrapped-identity-ciphertext";
+    for request in [
+        client
+            .put(format!("{base}/api/account/recovery-key"))
+            .json(&SetRecoveryKeyRequest {
+                current_password: PASSWORD.into(),
+                auth_verifier: verifier.into(),
+                wrapped_backup: wrapped.into(),
+            }),
+        client
+            .post(format!("{base}/api/account/recovery-mode"))
+            .json(&RecoveryModeRequest {
+                current_password: PASSWORD.into(),
+                strict: true,
+            }),
+    ] {
+        let response = request.bearer_auth(&user.token).send().await.unwrap();
+        assert!(response.status().is_success());
+    }
+    let recover = || {
+        client
+            .post(format!("{base}/api/auth/recover/key"))
+            .json(&RecoverWithKeyRequest {
+                username: "carol".into(),
+                recovery_key_verifier: verifier.into(),
+                new_password: "key-recovered-pass-1".into(),
+                device_id: None,
+                device_name: None,
+                public_key: None,
+            })
+            .send()
+    };
+    assert!(recover().await.unwrap().status().is_success()); // discard response
+    let retry = recover().await.unwrap();
+    assert!(retry.status().is_success());
+    let result: RecoveryResult = retry.json().await.unwrap();
+    assert_eq!(result.wrapped_backup.as_deref(), Some(wrapped));
+    let ack = client
+        .post(format!("{base}/api/auth/rebind-device"))
+        .bearer_auth(&result.session.token)
+        .json(&RebindDeviceRequest {
+            device_id: "restored-device".into(),
+            device_name: "restored".into(),
+            public_key: base64::engine::general_purpose::STANDARD.encode([9u8; 32]),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(ack.status().is_success());
+    assert_eq!(recover().await.unwrap().status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

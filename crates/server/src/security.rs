@@ -102,25 +102,34 @@ impl SecretsKey {
             }
         }
         let path = data_dir.join(".secrets_key");
-        if let Ok(bytes) = std::fs::read(&path) {
-            if bytes.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&bytes);
+        Self::from_file_read(&path, std::fs::read(&path))
+    }
+
+    fn from_file_read(path: &Path, read: std::io::Result<Vec<u8>>) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind, Write};
+        match read {
+            Ok(bytes) => {
+                let key = bytes.try_into().map_err(|_| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        "existing .secrets_key is not 32 bytes",
+                    )
+                })?;
                 return Ok(Self { key });
             }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "existing .secrets_key is not 32 bytes",
-            ));
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
-        std::fs::write(&path, key)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
+        options.open(path)?.write_all(&key)?;
         Ok(Self { key })
     }
 
@@ -338,6 +347,28 @@ mod tests {
         assert!(verify_totp(secret, &totp_at(secret, 2), now).is_some());
         // Two steps ahead is not.
         assert!(verify_totp(secret, &totp_at(secret, 3), now).is_none());
+    }
+
+    #[test]
+    fn wave2a_key_read_error_preserves_file() {
+        use std::io::ErrorKind;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".secrets_key");
+        std::fs::write(&path, [7; 32]).unwrap();
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound] {
+            let result = SecretsKey::from_file_read(&path, Err(kind.into()));
+            let expected = if kind == ErrorKind::NotFound {
+                ErrorKind::AlreadyExists
+            } else {
+                kind
+            };
+            assert_eq!(result.err().unwrap().kind(), expected);
+            assert_eq!(std::fs::read(&path).unwrap(), [7; 32]);
+        }
+        std::fs::write(&path, b"short").unwrap();
+        let result = SecretsKey::from_file_read(&path, std::fs::read(&path));
+        assert_eq!(result.err().unwrap().kind(), ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), b"short");
     }
 
     #[test]
