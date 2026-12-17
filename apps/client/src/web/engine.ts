@@ -758,6 +758,7 @@ export class WebEngine {
           const chat = data.chat as ChatDto | null;
           if (chat) await this.store.upsertChat(chat);
           const view = await this.ingestMessage(message);
+          if (!view) break;
           // A live message from a peer is proof of activity even when the
           // attached chat snapshot is missing.
           if (message.sender_id !== this.me?.id && (message.created_at ?? 0) > 0) {
@@ -773,6 +774,7 @@ export class WebEngine {
         }
         case "message_edited": {
           const view = await this.ingestMessage(data.message as MessageDto);
+          if (!view) break;
           this.emitMessage(view);
           this.emitChats();
           break;
@@ -1121,10 +1123,9 @@ export class WebEngine {
   }
 
   /**
-   * Page through `GET /api/messages` from `after` (default: the last seq the
-   * relay confirmed locally). A single page used to cap catch-up at 500.
+   * Resume after the last complete page, independently of live WS events.
    */
-  private async syncChat(chatId: string, after: number = this.serverSeq(chatId)): Promise<number> {
+  private async syncChat(chatId: string, after: number = this.store.historyCursor(chatId)): Promise<number> {
     try {
       await this.syncDeletions(chatId);
     } catch (error) {
@@ -1141,6 +1142,7 @@ export class WebEngine {
         await this.ingestMessage(message, { isHistory: true });
         cursor = Math.max(cursor, message.seq);
       }
+      if (messages.length) await this.store.advanceHistoryCursor(chatId, cursor);
       total += messages.length;
       if (messages.length < SYNC_PAGE) break;
     }
@@ -1309,7 +1311,7 @@ export class WebEngine {
   private async ingestMessage(
     dto: MessageDto,
     options: { isHistory?: boolean } = {},
-  ): Promise<StoredMessage> {
+  ): Promise<StoredMessage | null> {
     let body: string | null = dto.body ?? null;
     let payload: MessagePayload | null = null;
     let decryptError: string | null = null;
@@ -1358,7 +1360,7 @@ export class WebEngine {
       fileDownloaded: isFile && hasBlob,
       fileSavedName: isFile && hasBlob ? savedName : null,
     });
-    await this.store.upsertMessage(view);
+    if (!(await this.store.upsertMessage(view))) return null;
 
     // Stage 2D: the tiny encrypted thumbnail is cheap enough to fetch eagerly,
     // so the card can render before (or instead of) the original.
@@ -1767,16 +1769,6 @@ export class WebEngine {
     const raw = this.store.getSetting("cache_limit_bytes");
     const value = raw === null ? DEFAULT_CACHE_LIMIT : Number(raw);
     return Number.isFinite(value) && value > 0 ? value : DEFAULT_CACHE_LIMIT;
-  }
-
-  private serverSeq(chatId: string): number {
-    // Cleared history leaves a boundary behind: the catch-up must ask for
-    // messages *after* it, otherwise the wiped rows come straight back.
-    let max = this.store.chat(chatId)?.cleared_before_seq ?? 0;
-    for (const message of this.store.messagesFor(chatId)) {
-      if (message.status === "sent") max = Math.max(max, message.seq);
-    }
-    return max;
   }
 
   // -- public helpers used by the command dispatcher ---------------------
@@ -3143,7 +3135,7 @@ export class WebEngine {
     if (!existing.thread_root_id && existing.sender_id !== this.me?.id) {
       await this.store.decrementUnread(existing.chat_id);
     }
-    await this.store.deleteMessage(messageId);
+    await this.store.deleteMessage(messageId, !forEveryone);
     await this.store.recomputeChatTail(existing.chat_id);
     this.emit({ type: "message_deleted", data: { chat_id: existing.chat_id, message_id: messageId } });
     this.emitChats();

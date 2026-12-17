@@ -15,7 +15,7 @@
 //! that are already parked.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -70,6 +70,7 @@ pub struct AudioEngine {
     noise: Arc<AtomicBool>,
     mic_test: Mutex<Option<MicTest>>,
     call_audio: Mutex<Option<CallAudio>>,
+    call_generation: AtomicU64,
 }
 
 impl std::fmt::Debug for AudioEngine {
@@ -107,6 +108,7 @@ impl AudioEngine {
             settings: Mutex::new(settings),
             mic_test: Mutex::new(None),
             call_audio: Mutex::new(None),
+            call_generation: AtomicU64::new(0),
         }
     }
 
@@ -326,26 +328,37 @@ impl AudioEngine {
         self.stop_mic_test();
         // Starting a second call audio path would open the same device twice
         // and leave the first encoder/stream running; release it first.
-        self.stop_call_audio();
+        let (generation, old) = self.take_call_audio();
+        drop(old);
         let settings = self.settings();
         let audio =
             self.build_call_audio(playback, on_packet, on_level, on_error, &settings, false)?;
-        let stale = {
-            let mut guard = self.lock_call_audio();
-            guard.replace(audio)
-        };
-        drop(stale);
+        self.publish_call_audio(generation, audio);
         Ok(())
+    }
+
+    fn take_call_audio(&self) -> (u64, Option<CallAudio>) {
+        let mut slot = self.lock_call_audio();
+        let generation = self
+            .call_generation
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        (generation, slot.take())
+    }
+
+    fn publish_call_audio(&self, generation: u64, audio: CallAudio) {
+        // Both generation checks and updates are serialized by the slot lock.
+        // Drop a cancelled stream only after releasing the lock.
+        let mut slot = self.lock_call_audio();
+        if self.call_generation.load(Ordering::Relaxed) == generation {
+            *slot = Some(audio);
+        }
     }
 
     /// Release the microphone and speakers. Safe from window close, logout and
     /// call teardown; a no-op when idle.
     pub fn stop_call_audio(&self) {
-        let audio = {
-            let mut guard = self.lock_call_audio();
-            guard.take()
-        };
-        drop(audio);
+        drop(self.take_call_audio());
     }
 
     /// Mute the outgoing stream without stopping capture. While muted no Opus
@@ -372,10 +385,11 @@ impl AudioEngine {
     }
 
     fn restart_call_audio(&self) -> Result<(), AudioError> {
-        let Some(existing) = ({
+        let (generation, existing) = {
             let mut guard = self.lock_call_audio();
-            guard.take()
-        }) else {
+            (self.call_generation.load(Ordering::Relaxed), guard.take())
+        };
+        let Some(existing) = existing else {
             return Ok(());
         };
         let playback = Arc::clone(&existing.playback);
@@ -389,8 +403,7 @@ impl AudioEngine {
         let audio = self.build_call_audio(
             playback, on_packet, on_level, on_error, &settings, was_muted,
         )?;
-        let mut guard = self.lock_call_audio();
-        guard.replace(audio);
+        self.publish_call_audio(generation, audio);
         Ok(())
     }
 
@@ -554,6 +567,23 @@ struct CallAudio {
     on_packet: CallPacketCallback,
     on_level: LevelCallback,
     on_error: ErrorCallback,
+}
+
+#[test]
+fn wave3d_stop_cancels_reopen() {
+    let engine = AudioEngine::with_backend(Arc::new(crate::MockBackend::new()));
+    engine
+        .start_call_audio(
+            Arc::new(Mutex::new(PlaybackBuffer::default())),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+    let (generation, stream) = engine.take_call_audio();
+    engine.stop_call_audio();
+    engine.publish_call_audio(generation, stream.unwrap());
+    assert!(!engine.is_call_audio_running());
 }
 
 impl Drop for CallAudio {

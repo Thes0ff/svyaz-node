@@ -1839,20 +1839,45 @@ impl Engine {
             token: data.token,
         };
         let generation = self.activate(generation, saved, &data.user, recovered)?;
-        if self.device_id() != data.device_id || self.identity_public_key() != provisional {
-            self.rebind_activated_device(generation).await?;
-        }
-        let _ = self.db().delete_setting("pending_login_username");
-        self.db().set_setting("username", &data.user.username)?;
-        self.db().set_setting("user_id", &data.user.id)?;
-        // Stage 4A: make sure the account's portable identity root is bound.
-        // Old accounts are bound lazily on the first login; accounts already
-        // bound to another root keep working untouched.
-        if let Err(e) = self.ensure_identity_bound().await {
-            debug!("identity bind deferred: {e}");
-        }
-        self.check_generation(generation)?;
+        let initialized = async {
+            if self.device_id() != data.device_id || self.identity_public_key() != provisional {
+                self.rebind_activated_device(generation).await?;
+            }
+            let _ = self.db().delete_setting("pending_login_username");
+            self.db().set_setting("username", &data.user.username)?;
+            self.db().set_setting("user_id", &data.user.id)?;
+            // Stage 4A: make sure the account's portable identity root is bound.
+            // Old accounts are bound lazily on the first login; accounts already
+            // bound to another root keep working untouched.
+            if let Err(e) = self.ensure_identity_bound().await {
+                debug!("identity bind deferred: {e}");
+            }
+            self.check_generation(generation)?;
 
+            // A publication may have been lost (interrupted login, old server);
+            // repair it before peers ask for this device's key. Peers cannot seal
+            // a message for a device without one, so a failure after the retries is
+            // fatal instead of the old silent `let _ =` (P0-3).
+            self.publish_device_key_with_retry().await?;
+            // Fetch the escrow before the first sync so history written before this
+            // device existed decrypts on the very first pass.
+            let escrow_new = self.adopt_escrow_for_history().await.unwrap_or(false);
+            self.sync_all().await?;
+            self.check_generation(generation)?;
+            Ok::<_, EngineError>(escrow_new)
+        }
+        .await;
+        let escrow_new = match initialized {
+            Ok(value) => value,
+            Err(error) => {
+                let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+                // A concurrent logout or login already replaced this session.
+                if self.check_generation(generation).is_ok() {
+                    self.reset_session()?;
+                }
+                return Err(error);
+            }
+        };
         self.emit(EngineEvent::Auth {
             user: data.user.clone(),
         });
@@ -1862,16 +1887,6 @@ impl Engine {
                 data.user.username, self.cfg.profile
             ),
         });
-
-        // A publication may have been lost (interrupted login, old server);
-        // repair it before peers ask for this device's key. Peers cannot seal
-        // a message for a device without one, so a failure after the retries is
-        // fatal instead of the old silent `let _ =` (P0-3).
-        self.publish_device_key_with_retry().await?;
-        // Fetch the escrow before the first sync so history written before this
-        // device existed decrypts on the very first pass.
-        let escrow_new = self.adopt_escrow_for_history().await.unwrap_or(false);
-        self.sync_all().await?;
         if imported || escrow_new {
             let _ = self.redecrypt_history().await;
         }
@@ -3012,7 +3027,7 @@ impl Engine {
     }
 
     async fn sync_chat(&self, chat_id: &str, me_id: &str) -> Result<(), EngineError> {
-        let after = self.db().last_seq(chat_id)?;
+        let after = self.db().history_cursor(chat_id)?;
         if let Err(e) = self.sync_chat_deletions(chat_id).await {
             debug!("sync deletions {chat_id} failed: {e}");
         }
@@ -3038,7 +3053,7 @@ impl Engine {
         if !self.is_current_chat_switch(generation) {
             return;
         }
-        let after = match self.db().last_seq(&chat_id) {
+        let after = match self.db().history_cursor(&chat_id) {
             Ok(seq) => seq,
             Err(error) => {
                 debug!("background last_seq {chat_id}: {error}");
@@ -4301,7 +4316,11 @@ impl Engine {
         if existing.sender_id != me.id && existing.thread_root_id.is_none() {
             let _ = self.db().decrement_unread(&existing.chat_id);
         }
-        self.db().delete_message_local(message_id)?;
+        if for_everyone {
+            self.db().delete_message_local(message_id)?;
+        } else {
+            self.db().delete_for_me(message_id)?;
+        }
         self.db().recompute_chat_tail(&existing.chat_id)?;
         self.emit(EngineEvent::MessageDeleted {
             chat_id: existing.chat_id,
@@ -7723,13 +7742,13 @@ async fn fetch_chat_after(
         total += page_len;
         for msg in &messages {
             after = after.max(msg.seq);
-            if let Err(e) = ingest_message(
+            ingest_message(
                 http, base, token, db, cache, events, identity, me_id, device_id, msg,
             )
-            .await
-            {
-                debug!("ingest {} failed: {e}", msg.id);
-            }
+            .await?;
+        }
+        if page_len > 0 {
+            db.advance_history_cursor(chat_id, after)?;
         }
         if page_len < SYNC_PAGE as usize {
             break;
@@ -7791,7 +7810,7 @@ async fn catch_up_all(
             }
             Err(e) => debug!("catch-up deletions {} failed: {e}", chat.id),
         }
-        let after = db.last_seq(&chat.id)?;
+        let after = db.history_cursor(&chat.id)?;
         match fetch_chat_after(
             http, base, token, db, cache, events, identity, me_id, device_id, &chat.id, after, None,
         )
@@ -7881,13 +7900,15 @@ async fn ingest_message(
         payload.as_ref(),
     );
 
-    db.upsert_message(
+    if !db.upsert_message(
         msg,
         me_id,
         decrypted_body.as_deref(),
         decrypt_error.as_deref(),
         requires_update,
-    )?;
+    )? {
+        return Ok(());
+    }
     if let Some(name) = payload.as_ref().and_then(|p| p.forwarded_from.as_deref()) {
         let _ = db.set_message_forwarded_from(&msg.id, Some(name));
     }
@@ -10177,6 +10198,37 @@ mod tests {
         assert!(engine.token().is_none());
         assert!(!engine.alive.load(Ordering::SeqCst));
         assert!(engine.db().get_setting("token").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn wave3d_failed_login_rolls_back() {
+        let server = tempfile::tempdir().unwrap();
+        let config = messeger_server::api::default_test_config(server.path());
+        let (addr, _handle) = messeger_server::spawn_test_server(config).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(test_config(dir.path())).unwrap();
+        engine.set_server_url(&format!("http://{addr}")).unwrap();
+        let user = engine
+            .register("alice", "password-123", None, None)
+            .await
+            .unwrap();
+        engine.logout().unwrap();
+        let fresh = tempfile::tempdir().unwrap();
+        let engine = Engine::new(test_config(fresh.path())).unwrap();
+        engine.set_server_url(&format!("http://{addr}")).unwrap();
+        let mut events = engine.subscribe();
+        let data = LoginResponse {
+            user,
+            device_id: engine.device_id(),
+            token: "invalid".into(),
+        };
+        let generation = engine.generation.load(Ordering::SeqCst);
+        assert!(engine.finish_auth(data, generation).await.is_err());
+        assert!(engine.current_user().is_none());
+        assert!(engine.saved_session().unwrap().is_none());
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, EngineEvent::Auth { .. }));
+        }
     }
 
     #[tokio::test]

@@ -528,6 +528,10 @@ impl ClientDb {
                 last_seq        INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS deleted_for_me (
+                message_id TEXT PRIMARY KEY
+            );
+
             CREATE TABLE IF NOT EXISTS messages (
                 id                TEXT PRIMARY KEY,
                 chat_id           TEXT NOT NULL,
@@ -689,6 +693,12 @@ impl ClientDb {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(&conn, "chats", "is_official", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(
+            &conn,
+            "chats",
+            "history_cursor",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         // Delete-for-everyone sync cursor: the largest `deleted_at` this profile
         // has already applied for the chat. Independent of `last_seq`, because
         // tombstones remove rows instead of adding them.
@@ -1227,6 +1237,15 @@ impl ClientDb {
 
     // -- messages ---------------------------------------------------------
 
+    fn deleted_for_me(conn: &Connection, id: &str) -> ClientDbResult<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deleted_for_me WHERE message_id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// False when a local deletion suppresses a replay from the relay.
     pub fn upsert_message(
         &self,
         msg: &MessageDto,
@@ -1234,7 +1253,7 @@ impl ClientDb {
         decrypted_body: Option<&str>,
         decrypt_error: Option<&str>,
         requires_update: bool,
-    ) -> ClientDbResult<()> {
+    ) -> ClientDbResult<bool> {
         let media = msg.media.clone();
         let encrypted = msg.e2e.is_some();
         let envelope = msg.e2e.as_ref().and_then(|e| serde_json::to_string(e).ok());
@@ -1249,6 +1268,9 @@ impl ClientDb {
             _ => (None, None),
         };
         let conn = self.conn();
+        if Self::deleted_for_me(&conn, &msg.id)? {
+            return Ok(false);
+        }
         let reactions = serde_json::to_string(&msg.reactions).unwrap_or_else(|_| "[]".into());
         conn.execute(
             "INSERT INTO messages
@@ -1318,7 +1340,7 @@ impl ClientDb {
         )?;
         drop(conn);
         self.sync_search_row(&msg.id);
-        Ok(())
+        Ok(true)
     }
 
     /// Replace the display metadata of a media message after decrypting the
@@ -2134,6 +2156,9 @@ impl ClientDb {
     /// already-decrypted body and media metadata.
     pub fn insert_synced_message(&self, view: &MessageView) -> ClientDbResult<()> {
         let conn = self.conn();
+        if Self::deleted_for_me(&conn, &view.id)? {
+            return Ok(());
+        }
         conn.execute(
             "INSERT INTO messages
                 (id, chat_id, sender_id, kind, body, media_id, media_kind, media_mime,
@@ -2270,8 +2295,25 @@ impl ClientDb {
         Ok(items)
     }
 
-    /// Highest relay sequence this profile has seen in a chat — the catch-up
-    /// cursor for `GET /api/messages?after_seq=`.
+    /// Only completed history pages and explicit clears can skip older rows.
+    pub fn history_cursor(&self, chat_id: &str) -> ClientDbResult<i64> {
+        Ok(self.conn().query_row(
+            "SELECT COALESCE((SELECT MAX(history_cursor, cleared_before_seq)
+                              FROM chats WHERE id = ?1), 0)",
+            params![chat_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn advance_history_cursor(&self, chat_id: &str, seq: i64) -> ClientDbResult<()> {
+        self.conn().execute(
+            "UPDATE chats SET history_cursor = MAX(history_cursor, ?2) WHERE id = ?1",
+            params![chat_id, seq],
+        )?;
+        Ok(())
+    }
+
+    /// Highest relay sequence seen locally, used for read receipts.
     ///
     /// Local outgoing rows that never reached the relay (`sending`/`failed`)
     /// carry a provisional `MAX(seq)+1`; counting them would make the cursor
@@ -2421,8 +2463,23 @@ impl ClientDb {
     /// Returns the bound `media_id` (if any) so the caller can purge the cached
     /// file and update the used-bytes counter.
     pub fn delete_message_local(&self, message_id: &str) -> ClientDbResult<Option<String>> {
-        let conn = self.conn();
-        let media_id: Option<String> = conn
+        self.remove_message(message_id, false)
+    }
+
+    pub fn delete_for_me(&self, message_id: &str) -> ClientDbResult<Option<String>> {
+        self.remove_message(message_id, true)
+    }
+
+    fn remove_message(&self, message_id: &str, hide: bool) -> ClientDbResult<Option<String>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if hide {
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted_for_me(message_id) VALUES (?1)",
+                params![message_id],
+            )?;
+        }
+        let media_id: Option<String> = tx
             .query_row(
                 "SELECT media_id FROM messages WHERE id = ?1",
                 params![message_id],
@@ -2430,11 +2487,12 @@ impl ClientDb {
             )
             .optional()?
             .flatten();
-        conn.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
-        conn.execute(
+        tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        tx.execute(
             "DELETE FROM downloaded_files WHERE message_id = ?1",
             params![message_id],
         )?;
+        tx.commit()?;
         drop(conn);
         self.search.delete(message_id);
         Ok(media_id)
@@ -3731,6 +3789,49 @@ mod tests {
             db.get_setting("k199").unwrap_or(None).as_deref(),
             Some("value")
         );
+    }
+
+    #[test]
+    fn wave3d_delete_for_me_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.db");
+        let db = ClientDb::open(&path).unwrap();
+        db.upsert_chat(&clear_test_chat("c")).unwrap();
+        let hidden = clear_test_message("c", "hidden", 102);
+        db.upsert_message(&hidden, "u1", None, None, false).unwrap();
+        db.delete_for_me(&hidden.id).unwrap();
+        drop(db);
+
+        let db = ClientDb::open(&path).unwrap();
+        let older = clear_test_message("c", "older", 101);
+        db.upsert_message(&older, "u1", None, None, false).unwrap();
+        db.upsert_message(&hidden, "u1", None, None, false).unwrap();
+        assert!(db.message(&older.id).unwrap().is_some());
+        assert!(db.message(&hidden.id).unwrap().is_none());
+        assert_eq!(db.history_cursor("c").unwrap(), 0);
+    }
+
+    #[test]
+    fn wave3d_history_cursor_ignores_live_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ClientDb::open(dir.path().join("client.db")).unwrap();
+        db.upsert_chat(&clear_test_chat("c")).unwrap();
+        db.advance_history_cursor("c", 100).unwrap();
+        db.upsert_message(
+            &clear_test_message("c", "live", 103),
+            "u1",
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(db.last_seq("c").unwrap(), 103);
+        assert_eq!(db.history_cursor("c").unwrap(), 100);
+        db.advance_history_cursor("c", 103).unwrap();
+        db.advance_history_cursor("c", 101).unwrap();
+        assert_eq!(db.history_cursor("c").unwrap(), 103);
+        db.clear_chat_history_until("c", 110).unwrap();
+        assert_eq!(db.history_cursor("c").unwrap(), 110);
     }
 
     fn clear_test_chat(chat_id: &str) -> ChatDto {

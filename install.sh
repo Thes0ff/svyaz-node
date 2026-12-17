@@ -82,8 +82,35 @@ usage() {
 EOF
 }
 
+OPT_STAGE="" ENV_STAGE="" UNIT_STAGE=""
+SWITCHING=0 WAS_ACTIVE=0
 cleanup() {
-  [ -n "${TMP_DIR}" ] && rm -rf "${TMP_DIR}"
+  local stage i target staged failed=0
+  if [ "${SWITCHING}" = 1 ]; then
+    systemctl stop "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
+    for i in "${!TARGETS[@]}"; do
+      target="${TARGETS[i]}" staged="${STAGED[i]}"
+      # Each rename stays on the destination filesystem. A missing staged
+      # path means the new version has already taken its place.
+      if [ ! -e "${staged}" ]; then
+        mv -T "${target}" "${staged}" || failed=1
+      fi
+      if [ -e "${staged}.old" ] || [ -L "${staged}.old" ]; then
+        mv -T "${staged}.old" "${target}" || failed=1
+      fi
+    done
+    systemctl daemon-reload || failed=1
+    if [ "${WAS_ACTIVE}" = 1 ]; then
+      systemctl start "${SERVICE_NAME}.service" || failed=1
+    fi
+  fi
+  if [ "${failed}" = 1 ]; then
+    warn "Откат не завершён, оставлены каталоги ${OPT_STAGE} ${ENV_STAGE} ${UNIT_STAGE}"
+    return 1
+  fi
+  for stage in "${TMP_DIR}" "${OPT_STAGE}" "${ENV_STAGE}" "${UNIT_STAGE}"; do
+    if [ -n "${stage}" ]; then rm -rf -- "${stage}"; fi
+  done
 }
 trap cleanup EXIT
 
@@ -201,8 +228,7 @@ curl -fL --retry 3 --retry-delay 2 -o "${TMP_BIN}" "${RELEASE_URL}/${ASSET}" \
 
 WEB_DOWNLOADED=0
 if curl -fsSL --retry 2 --retry-delay 2 -o "${TMP_WEB}" \
-     "${RELEASE_URL}/${WEB_ASSET}" 2>/dev/null \
-   && tar -tzf "${TMP_WEB}" >/dev/null 2>&1; then
+     "${RELEASE_URL}/${WEB_ASSET}" 2>/dev/null; then
   WEB_DOWNLOADED=1
 else
   say "В релизе нет веб-клиента — узел будет отдавать только API."
@@ -215,43 +241,36 @@ if curl -fsSL --retry 2 -o "${TMP_DIR}/SHA256SUMS.txt" \
     || die "контрольная сумма не совпала — скачивание повреждено, повторите"
 fi
 
-# --- 2. stop old service, install binary and web client ----------------------
-systemctl stop "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
-
+# --- 2. prepare release before taking the node offline -----------------------
 install -d -m 0755 "${OPT_DIR}"
-install -m 0755 "${TMP_BIN}" "${BINARY}"
-
+OPT_STAGE="$(mktemp -d "${OPT_DIR}/.update.XXXXXX")"
+install -m 0755 "${TMP_BIN}" "${OPT_STAGE}/server"
+[ -s "${OPT_STAGE}/server" ] || die "пустой файл сервера"
 if [ "${WEB_DOWNLOADED}" = "1" ]; then
-  rm -rf "${WEB_DIR}"
-  install -d -m 0755 "${WEB_DIR}"
-  tar -xzf "${TMP_WEB}" -C "${WEB_DIR}"
+  install -d -m 0755 "${OPT_STAGE}/web"
+  tar -xzf "${TMP_WEB}" -C "${OPT_STAGE}/web"
+  [ -s "${OPT_STAGE}/web/index.html" ] || die "в архиве нет index.html"
   WEB_INSTALLED=1
-  say "Веб-клиент (PWA): ${WEB_DIR}"
 fi
 
-# --- 3. user and directories ------------------------------------------------
-if ! id "${SYSTEM_USER}" >/dev/null 2>&1; then
-  useradd --system --create-home --home-dir "${DATA_DIR}" --shell /usr/sbin/nologin "${SYSTEM_USER}"
-fi
-install -d -m 0755 -o "${SYSTEM_USER}" -g "${SYSTEM_GROUP}" "${DATA_DIR}"
-install -d -m 0755 "${OPT_DIR}" "${ENV_DIR}"
-
-# --- 4. existing env / public address / external IP --------------------------
+# --- 3. existing env / public address / external IP --------------------------
 read_env_value() {
   local key="$1" line=""
   [ -f "${ENV_FILE}" ] || return 0
-  line="$(grep -E "^${key}=" "${ENV_FILE}" | tail -n 1 || true)"
+  line="$(awk -v key="${key}" '$0 ~ "^[[:space:]]*" key "=" {value=$0} END {print value}' "${ENV_FILE}")"
   line="${line#*=}"
   line="${line#\"}"
   line="${line%\"}"
+  line="${line#\'}"
+  line="${line%\'}"
   printf '%s' "${line}"
 }
 
 set_env_var() {
   local file="$1" key="$2" value="$3" tmp
-  tmp="$(mktemp)"
+  tmp="$(mktemp "${ENV_STAGE}/edit.XXXXXX")"
   if [ -f "${file}" ]; then
-    grep -v "^${key}=" "${file}" >"${tmp}" || true
+    grep -v "^${key}=" "${file}" >"${tmp}" || [ "$?" -eq 1 ]
   fi
   if [[ "${value}" =~ [[:space:]] ]]; then
     printf '%s="%s"\n' "${key}" "${value}" >>"${tmp}"
@@ -310,48 +329,67 @@ fi
 TURN_REALM="${DOMAIN:-${EXISTING_TURN_REALM:-}}"
 [ -n "${TURN_REALM}" ] || TURN_REALM="${EXTERNAL_IP}"
 
+EXISTING_DATA_DIR="$(read_env_value SVYAZ_DATA_DIR)"
+if [ -n "${EXISTING_DATA_DIR}" ]; then
+  DATA_DIR="${EXISTING_DATA_DIR}"
+  [[ "${DATA_DIR}" == /* && "${DATA_DIR}" != / && -d "${DATA_DIR}" ]] \
+    || die "недоступен прежний каталог SVYAZ_DATA_DIR"
+fi
+
+# --- 4. user and directories ------------------------------------------------
+if ! id "${SYSTEM_USER}" >/dev/null 2>&1; then
+  useradd --system --create-home --home-dir "${DATA_DIR}" --shell /usr/sbin/nologin "${SYSTEM_USER}"
+fi
+install -d -m 0755 -o "${SYSTEM_USER}" -g "${SYSTEM_GROUP}" "${DATA_DIR}"
+install -d -m 0755 "${OPT_DIR}" "${ENV_DIR}"
+
+ENV_STAGE="$(mktemp -d "${ENV_DIR}/.update.XXXXXX")"
+UNIT_STAGE="$(mktemp -d "$(dirname "${UNIT_FILE}")/.update.XXXXXX")"
+if [ -f "${ENV_FILE}" ]; then
+  cp "${ENV_FILE}" "${ENV_STAGE}/server.env"
+fi
 # --- 5. environment file and systemd unit ------------------------------------
-if [ ! -f "${ENV_FILE}" ]; then
-  cat >"${ENV_FILE}" <<EOF
+if [ ! -f "${ENV_STAGE}/server.env" ]; then
+  cat >"${ENV_STAGE}/server.env" <<EOF
 # «Связь» node configuration. Keep this file private (0640 root:${SYSTEM_GROUP}).
 EOF
 fi
 
-set_env_var "${ENV_FILE}" SVYAZ_BIND "127.0.0.1"
-set_env_var "${ENV_FILE}" SVYAZ_PORT "${HTTP_PORT}"
-set_env_var "${ENV_FILE}" SVYAZ_DATA_DIR "${DATA_DIR}"
-set_env_var "${ENV_FILE}" SVYAZ_NODE_NAME "${NODE_NAME}"
-set_env_var "${ENV_FILE}" SVYAZ_REGISTRATION_MODE "${REGISTRATION_MODE}"
-set_env_var "${ENV_FILE}" SVYAZ_ANNOUNCEMENTS_ENABLED "1"
-set_env_var "${ENV_FILE}" SVYAZ_UPNP_ENABLED "0"
+set_env_var "${ENV_STAGE}/server.env" SVYAZ_BIND "127.0.0.1"
+set_env_var "${ENV_STAGE}/server.env" SVYAZ_PORT "${HTTP_PORT}"
+set_env_var "${ENV_STAGE}/server.env" SVYAZ_DATA_DIR "${DATA_DIR}"
+set_env_var "${ENV_STAGE}/server.env" SVYAZ_NODE_NAME "${NODE_NAME}"
+set_env_var "${ENV_STAGE}/server.env" SVYAZ_REGISTRATION_MODE "${REGISTRATION_MODE}"
+set_env_var "${ENV_STAGE}/server.env" SVYAZ_ANNOUNCEMENTS_ENABLED "1"
+set_env_var "${ENV_STAGE}/server.env" SVYAZ_UPNP_ENABLED "0"
 if [ -n "${PUBLIC_URL}" ]; then
-  set_env_var "${ENV_FILE}" SVYAZ_PUBLIC_URL "${PUBLIC_URL}"
+  set_env_var "${ENV_STAGE}/server.env" SVYAZ_PUBLIC_URL "${PUBLIC_URL}"
 fi
 if [ "${WEB_INSTALLED}" = "1" ]; then
-  set_env_var "${ENV_FILE}" SVYAZ_WEB_DIR "${WEB_DIR}"
+  set_env_var "${ENV_STAGE}/server.env" SVYAZ_WEB_DIR "${WEB_DIR}"
 fi
 if [ "${BRIDGE}" = "1" ]; then
-  set_env_var "${ENV_FILE}" SVYAZ_BRIDGE_ENABLED "1"
-  set_env_var "${ENV_FILE}" SVYAZ_BRIDGE_MODE "allowlist"
+  set_env_var "${ENV_STAGE}/server.env" SVYAZ_BRIDGE_ENABLED "1"
+  set_env_var "${ENV_STAGE}/server.env" SVYAZ_BRIDGE_MODE "allowlist"
 fi
 
-set_env_var "${ENV_FILE}" SFU_BIND_ADDR "0.0.0.0:3579"
-set_env_var "${ENV_FILE}" SFU_PUBLIC_IP "${EXTERNAL_IP}"
-set_env_var "${ENV_FILE}" TURN_ENABLED "1"
-set_env_var "${ENV_FILE}" TURN_BIND_ADDR "0.0.0.0:3578"
-set_env_var "${ENV_FILE}" TURN_PUBLIC_IP "${EXTERNAL_IP}"
-set_env_var "${ENV_FILE}" TURN_REALM "${TURN_REALM}"
-set_env_var "${ENV_FILE}" TURN_SECRET "${TURN_SECRET}"
-set_env_var "${ENV_FILE}" TURN_RELAY_PORT_MIN "49352"
-set_env_var "${ENV_FILE}" TURN_RELAY_PORT_MAX "49452"
+set_env_var "${ENV_STAGE}/server.env" SFU_BIND_ADDR "0.0.0.0:3579"
+set_env_var "${ENV_STAGE}/server.env" SFU_PUBLIC_IP "${EXTERNAL_IP}"
+set_env_var "${ENV_STAGE}/server.env" TURN_ENABLED "1"
+set_env_var "${ENV_STAGE}/server.env" TURN_BIND_ADDR "0.0.0.0:3578"
+set_env_var "${ENV_STAGE}/server.env" TURN_PUBLIC_IP "${EXTERNAL_IP}"
+set_env_var "${ENV_STAGE}/server.env" TURN_REALM "${TURN_REALM}"
+set_env_var "${ENV_STAGE}/server.env" TURN_SECRET "${TURN_SECRET}"
+set_env_var "${ENV_STAGE}/server.env" TURN_RELAY_PORT_MIN "49352"
+set_env_var "${ENV_STAGE}/server.env" TURN_RELAY_PORT_MAX "49452"
 if [ -z "$(read_env_value RUST_LOG)" ]; then
-  set_env_var "${ENV_FILE}" RUST_LOG "info"
+  set_env_var "${ENV_STAGE}/server.env" RUST_LOG "info"
 fi
 
-chown "root:${SYSTEM_GROUP}" "${ENV_FILE}"
-chmod 0640 "${ENV_FILE}"
+chown "root:${SYSTEM_GROUP}" "${ENV_STAGE}/server.env"
+chmod 0640 "${ENV_STAGE}/server.env"
 
-cat >"${UNIT_FILE}" <<EOF
+cat >"${UNIT_STAGE}/unit" <<EOF
 [Unit]
 Description=Svyaz node (messenger relay, built-in SFU/TURN)
 Documentation=${REPO_URL}
@@ -372,7 +410,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=${DATA_DIR}
+ReadWritePaths="${DATA_DIR//%/%%}"
 
 [Install]
 WantedBy=multi-user.target
@@ -389,13 +427,31 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: 
 fi
 
 # --- 7. start the node and wait for /api/node/info ---------------------------
+TARGETS=("${BINARY}" "${ENV_FILE}" "${UNIT_FILE}")
+STAGED=("${OPT_STAGE}/server" "${ENV_STAGE}/server.env" "${UNIT_STAGE}/unit")
+if [ "${WEB_INSTALLED}" = 1 ]; then
+  TARGETS+=("${WEB_DIR}")
+  STAGED+=("${OPT_STAGE}/web")
+fi
+if systemctl is-active --quiet "${SERVICE_NAME}.service"; then
+  WAS_ACTIVE=1
+fi
+SWITCHING=1
+if [ "${WAS_ACTIVE}" = 1 ] || [ -f "${UNIT_FILE}" ]; then
+  systemctl stop "${SERVICE_NAME}.service"
+fi
+for i in "${!TARGETS[@]}"; do
+  if [ -e "${TARGETS[i]}" ] || [ -L "${TARGETS[i]}" ]; then
+    mv -T "${TARGETS[i]}" "${STAGED[i]}.old"
+  fi
+  mv -T "${STAGED[i]}" "${TARGETS[i]}"
+done
 systemctl daemon-reload
-systemctl enable "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
 systemctl restart "${SERVICE_NAME}.service"
 
 NODE_READY=0
 for _ in $(seq 1 30); do
-  if curl -fsS "http://127.0.0.1:${HTTP_PORT}/api/node/info" >/dev/null 2>&1; then
+  if curl -fsS --max-time 3 "http://127.0.0.1:${HTTP_PORT}/api/node/info" >/dev/null 2>&1; then
     NODE_READY=1
     break
   fi
@@ -405,6 +461,8 @@ if [ "${NODE_READY}" != "1" ]; then
   systemctl --no-pager status "${SERVICE_NAME}.service" >&2 || true
   die "узел не ответил на http://127.0.0.1:${HTTP_PORT}/api/node/info"
 fi
+SWITCHING=0
+systemctl enable "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
 
 # --- 8. HTTPS reverse proxy for --domain -------------------------------------
 nginx_active() {

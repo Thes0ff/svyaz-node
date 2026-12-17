@@ -16,6 +16,7 @@ import type {
 } from "../types";
 import type { ChatDto } from "./api";
 import { sortChats } from "../chatSort";
+import { historyCursor, markDeletedForMe, putHistoryMessage } from "./historyCursor";
 import { mergePeerPresenceState } from "../presence";
 
 import { pageBridge } from "../nodeSetup";
@@ -173,7 +174,7 @@ export class WebStore {
   }
 
   private scoped(key: string): boolean {
-    return /^(hidden_chat:|deleted_cursor:|escrow_|user$|identity_secret$|identity_public$|device_id$)/.test(key);
+    return /^(hidden_chat:|history_cursor:|deleted_cursor:|escrow_|user$|identity_secret$|identity_public$|device_id$)/.test(key);
   }
 
   private async loadSettings(db: IDBDatabase): Promise<void> {
@@ -340,10 +341,12 @@ export class WebStore {
       .map((message) => message.id);
     for (const id of ids) this.messages.delete(id);
     const tx = this.db.transaction(
-      [STORE_CHATS, STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS],
+      [STORE_CHATS, STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS, STORE_KV],
       "readwrite",
     );
     tx.objectStore(STORE_CHATS).delete(chatId);
+    tx.objectStore(STORE_KV).delete(`history_cursor:${chatId}`);
+    this.settings.delete(`history_cursor:${chatId}`);
     for (const id of ids) {
       tx.objectStore(STORE_MESSAGES).delete(id);
       tx.objectStore(STORE_MEDIA).delete(id);
@@ -373,7 +376,7 @@ export class WebStore {
 
   // -- messages -----------------------------------------------------------
 
-  async upsertMessage(message: StoredMessage): Promise<StoredMessage> {
+  async upsertMessage(message: StoredMessage): Promise<StoredMessage | null> {
     const existing = this.messages.get(message.id);
     const merged: StoredMessage = {
       ...message,
@@ -401,8 +404,14 @@ export class WebStore {
       comments_count: Math.max(message.comments_count ?? 0, existing?.comments_count ?? 0),
       views_count: Math.max(message.views_count ?? 0, existing?.views_count ?? 0),
     };
+    const db = this.db;
+    const tx = db.transaction([STORE_KV, STORE_MESSAGES], "readwrite");
+    const [saved] = await Promise.all([
+      putHistoryMessage(tx.objectStore(STORE_KV), tx.objectStore(STORE_MESSAGES), merged),
+      transaction(tx),
+    ]);
+    if (!saved || db !== this.history) return null;
     this.messages.set(merged.id, merged);
-    await this.put(STORE_MESSAGES, merged);
     const chat = this.chats.get(merged.chat_id);
     if (chat) {
       // Only root feed posts change the chat preview; comments belong to a
@@ -535,13 +544,15 @@ export class WebStore {
     await this.recomputeChatTail(chatId);
   }
 
-  async deleteMessage(messageId: string): Promise<void> {
-    this.messages.delete(messageId);
-    const tx = this.db.transaction([STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS], "readwrite");
+  async deleteMessage(messageId: string, forMe = false): Promise<void> {
+    const db = this.db;
+    const tx = db.transaction([STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS, STORE_KV], "readwrite");
+    if (forMe) markDeletedForMe(tx.objectStore(STORE_KV), messageId);
     tx.objectStore(STORE_MESSAGES).delete(messageId);
     tx.objectStore(STORE_MEDIA).delete(messageId);
     tx.objectStore(STORE_PREVIEWS).delete(messageId);
     await transaction(tx);
+    if (db === this.history) this.messages.delete(messageId);
   }
 
   async deleteMessagesForChat(chatId: string): Promise<void> {
@@ -558,7 +569,24 @@ export class WebStore {
     await transaction(tx);
   }
 
-  // -- delete-for-everyone cursor -----------------------------------------
+  // -- history and delete-for-everyone cursors ----------------------------
+
+  historyCursor(chatId: string): number {
+    return historyCursor(this.settings, chatId, this.chat(chatId)?.cleared_before_seq ?? 0);
+  }
+
+  async advanceHistoryCursor(chatId: string, seq: number): Promise<void> {
+    if (seq <= this.historyCursor(chatId) || !this.chats.has(chatId)) return;
+    const key = `history_cursor:${chatId}`;
+    const db = this.db;
+    const tx = db.transaction(STORE_KV, "readwrite");
+    const kv = tx.objectStore(STORE_KV);
+    const previous = await request(kv.get(key));
+    const next = Math.max(Number(previous) || 0, seq);
+    kv.put(String(next), key);
+    await transaction(tx);
+    if (db === this.history && this.chats.has(chatId)) this.settings.set(key, String(next));
+  }
 
   /** Largest tombstone stamp already applied for the chat (0 = none). */
   deletedCursor(chatId: string): number {
