@@ -7622,23 +7622,19 @@ fn apply_tombstone(
     me_id: &str,
     chat_id: &str,
     message_id: &str,
-    deleted_at: i64,
     thread_root_id: Option<&str>,
-) -> bool {
-    let existing = db.message(message_id).ok().flatten();
+) -> Result<bool, EngineError> {
+    let existing = db.message(message_id)?;
+    cache.remove_for_message(message_id)?;
+    db.delete_message_local(message_id)?;
     if let Some(view) = &existing {
         let is_comment = thread_root_id.is_some() || view.thread_root_id.is_some();
         if view.sender_id != me_id && !is_comment {
-            let _ = db.decrement_unread(chat_id);
+            db.decrement_unread(chat_id)?;
         }
     }
-    let _ = cache.remove_for_message(message_id);
-    let _ = db.delete_message_local(message_id);
-    if deleted_at > 0 {
-        let _ = db.set_chat_deleted_cursor(chat_id, deleted_at);
-    }
-    let _ = db.recompute_chat_tail(chat_id);
-    existing.is_some()
+    db.recompute_chat_tail(chat_id)?;
+    Ok(existing.is_some())
 }
 
 /// Page through `GET /api/chats/:id/deletions?after=<cursor>` and apply every
@@ -7686,9 +7682,8 @@ async fn fetch_deletions(
                 me_id,
                 chat_id,
                 &tombstone.message_id,
-                tombstone.deleted_at,
                 tombstone.thread_root_id.as_deref(),
-            ) {
+            )? {
                 applied += 1;
             }
         }
@@ -9528,19 +9523,17 @@ impl WsWorker {
                 ServerEvent::MessageDeleted {
                     message_id,
                     chat_id,
-                    deleted_at,
                     thread_root_id,
                     ..
                 } => {
-                    let _ = apply_tombstone(
+                    apply_tombstone(
                         &self.db,
                         &self.cache,
                         &self.me_id,
                         &chat_id,
                         &message_id,
-                        deleted_at,
                         thread_root_id.as_deref(),
-                    );
+                    )?;
                     let _ = self.events.send(EngineEvent::MessageDeleted {
                         chat_id: chat_id.clone(),
                         message_id,
@@ -10198,6 +10191,20 @@ mod tests {
         assert!(engine.token().is_none());
         assert!(!engine.alive.load(Ordering::SeqCst));
         assert!(engine.db().get_setting("token").unwrap().is_none());
+    }
+
+    #[test]
+    fn wave4a_live_delete_keeps_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ClientDb::open(dir.path().join("client.db")).unwrap());
+        let cache = MediaCache::new(db.clone(), dir.path().join("media")).unwrap();
+        db.upsert_chat(&crate::db::tests::clear_test_chat("c"))
+            .unwrap();
+        db.insert_local_text_message("m", "c", "me", "text", 1, None)
+            .unwrap();
+        assert!(apply_tombstone(&db, &cache, "me", "c", "m", None).unwrap());
+        assert!(db.message("m").unwrap().is_none());
+        assert_eq!(db.chat_deleted_cursor("c").unwrap(), 0);
     }
 
     #[tokio::test]

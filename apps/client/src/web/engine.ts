@@ -261,7 +261,6 @@ export class WebEngine {
   private lastWakeAt = 0;
   private lastEscrowCheckAt = 0;
   private readonly uploads = new Map<string, () => void>();
-  private readonly fileDownloadAborts = new Map<string, AbortController>();
 
   // -- lifecycle ----------------------------------------------------------
 
@@ -302,7 +301,7 @@ export class WebEngine {
     this.lifetime.abort();
     this.stopWs();
     for (const abort of this.uploads.values()) abort();
-    for (const controller of this.fileDownloadAborts.values()) controller.abort();
+    for (const controller of this.store.downloadAborts.values()) controller.abort();
     this.avatarCache.clear();
     await this.clearSession();
     this.store.close();
@@ -782,10 +781,8 @@ export class WebEngine {
         case "message_deleted": {
           const messageId = String(data.message_id ?? "");
           const chatId = String(data.chat_id ?? "");
-          const deletedAt = Number(data.deleted_at ?? 0) || 0;
           const root = (data.thread_root_id as string | null | undefined) ?? null;
           await this.applyTombstone(messageId, chatId, root);
-          if (deletedAt > 0) await this.store.setDeletedCursor(chatId, deletedAt);
           await this.store.recomputeChatTail(chatId);
           this.emit({ type: "message_deleted", data: { chat_id: chatId, message_id: messageId } });
           this.emitChats();
@@ -955,7 +952,7 @@ export class WebEngine {
         case "pending_media": {
           const items = (data.items as Array<Record<string, unknown>>) ?? [];
           for (const item of items) {
-            await this.deliverMedia(item.e2e != null, item);
+            await this.deliverMedia(item);
           }
           break;
         }
@@ -1175,11 +1172,11 @@ export class WebEngine {
           applied += 1;
         }
       }
+      if (tombstones.length) await this.store.recomputeChatTail(chatId);
       await this.store.setDeletedCursor(chatId, cursor);
       if (tombstones.length < SYNC_PAGE) break;
     }
     if (applied > 0) {
-      await this.store.recomputeChatTail(chatId);
       this.emitChats();
       this.emitStorage();
       this.emit({ type: "chat_history_updated", data: { chat_id: chatId } });
@@ -1194,6 +1191,7 @@ export class WebEngine {
     threadRootId: string | null,
   ): Promise<boolean> {
     const existing = this.store.message(messageId);
+    await this.store.deleteMessage(messageId);
     if (!existing) return false;
     const isComment = Boolean(threadRootId ?? existing.thread_root_id);
     // Only an unread incoming feed message lowers the badge; comments never
@@ -1201,7 +1199,6 @@ export class WebEngine {
     if (!isComment && existing.sender_id !== this.me?.id) {
       await this.store.decrementUnread(chatId);
     }
-    await this.store.deleteMessage(messageId);
     return true;
   }
 
@@ -1373,14 +1370,12 @@ export class WebEngine {
         // Attachments are never fetched behind the user's back in a browser:
         // the card offers «Скачать» and the bytes are only pulled on that tap.
         if (!hasBlob) {
-          const deferred = { ...view, media_state: "deferred" as MediaState };
-          await this.store.upsertMessage(deferred);
-          return deferred;
+          return this.store.finishDownload(view, { media_state: "deferred" });
         }
       } else if (!hasBlob) {
         const threshold = this.autoThreshold();
         if (threshold === 0 || dto.media.size_bytes > threshold) {
-          await this.store.upsertMessage({ ...view, media_state: "deferred" });
+          if (!await this.store.finishDownload(view, { media_state: "deferred" })) return null;
           if (!options.isHistory) {
             this.emit({
               type: "media_deferred",
@@ -1393,7 +1388,7 @@ export class WebEngine {
         if (stored) return stored;
       }
     }
-    return this.store.message(view.id) ?? view;
+    return this.store.message(view.id);
   }
 
   /**
@@ -1533,15 +1528,31 @@ export class WebEngine {
     payload: MessagePayload | null,
     base: StoredMessage,
   ): Promise<StoredMessage | null> {
-    if (!dto.media) return null;
+    if (!dto.media || dto.media.media_id !== base.media_id || base.deleted) return null;
+    if (!payload && (dto.e2e || base.encrypted || base.e2e_json)) return null;
     const media = dto.media;
     if (await this.store.hasMedia(dto.id)) {
-      return this.store.message(dto.id) ?? base;
+      return this.store.message(dto.id);
     }
-    const fetched = await this.fetchMediaWithResume(media.media_id);
+    if (this.store.downloadAborts.has(dto.id) || !this.store.message(dto.id)) return null;
+    const controller = new AbortController();
+    this.store.downloadAborts.set(dto.id, controller);
+    try {
+      return await this.receiveMedia(base, media, payload, controller.signal);
+    } finally {
+      this.store.downloadAborts.delete(dto.id);
+    }
+  }
+
+  private async receiveMedia(
+    base: StoredMessage, media: NonNullable<MessageDto["media"]>,
+    payload: MessagePayload | null, signal: AbortSignal,
+  ): Promise<StoredMessage | null> {
+    const fetched = await this.fetchMediaWithResume(media.media_id, signal);
+    if (signal.aborted) return null;
     if (fetched.kind === "expired") {
-      const expired = { ...base, media_state: "expired" as MediaState };
-      await this.store.upsertMessage(expired);
+      const expired = await this.store.finishDownload(base, { media_state: "expired" }, undefined, signal);
+      if (!expired) return null;
       this.emitWarning("Файл больше не доступен на сервере (истёк срок хранения).");
       return expired;
     }
@@ -1556,7 +1567,7 @@ export class WebEngine {
       bytes = await crypto.decryptMedia(raw, payload.media_key_b64, payload.media_nonce_b64);
       const actual = await crypto.sha256(bytes);
       if (payload.media_plaintext_sha256 && payload.media_plaintext_sha256 !== actual) {
-        this.emitIntegrity(dto.id, "хеш расшифрованного файла не совпадает");
+        this.emitIntegrity(base.id, "хеш расшифрованного файла не совпадает");
         return null;
       }
       size = bytes.length;
@@ -1570,20 +1581,18 @@ export class WebEngine {
       bytes,
     });
     const blob = new Blob([bytesPart(bytes)], { type: mime });
-    await this.store.putMedia({ message_id: dto.id, media_id: media.media_id, mime, size, blob });
-    await this.api.post(`/api/media/${encodeURIComponent(media.media_id)}/delivered`).catch(() => undefined);
-    const view = this.store.message(dto.id) ?? base;
-    const updated: StoredMessage = {
-      ...view,
+    const updated = await this.store.finishDownload(base, {
       media_state: "local",
-      media_id: media.media_id,
       media_mime: mime,
       media_size: size,
-      media_duration_ms: payload?.media_duration_ms ?? view.media_duration_ms,
-      media_name: payload?.media_file_name ?? view.media_name,
-    };
-    await this.store.upsertMessage(updated);
-    this.emit({ type: "media_stored", data: { message_id: dto.id } });
+      media_duration_ms: payload?.media_duration_ms ?? base.media_duration_ms,
+      media_name: payload?.media_file_name ?? base.media_name,
+      decrypt_error: null,
+    }, { message_id: base.id, media_id: media.media_id, mime, size, blob }, signal);
+    if (!updated) return null;
+    await this.api.post(`/api/media/${encodeURIComponent(media.media_id)}/delivered`).catch(() => undefined);
+    if (signal.aborted) return null;
+    this.emit({ type: "media_stored", data: { message_id: base.id } });
     this.emitStorage();
     return updated;
   }
@@ -1594,6 +1603,7 @@ export class WebEngine {
    */
   private async fetchMediaWithResume(
     mediaId: string,
+    signal?: AbortSignal,
   ): Promise<{ kind: "ok"; bytes: Uint8Array } | { kind: "expired" } | { kind: "failed" }> {
     const path = `/api/media/${encodeURIComponent(mediaId)}`;
     let parts: Uint8Array[] = [];
@@ -1601,7 +1611,8 @@ export class WebEngine {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       let response: Response;
       try {
-        response = await this.api.bytes(path, received > 0 ? { Range: `bytes=${received}-` } : undefined);
+        if (signal?.aborted) return { kind: "failed" };
+        response = await this.api.bytes(path, received > 0 ? { Range: `bytes=${received}-` } : undefined, signal);
       } catch {
         if (received > 0) continue;
         return { kind: "failed" };
@@ -1652,7 +1663,6 @@ export class WebEngine {
     const messageId = String(data.message_id ?? "");
     const chatId = String(data.chat_id ?? "");
     let view = this.store.message(messageId);
-    let dto: MessageDto | null = null;
     if (!view) {
       const messages = await this.api
         .get<MessageDto[]>(`/api/messages?chat_id=${encodeURIComponent(chatId)}&after_seq=0`)
@@ -1661,99 +1671,62 @@ export class WebEngine {
         const ingested = await this.ingestMessage(message, { isHistory: true });
         if (message.id === messageId) {
           view = ingested;
-          dto = message;
         }
       }
     }
     if (!view || view.media_state === "local") return;
-    const envelope = data.e2e as MessageDto["e2e"] | undefined;
-    if (!envelope && !view.e2e_json) return;
-    if (!dto) {
-      dto = {
-        id: view.id,
-        chat_id: view.chat_id,
-        sender_id: view.sender_id,
-        seq: view.seq,
-        kind: view.kind,
-        body: null,
-        created_at: view.created_at,
-        media: {
-          media_id: view.media_id ?? "",
-          kind: view.media_kind ?? "file",
-          mime: view.media_mime ?? "application/octet-stream",
-          size_bytes: view.media_size ?? 0,
-          sha256: "",
-          width: null,
-          height: null,
-          duration_ms: view.media_duration_ms ?? null,
-        },
-        e2e: envelope ?? (view.e2e_json ? JSON.parse(view.e2e_json) : null),
-        reply_to_message_id: view.reply_to_message_id,
-        edited_at: view.edited_at,
-        deleted: view.deleted,
-        reactions: view.reactions,
-      };
+    await this.receiveAvailable(view, data.e2e as E2eEnvelope | undefined);
+  }
+
+  private async deliverMedia(item: Record<string, unknown>): Promise<void> {
+    const view = this.store.message(String(item.message_id ?? ""));
+    const media = item.media as Record<string, unknown> | undefined;
+    if (!view || !media || view.media_id !== media.media_id || view.chat_id !== item.chat_id) return;
+    await this.receiveAvailable(view, item.e2e as E2eEnvelope | undefined);
+  }
+
+  private async receiveAvailable(view: StoredMessage, envelope?: E2eEnvelope): Promise<void> {
+    if (view.deleted || view.media_state === "expired" || view.media_state === "local") return;
+    if (envelope != null && view.e2e_json == null) {
+      const saved = await this.store.finishDownload(view, {
+        encrypted: true, e2e_json: JSON.stringify(envelope),
+      });
+      if (!saved) return;
+      view = saved;
     }
-    const payload = envelope ? await this.decryptPayload(dto.chat_id, envelope).catch(() => null) : null;
-    if (view.media_kind === "file" || dto.media?.kind === "file") {
-      if (view.media_state !== "expired") {
-        await this.store.upsertMessage({ ...view, media_state: "deferred" });
-      }
+    let payload: MessagePayload | null;
+    try {
+      payload = await this.openMediaPayload(view);
+    } catch {
+      // Keep this item pending and continue with the rest of the batch.
       return;
     }
+    if (view.media_kind === "file") {
+      await this.store.finishDownload(view, { media_state: "deferred" });
+      return;
+    }
+    const dto = this.dtoFromView(view, envelope ?? null);
     const stored = await this.downloadMedia(dto, payload, view);
     if (stored) this.emitMessage(stored);
   }
 
-  private async deliverMedia(hasEnvelope: boolean, item: Record<string, unknown>): Promise<void> {
-    const messageId = String(item.message_id ?? "");
-    const chatId = String(item.chat_id ?? "");
-    const media = item.media as Record<string, unknown> | undefined;
-    if (!media) return;
-    const envelope = item.e2e as MessageDto["e2e"] | undefined;
-    if (hasEnvelope && !envelope) return;
-    const existing = this.store.message(messageId);
-    const dto: MessageDto = {
-      id: messageId,
-      chat_id: chatId,
-      sender_id: existing?.sender_id ?? "",
-      seq: existing?.seq ?? 0,
-      kind: "media",
-      body: null,
-      created_at: existing?.created_at ?? nowMs(),
-      media: {
-        media_id: String(media.media_id ?? ""),
-        kind: String(media.kind ?? "file"),
-        mime: String(media.mime ?? "application/octet-stream"),
-        size_bytes: Number(media.size_bytes ?? 0),
-        sha256: String(media.sha256 ?? ""),
-        width: null,
-        height: null,
-        duration_ms: null,
-      },
-      e2e: envelope ?? null,
-      reply_to_message_id: null,
-      edited_at: null,
-      deleted: false,
-      reactions: [],
-    };
-    const payload = envelope ? await this.decryptPayload(chatId, envelope).catch(() => null) : null;
-    const base =
-      existing ??
-      this.makeView(dto, {
-        body: null,
-        payload,
-        mediaState: "pending",
-      });
-    if (dto.media?.kind === "file" || existing?.media_kind === "file") {
-      // A file is only pulled when its card says «Скачать»; an expired blob
-      // stays expired instead of offering a download that would 404.
-      if (existing?.media_state !== "expired") {
-        await this.store.upsertMessage({ ...base, media_state: "deferred" });
+  private async openMediaPayload(view: StoredMessage): Promise<MessagePayload | null> {
+    try {
+      const current = view.e2e_json != null ? JSON.parse(view.e2e_json) : null;
+      if (current == null) {
+        if (view.encrypted || view.e2e_json != null) throw new Error("Нет конверта E2E");
+        return null;
       }
-      return;
+      const payload = await this.decryptPayload(view.chat_id, current);
+      if (!payload?.media_key_b64 || !payload.media_nonce_b64) {
+        throw new Error("Повреждён ключ вложения");
+      }
+      return payload;
+    } catch (error) {
+      const reason = errorText(error);
+      if (!isNoKeyError(reason)) this.emitIntegrity(view.id, reason);
+      throw error;
     }
-    await this.downloadMedia(dto, payload, base);
   }
 
   // -- settings -----------------------------------------------------------
@@ -2278,26 +2251,31 @@ export class WebEngine {
     const key = payload.preview_key_b64;
     const nonce = payload.preview_nonce_b64;
     if (!previewId || !key || !nonce) return;
-    if (await this.store.getPreview(messageId)) return;
+    const base = this.store.message(messageId);
+    if (!base || await this.store.getPreview(messageId)) return;
+    if (this.store.previewAborts.has(messageId)) return;
+    const controller = new AbortController();
+    this.store.previewAborts.set(messageId, controller);
     try {
-      const fetched = await this.fetchMediaWithResume(previewId);
+      const fetched = await this.fetchMediaWithResume(previewId, controller.signal);
       if (fetched.kind !== "ok") return;
       const plaintext = await crypto.decryptMedia(fetched.bytes, key, nonce);
       if (payload.preview_plaintext_sha256) {
         const actual = await crypto.sha256(plaintext);
         if (actual !== payload.preview_plaintext_sha256) return;
       }
-      await this.storePreviewBytes(
-        messageId,
-        previewId,
-        payload.preview_mime ?? "image/jpeg",
-        plaintext,
-      );
+      const mime = payload.preview_mime ?? "image/jpeg";
+      await this.store.finishDownload(base, {}, {
+        message_id: messageId, preview_media_id: previewId, mime, size: plaintext.length,
+        blob: new Blob([bytesPart(plaintext)], { type: mime }),
+      }, controller.signal);
     } catch (error) {
       diag.warn("media", "preview fetch skipped", {
         message_id: messageId,
         error: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      this.store.previewAborts.delete(messageId);
     }
   }
 
@@ -3040,16 +3018,15 @@ export class WebEngine {
 
   async downloadDeferredMedia(messageId: string): Promise<MediaPayload> {
     const view = this.store.message(messageId);
-    if (!view || !view.e2e_json) throw new Error("сообщение не найдено");
-    const envelope = JSON.parse(view.e2e_json) as E2eEnvelope;
-    const payload = await this.decryptPayload(view.chat_id, envelope);
-    const dto = this.dtoFromView(view, envelope);
+    if (!view) throw new Error("сообщение не найдено");
+    const payload = await this.openMediaPayload(view);
+    const dto = this.dtoFromView(view, null);
     const stored = await this.downloadMedia(dto, payload, view);
     if (stored) this.emitMessage(stored);
     return this.mediaPayload(messageId);
   }
 
-  private dtoFromView(view: StoredMessage, envelope: E2eEnvelope): MessageDto {
+  private dtoFromView(view: StoredMessage, envelope: E2eEnvelope | null): MessageDto {
     return {
       id: view.id,
       chat_id: view.chat_id,
@@ -4545,10 +4522,10 @@ export class WebEngine {
     }
     const mediaId = message.media_id;
     if (!mediaId) throw new Error("У сообщения нет вложения");
-    if (this.fileDownloadAborts.has(messageId)) throw new Error("Файл уже скачивается");
+    if (this.store.downloadAborts.has(messageId)) throw new Error("Файл уже скачивается");
 
     const controller = new AbortController();
-    this.fileDownloadAborts.set(messageId, controller);
+    this.store.downloadAborts.set(messageId, controller);
     let received = 0;
     let reported = -1;
     let reportedAt = 0;
@@ -4562,6 +4539,7 @@ export class WebEngine {
     };
 
     try {
+      const payload = await this.openMediaPayload(message);
       report(0, total, true);
       const raw = await this.streamBlob(
         mediaId,
@@ -4575,10 +4553,6 @@ export class WebEngine {
       this.emitFileProgress(messageId, message.chat_id, "decrypting", raw.length, raw.length || total);
 
       let bytes = raw;
-      let payload: MessagePayload | null = null;
-      if (message.e2e_json) {
-        payload = await this.decryptPayload(message.chat_id, JSON.parse(message.e2e_json)).catch(() => null);
-      }
       if (payload) {
         if (!payload.media_key_b64 || !payload.media_nonce_b64) {
           throw new Error("В сообщении нет ключа файла");
@@ -4599,25 +4573,17 @@ export class WebEngine {
         bytes,
       });
       const blob = new Blob([bytesPart(bytes)], { type: mime });
-      await this.store.putMedia({
-        message_id: messageId,
-        media_id: mediaId,
-        mime,
-        size: bytes.length,
-        blob,
-      });
-      const current = this.store.message(messageId) ?? message;
-      const updated: StoredMessage = {
-        ...current,
+      const updated = await this.store.finishDownload(message, {
         media_state: "local",
         media_mime: mime,
         media_size: bytes.length,
-        media_name: payload?.media_file_name ?? current.media_name,
+        media_name: payload?.media_file_name ?? message.media_name,
+        decrypt_error: null,
         file_downloaded: true,
         file_saved_name:
-          current.file_saved_name ?? payload?.media_file_name ?? current.media_name ?? `file-${messageId.slice(0, 8)}`,
-      };
-      await this.store.upsertMessage(updated);
+          message.file_saved_name ?? payload?.media_file_name ?? message.media_name ?? `file-${messageId.slice(0, 8)}`,
+      }, { message_id: messageId, media_id: mediaId, mime, size: bytes.length, blob }, controller.signal);
+      if (!updated) throw new Error("Загрузка отменена");
       await this.api.post(`/api/media/${encodeURIComponent(mediaId)}/delivered`).catch(() => undefined);
       this.emitStorage();
       const file = this.downloadedFileOf(updated, bytes.length, mime);
@@ -4630,19 +4596,18 @@ export class WebEngine {
       }
       const text = errorText(error);
       if (/404|истёк/i.test(text)) {
-        const current = this.store.message(messageId) ?? message;
-        await this.store.upsertMessage({ ...current, media_state: "expired" });
+        await this.store.finishDownload(message, { media_state: "expired" }, undefined, controller.signal);
       }
       diag.warn("media", "file download failed", { message_id: messageId, error: text });
       this.emitFileProgress(messageId, message.chat_id, "failed", received, total, null, text);
       throw error;
     } finally {
-      this.fileDownloadAborts.delete(messageId);
+      this.store.downloadAborts.delete(messageId);
     }
   }
 
   cancelFileDownload(messageId: string): void {
-    this.fileDownloadAborts.get(messageId)?.abort();
+    this.store.downloadAborts.get(messageId)?.abort();
   }
 
   /** Opens the local copy only; a missing blob never triggers a new download. */

@@ -1304,7 +1304,10 @@ impl ClientDb {
                     WHEN excluded.thread_root_id IS NULL THEN excluded.comments_count
                     ELSE messages.comments_count END,
                 views_count = MAX(messages.views_count, excluded.views_count),
-                seq = MAX(messages.seq, excluded.seq)",
+                seq = CASE WHEN messages.status IN ('sending', 'failed') THEN excluded.seq
+                           ELSE MAX(messages.seq, excluded.seq) END,
+                status = CASE WHEN messages.status IN ('sending', 'failed') THEN 'sent'
+                              ELSE messages.status END",
             params![
                 msg.id,
                 msg.chat_id,
@@ -3589,7 +3592,7 @@ pub fn dto_from_parts(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use messeger_shared::{ChatKind, E2eEnvelope, MediaInfo, MediaKind, MessageKind, WrappedKey};
 
@@ -3834,7 +3837,25 @@ mod tests {
         assert_eq!(db.history_cursor("c").unwrap(), 110);
     }
 
-    fn clear_test_chat(chat_id: &str) -> ChatDto {
+    #[test]
+    fn wave4a_canonical_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ClientDb::open(dir.path().join("client.db")).unwrap();
+        db.upsert_chat(&clear_test_chat("c")).unwrap();
+        for id in ["failed", "ok"] {
+            db.insert_local_text_message(id, "c", "u1", "text", 1, None)
+                .unwrap();
+            db.set_message_status(id, "failed").unwrap();
+        }
+        assert_eq!(db.message("ok").unwrap().unwrap().seq, 2);
+        db.upsert_message(&clear_test_message("c", "ok", 1), "u1", None, None, false)
+            .unwrap();
+        let confirmed = db.message("ok").unwrap().unwrap();
+        assert_eq!(confirmed.seq, 1);
+        assert_eq!(confirmed.status, "sent");
+    }
+
+    pub(crate) fn clear_test_chat(chat_id: &str) -> ChatDto {
         ChatDto {
             id: chat_id.into(),
             kind: ChatKind::Direct,

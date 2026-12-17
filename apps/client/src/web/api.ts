@@ -238,15 +238,16 @@ export class Api {
     return { bytes: new Uint8Array(await response.arrayBuffer()), status: response.status };
   }
 
-  async bytes(path: string, extra?: HeadersInit): Promise<Response> {
+  async bytes(path: string, extra?: HeadersInit, signal?: AbortSignal): Promise<Response> {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS * 3);
     try {
       return await fetch(`${this.base}${path}`, {
         headers: this.headers(extra),
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       });
     } catch (error) {
+      if (signal?.aborted) throw error;
       const timedOut = controller.signal.aborted;
       diag.warn("http", timedOut ? "timeout" : "network error", {
         method: "GET",

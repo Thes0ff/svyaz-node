@@ -147,6 +147,9 @@ export class WebStore {
     return this.history;
   }
 
+  readonly downloadAborts = new Map<string, AbortController>();
+  readonly previewAborts = new Map<string, AbortController>();
+
   readonly chats = new Map<string, ChatView>();
   readonly messages = new Map<string, StoredMessage>();
   readonly settings = new Map<string, string>();
@@ -248,7 +251,7 @@ export class WebStore {
     );
     const isOfficial = dto.is_official ?? existing?.is_official ?? false;
     // A higher server boundary means another device cleared history; the rows
-    // at or below it are deleted after the chat row is written.
+    // at or below it must disappear in the same commit.
     const clearedBoundary = Math.max(
       existing?.cleared_before_seq ?? 0,
       dto.cleared_before_seq ?? 0,
@@ -291,12 +294,11 @@ export class WebStore {
       is_official: isOfficial,
       request_state: (dto.request_state as ChatView["request_state"]) ?? existing?.request_state ?? "none",
     };
+    if (clearedBoundary > (existing?.cleared_before_seq ?? 0)) {
+      return this.commitClear(view);
+    }
     this.chats.set(view.id, view);
     await this.put(STORE_CHATS, view);
-    if (clearedBoundary > (existing?.cleared_before_seq ?? 0)) {
-      await this.deleteMessagesUpTo(view.id, clearedBoundary);
-      return this.chats.get(view.id) ?? view;
-    }
     return view;
   }
 
@@ -339,7 +341,7 @@ export class WebStore {
     const ids = [...this.messages.values()]
       .filter((message) => message.chat_id === chatId)
       .map((message) => message.id);
-    for (const id of ids) this.messages.delete(id);
+    for (const id of ids) this.forgetMessage(id);
     const tx = this.db.transaction(
       [STORE_CHATS, STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS, STORE_KV],
       "readwrite",
@@ -464,35 +466,9 @@ export class WebStore {
    */
   async clearChatHistory(chatId: string): Promise<number> {
     const chat = this.chats.get(chatId);
-    const boundary = Math.max(
-      chat?.cleared_before_seq ?? 0,
-      ...[...this.messages.values()]
-        .filter((message) => message.chat_id === chatId)
-        .map((message) => message.seq),
-      0,
-    );
-    await this.deleteMessagesForChat(chatId);
-    const staleUploads = (await this.listUploads()).filter((upload) => upload.chat_id === chatId);
-    if (staleUploads.length > 0) {
-      const tx = this.db.transaction(STORE_UPLOADS, "readwrite");
-      for (const upload of staleUploads) tx.objectStore(STORE_UPLOADS).delete(upload.message_id);
-      await transaction(tx);
-    }
-    if (!chat) return boundary;
-    const updated: ChatView = {
-      ...chat,
-      unread: 0,
-      marked_unread: false,
-      last_message: null,
-      last_message_sender_id: null,
-      last_message_at: 0,
-      pinned_message_id: null,
-      cleared_before_seq: Math.max(chat.cleared_before_seq, boundary),
-      last_seq: Math.max(chat.last_seq, boundary),
-    };
-    this.chats.set(chatId, updated);
-    await this.put(STORE_CHATS, updated);
-    return boundary;
+    if (!chat) return this.lastSeq(chatId);
+    const updated = await this.commitClear({ ...chat, unread: 0, marked_unread: false }, true);
+    return updated.cleared_before_seq;
   }
 
   /**
@@ -511,37 +487,87 @@ export class WebStore {
       cleared_before_seq: target,
       last_seq: Math.max(chat.last_seq, target),
     };
-    this.chats.set(chatId, updated);
-    await this.put(STORE_CHATS, updated);
-    await this.deleteMessagesUpTo(chatId, target);
+    await this.commitClear(updated);
     return true;
   }
 
-  /** Delete rows at or below a clear boundary and roll the preview back. */
-  private async deleteMessagesUpTo(chatId: string, boundary: number): Promise<void> {
-    const ids = [...this.messages.values()]
-      .filter((message) => message.chat_id === chatId && message.seq > 0 && message.seq <= boundary)
-      .map((message) => message.id);
-    const staleUploads = (await this.listUploads()).filter((upload) =>
-      ids.includes(upload.message_id),
+  private async commitClear(chat: ChatView, all = false): Promise<ChatView> {
+    const db = this.db;
+    const tx = db.transaction(
+      [STORE_CHATS, STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS, STORE_UPLOADS], "readwrite",
     );
-    if (ids.length > 0) {
-      for (const id of ids) this.messages.delete(id);
-      const tx = this.db.transaction(
-        [STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS, STORE_UPLOADS],
-        "readwrite",
-      );
-      for (const id of ids) {
-        tx.objectStore(STORE_MESSAGES).delete(id);
-        tx.objectStore(STORE_MEDIA).delete(id);
-        tx.objectStore(STORE_PREVIEWS).delete(id);
+    const messages = tx.objectStore(STORE_MESSAGES);
+    const chats = tx.objectStore(STORE_CHATS);
+    const uploads = tx.objectStore(STORE_UPLOADS);
+    const [persisted, rows, pending] = await Promise.all([
+      request<ChatView | undefined>(chats.get(chat.id)),
+      request<StoredMessage[]>(messages.index("chat_id").getAll(chat.id)),
+      all ? request<StoredUpload[]>(uploads.getAll()) : [],
+    ]);
+    let boundary = Math.max(chat.cleared_before_seq, persisted?.cleared_before_seq ?? 0);
+    const removed: string[] = [];
+    let newest: StoredMessage | undefined;
+    let pinned: string | null = null;
+    for (const row of rows) {
+      if (all || (row.seq > 0 && row.seq <= boundary)) {
+        boundary = Math.max(boundary, row.seq);
+        removed.push(row.id);
+        continue;
       }
-      for (const upload of staleUploads) {
-        tx.objectStore(STORE_UPLOADS).delete(upload.message_id);
-      }
-      await transaction(tx);
+      if (row.deleted) continue;
+      if (row.id === chat.pinned_message_id) pinned = row.id;
+      if (row.thread_root_id) continue;
+      if (!newest || row.created_at > newest.created_at ||
+          (row.created_at === newest.created_at && row.seq > newest.seq)) newest = row;
     }
-    await this.recomputeChatTail(chatId);
+    const updated = {
+      ...chat, cleared_before_seq: boundary, last_seq: Math.max(chat.last_seq, boundary),
+      last_message: previewOf(newest), last_message_at: newest?.created_at ?? 0,
+      last_message_sender_id: newest?.sender_id ?? null, pinned_message_id: pinned,
+    };
+    chats.put(updated);
+    for (const id of removed) {
+      messages.delete(id);
+      tx.objectStore(STORE_MEDIA).delete(id);
+      tx.objectStore(STORE_PREVIEWS).delete(id);
+      uploads.delete(id);
+    }
+    for (const upload of pending) {
+      if (upload.chat_id === chat.id) uploads.delete(upload.message_id);
+    }
+    await transaction(tx);
+    if (db === this.history) {
+      for (const id of removed) this.forgetMessage(id);
+      this.chats.set(chat.id, updated);
+    }
+    return updated;
+  }
+
+  private forgetMessage(id: string): void {
+    this.downloadAborts.get(id)?.abort();
+    this.previewAborts.get(id)?.abort();
+    this.messages.delete(id);
+  }
+
+  /** Re-read under the write lock so a late download cannot recreate a deleted row. */
+  async finishDownload(
+    base: StoredMessage, patch: Partial<StoredMessage>, media?: StoredMedia | StoredPreview, signal?: AbortSignal,
+  ): Promise<StoredMessage | null> {
+    const db = this.db;
+    const target = media && "preview_media_id" in media ? STORE_PREVIEWS : STORE_MEDIA;
+    const tx = db.transaction([STORE_MESSAGES, target], "readwrite");
+    const messages = tx.objectStore(STORE_MESSAGES);
+    const current = await request<StoredMessage | undefined>(messages.get(base.id));
+    if (!current || current.deleted || current.chat_id !== base.chat_id ||
+        current.media_id !== base.media_id || current.e2e_json !== base.e2e_json ||
+        current.seq !== base.seq || signal?.aborted || db !== this.history) return null;
+    const updated = { ...current, ...patch };
+    if (media) tx.objectStore(target).put(media);
+    if (target !== STORE_PREVIEWS) messages.put(updated);
+    await transaction(tx);
+    if (db !== this.history) return null;
+    if (target !== STORE_PREVIEWS) this.messages.set(base.id, updated);
+    return updated;
   }
 
   async deleteMessage(messageId: string, forMe = false): Promise<void> {
@@ -552,14 +578,14 @@ export class WebStore {
     tx.objectStore(STORE_MEDIA).delete(messageId);
     tx.objectStore(STORE_PREVIEWS).delete(messageId);
     await transaction(tx);
-    if (db === this.history) this.messages.delete(messageId);
+    if (db === this.history) this.forgetMessage(messageId);
   }
 
   async deleteMessagesForChat(chatId: string): Promise<void> {
     const ids = [...this.messages.values()]
       .filter((message) => message.chat_id === chatId)
       .map((message) => message.id);
-    for (const id of ids) this.messages.delete(id);
+    for (const id of ids) this.forgetMessage(id);
     const tx = this.db.transaction([STORE_MESSAGES, STORE_MEDIA, STORE_PREVIEWS], "readwrite");
     for (const id of ids) {
       tx.objectStore(STORE_MESSAGES).delete(id);
@@ -595,7 +621,14 @@ export class WebStore {
 
   async setDeletedCursor(chatId: string, cursor: number): Promise<void> {
     if (!(cursor > 0) || cursor <= this.deletedCursor(chatId)) return;
-    await this.setSetting(this.deletedCursorKey(chatId), String(cursor));
+    const db = this.db;
+    const key = this.deletedCursorKey(chatId);
+    const tx = db.transaction(STORE_KV, "readwrite");
+    const kv = tx.objectStore(STORE_KV);
+    const next = Math.max(Number(await request(kv.get(key))) || 0, cursor);
+    kv.put(String(next), key);
+    await transaction(tx);
+    if (db === this.history) this.settings.set(key, String(next));
   }
 
   private deletedCursorKey(chatId: string): string {
