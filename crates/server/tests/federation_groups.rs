@@ -353,6 +353,185 @@ async fn error_code(response: reqwest::Response) -> String {
         .to_string()
 }
 
+async fn signed_group_event(
+    client: &reqwest::Client,
+    from: &TestNode,
+    to: &TestNode,
+    kind: &str,
+    payload: &serde_json::Value,
+) -> StatusCode {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "event_id": uuid::Uuid::new_v4().to_string(), "created_at": now_ms(),
+        "event_type": kind, "payload": payload,
+    }))
+    .unwrap();
+    federation::sign_s2s_at(
+        &from.state.node,
+        "POST",
+        EVENTS_PATH,
+        &body,
+        &from.base,
+        now_ms() / 1000,
+    )
+    .apply(client.post(format!("{}{EVENTS_PATH}", to.base)))
+    .body(body)
+    .send()
+    .await
+    .unwrap()
+    .status()
+}
+
+#[tokio::test]
+async fn wave3a_shared_projection() {
+    let client = reqwest::Client::new();
+    let g = Group::start(&client).await;
+    let other = register(&client, &g.b, "david").await;
+    let db = &g.b.state.db;
+    client
+        .post(format!("{}/api/chats/{}/members", g.a.base, g.chat_id))
+        .bearer_auth(&g.alice.login.token)
+        .json(&serde_json::json!({"username": format!("david@{}", g.b.node_id())}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(
+        wait_until(10, || async {
+            db.is_member(&g.chat_id, &other.login.user.id).unwrap()
+        })
+        .await
+    );
+    client
+        .post(format!("{}/api/chats/{}/leave", g.b.base, g.chat_id))
+        .bearer_auth(&g.bob.login.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(db.is_member(&g.chat_id, &other.login.user.id).unwrap());
+    assert!(!db.is_member(&g.chat_id, &g.bob.login.user.id).unwrap());
+}
+
+#[tokio::test]
+async fn wave3a_first_remote() {
+    let client = reqwest::Client::new();
+    let g = Group::start(&client).await;
+    let chat = create_federated_group(&client, &g.a, &g.alice.login.token, "Local", &[]).await;
+    client
+        .post(format!("{}/api/chats/{}/members", g.a.base, chat.id))
+        .bearer_auth(&g.alice.login.token)
+        .json(&serde_json::json!({"username": format!("bob@{}", g.b.node_id())}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        g.a.state.db.chat_owner_node(&chat.id).unwrap(),
+        Some(g.a.node_id())
+    );
+}
+
+#[tokio::test]
+async fn wave3a_request_add() {
+    let client = reqwest::Client::new();
+    let g = Group::start(&client).await;
+    let other = register(&client, &g.b, "david").await;
+    let db = &g.a.state.db;
+    let bob = db
+        .find_user_by_username(&format!("bob@{}", g.b.node_id()))
+        .unwrap()
+        .unwrap();
+    db.set_chat_member_role(&g.chat_id, &bob.id, messeger_shared::ChatMemberRole::Admin)
+        .unwrap();
+    let request = serde_json::json!({
+        "state": {"chat_id": g.chat_id, "owner_node_id": g.a.node_id(), "title": "Group",
+                  "created_at": now_ms(), "actor_username": "bob", "members": []},
+        "action": "request_add", "member": {"node_id": g.b.node_id(), "username": "david"}
+    });
+    let kind = federation::EVENT_GROUP_MEMBER_UPDATED;
+    assert_eq!(
+        signed_group_event(&client, &g.b, &g.a, kind, &request).await,
+        StatusCode::OK
+    );
+    assert!(
+        wait_until(10, || async {
+            g.b.state
+                .db
+                .is_member(&g.chat_id, &other.login.user.id)
+                .unwrap()
+        })
+        .await
+    );
+}
+
+#[tokio::test]
+async fn wave3a_stale_snapshot() {
+    let client = reqwest::Client::new();
+    let g = Group::start(&client).await;
+    let kind = federation::EVENT_GROUP_STATE_SYNC;
+    let mut snapshot = serde_json::json!({
+        "chat_id": g.chat_id, "owner_node_id": g.a.node_id(), "title": "Group",
+        "created_at": now_ms(), "key_epoch": 2, "revision": 4, "members": []
+    });
+    let db = &g.b.state.db;
+    assert_eq!(
+        signed_group_event(&client, &g.a, &g.b, kind, &snapshot).await,
+        StatusCode::OK
+    );
+    assert!(db.chat_kind(&g.chat_id).unwrap().is_none());
+    snapshot["members"] = serde_json::json!([{"node_id": g.b.node_id(), "username": "bob"}]);
+    for rev in [3, 4, 5] {
+        snapshot["revision"] = rev.into();
+        assert_eq!(
+            signed_group_event(&client, &g.a, &g.b, kind, &snapshot).await,
+            StatusCode::OK
+        );
+        assert_eq!(db.chat_kind(&g.chat_id).unwrap().is_some(), rev == 5);
+    }
+}
+
+#[tokio::test]
+async fn wave3a_owner_relay() {
+    let client = reqwest::Client::new();
+    let g = Group::start(&client).await;
+    let keys = g.a.state.db.chat_member_keys(&g.chat_id).unwrap();
+    let envelope = encrypt(&g.chat_id, "test", &all_recipients(&keys));
+    let msg: MessageDto = send_envelope(&client, &g.a, &g.alice.login.token, &g.chat_id, envelope)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let db = &g.c.state.db;
+    assert!(
+        wait_until(10, || async {
+            db.message_by_id(&msg.id).unwrap().is_some()
+        })
+        .await
+    );
+    let action = serde_json::json!({
+        "chat_id": g.chat_id, "owner_node_id": g.a.node_id(), "sender_node_id": g.b.node_id(),
+        "sender_username": "bob", "action": "reaction", "message_id": msg.id, "emoji": "👍"
+    });
+    let kind = federation::EVENT_GROUP_REACTION;
+    assert_eq!(
+        signed_group_event(&client, &g.b, &g.c, kind, &action).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        signed_group_event(&client, &g.b, &g.a, kind, &action).await,
+        StatusCode::OK
+    );
+    assert!(
+        wait_until(10, || async {
+            !db.reactions_for(&msg.id).unwrap().is_empty()
+        })
+        .await
+    );
+}
+
 /// A single federated group on three nodes, without the noise of setting one up
 /// in every test.
 struct Group {

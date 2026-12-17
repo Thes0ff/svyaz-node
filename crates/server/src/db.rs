@@ -253,6 +253,8 @@ type GroupInviteRow = (String, String, String, String, GroupInviteStatus);
 
 pub struct Db {
     conn: Mutex<Connection>,
+    // Serialize snapshot construction/application across separate DB calls.
+    pub(crate) group_snapshots: Mutex<()>,
     path: PathBuf,
 }
 
@@ -269,6 +271,7 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let db = Self {
             conn: Mutex::new(conn),
+            group_snapshots: Mutex::new(()),
             path,
         };
         db.migrate()?;
@@ -281,6 +284,7 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let db = Self {
             conn: Mutex::new(conn),
+            group_snapshots: Mutex::new(()),
             path: PathBuf::from(":memory:"),
         };
         db.migrate()?;
@@ -820,6 +824,14 @@ impl Db {
         // generations and is bumped on kick/leave (clients re-wrap per message).
         ensure_column(&conn, "chats", "owner_node_id", "TEXT")?;
         ensure_column(&conn, "chats", "key_epoch", "INTEGER NOT NULL DEFAULT 0")?;
+        // No FK to chats: a removed projection must still reject old invites.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS group_revisions (
+                chat_id TEXT NOT NULL, owner_node_id TEXT NOT NULL,
+                revision INTEGER NOT NULL, key_epoch INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, owner_node_id)
+            );",
+        )?;
         // Stage 4A: portable identity, migration certificates and canonical
         // chat-id aliases created when a remote contact moves to a new node.
         ensure_column(&conn, "users", "identity_pubkey", "TEXT")?;
@@ -3287,6 +3299,71 @@ impl Db {
             params![chat_id, node_id],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn add_owned_remote_member(
+        &self,
+        chat_id: &str,
+        owner: &str,
+        user_id: &str,
+    ) -> DbResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if tx.execute(
+            "UPDATE chats SET owner_node_id = ?2, key_epoch = MAX(key_epoch, 1)
+             WHERE id = ?1 AND kind = 'group' AND (owner_node_id IS NULL OR owner_node_id = ?2)",
+            params![chat_id, owner],
+        )? != 1
+        {
+            return Err(DbError::Invalid("group owner changed".into()));
+        }
+        tx.execute(
+            "INSERT INTO chat_members (chat_id, user_id, joined_at, role)
+             VALUES (?1, ?2, ?3, 'member')",
+            params![chat_id, user_id, now_ms()],
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    pub(crate) fn next_group_revision(&self, chat: &str, owner: &str) -> DbResult<i64> {
+        Ok(self.conn().query_row(
+            "INSERT INTO group_revisions VALUES (?1, ?2, 1, 0)
+             ON CONFLICT(chat_id, owner_node_id) DO UPDATE SET revision = revision + 1
+             RETURNING revision",
+            params![chat, owner],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn group_revision(&self, chat: &str, owner: &str) -> DbResult<Option<(i64, i64)>> {
+        Ok(self.conn().query_row(
+            "SELECT revision, key_epoch FROM group_revisions WHERE chat_id = ?1 AND owner_node_id = ?2",
+            params![chat, owner],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?)
+    }
+
+    pub(crate) fn finish_group_snapshot(
+        &self,
+        chat: &str,
+        owner: &str,
+        revision: i64,
+        epoch: i64,
+        removed: bool,
+    ) -> DbResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO group_revisions VALUES (?1, ?2, ?3, ?4)",
+            params![chat, owner, revision, epoch],
+        )?;
+        if removed {
+            tx.execute(
+                "DELETE FROM chats WHERE id = ?1 AND owner_node_id = ?2",
+                params![chat, owner],
+            )?;
+        }
+        Ok(tx.commit()?)
     }
 
     pub fn chat_key_epoch(&self, chat_id: &str) -> DbResult<i64> {

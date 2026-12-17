@@ -356,6 +356,9 @@ pub struct GroupStatePayload {
     pub created_at: i64,
     #[serde(default)]
     pub key_epoch: i64,
+    /// Owner-issued snapshot sequence; zero denotes a legacy sender.
+    #[serde(default)]
+    pub revision: i64,
     /// Canonical name of the local user on the owner node that performs the
     /// action (the group creator, or the admin issuing a change).
     #[serde(default)]
