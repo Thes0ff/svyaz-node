@@ -230,7 +230,7 @@ fn sanitize_inner(bytes: &[u8], opts: SanitizeOptions) -> Result<SanitizedImage,
         let had_metadata = metadata::has_metadata(bytes, format);
         let cleaned = metadata::strip_metadata_container(bytes, format)
             .filter(|clean| clean.len() <= bytes.len())
-            .unwrap_or_else(|| bytes.to_vec());
+            .ok_or(SanitizeError::Failed)?;
         let stripped = had_metadata && cleaned.len() != bytes.len();
         return Ok(SanitizedImage {
             mime: format_mime(format).to_string(),
@@ -417,6 +417,16 @@ fn format_mime(format: ImageFormat) -> &'static str {
         ImageFormat::WebP => "image/webp",
         _ => "application/octet-stream",
     }
+}
+
+#[test]
+fn wave2c_truncated_apng() {
+    let mut png = encode_png(&image::RgbaImage::new(1, 1)).unwrap();
+    png.truncate(png.len() - 12); // missing IEND
+    png.extend_from_slice(b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\0\0\0\0");
+    png.extend_from_slice(b"\0\0\0\x08tEXtk\0secret\0\0\0\0");
+    assert!(metadata::is_animated(&png, ImageFormat::Png));
+    assert!(sanitize_photo(&png).is_err());
 }
 
 fn format_name(format: ImageFormat) -> &'static str {

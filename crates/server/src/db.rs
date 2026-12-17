@@ -5703,13 +5703,28 @@ impl Db {
         media_id: &str,
         tmp_path: &str,
         expires_at: i64,
+        recipients: &[(String, String)],
     ) -> DbResult<()> {
-        let conn = self.conn();
-        conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE media_blobs SET tmp_path = ?2, expires_at = ?3, status = 'relay'
-              WHERE media_id = ?1",
+              WHERE media_id = ?1 AND status = 'remote'
+                AND EXISTS (SELECT 1 FROM messages m WHERE m.id = media_blobs.message_id
+                            AND m.chat_id = media_blobs.chat_id AND m.deleted = 0)",
             params![media_id, tmp_path, expires_at],
         )?;
+        if changed == 0 {
+            return Err(DbError::Gone(format!("media {media_id}")));
+        }
+        for (device_id, user_id) in recipients {
+            tx.execute(
+                "INSERT OR IGNORE INTO media_recipients (media_id, device_id, user_id, state)
+                 VALUES (?1, ?2, ?3, 'pending')",
+                params![media_id, device_id, user_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

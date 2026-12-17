@@ -776,12 +776,15 @@ fn touch_presence(state: &AppState, user_id: &str) {
 /// online: replay the current presence of every direct-chat peer right after
 /// `Ready`. Without this a reconnected client (cold tray wake, mobile resume)
 /// keeps showing a stale “был(а) в сети … назад” until someone types.
-async fn send_presence_snapshot(state: &AppState, socket: &mut WebSocket, user_id: &str) {
+async fn send_presence_snapshot(state: &AppState, socket: &mut SessionSocket, user_id: &str) {
     let peers = state
         .db
         .direct_chat_peers_for_user(user_id)
         .unwrap_or_default();
     for peer in peers {
+        if socket.failed {
+            break;
+        }
         let status = state.hub.presence(&peer);
         let last_seen_at = state.db.last_seen_at(&peer).ok().flatten().unwrap_or(0);
         let _ = send_event(
@@ -12902,8 +12905,12 @@ async fn ws_session(
     user: UserDto,
     session_id: String,
     device_id: String,
-    mut socket: WebSocket,
+    socket: WebSocket,
 ) {
+    let mut socket = SessionSocket {
+        inner: socket,
+        failed: false,
+    };
     info!(
         "[ws] connected user={} session={session_id} device={device_id}",
         user.username
@@ -12957,7 +12964,7 @@ async fn ws_session(
     keepalive.tick().await;
     let mut last_inbound = tokio::time::Instant::now();
 
-    loop {
+    while !socket.failed {
         tokio::select! {
             _ = keepalive.tick() => {
                 // 90 s of silence means the peer is gone (dropped mobile link,
@@ -12971,7 +12978,7 @@ async fn ws_session(
                     break;
                 }
             }
-            inbound = socket.recv() => {
+            inbound = socket.inner.recv() => {
                 last_inbound = tokio::time::Instant::now();
                 match inbound {
                     Some(Ok(Message::Text(text))) => {
@@ -13839,12 +13846,13 @@ async fn ws_session(
             }
             outbound = rx.recv() => {
                 match outbound {
-                    Some(event) => {
+                    Ok(event) => {
                         if send_event(&mut socket, &event).await.is_err() {
                             break;
                         }
                     }
-                    None => break,
+                    // Closed or lagged: run normal teardown and let the client resync.
+                    Err(_) => break,
                 }
             }
         }
@@ -13893,15 +13901,33 @@ async fn ws_session(
     info!("[ws] disconnected user={}", user.username);
 }
 
-async fn send_event(socket: &mut WebSocket, event: &ServerEvent) -> Result<(), ()> {
+struct SessionSocket {
+    inner: WebSocket,
+    failed: bool,
+}
+
+impl SessionSocket {
+    // Even best-effort replies must terminate the session on a stalled write.
+    async fn send(&mut self, message: Message) -> Result<(), ()> {
+        if self.failed {
+            return Err(());
+        }
+        match tokio::time::timeout(Duration::from_secs(10), self.inner.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => {
+                self.failed = true;
+                Err(())
+            }
+        }
+    }
+}
+
+async fn send_event(socket: &mut SessionSocket, event: &ServerEvent) -> Result<(), ()> {
     let payload = match serde_json::to_string(event) {
         Ok(p) => p,
         Err(_) => return Err(()),
     };
-    socket
-        .send(Message::Text(payload.into()))
-        .await
-        .map_err(|_| ())
+    socket.send(Message::Text(payload.into())).await
 }
 
 /// Re-exported so tests can build the config struct without importing lib internals.

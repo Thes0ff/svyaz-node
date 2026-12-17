@@ -165,7 +165,7 @@ async fn edit_legal(State(s): State<Shared>, h: HeaderMap, Json(data): Json<Valu
         incoming.version = current.version;
         incoming.version = policies::next_legal_version(&current, &incoming, current.version);
         policies::save_legal(conn, &incoming)?;
-        Ok(json!(incoming))
+        Ok(json!(incoming.public_view()))
     })
 }
 async fn update_check(State(s): State<Shared>, h: HeaderMap) -> Reply {

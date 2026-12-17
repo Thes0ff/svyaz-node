@@ -9,13 +9,15 @@
 use messeger_shared::{PresenceStatus, ServerEvent};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+
+const SOCKET_QUEUE_CAPACITY: usize = 256;
 
 struct Conn {
     user_id: String,
     session_id: String,
-    tx: UnboundedSender<ServerEvent>,
+    tx: broadcast::Sender<Arc<ServerEvent>>,
     /// Presence reported by this socket. A fresh connection starts `online`:
     /// 0.6.0 clients never send `SetPresence` and must stay online.
     presence: PresenceStatus,
@@ -38,8 +40,9 @@ impl Hub {
         &self,
         user_id: &str,
         session_id: &str,
-    ) -> (String, UnboundedReceiver<ServerEvent>) {
-        let (tx, rx) = unbounded_channel();
+    ) -> (String, broadcast::Receiver<Arc<ServerEvent>>) {
+        // A single receiver per socket. Lagged forces reconnect and history sync.
+        let (tx, rx) = broadcast::channel(SOCKET_QUEUE_CAPACITY);
         let conn_id = format!(
             "{}-{}",
             self.next_id.fetch_add(1, Ordering::Relaxed),
@@ -68,7 +71,7 @@ impl Hub {
         let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         for conn in map.values() {
             if conn.user_id == user_id {
-                let _ = conn.tx.send(event.clone());
+                let _ = conn.tx.send(Arc::new(event.clone()));
             }
         }
     }
@@ -79,7 +82,7 @@ impl Hub {
         let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         for conn in map.values() {
             if conn.user_id == user_id && conn.session_id != session_id {
-                let _ = conn.tx.send(event.clone());
+                let _ = conn.tx.send(Arc::new(event.clone()));
             }
         }
     }
@@ -91,7 +94,7 @@ impl Hub {
         let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         for conn in map.values() {
             if conn.session_id == session_id {
-                let _ = conn.tx.send(event.clone());
+                let _ = conn.tx.send(Arc::new(event.clone()));
             }
         }
     }
@@ -107,7 +110,7 @@ impl Hub {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         map.retain(|_, conn| {
             if conn.session_id == session_id {
-                let _ = conn.tx.send(event.clone());
+                let _ = conn.tx.send(Arc::new(event.clone()));
                 false
             } else {
                 true
@@ -120,7 +123,7 @@ impl Hub {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         map.retain(|_, conn| {
             if conn.user_id == user_id && conn.session_id != keep_session_id {
-                let _ = conn.tx.send(event.clone());
+                let _ = conn.tx.send(Arc::new(event.clone()));
                 false
             } else {
                 true
@@ -136,7 +139,7 @@ impl Hub {
             }
             for conn in map.values() {
                 if &conn.user_id == id {
-                    let _ = conn.tx.send(event.clone());
+                    let _ = conn.tx.send(Arc::new(event.clone()));
                 }
             }
         }
@@ -182,4 +185,19 @@ impl Hub {
         let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         map.values().any(|conn| conn.session_id == session_id)
     }
+}
+
+#[tokio::test]
+async fn wave2c_slow_socket() {
+    let hub = Hub::new();
+    let (_, mut slow) = hub.register("user", "slow");
+    let (_, mut fast) = hub.register("user", "fast");
+    for _ in 0..=SOCKET_QUEUE_CAPACITY {
+        hub.send("user", &ServerEvent::Pong);
+        assert!(matches!(*fast.recv().await.unwrap(), ServerEvent::Pong));
+    }
+    assert!(matches!(
+        slow.recv().await,
+        Err(broadcast::error::RecvError::Lagged(_))
+    ));
 }

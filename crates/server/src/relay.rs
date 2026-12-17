@@ -547,17 +547,31 @@ impl RelayStore {
         bytes: &[u8],
         recipients: &[(String, String)],
     ) -> DbResult<String> {
-        let _publication = self.publication.read().unwrap_or_else(|e| e.into_inner());
+        // A losing fetch must never overwrite or unlink the winner's file.
+        let _publication = self.publication.write().unwrap_or_else(|e| e.into_inner());
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let location = self.db.media_location(media_id)?;
+        match location.as_ref().map(|row| row.1.as_str()) {
+            Some("relay") => return Ok(hash),
+            Some("remote") => {}
+            _ => return Err(DbError::Gone(format!("media {media_id}"))),
+        }
         self.blobs
             .put_blocking(media_id, bytes)
             .map_err(map_blob_error)?;
         let path = self.blob_path(media_id);
-        self.db
-            .mark_remote_media_cached(media_id, path.to_string_lossy().as_ref(), 0)?;
-        for (device_id, user_id) in recipients {
-            self.db.add_media_recipient(media_id, device_id, user_id)?;
+        if let Err(error) = self.db.mark_remote_media_cached(
+            media_id,
+            path.to_string_lossy().as_ref(),
+            0,
+            recipients,
+        ) {
+            self.blobs
+                .delete_blocking(media_id)
+                .map_err(map_blob_error)?;
+            return Err(error);
         }
-        Ok(blake3::hash(bytes).to_hex().to_string())
+        Ok(hash)
     }
 
     /// A peer node confirmed it stored the blob. Delivery no longer unlinks the
@@ -1161,6 +1175,33 @@ mod tests {
                 preview_media_id: None,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn wave2c_deleted_remote_blob() {
+        let (_dir, db, relay, alice, bob, chat) = fixture(90);
+        let uploaded = upload(&relay, &alice, &chat, b"original");
+        let mut media = uploaded.media;
+        media.media_id = uuid::Uuid::new_v4().to_string();
+        db.insert_remote_media_blob(
+            &media,
+            &uploaded.message.id,
+            &chat,
+            &alice,
+            "peer",
+            "origin",
+            None,
+            1,
+        )
+        .unwrap();
+        db.delete_message_for_all(&uploaded.message.id).unwrap();
+        let id = &media.media_id;
+        assert!(relay
+            .cache_remote_blob(id, b"late", &[("device".into(), bob)])
+            .is_err());
+        assert!(!relay.blob_path(id).exists());
+        assert_ne!(db.media_location(id).unwrap().unwrap().1, "relay");
+        assert!(relay.pending_for_device("device").unwrap().is_empty());
     }
 
     #[test]

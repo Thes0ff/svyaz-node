@@ -196,9 +196,15 @@ impl Legal {
         self.contact = self.contact.trim().to_string();
         if !self.has_documents() {
             self.require_acceptance = false;
-            self.version = 0;
         } else if self.version == 0 {
             self.version = 1;
+        }
+        self
+    }
+
+    pub(crate) fn public_view(mut self) -> Self {
+        if !self.has_documents() {
+            self.version = 0;
         }
         self
     }
@@ -233,17 +239,34 @@ impl Legal {
 
 pub(crate) fn current_legal(conn: &Connection) -> DbResult<Legal> {
     let stored: Option<Legal> = read(conn, LEGAL_KEY)?;
+    // Keep the stored revision for edits and pack imports, even after removal.
     Ok(stored.unwrap_or_default().normalize())
 }
 
 /// Read the legal documents; an unreadable row falls back to the templates
 /// instead of failing a public endpoint that must never be unavailable.
 pub fn legal(db: &Db) -> DbResult<Legal> {
-    current_legal(&db.conn())
+    Ok(current_legal(&db.conn())?.public_view())
 }
 
 pub(crate) fn save_legal(conn: &Connection, legal: &Legal) -> DbResult<()> {
     save(conn, LEGAL_KEY, legal)
+}
+
+#[test]
+fn wave2c_legal_republish() {
+    let db = Db::open_in_memory().unwrap();
+    let old = Legal::default();
+    let mut empty = Legal::default();
+    empty.terms_markdown.clear();
+    empty.privacy_markdown.clear();
+    empty.version = next_legal_version(&old, &empty, old.version);
+    save_legal(&db.conn(), &empty).unwrap();
+    assert_eq!(legal(&db).unwrap().version, 0);
+    let current = current_legal(&db.conn()).unwrap();
+    let mut new = old.clone();
+    new.terms_markdown.push_str(" updated");
+    assert!(next_legal_version(&current, &new, 0) > old.version);
 }
 
 /// The version an update should publish. A body change always moves the
