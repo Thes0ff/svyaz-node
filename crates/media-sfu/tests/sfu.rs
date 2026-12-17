@@ -18,7 +18,7 @@ use str0m::format::Codec;
 use str0m::media::{Direction, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 const CHAT: &str = "sfu-test-room";
 /// Wall-clock slice of one pump iteration. Loopback delivers in well under this.
@@ -220,17 +220,39 @@ impl TestClient {
 
 struct Harness {
     sfu: SfuHandle,
-    events: UnboundedReceiver<SfuEvent>,
+    events: Receiver<SfuEvent>,
     clients: HashMap<&'static str, TestClient>,
     /// `(sessions, display names)` of every `Participants` snapshot.
     participants: Vec<(Vec<String>, Vec<String>)>,
     /// Session lists of every `Ended` notification.
     ended: Vec<Vec<String>>,
+    stopped: Vec<String>,
+}
+
+#[test]
+fn wave3c_session_end() {
+    let mut h = Harness::new();
+    h.add_client("one");
+    h.add_client("two");
+    h.join("one", "alice");
+    h.join("two", "bob");
+    assert!(
+        h.run_until(Instant::now() + TIMEOUT, |h| h.sfu.participants(CHAT).len()
+            == 2)
+    );
+    h.sfu.kick_user(CHAT, "alice");
+    assert!(
+        h.run_until(Instant::now() + TIMEOUT, |h| h.sfu.participants(CHAT).len()
+            == 1)
+    );
+    assert!(h.run_until(Instant::now() + TIMEOUT, |h| !h.stopped.is_empty()));
+    assert_eq!(h.stopped, ["one"]);
+    assert!(h.ended.is_empty(), "a kick must not end the room");
 }
 
 impl Harness {
     fn new() -> Self {
-        let (outbound, events) = tokio::sync::mpsc::unbounded_channel();
+        let (outbound, events) = tokio::sync::mpsc::channel(512);
         let config = SfuConfig::new("127.0.0.1:0".parse().expect("loopback bind address"));
         let sfu =
             SfuHandle::prepare(config, Arc::new(AllowEveryone), outbound).expect("prepare the SFU");
@@ -241,6 +263,7 @@ impl Harness {
             clients: HashMap::new(),
             participants: Vec::new(),
             ended: Vec::new(),
+            stopped: Vec::new(),
         }
     }
 
@@ -307,6 +330,7 @@ impl Harness {
                         .collect();
                     self.participants.push((sessions, names));
                 }
+                SfuEvent::SessionEnded { session_id, .. } => self.stopped.push(session_id),
                 SfuEvent::Ended { sessions, .. } => self.ended.push(sessions),
             }
         }

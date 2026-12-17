@@ -13,6 +13,7 @@
 //! * SFU — `SFU_BIND_ADDR` (empty disables it) / `SFU_PUBLIC_IP` /
 //!   `SFU_MAX_PARTICIPANTS`.
 
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -22,7 +23,7 @@ use messeger_media_sfu::sfu::{AllowAllAccess, RoomAccess, SfuConfig, SfuEvent, S
 use messeger_media_sfu::turn::{rest_credentials, TurnConfig};
 use messeger_media_sfu::MediaServer;
 use messeger_shared::{IceServerConfig, ServerEvent};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::{channel, Receiver};
 use tracing::{info, warn};
 
 use crate::federation::{self, GroupCallIcePayload, GroupCallSdpPayload, GroupCallSnapshotPayload};
@@ -33,8 +34,8 @@ use crate::{AppState, ServerConfig};
 pub const EMBEDDED_TURN_TTL_SECS: u64 = 43_200;
 
 /// Stage 3B: a federated call gets its own short-lived relay credentials, bound
-/// to the call id. They are useless after the call and can never be reused as
-/// an open proxy.
+/// to the call id. This limits new allocations; active ones renew in place
+/// until the client releases them or the allocation times out.
 pub const CALL_TURN_TTL_SECS: u64 = 12 * 60;
 
 /// Persisted auto-generated TURN shared secret.
@@ -49,7 +50,8 @@ pub struct MediaState {
     pub turn_ttl_secs: u64,
     pub max_participants: usize,
     /// Taken exactly once by [`spawn_events`].
-    events_rx: Mutex<Option<UnboundedReceiver<SfuEvent>>>,
+    events_rx: Mutex<Option<Receiver<SfuEvent>>>,
+    deliveries: Mutex<HashMap<String, NodeQueue>>,
 }
 
 impl std::fmt::Debug for MediaState {
@@ -129,7 +131,7 @@ pub fn prepare(config: &ServerConfig) -> Option<Arc<MediaState>> {
         return None;
     }
 
-    let (events_tx, events_rx) = unbounded_channel();
+    let (events_tx, events_rx) = channel(512);
     let access: Arc<dyn RoomAccess> = Arc::new(AllowAllAccess);
     let server = MediaServer::prepare(turn, sfu.map(|cfg| (cfg, access)), events_tx);
     if !server.is_active() {
@@ -139,6 +141,7 @@ pub fn prepare(config: &ServerConfig) -> Option<Arc<MediaState>> {
 
     Some(Arc::new(MediaState {
         guests: Mutex::default(),
+        deliveries: Mutex::default(),
         max_participants: config.sfu_max_participants.max(2),
         turn_ttl_secs: EMBEDDED_TURN_TTL_SECS,
         turn_secret: turn_secret(config),
@@ -199,13 +202,12 @@ pub fn spawn_events(state: Arc<AppState>) {
                             sdp,
                             kind: kind.as_str().to_string(),
                         };
-                        post_to_member(
+                        queue_to_member(
                             &state,
                             &node_id,
                             federation::EVENT_GROUP_CALL_SDP,
                             &payload,
-                        )
-                        .await;
+                        );
                     } else {
                         state.hub.send_to_session(
                             &session_id,
@@ -234,13 +236,12 @@ pub fn spawn_events(state: Arc<AppState>) {
                             device_id: device_id.to_string(),
                             candidate,
                         };
-                        post_to_member(
+                        queue_to_member(
                             &state,
                             &node_id,
                             federation::EVENT_GROUP_CALL_ICE,
                             &payload,
-                        )
-                        .await;
+                        );
                     } else {
                         state.hub.send_to_session(
                             &session_id,
@@ -280,13 +281,30 @@ pub fn spawn_events(state: Arc<AppState>) {
                             participants: participants.clone(),
                             reason: String::new(),
                         };
-                        post_to_member(
+                        queue_to_member(
                             &state,
                             &node_id,
                             federation::EVENT_GROUP_CALL_STATE,
                             &payload,
-                        )
-                        .await;
+                        );
+                    }
+                }
+                SfuEvent::SessionEnded {
+                    chat_id,
+                    session_id,
+                } => {
+                    if let Some((node, device)) = federation::parse_fed_session_id(&session_id) {
+                        evict_device(
+                            &state,
+                            &chat_id,
+                            node,
+                            device,
+                            "подключение к звонку завершено",
+                        );
+                    } else {
+                        state
+                            .hub
+                            .send_to_session(&session_id, &ServerEvent::GroupCallEnded { chat_id });
                     }
                 }
                 SfuEvent::Ended { chat_id, sessions } => {
@@ -316,13 +334,12 @@ pub fn spawn_events(state: Arc<AppState>) {
                             participants: Vec::new(),
                             reason: "ended".to_string(),
                         };
-                        post_to_member(
+                        queue_to_member(
                             &state,
                             &node_id,
                             federation::EVENT_GROUP_CALL_STATE,
                             &payload,
-                        )
-                        .await;
+                        );
                     }
                 }
             }
@@ -368,15 +385,104 @@ fn username_for_device(state: &AppState, chat_id: &str, device_id: &str) -> Stri
         .unwrap_or_default()
 }
 
-async fn post_to_member<T: serde::Serialize>(
+pub(crate) fn evict_device(
+    state: &Arc<AppState>,
+    chat_id: &str,
+    node: &str,
+    device: &str,
+    reason: &str,
+) {
+    let Some(remote) = state.federated_calls.take_remote(chat_id, node, device) else {
+        return;
+    };
+    let payload = federation::GroupCallEvictPayload {
+        chat_id: chat_id.into(),
+        owner_node_id: state.node.node_id().to_string(),
+        sender_node_id: state.node.node_id().to_string(),
+        username: remote.username,
+        device_id: remote.device_id,
+        reason: reason.into(),
+    };
+    queue_to_member(state, node, federation::EVENT_GROUP_CALL_EVICT, &payload);
+}
+
+type Delivery = (&'static str, serde_json::Value);
+
+#[derive(Default)]
+struct NodeQueue {
+    signals: VecDeque<Delivery>,
+    snapshots: VecDeque<Delivery>,
+}
+
+impl NodeQueue {
+    fn push(&mut self, kind: &'static str, payload: serde_json::Value) {
+        const LIMIT: usize = 128;
+        if kind == federation::EVENT_GROUP_CALL_STATE {
+            self.snapshots
+                .retain(|(_, old)| old["chat_id"] != payload["chat_id"]);
+            if payload["reason"] != "ended" {
+                if self.snapshots.len() == LIMIT {
+                    self.snapshots.pop_front();
+                }
+                self.snapshots.push_back((kind, payload));
+                return;
+            }
+        }
+        // Room termination is ordered with signalling and cannot be coalesced
+        // away by the first snapshot of a new call in the same chat.
+        if self.signals.len() == LIMIT {
+            self.signals.pop_front();
+        }
+        self.signals.push_back((kind, payload));
+    }
+
+    fn pop(&mut self) -> Option<Delivery> {
+        self.signals
+            .pop_front()
+            .or_else(|| self.snapshots.pop_front())
+    }
+}
+
+fn queue_to_member<T: serde::Serialize>(
     state: &Arc<AppState>,
     node_id: &str,
-    event_type: &str,
+    event_type: &'static str,
     payload: &T,
 ) {
-    if let Err(error) = federation::post_call_event(state, node_id, event_type, payload).await {
-        warn!("[sfu] {event_type} -> {node_id}: {error}");
+    let Some(media) = &state.media else { return };
+    let Ok(value) = serde_json::to_value(payload) else {
+        return;
+    };
+    let mut queues = media.deliveries.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(queue) = queues.get_mut(node_id) {
+        queue.push(event_type, value);
+        return;
     }
+    let node_id = node_id.to_owned();
+    queues
+        .entry(node_id.clone())
+        .or_default()
+        .push(event_type, value);
+    let state = Arc::clone(state);
+    let media = Arc::clone(media);
+    // Exactly one worker per busy node. Remove the empty queue under the same
+    // lock as enqueue, so no event can be stranded when the worker exits.
+    tokio::spawn(async move {
+        loop {
+            let (kind, payload) = {
+                let mut queues = media.deliveries.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(next) = queues.get_mut(&node_id).and_then(NodeQueue::pop) else {
+                    queues.remove(&node_id);
+                    return;
+                };
+                next
+            };
+            if let Err(error) = federation::post_call_event(&state, &node_id, kind, &payload).await
+            {
+                warn!("[sfu] {kind} -> {node_id}: {error}");
+            }
+        }
+    });
 }
 
 fn turn_config(config: &ServerConfig) -> Option<TurnConfig> {
@@ -519,6 +625,25 @@ fn load_or_create_secret(data_dir: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave3c_node_queue() {
+        let mut queue = NodeQueue::default();
+        for n in 0..200 {
+            queue.push(
+                federation::EVENT_GROUP_CALL_STATE,
+                serde_json::json!({"chat_id":"a", "n":n}),
+            );
+        }
+        queue.push(federation::EVENT_GROUP_CALL_SDP, serde_json::Value::Null);
+        assert_eq!(queue.pop().unwrap().0, federation::EVENT_GROUP_CALL_SDP);
+        assert_eq!(queue.pop().unwrap().1["n"], 199);
+        assert!(queue.pop().is_none());
+        for _ in 0..200 {
+            queue.push(federation::EVENT_GROUP_CALL_ICE, serde_json::Value::Null);
+        }
+        assert_eq!(std::iter::from_fn(|| queue.pop()).count(), 128);
+    }
 
     #[test]
     fn loopback_api_bind_uses_loopback_default_sfu_candidate() {

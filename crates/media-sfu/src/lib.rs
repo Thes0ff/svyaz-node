@@ -27,7 +27,7 @@ pub use turn::{TurnConfig, TurnServer};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 use tracing::{info, warn};
 
 /// TURN + SFU bound sockets, ready to be handed to their worker threads.
@@ -56,7 +56,7 @@ impl MediaServer {
     pub fn prepare(
         turn: Option<TurnConfig>,
         sfu: Option<(SfuConfig, Arc<dyn RoomAccess>)>,
-        outbound: UnboundedSender<SfuEvent>,
+        outbound: Sender<SfuEvent>,
     ) -> Self {
         let turn = turn.and_then(|config| match TurnServer::prepare(config) {
             Ok(server) => Some(server),

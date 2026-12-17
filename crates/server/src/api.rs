@@ -813,6 +813,22 @@ fn ensure_chat_member(state: &AppState, chat_id: &str, user_id: &str) -> Result<
     Err(ApiError::not_found("chat not found"))
 }
 
+fn ensure_call_group(state: &AppState, chat_id: &str) -> Result<(), ApiError> {
+    if state.db.chat_kind(chat_id)? != Some(ChatKind::Group)
+        || !matches!(
+            state.db.chat_channel_flags(chat_id)?,
+            Some((false, _, false))
+        )
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "group_call_unavailable",
+            "групповые звонки доступны только в группах, кроме каналов",
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve the SFU handle for a group-call WS frame.
 ///
 /// Enforces membership and the group kind *before* anything reaches the worker,
@@ -829,24 +845,7 @@ fn group_call_handle(
             "нет доступа к этой группе".into(),
         ));
     }
-    match state.db.chat_kind(chat_id) {
-        Ok(Some(ChatKind::Group)) => {}
-        _ => {
-            return Err((
-                "group_call_unavailable".into(),
-                "групповые звонки доступны только в группе".into(),
-            ))
-        }
-    }
-    match state.db.chat_channel_flags(chat_id) {
-        Ok(Some((false, _, false))) => {}
-        _ => {
-            return Err((
-                "group_call_unavailable".into(),
-                "групповые звонки недоступны в каналах".into(),
-            ))
-        }
-    }
+    ensure_call_group(state, chat_id).map_err(|e| (e.code.to_string(), e.message))?;
     match state.media.as_ref().and_then(|media| media.sfu()) {
         Some(sfu) => Ok(sfu.clone()),
         None => Err((
@@ -3429,9 +3428,7 @@ fn group_call_owner_member(
             federation::FederationError::GroupOwnerRequired,
         ));
     }
-    if state.db.chat_kind(chat_id)? != Some(ChatKind::Group) {
-        return Err(ApiError::bad_request("групповые звонки только в группе"));
-    }
+    ensure_call_group(state, chat_id)?;
     let shadow = federated_shadow(state, sender_node, username)?;
     if !state.db.is_member(chat_id, &shadow.id)? {
         return Err(federation_api_error(
@@ -3469,6 +3466,7 @@ fn group_call_handle_config(
             federation::FederationError::GroupOwnerRequired,
         ));
     }
+    ensure_call_group(state, &payload.chat_id)?;
     let shadow = federated_shadow(state, &sender.node_id, &payload.username)?;
     if !state.db.is_member(&payload.chat_id, &shadow.id)? {
         return Err(federation_api_error(
@@ -4375,7 +4373,7 @@ fn handle_group_leave(
     if !state.db.is_member(&payload.chat_id, &user.id)? {
         return Ok(());
     }
-    state.db.remove_chat_member(&payload.chat_id, &user.id)?;
+    remove_call_member(state, &payload.chat_id, &user.id)?;
     state.db.bump_chat_key_epoch(&payload.chat_id)?;
     broadcast_group_state(
         state,
@@ -5145,7 +5143,7 @@ fn handle_group_member_request(
             if !state.db.is_member(chat_id, &user_id)? {
                 return Ok(());
             }
-            state.db.remove_chat_member(chat_id, &user_id)?;
+            remove_call_member(state, chat_id, &user_id)?;
             state.db.bump_chat_key_epoch(chat_id)?;
             if state.db.remote_node_id_for_user(&user_id)?.is_none() {
                 send_chat_removed(state, chat_id, &user_id);
@@ -9211,24 +9209,7 @@ async fn group_call_info(
 ) -> Result<Json<GroupCallInfo>, ApiError> {
     let me = require_user(&state, &headers)?;
     ensure_chat_member(&state, &chat_id, &me.id)?;
-    let kind = state
-        .db
-        .chat_kind(&chat_id)?
-        .ok_or_else(|| ApiError::not_found("chat not found"))?;
-    if kind != ChatKind::Group {
-        return Err(ApiError::bad_request(
-            "групповые звонки доступны только в группе",
-        ));
-    }
-    let (is_channel, _, is_official) = state
-        .db
-        .chat_channel_flags(&chat_id)?
-        .ok_or_else(|| ApiError::not_found("chat not found"))?;
-    if is_channel || is_official {
-        return Err(ApiError::bad_request(
-            "групповые звонки недоступны в каналах",
-        ));
-    }
+    ensure_call_group(&state, &chat_id)?;
     let owner = state.db.chat_owner_node(&chat_id)?;
     let max_participants = state
         .media
@@ -11110,6 +11091,23 @@ async fn decline_group_invite(
     Ok(Json(state.db.incoming_group_invites(&me.id)?))
 }
 
+fn remove_call_member(state: &Arc<AppState>, chat_id: &str, user_id: &str) -> Result<(), ApiError> {
+    state.db.remove_chat_member(chat_id, user_id)?;
+    for device in state.federated_calls.remotes_for_user(chat_id, user_id) {
+        crate::media::evict_device(
+            state,
+            chat_id,
+            &device.node_id,
+            &device.device_id,
+            "участник покинул группу",
+        );
+    }
+    if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
+        sfu.kick_user(chat_id, user_id);
+    }
+    Ok(())
+}
+
 async fn kick_member(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -11143,36 +11141,7 @@ async fn kick_member(
             "нельзя исключить последнего администратора",
         ));
     }
-    state.db.remove_chat_member(&chat_id, &user_id)?;
-    if let Some(sfu) = state.media.as_ref().and_then(|m| m.sfu()) {
-        sfu.kick_user(&chat_id, &user_id);
-    }
-    // Stage 3B: an active federated call must drop the kicked device too. The
-    // owner node holds its SFU room, so each home node gets `group_call.evict`
-    // and closes the overlay instead of leaving a dead media session on screen.
-    for device in state.federated_calls.remotes_for_user(&chat_id, &user_id) {
-        let payload = GroupCallEvictPayload {
-            chat_id: chat_id.clone(),
-            owner_node_id: state.node.node_id().to_string(),
-            sender_node_id: state.node.node_id().to_string(),
-            username: target.username.clone(),
-            device_id: device.device_id.clone(),
-            reason: "участник исключён из группы".to_string(),
-        };
-        if let Err(error) = federation::post_call_event(
-            &state,
-            &device.node_id,
-            federation::EVENT_GROUP_CALL_EVICT,
-            &payload,
-        )
-        .await
-        {
-            tracing::warn!("[group_call] evict {}: {error}", device.node_id);
-        }
-        state
-            .federated_calls
-            .remove_remote(&chat_id, &device.device_id);
-    }
+    remove_call_member(&state, &chat_id, &user_id)?;
     send_chat_removed(&state, &chat_id, &user_id);
     let member = member_payload_for_user(&state, &chat_id, &target)?;
     let line = format!("{} исключил(а) {}", me.username, target.username);

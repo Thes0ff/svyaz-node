@@ -248,6 +248,43 @@ fn channel_bind_switches_to_channel_data_frames() {
 }
 
 #[test]
+fn wave3c_turn_renewal() {
+    use messeger_media_sfu::stun::{REFRESH_REQUEST, REFRESH_SUCCESS};
+    let (server, _worker) = start(true);
+    let socket = client_socket();
+    let (_, nonce) = challenge(&socket, server, [1; 12]);
+    let mut creds = creds_for("call:long", 1, nonce);
+    allocate(&socket, server, &creds);
+    let expiry = creds
+        .username
+        .split(':')
+        .next()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    while now_unix() <= expiry {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    creds.nonce =
+        messeger_media_sfu::turn::make_nonce(SECRET.as_bytes(), server.ip(), now_unix() - 900);
+    let stale = authed(REFRESH_REQUEST, [3; 12], &creds, vec![]);
+    let (bytes, challenge) = request(&socket, server, &stale);
+    assert_eq!(challenge.error_code().unwrap().0, 438);
+    assert!(verify_integrity(&bytes, &creds.key));
+    creds.nonce = challenge.nonce().unwrap();
+    let raw = authed(REFRESH_REQUEST, [2; 12], &creds, vec![]);
+    assert_eq!(request(&socket, server, &raw).1.typ, REFRESH_SUCCESS);
+    assert_eq!(
+        request(&client_socket(), server, &raw)
+            .1
+            .error_code()
+            .unwrap()
+            .0,
+        401
+    );
+}
+
+#[test]
 fn wrong_password_and_expired_credentials_are_rejected() {
     let (server, _turn) = start(true);
     let client = client_socket();

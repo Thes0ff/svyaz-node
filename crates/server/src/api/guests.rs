@@ -570,6 +570,16 @@ pub(crate) fn publish_sfu_event(
                 participants: participants.clone(),
             },
         ),
+        messeger_media_sfu::sfu::SfuEvent::SessionEnded {
+            chat_id,
+            session_id,
+        } if session_id.starts_with(GUEST_USER_PREFIX) => (
+            chat_id,
+            Some(session_id),
+            ServerEvent::GroupCallEnded {
+                chat_id: chat_id.clone(),
+            },
+        ),
         messeger_media_sfu::sfu::SfuEvent::Ended { chat_id, sessions }
             if sessions.iter().any(|id| id.starts_with(GUEST_USER_PREFIX)) =>
         {

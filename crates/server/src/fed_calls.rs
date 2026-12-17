@@ -92,6 +92,29 @@ impl FederatedCallState {
             .unwrap_or_default()
     }
 
+    /// Claim a single eviction even when a kick races the SFU notification.
+    pub fn take_remote(
+        &self,
+        chat_id: &str,
+        node_id: &str,
+        device_id: &str,
+    ) -> Option<RemoteDevice> {
+        let mut inner = self.lock();
+        let mut result = None;
+        inner.remote_devices.retain(|(chat, _), devices| {
+            if chat == chat_id {
+                if let Some(i) = devices
+                    .iter()
+                    .position(|d| d.node_id == node_id && d.device_id == device_id)
+                {
+                    result = Some(devices.swap_remove(i));
+                }
+            }
+            !devices.is_empty()
+        });
+        result
+    }
+
     /// Owner node: drop one remote device (it left or was evicted).
     pub fn remove_remote(&self, chat_id: &str, device_id: &str) {
         let mut inner = self.lock();

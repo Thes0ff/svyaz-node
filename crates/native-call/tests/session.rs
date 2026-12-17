@@ -177,7 +177,7 @@ struct Peer {
 /// Route SFU offers to the sessions and session answers back to the SFU.
 fn pump_sfu(
     sfu: &SfuHandle,
-    sfu_events: &mut tokio::sync::mpsc::UnboundedReceiver<SfuEvent>,
+    sfu_events: &mut tokio::sync::mpsc::Receiver<SfuEvent>,
     peers: &mut [Peer],
 ) {
     while let Ok(event) = sfu_events.try_recv() {
@@ -212,7 +212,7 @@ fn pump_sfu(
 
 #[test]
 fn e2e_sfu_audio() {
-    let (outbound, mut sfu_events) = tokio::sync::mpsc::unbounded_channel();
+    let (outbound, mut sfu_events) = tokio::sync::mpsc::channel(512);
     let config = SfuConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     let sfu = SfuHandle::prepare(config, Arc::new(AllowEveryone), outbound).expect("SFU prepares");
     sfu.spawn();

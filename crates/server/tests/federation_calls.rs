@@ -1260,6 +1260,73 @@ async fn group_call_is_hosted_by_the_owner_and_a_kick_evicts_the_member() {
     assert!(idle.participants.is_empty());
 }
 
+fn carol_join(group: &Group) -> GroupCallJoinPayload {
+    GroupCallJoinPayload {
+        chat_id: group.chat_id.clone(),
+        owner_node_id: group.a.node_id(),
+        sender_node_id: group.c.node_id(),
+        username: "carol".into(),
+        device_id: group.carol.device_id.clone(),
+        display_name: "Carol".into(),
+        sdp: None,
+    }
+}
+
+#[tokio::test]
+async fn wave3c_leave_evicts() {
+    let client = reqwest::Client::new();
+    let g = Group::start(&client).await;
+    let chat = &g.chat_id;
+    let response = signed_call_event(
+        &client,
+        &g.c,
+        &g.a,
+        federation::EVENT_GROUP_CALL_JOIN,
+        &carol_join(&g),
+    )
+    .await;
+    assert!(response.status().is_success());
+    assert!(wait_until(5, || async { !sfu_participants(&g.a, chat).is_empty() }).await);
+    let id = sfu_participants(&g.a, chat)[0].user_id.clone();
+    client
+        .post(format!("{}/api/chats/{chat}/leave", g.c.base))
+        .bearer_auth(&g.carol.login.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(wait_until(20, || async { !g.a.state.db.is_member(chat, &id).unwrap() }).await);
+    assert!(
+        wait_until(3, || async {
+            g.a.state
+                .federated_calls
+                .remotes_for_user(chat, &id)
+                .is_empty()
+                && sfu_participants(&g.a, chat).is_empty()
+        })
+        .await
+    );
+}
+
+#[tokio::test]
+async fn wave3c_channel_denied() {
+    let client = reqwest::Client::new();
+    let g = Group::start(&client).await;
+    g.a.state
+        .db
+        .set_channel_settings(&g.chat_id, Some(true), None)
+        .unwrap();
+    for kind in [
+        federation::EVENT_GROUP_CALL_CONFIG,
+        federation::EVENT_GROUP_CALL_JOIN,
+    ] {
+        let response = signed_call_event(&client, &g.c, &g.a, kind, &carol_join(&g)).await;
+        assert_eq!(error_code(response).await, "group_call_unavailable");
+    }
+    assert!(sfu_participants(&g.a, &g.chat_id).is_empty());
+}
+
 #[tokio::test]
 async fn only_the_owner_can_drive_group_call_state_and_removed_members_cannot_join() {
     let client = reqwest::Client::new();

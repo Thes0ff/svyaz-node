@@ -758,8 +758,11 @@ fn allocate(
     source: SocketAddr,
     now: Instant,
 ) -> Option<Outgoing> {
-    let auth = match authenticate(config, message, raw, source) {
+    let auth = match authenticate(config, message, raw, source, state, now) {
         Auth::Ok(auth) => auth,
+        Auth::Stale(key) => {
+            return challenge_stale(main_socket, config, message, source, &key);
+        }
         Auth::Denied => {
             return build_unauthorized(main_socket, config, state, message, source, now);
         }
@@ -886,8 +889,11 @@ fn refresh(
     source: SocketAddr,
     now: Instant,
 ) -> Option<Outgoing> {
-    let auth = match authenticate(config, message, raw, source) {
+    let auth = match authenticate(config, message, raw, source, state, now) {
         Auth::Ok(auth) => auth,
+        Auth::Stale(key) => {
+            return challenge_stale(main_socket, config, message, source, &key);
+        }
         Auth::Denied => {
             return build_unauthorized(main_socket, config, state, message, source, now);
         }
@@ -946,8 +952,11 @@ fn create_permission(
     source: SocketAddr,
     now: Instant,
 ) -> Option<Outgoing> {
-    let auth = match authenticate(config, message, raw, source) {
+    let auth = match authenticate(config, message, raw, source, state, now) {
         Auth::Ok(auth) => auth,
+        Auth::Stale(key) => {
+            return challenge_stale(main_socket, config, message, source, &key);
+        }
         Auth::Denied => {
             return build_unauthorized(main_socket, config, state, message, source, now);
         }
@@ -1028,8 +1037,11 @@ fn channel_bind(
     source: SocketAddr,
     now: Instant,
 ) -> Option<Outgoing> {
-    let auth = match authenticate(config, message, raw, source) {
+    let auth = match authenticate(config, message, raw, source, state, now) {
         Auth::Ok(auth) => auth,
+        Auth::Stale(key) => {
+            return challenge_stale(main_socket, config, message, source, &key);
+        }
         Auth::Denied => {
             return build_unauthorized(main_socket, config, state, message, source, now);
         }
@@ -1120,6 +1132,7 @@ struct AuthOk {
 
 enum Auth {
     Ok(AuthOk),
+    Stale(Vec<u8>),
     Denied,
 }
 
@@ -1128,6 +1141,8 @@ fn authenticate(
     message: &StunMessage,
     raw: &[u8],
     source: SocketAddr,
+    state: &RefCell<TurnState>,
+    instant: Instant,
 ) -> Auth {
     let (Some(username), Some(realm), Some(nonce)) =
         (message.username(), message.realm(), message.nonce())
@@ -1135,7 +1150,7 @@ fn authenticate(
         return Auth::Denied;
     };
     let now = now_unix();
-    if realm != config.realm || !verify_nonce(config.secret.as_bytes(), source.ip(), &nonce, now) {
+    if realm != config.realm {
         return Auth::Denied;
     }
     let Some((expiry, user_id)) = username.split_once(':') else {
@@ -1144,7 +1159,17 @@ fn authenticate(
     let Ok(expiry) = expiry.parse::<u64>() else {
         return Auth::Denied;
     };
-    if expiry < now {
+    // REST expiry gates new allocations. Only the same authenticated transport
+    // may renew its existing lease, and only before that lease expires.
+    let renewing = matches!(
+        message.typ,
+        REFRESH_REQUEST | CREATE_PERMISSION_REQUEST | CHANNEL_BIND_REQUEST
+    ) && state
+        .borrow()
+        .allocations
+        .get(&source)
+        .is_some_and(|a| a.username == username && instant < a.expires);
+    if expiry < now && !renewing {
         return Auth::Denied;
     }
     let password = rest_credential(config.secret.as_bytes(), &username);
@@ -1152,10 +1177,46 @@ fn authenticate(
     if !verify_integrity(raw, &key) {
         return Auth::Denied;
     }
+    if !verify_nonce(config.secret.as_bytes(), source.ip(), &nonce, now) {
+        return if renewing {
+            Auth::Stale(key.to_vec())
+        } else {
+            Auth::Denied
+        };
+    }
     Auth::Ok(AuthOk {
         user_id: user_id.to_string(),
         username,
         key: key.to_vec(),
+    })
+}
+
+// A long call also outlives the nonce window. RFC 8489 clients retry a
+// signed 438 with the fresh nonce and the same long-term key.
+fn challenge_stale(
+    socket: &Arc<UdpSocket>,
+    config: &TurnConfig,
+    message: &StunMessage,
+    source: SocketAddr,
+    key: &[u8],
+) -> Option<Outgoing> {
+    let nonce = make_nonce(config.secret.as_bytes(), source.ip(), now_unix());
+    let attrs = vec![
+        error_attr(438, "Stale Nonce"),
+        (ATTR_REALM, config.realm.as_bytes().to_vec()),
+        (ATTR_NONCE, nonce.into_bytes()),
+    ];
+    let payload = try_encode_with_integrity(
+        message.typ | 0x0110,
+        message.transaction_id,
+        attrs,
+        Some(key),
+    )
+    .ok()?;
+    Some(Outgoing {
+        socket: socket.clone(),
+        dst: source,
+        payload,
     })
 }
 

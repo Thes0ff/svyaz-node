@@ -222,6 +222,8 @@ pub enum SfuEvent {
         sessions: Vec<String>,
         participants: Vec<GroupCallParticipant>,
     },
+    /// Only this device leaves; the room and other devices stay active.
+    SessionEnded { chat_id: String, session_id: String },
     /// The room is gone; every listed session should stop the call UI.
     Ended {
         chat_id: String,
@@ -259,7 +261,7 @@ pub struct SfuHandle {
     started: Arc<AtomicBool>,
     rooms: Arc<Mutex<HashMap<String, RoomSnapshot>>>,
     access: Arc<dyn RoomAccess>,
-    outbound: UnboundedSender<SfuEvent>,
+    outbound: tokio::sync::mpsc::Sender<SfuEvent>,
 }
 
 impl std::fmt::Debug for SfuHandle {
@@ -278,7 +280,7 @@ impl SfuHandle {
     pub fn prepare(
         config: SfuConfig,
         access: Arc<dyn RoomAccess>,
-        outbound: UnboundedSender<SfuEvent>,
+        outbound: tokio::sync::mpsc::Sender<SfuEvent>,
     ) -> Result<Self, SfuError> {
         let socket = StdUdpSocket::bind(config.bind)?;
         socket.set_nonblocking(true)?;
@@ -445,7 +447,7 @@ struct Worker {
     dtls_cert: (DtlsCert, Instant),
     rooms: Arc<Mutex<HashMap<String, RoomSnapshot>>>,
     access: Arc<dyn RoomAccess>,
-    outbound: UnboundedSender<SfuEvent>,
+    outbound: tokio::sync::mpsc::Sender<SfuEvent>,
 }
 
 impl Worker {
@@ -1141,8 +1143,8 @@ async fn poll_peer(
             return Instant::now();
         }
         if let Some((kind, sdp)) = peer.negotiate_if_needed() {
-            // Best effort: a full outbound channel means the server is gone.
-            let _ = worker.outbound.send(peer.sdp_event(kind, sdp));
+            // Never block the media thread on signalling.
+            let _ = worker.outbound.try_send(peer.sdp_event(kind, sdp));
         }
         match peer.rtc.poll_output() {
             Ok(Output::Transmit(transmit)) => {
@@ -1317,9 +1319,9 @@ fn handle_command(
         } => {
             if !worker.access.authorize(&chat_id, &user_id) {
                 warn!("[sfu] join rejected for {user_id} in {chat_id}");
-                let _ = worker.outbound.send(SfuEvent::Ended {
+                let _ = worker.outbound.try_send(SfuEvent::SessionEnded {
                     chat_id,
-                    sessions: vec![session_id],
+                    session_id,
                 });
                 return;
             }
@@ -1335,9 +1337,9 @@ fn handle_command(
                 >= worker.config.max_participants
             {
                 warn!("[sfu] room {chat_id} is full");
-                let _ = worker.outbound.send(SfuEvent::Ended {
+                let _ = worker.outbound.try_send(SfuEvent::SessionEnded {
                     chat_id,
-                    sessions: vec![session_id],
+                    session_id,
                 });
                 return;
             }
@@ -1346,9 +1348,9 @@ fn handle_command(
                     "[sfu] global peer limit ({}) reached",
                     worker.config.max_total_peers
                 );
-                let _ = worker.outbound.send(SfuEvent::Ended {
+                let _ = worker.outbound.try_send(SfuEvent::SessionEnded {
                     chat_id,
-                    sessions: vec![session_id],
+                    session_id,
                 });
                 return;
             }
@@ -1361,9 +1363,9 @@ fn handle_command(
                         "[sfu] global room limit ({}) reached",
                         worker.config.max_rooms
                     );
-                    let _ = worker.outbound.send(SfuEvent::Ended {
+                    let _ = worker.outbound.try_send(SfuEvent::SessionEnded {
                         chat_id,
-                        sessions: vec![session_id],
+                        session_id,
                     });
                     return;
                 }
@@ -1398,7 +1400,7 @@ fn handle_command(
             }
 
             if let Some((kind, sdp)) = peer.start() {
-                let _ = worker.outbound.send(peer.sdp_event(kind, sdp));
+                let _ = worker.outbound.try_send(peer.sdp_event(kind, sdp));
             }
             peers.push(peer);
             dirty.insert(chat_id);
@@ -1418,7 +1420,7 @@ fn handle_command(
             match kind {
                 SdpKind::Offer => {
                     if let Some((kind, sdp)) = peer.accept_offer(&sdp) {
-                        let _ = worker.outbound.send(peer.sdp_event(kind, sdp));
+                        let _ = worker.outbound.try_send(peer.sdp_event(kind, sdp));
                     }
                 }
                 SdpKind::Answer => {
@@ -1432,7 +1434,7 @@ fn handle_command(
                         });
                     }
                     if let Some((kind, sdp)) = offer {
-                        let _ = worker.outbound.send(peer.sdp_event(kind, sdp));
+                        let _ = worker.outbound.try_send(peer.sdp_event(kind, sdp));
                     }
                 }
             }
@@ -1519,10 +1521,12 @@ fn handle_command(
             // so their call UI tears down immediately.
             let room_has_others = peers.iter().any(|peer| peer.chat_id == chat_id);
             if room_has_others && !kicked_sessions.is_empty() {
-                let _ = worker.outbound.send(SfuEvent::Ended {
-                    chat_id,
-                    sessions: kicked_sessions,
-                });
+                for session_id in kicked_sessions {
+                    let _ = worker.outbound.try_send(SfuEvent::SessionEnded {
+                        chat_id: chat_id.clone(),
+                        session_id,
+                    });
+                }
             }
         }
         SfuCommand::DisconnectSession { session_id } => {
@@ -1570,7 +1574,7 @@ fn publish(worker: &Worker, peers: &[Peer], chat_id: &str) {
 
     if members.is_empty() {
         if let Some(previous) = previous {
-            let _ = worker.outbound.send(SfuEvent::Ended {
+            let _ = worker.outbound.try_send(SfuEvent::Ended {
                 chat_id: chat_id.to_string(),
                 sessions: previous.sessions,
             });
@@ -1578,7 +1582,7 @@ fn publish(worker: &Worker, peers: &[Peer], chat_id: &str) {
         return;
     }
 
-    let _ = worker.outbound.send(SfuEvent::Participants {
+    let _ = worker.outbound.try_send(SfuEvent::Participants {
         chat_id: chat_id.to_string(),
         sessions,
         participants,
