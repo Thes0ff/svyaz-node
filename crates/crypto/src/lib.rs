@@ -71,6 +71,8 @@ pub struct MessagePayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_plaintext_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_plaintext_size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_duration_ms: Option<i64>,
     /// Original file name for arbitrary files; stays inside the ciphertext so the
     /// relay never learns it.
@@ -1357,6 +1359,20 @@ pub fn blake3_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qa063_file_payload() {
+        let old: MessagePayload = serde_json::from_str("{}").unwrap();
+        assert!(serde_json::to_value(old)
+            .unwrap()
+            .get("media_plaintext_size")
+            .is_none());
+        let file: MessagePayload = serde_json::from_str(r#"{"media_plaintext_size":6}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(file).unwrap()["media_plaintext_size"],
+            6
+        );
+    }
 
     fn identity() -> (IdentityKeys, String) {
         let id = IdentityKeys::generate();

@@ -236,7 +236,9 @@ function MessageBubble({
 
           {m.forwarded_from && (
             <div className="forwarded-mark">
-              <Icon name="forward" size={12} /> Переслано от {m.forwarded_from}
+              <Icon name="forward" size={12} /> {m.forwarded_from === "Вы"
+                ? (mine ? "Переслано от вас" : "Переслано")
+                : `Переслано от ${m.forwarded_from}`}
             </div>
           )}
 

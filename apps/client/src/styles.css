@@ -7034,6 +7034,13 @@ button.icon:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--warn) 50%, transparent);
 }
 
+@media (max-width: 768px) {
+  .toast.notice {
+    top: calc(var(--titlebar-height) + var(--safe-top, 0px) + 80px);
+    pointer-events: none;
+  }
+}
+
 .toast.error-banner.fading {
   opacity: 0;
   transition: opacity 0.3s ease;

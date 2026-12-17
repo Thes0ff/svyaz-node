@@ -10953,6 +10953,20 @@ async fn list_group_invites(
     Ok(Json(state.db.incoming_group_invites(&me.id)?))
 }
 
+fn invite_destination(is_channel: bool) -> &'static str {
+    if is_channel {
+        "в канал"
+    } else {
+        "в группу"
+    }
+}
+
+#[test]
+fn qa063_invite_text() {
+    assert_eq!(invite_destination(true), "в канал");
+    assert_eq!(invite_destination(false), "в группу");
+}
+
 /// `POST /api/group-invites/:id/accept` — the invitee joins the group.
 async fn accept_group_invite(
     State(state): State<Arc<AppState>>,
@@ -10987,7 +11001,15 @@ async fn accept_group_invite(
         return Err(ApiError::bad_request("приглашение уже обработано"));
     };
 
-    let line = format!("{} принял(а) приглашение в группу", me.username);
+    let channel = matches!(
+        state.db.chat_channel_flags(&chat_id)?,
+        Some((true, _, _) | (_, _, true))
+    );
+    let line = format!(
+        "{} принял(а) приглашение {}",
+        me.username,
+        invite_destination(channel)
+    );
     let msg = state
         .db
         .insert_system_message(&chat_id, &me.id, &line, now_ms())?;

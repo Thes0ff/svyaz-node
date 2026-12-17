@@ -349,11 +349,6 @@ export default function Lightbox({
     if (!geo) return;
     const point = { x: end.x - geo.center.x, y: end.y - geo.center.y };
 
-    if (event.pointerType !== "touch") {
-      applyZoom(toggledZoom(zoomRef.current, point, geo.image, geo.viewport), true);
-      return;
-    }
-
     const now = Date.now();
     const previous = lastTapRef.current;
     if (previous && now - previous.at <= DOUBLE_TAP_MS && Math.hypot(point.x - previous.x, point.y - previous.y) <= DOUBLE_TAP_SLOP_PX) {
@@ -435,7 +430,9 @@ export default function Lightbox({
         />
       </div>
       <div className="lightbox-hint muted small">
-        Esc, клик по фону — закрыть · колесо или двойной клик — масштаб
+        {window.matchMedia("(pointer: coarse)").matches
+          ? "Тап по фону — закрыть · двойной тап или щипок — масштаб"
+          : "Esc, клик по фону — закрыть · колесо или двойной клик — масштаб"}
       </div>
     </div>
   );

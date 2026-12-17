@@ -201,6 +201,17 @@ function upsert(list: MessageView[], message: MessageView): MessageView[] {
   return next;
 }
 
+// Persist synchronously so an immediate reload after «Позже» keeps the pause.
+function notificationSnoozed(start = false): boolean {
+  const key = "svyaz-node-notifications-snooze-until";
+  try {
+    if (start) localStorage.setItem(key, String(Date.now() + 24 * 60 * 60 * 1000));
+    return Number(localStorage.getItem(key)) > Date.now();
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const [info, setInfo] = useState<ProfileInfo | null>(null);
   const [me, setMe] = useState<UserDto | null>(null);
@@ -1078,6 +1089,7 @@ export default function App() {
             setInvites((current) => current.filter((item) => item.id !== invite_id));
           }
           if (status === "accepted") {
+            if (event.data.chat_id === activeRef.current) void refreshE2e();
             void refreshChats();
             void refreshInvites();
           }
@@ -1153,6 +1165,7 @@ export default function App() {
                   ? {
                       ...item,
                       file_downloaded: true,
+                      media_size: received > 0 ? received : item.media_size,
                       file_saved_name: saved_name ?? item.file_saved_name,
                     }
                   : item,
@@ -1344,7 +1357,7 @@ export default function App() {
           setNotifyShowText(legacyPreview === "1");
         }
         if (savedToast === "0") setDesktopToastEnabled(false);
-        setNotifyOnboardingDone(onboardingDone === "1");
+        setNotifyOnboardingDone(onboardingDone === "1" || notificationSnoozed());
         // Keep the silent Android service alive on every start once the
         // permission exists, not only right after the onboarding tap.
         if (isNativeAndroid()) {
@@ -1487,8 +1500,10 @@ export default function App() {
 
   const finishNotificationOnboarding = useCallback(
     async (request: boolean) => {
+      const later = !request && !nativeShell && notificationSnoozed(true);
       setNotifyOnboarding(false);
       setNotifyOnboardingDone(true);
+      if (later) return;
       void invoke("set_setting", {
         key: "notification_onboarding_done",
         value: "1",
@@ -2939,8 +2954,11 @@ export default function App() {
   }
 
   async function refreshE2e() {
+    const chatId = activeRef.current;
+    if (!chatId) return;
     try {
-      setE2eInfo(await invoke<ChatE2eInfo>("chat_e2e_info", { chatId: activeRef.current }));
+      const info = await invoke<ChatE2eInfo>("chat_e2e_info", { chatId });
+      if (activeRef.current === chatId) setE2eInfo(info);
     } catch {
       /* keep the previous snapshot */
     }

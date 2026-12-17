@@ -256,6 +256,9 @@ export class WebStore {
       existing?.cleared_before_seq ?? 0,
       dto.cleared_before_seq ?? 0,
     );
+    // A snapshot has no preview sequence. After a wipe only a surviving
+    // local message can establish the next preview, even on a stale reply.
+    const emptyAfterClear = clearedBoundary > 0 && !existing?.last_message_at;
     const view: ChatView = {
       id: dto.id,
       kind: dto.kind,
@@ -265,11 +268,11 @@ export class WebStore {
       peer_node_name: dto.peer_node_name ?? existing?.peer_node_name ?? null,
       owner_node_id: dto.owner_node_id ?? existing?.owner_node_id ?? null,
       owner_node_name: dto.owner_node_name ?? existing?.owner_node_name ?? null,
-      last_message: existing?.last_message ?? dto.last_message ?? null,
-      last_message_sender_id:
+      last_message: emptyAfterClear ? null : existing?.last_message ?? dto.last_message ?? null,
+      last_message_sender_id: emptyAfterClear ? null :
         existing?.last_message_sender_id ??
         (existing?.last_message ? null : (dto.last_message_sender_id ?? null)),
-      last_message_at: Math.max(existing?.last_message_at ?? 0, dto.last_message_at ?? 0),
+      last_message_at: emptyAfterClear ? 0 : Math.max(existing?.last_message_at ?? 0, dto.last_message_at ?? 0),
       unread: dto.unread ?? 0,
       last_seq: Math.max(existing?.last_seq ?? 0, dto.last_read_seq ?? 0, clearedBoundary),
       role: dto.role ?? "member",

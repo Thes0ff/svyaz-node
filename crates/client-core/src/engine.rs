@@ -5835,6 +5835,7 @@ impl Engine {
             media_nonce_b64: Some(crate::crypto::b64_encode(&media_nonce)),
             media_mime: Some(prepared.mime.clone()),
             media_plaintext_sha256: Some(sha256.clone()),
+            media_plaintext_size: (kind == MediaKind::File).then_some(size_bytes),
             media_duration_ms: duration_ms,
             media_file_name: (kind == MediaKind::File && !filename.is_empty())
                 .then(|| filename.clone()),
@@ -6037,6 +6038,7 @@ impl Engine {
             media_nonce_b64: Some(crate::crypto::b64_encode(&media_nonce)),
             media_mime: Some(prepared.mime.clone()),
             media_plaintext_sha256: Some(sha256.clone()),
+            media_plaintext_size: (kind == MediaKind::File).then_some(size_bytes),
             media_duration_ms: duration_ms,
             media_file_name: (kind == MediaKind::File && !filename.is_empty())
                 .then(|| filename.clone()),
@@ -6604,9 +6606,14 @@ impl Engine {
         if view.kind == "call" || view.kind == "system" {
             return Err(EngineError::Other("это сообщение нельзя переслать".into()));
         }
-        let author = self
-            .sender_display_name(&view.chat_id, &view.sender_id, &me.id)
-            .await;
+        let author = match view.forwarded_from.as_deref() {
+            Some(name) if !name.is_empty() && name != "Вы" => name.to_owned(),
+            _ if view.sender_id == me.id => me.username.clone(),
+            _ => {
+                self.sender_display_name(&view.chat_id, &view.sender_id)
+                    .await
+            }
+        };
 
         if view.kind == "media" {
             if view.media_state != "local" {
@@ -6661,10 +6668,7 @@ impl Engine {
         .await
     }
 
-    async fn sender_display_name(&self, chat_id: &str, sender_id: &str, me_id: &str) -> String {
-        if sender_id == me_id {
-            return "Вы".to_string();
-        }
+    async fn sender_display_name(&self, chat_id: &str, sender_id: &str) -> String {
         if let Ok(info) = self.chat_e2e_info(chat_id).await {
             if let Some(member) = info.members.into_iter().find(|m| m.user_id == sender_id) {
                 return member.username;
@@ -7972,7 +7976,12 @@ async fn ingest_message(
             let _ = db.set_message_media_meta(
                 &msg.id,
                 mime,
-                media.size_bytes,
+                payload
+                    .media_plaintext_size
+                    .filter(|size| {
+                        media.kind == MediaKind::File && (0..=media.size_bytes).contains(size)
+                    })
+                    .unwrap_or(media.size_bytes),
                 payload.media_duration_ms,
                 name,
             );

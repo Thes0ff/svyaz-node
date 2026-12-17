@@ -135,6 +135,7 @@ interface MessagePayload {
   media_nonce_b64?: string;
   media_mime?: string;
   media_plaintext_sha256?: string;
+  media_plaintext_size?: number;
   media_duration_ms?: number;
   media_file_name?: string;
   /** Stage 2D: separate encrypted ≈320 px thumbnail beside the original. */
@@ -645,7 +646,7 @@ export class WebEngine {
 
   async logout(): Promise<WebEngine> {
     try {
-      await this.api.post("/api/auth/logout");
+      if (this.api.token) await this.api.post("/api/auth/logout");
     } catch {
       /* the relay may be offline; local logout still wins */
     }
@@ -1354,6 +1355,7 @@ export class WebEngine {
       requiresUpdate,
       mediaState,
       status: "sent",
+      mediaSize: isFile && hasBlob ? (await this.store.getMedia(dto.id))?.size : undefined,
       fileDownloaded: isFile && hasBlob,
       fileSavedName: isFile && hasBlob ? savedName : null,
     });
@@ -1488,6 +1490,17 @@ export class WebEngine {
     const me = this.me;
     const media = dto.media;
     const payload = options.payload ?? null;
+    // Legacy envelopes have no plaintext length. Container overhead varies.
+    const size = payload?.media_plaintext_size;
+    let fileSize = media?.kind === "file" && size != null && Number.isSafeInteger(size)
+      && size >= 0 && size <= media.size_bytes ? size : null;
+    // A single XChaCha20-Poly1305 blob carries one 16-byte tag. Never
+    // subtract it from a chunked container or from a local/plain file.
+    if (size == null && dto.e2e && media?.kind === "file" && payload?.media_key_b64
+      && payload.media_nonce_b64 && Number.isSafeInteger(media.size_bytes)
+      && media.size_bytes >= 16 && media.size_bytes <= CHUNKED_THRESHOLD + 16) {
+      fileSize = media.size_bytes - 16;
+    }
     return {
       id: dto.id,
       chat_id: dto.chat_id,
@@ -1502,7 +1515,7 @@ export class WebEngine {
       status: options.status ?? "sent",
       media_state: options.mediaState,
       media_mime: payload?.media_mime ?? media?.mime ?? null,
-      media_size: options.mediaSize ?? media?.size_bytes ?? null,
+      media_size: options.mediaSize ?? fileSize ?? media?.size_bytes ?? null,
       media_duration_ms: payload?.media_duration_ms ?? media?.duration_ms ?? null,
       encrypted: Boolean(dto.e2e),
       decrypt_error: options.decryptError ?? null,
@@ -2337,6 +2350,7 @@ export class WebEngine {
       media_nonce_b64: encrypted.nonce_b64,
       media_mime: mime,
       media_plaintext_sha256: plaintextSha,
+      media_plaintext_size: kind === "file" ? bytes.length : undefined,
       media_duration_ms: durationMs ?? undefined,
       media_file_name: kind === "file" && filename ? filename : undefined,
       preview_media_id: preview?.mediaId,
@@ -2498,6 +2512,7 @@ export class WebEngine {
       media_nonce_b64: encrypted.nonce_b64,
       media_mime: mime,
       media_plaintext_sha256: plaintextSha,
+      media_plaintext_size: kind === "file" ? bytes.length : undefined,
       media_duration_ms: durationMs ?? undefined,
       media_file_name: kind === "file" && filename ? filename : undefined,
       preview_media_id: preview?.mediaId,
@@ -2857,7 +2872,9 @@ export class WebEngine {
     if (view.kind === "call" || view.kind === "system") {
       throw new Error("это сообщение нельзя переслать");
     }
-    const author = await this.senderDisplayName(view.chat_id, view.sender_id, me.id);
+    const author = view.forwarded_from && view.forwarded_from !== "Вы"
+      ? view.forwarded_from
+      : await this.senderDisplayName(view.chat_id, view.sender_id, me.id);
     if (view.kind === "media") {
       if (view.media_state !== "local") {
         throw new Error("нельзя переслать медиа, которого нет в локальном кэше");
@@ -2880,7 +2897,7 @@ export class WebEngine {
   }
 
   private async senderDisplayName(chatId: string, senderId: string, meId: string): Promise<string> {
-    if (senderId === meId) return "Вы";
+    if (senderId === meId) return this.requireMe().username;
     try {
       const info = await this.chatE2eInfo(chatId);
       const member = info.members.find((m) => m.user_id === senderId);
