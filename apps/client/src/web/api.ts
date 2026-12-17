@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 // Thin same-origin HTTP client for the browser build.
 //
 // The relay serves both the PWA and `/api/*`, so no CORS handshake is needed in
@@ -5,6 +6,7 @@
 // lets `vite` point at a local relay.
 
 import { pageBridge } from "../nodeSetup.ts";
+import { apiBase } from "./sessionScope";
 import type {
   ChatMemberRole,
   E2eDeviceInfo,
@@ -186,14 +188,7 @@ export function isApiFailure(value: unknown): value is ApiFailure {
 }
 
 export function resolveBaseUrl(): string {
-  if (pageBridge) return window.location.origin + pageBridge;
-  const params = new URLSearchParams(window.location.search);
-  const fromQuery = params.get("server");
-  const fromStorage = window.localStorage.getItem("svyaz-node-dev-server");
-  const override = (fromQuery ?? fromStorage ?? "").trim().replace(/\/+$/, "");
-  const base = override || window.location.origin;
-  if (fromQuery) window.localStorage.setItem("svyaz-node-dev-server", fromQuery);
-  return base;
+  return apiBase(window, pageBridge, import.meta.env.DEV);
 }
 
 export class Api {

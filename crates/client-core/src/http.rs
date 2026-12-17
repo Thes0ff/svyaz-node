@@ -464,6 +464,12 @@ pub struct RequestBuilder {
 }
 
 impl RequestBuilder {
+    pub(crate) fn targets_api(&self, base: &str) -> bool {
+        self.url
+            .strip_prefix(base)
+            .is_some_and(|path| path.starts_with("/api/"))
+    }
+
     pub fn header<K: IntoHeaderName, V: IntoHeaderValue>(mut self, key: K, value: V) -> Self {
         match (key.into_header_name(), value.into_header_value()) {
             (Some(name), Some(value)) => {

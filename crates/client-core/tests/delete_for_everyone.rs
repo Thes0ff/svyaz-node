@@ -197,13 +197,14 @@ async fn reopened_engine_applies_the_tombstone_it_missed() {
         .await
         .expect("delete for everyone");
 
-    // Full app restart from the same profile directory.
-    drop(alice);
-    let alice = engine(alice_dir.path(), "alice_pc", url.clone());
     assert!(
         alice.message(&doomed.id).ok().flatten().is_some(),
         "the stale row is still on disk before the first sync"
     );
+    // A cold profile exposes no rows until the account is verified.
+    drop(alice);
+    let alice = engine(alice_dir.path(), "alice_pc", url.clone());
+    assert!(alice.message(&doomed.id).unwrap().is_none());
     alice.restore_session().await.expect("restore").expect("me");
     alice.sync_all().await.expect("alice resync");
 

@@ -61,6 +61,9 @@ pnpm --dir apps/client build:web
 * Не запускать `pnpm --dir apps/client build` параллельно с `cargo build/test` клиента (`tauri-build` встраивает `dist/`).
 * Каждый новый frontend-тест добавлять в явный список `apps/client/package.json` → `scripts.test` (`node --test` strip-only: без `enum`, `namespace`, parameter properties).
 * Android `minSdkVersion = 28` обязателен (AAudio); `apps/client/src-tauri/gen/` и `.local-profiles/` не коммитить; после смены `identifier` перегенерировать `tauri android init`.
+* Ресурсы: не более 1–2 субагентов одновременно; не дублировать чтение одних и тех же файлов.
+* Не читать `target/`, `dist/`, `node_modules/`, `Cargo.lock`, `pnpm-lock.yaml`, `gen/`.
+* Если правка не помогла — откатить её и пересмотреть причину, а не накручивать фиксы поверх ошибки.
 
 ## 6. Главные грабли
 

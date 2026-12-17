@@ -45,7 +45,7 @@ fn big_file(size: usize) -> Vec<u8> {
 /// A TCP relay that forwards to `target` until the client has sent `limit`
 /// bytes, then closes every connection. Enough for the first frames, far less
 /// than the whole container.
-async fn limited_proxy(target: SocketAddr, limit: u64) -> SocketAddr {
+async fn limited_proxy(target: SocketAddr, limit: Arc<AtomicU64>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
     let addr = listener.local_addr().expect("proxy addr");
     let used = Arc::new(AtomicU64::new(0));
@@ -55,6 +55,7 @@ async fn limited_proxy(target: SocketAddr, limit: u64) -> SocketAddr {
                 break;
             };
             let used = used.clone();
+            let limit = limit.load(Ordering::SeqCst);
             tokio::spawn(async move {
                 if used.load(Ordering::SeqCst) >= limit {
                     let mut inbound = inbound;
@@ -105,12 +106,13 @@ async fn interrupted_upload_resumes_after_restart_without_reuploading() {
         .await
         .expect("spawn server");
     let real_url = format!("http://{addr}");
-    let proxy = limited_proxy(addr, 1_300_000).await;
+    let limit = Arc::new(AtomicU64::new(1_300_000));
+    let proxy = limited_proxy(addr, limit.clone()).await;
 
     let alice_dir = tempfile::tempdir().expect("alice dir");
     let bob_dir = tempfile::tempdir().expect("bob dir");
-    let alice = engine(alice_dir.path(), "alice", real_url.clone());
-    let bob = engine(bob_dir.path(), "bob", real_url.clone());
+    let alice = engine(alice_dir.path(), "alice", format!("http://{proxy}"));
+    let bob = engine(bob_dir.path(), "bob", real_url);
     alice
         .register("alice", "password-123", None, None)
         .await
@@ -156,8 +158,9 @@ async fn interrupted_upload_resumes_after_restart_without_reuploading() {
     assert!(chunks_total > 1, "a 2 MiB file is split into frames");
     drop(alice);
 
-    // Phase 2: a full client restart reconnects to the real relay.
-    let alice = engine(alice_dir.path(), "alice", real_url);
+    // Restore connectivity at the same pinned URL after the restart.
+    limit.store(u64::MAX, Ordering::SeqCst);
+    let alice = engine(alice_dir.path(), "alice", format!("http://{proxy}"));
     alice.restore_session().await.expect("restore again");
     let mut events = alice.subscribe();
     alice

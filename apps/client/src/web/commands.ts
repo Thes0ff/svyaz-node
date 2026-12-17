@@ -64,7 +64,7 @@ import {
   webPushState,
 } from "./push";
 
-export const engine = new WebEngine();
+export let engine = new WebEngine();
 
 // The browser can only speak HTTPS/WSS 443: there is no raw UDP from a page.
 function webTransportSettings(): TransportSettings {
@@ -216,7 +216,8 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return null;
     case "logout":
       stopWebMicTest();
-      return engine.logout();
+      engine = await engine.logout();
+      return;
     case "recover_with_admin_code":
       return engine.recoverWithAdminCode(
         str(args, "username"),
@@ -278,9 +279,12 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return engine.serverInfo() satisfies Promise<ServerInfoResponse>;
     case "validate_invite":
       return engine.validateInvite(str(args, "code"));
-    case "set_server_url":
+    case "set_server_url": {
       await engine.init();
-      return engine.engineInfo();
+      const url = str(args, "url"), key = str(args, "publicKey");
+      if (!engine.matchesNode(url, key)) engine = await engine.retire("");
+      return engine.selectNode(url, key);
+    }
 
     // -- settings -----------------------------------------------------------
     case "get_setting":

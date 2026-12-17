@@ -70,13 +70,13 @@ fn fixture(chat_id: &str, seq: i64, body: &str) -> MessageView {
 async fn world(
     rows: i64,
 ) -> (
-    tempfile::TempDir,
+    (tempfile::TempDir, tokio::task::JoinHandle<()>),
     Vec<tempfile::TempDir>,
     Engine,
     Vec<String>,
 ) {
     let server_dir = tempfile::tempdir().expect("server dir");
-    let (addr, _handle) = spawn_test_server(default_test_config(server_dir.path()))
+    let (addr, handle) = spawn_test_server(default_test_config(server_dir.path()))
         .await
         .expect("spawn server");
     let url = format!("http://{addr}");
@@ -106,7 +106,7 @@ async fn world(
         peers.push(dir);
         chats.push(chat.id);
     }
-    (server_dir, peers, alice, chats)
+    ((server_dir, handle), peers, alice, chats)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -155,16 +155,13 @@ async fn rapid_switching_always_returns_the_last_chat() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn opening_a_chat_never_waits_for_the_relay() {
-    let (_server_dir, _peers, alice, chats) = world(200).await;
+    let ((_server_dir, server), _peers, alice, chats) = world(200).await;
     let chat_id = chats[0].clone();
     let generation = alice.begin_chat_switch();
     alice.enter_chat(&chat_id).expect("enter chat");
 
-    // A non-routable address would stall every request for the full timeout.
-    // The click path is synchronous and local, so it must be unaffected.
-    alice
-        .set_server_url("http://10.255.255.1:9")
-        .expect("point at a black hole");
+    // Take the relay offline without switching nodes (which ends the session).
+    server.abort();
     let started = Instant::now();
     let window = alice.chat_window(&chat_id).expect("window");
     let elapsed = started.elapsed();

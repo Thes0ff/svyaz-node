@@ -55,8 +55,8 @@ fn decoded(payload: &MediaPayload) -> Vec<u8> {
         .expect("base64 decode")
 }
 
-fn preview_files(dir: &Path) -> Vec<std::path::PathBuf> {
-    std::fs::read_dir(dir.join("media").join("previews"))
+fn preview_files(engine: &Engine) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(engine.cache().media_dir().join("previews"))
         .map(|entries| {
             entries
                 .flatten()
@@ -157,7 +157,7 @@ async fn photo_preview_survives_cache_loss_and_flags_real_server_deletion() {
     );
 
     // A wiped preview file is repaired lazily from the server.
-    for path in preview_files(bob_dir.path()) {
+    for path in preview_files(&bob) {
         std::fs::remove_file(path).expect("drop local preview");
     }
     assert_eq!(bob.preview_payload(&photo.id).unwrap().status, "missing");

@@ -16,11 +16,8 @@ import {
   capabilityNames,
   checkPinnedNode,
   fetchNodeInfo,
-  localStoragePinStorage,
   parseNodeAddress,
   parseSetupLink,
-  pinnedFromInfo,
-  savePinnedNode,
   type NodeInfo,
   type PinnedNode,
   type PinRelation,
@@ -255,10 +252,6 @@ export default function NodeConnectScreen({
     setBusy(true);
     setError(null);
     try {
-      savePinnedNode(
-        localStoragePinStorage(),
-        pinnedFromInfo(result.url, result.info, Date.now()),
-      );
       await onConnected({
         url: result.url,
         info: result.info,

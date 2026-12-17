@@ -98,9 +98,9 @@ function transaction(done: IDBTransaction): Promise<void> {
   });
 }
 
-function openDatabase(): Promise<IDBDatabase> {
+function openDatabase(name: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const open = indexedDB.open(DB_NAME, DB_VERSION);
+    const open = indexedDB.open(name, DB_VERSION);
     open.onupgradeneeded = () => {
       const db = open.result;
       if (!db.objectStoreNames.contains(STORE_KV)) db.createObjectStore(STORE_KV);
@@ -138,7 +138,13 @@ export function previewOf(message: StoredMessage | undefined): string | null {
 }
 
 export class WebStore {
-  private db!: IDBDatabase;
+  private history?: IDBDatabase;
+  private profile!: IDBDatabase;
+
+  private get db(): IDBDatabase {
+    if (!this.history) throw new Error("нужно войти в аккаунт");
+    return this.history;
+  }
 
   readonly chats = new Map<string, ChatView>();
   readonly messages = new Map<string, StoredMessage>();
@@ -146,22 +152,39 @@ export class WebStore {
   readonly blocked = new Map<string, BlockedUserDto>();
 
   async init(): Promise<void> {
-    this.db = await openDatabase();
-    const [chats, messages, settings, blocked] = await Promise.all([
+    // Legacy databases can contain several owners. Only read profile settings.
+    this.profile = await openDatabase(DB_NAME);
+    await this.loadSettings(this.profile);
+  }
+
+  async openHistory(name: string): Promise<void> {
+    if (this.history) throw new Error("История уже открыта");
+    const db = await openDatabase(name);
+    this.history = db;
+    const [chats, messages, blocked] = await Promise.all([
       request(this.db.transaction(STORE_CHATS).objectStore(STORE_CHATS).getAll()),
       request(this.db.transaction(STORE_MESSAGES).objectStore(STORE_MESSAGES).getAll()),
-      request(this.db.transaction(STORE_KV).objectStore(STORE_KV).getAllKeys()),
       request(this.db.transaction(STORE_BLOCKED).objectStore(STORE_BLOCKED).getAll()),
     ]);
+    await this.loadSettings(db);
     for (const chat of chats as ChatView[]) this.chats.set(chat.id, chat);
     for (const message of messages as StoredMessage[]) this.messages.set(message.id, message);
+    for (const user of blocked as BlockedUserDto[]) this.blocked.set(user.user_id, user);
+  }
+
+  private scoped(key: string): boolean {
+    return /^(hidden_chat:|deleted_cursor:|escrow_|user$)/.test(key);
+  }
+
+  private async loadSettings(db: IDBDatabase): Promise<void> {
+    const settings = await request(db.transaction(STORE_KV).objectStore(STORE_KV).getAllKeys());
     for (const key of settings as IDBValidKey[]) {
+      if (this.scoped(String(key)) !== (db === this.history) || key === "token") continue;
       const value = await request(
-        this.db.transaction(STORE_KV).objectStore(STORE_KV).get(key),
+        db.transaction(STORE_KV).objectStore(STORE_KV).get(key),
       );
       if (typeof value === "string") this.settings.set(String(key), value);
     }
-    for (const user of blocked as BlockedUserDto[]) this.blocked.set(user.user_id, user);
   }
 
   // -- key/value ----------------------------------------------------------
@@ -171,15 +194,16 @@ export class WebStore {
   }
 
   async setSetting(key: string, value: string | null): Promise<void> {
+    const db = this.scoped(key) ? this.db : this.profile;
     if (value === null) {
       this.settings.delete(key);
-      const tx = this.db.transaction(STORE_KV, "readwrite");
+      const tx = db.transaction(STORE_KV, "readwrite");
       tx.objectStore(STORE_KV).delete(key);
       await transaction(tx);
       return;
     }
     this.settings.set(key, value);
-    const tx = this.db.transaction(STORE_KV, "readwrite");
+    const tx = db.transaction(STORE_KV, "readwrite");
     tx.objectStore(STORE_KV).put(value, key);
     await transaction(tx);
   }
@@ -840,10 +864,13 @@ export class WebStore {
 
   // -- cleanup ------------------------------------------------------------
 
-  /** Drop the auth token and in-memory session, keep local history. */
-  async logout(): Promise<void> {
-    await this.setSetting("token", null);
-    await this.setSetting("user", null);
+  close(): void {
+    this.history?.close();
+    this.profile.close();
+    this.chats.clear();
+    this.messages.clear();
+    this.blocked.clear();
+    this.settings.clear();
   }
 
   private put(storeName: string, value: unknown): Promise<void> {

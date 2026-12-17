@@ -131,13 +131,11 @@ import {
   claimProblem,
   fetchNodeInfo,
   inviteNodeAddress,
-  pageBridge,
   savePinnedNode,
   loadPinnedNode,
   localStoragePinStorage,
   parseSetupLink,
   pinnedFromInfo,
-  NodeSetupError,
   type NodeInfo,
   type PinnedNode,
   type SetupLink,
@@ -821,27 +819,7 @@ export default function App() {
         case "session_revoked": {
           const passwordChanged = event.data.reason === "password_changed";
           void invoke("logout").catch(() => undefined);
-          setMe(null);
-          setActiveId(null);
-          activeRef.current = null;
-          switchGuardRef.current?.begin();
-          chatReloadDebouncerRef.current?.cancelAll();
-          cancelMediaQueue();
-          setChats([]);
-          setMessages([]);
-          markFeedDetached(false);
-          mediaLruRef.current?.clear();
-          mediaRef.current = {};
-          setMedia({});
-          setE2eInfo(null);
-          setInvites([]);
-          setGroupInfoOpen(false);
-          setLightbox(null);
-          setReplyTo(null);
-          setSearchOpen(false);
-          setScreen("chats");
-          setLoginPassword("");
-          setConfirmPassword("");
+          resetSessionUi();
           setError(
             passwordChanged
               ? "Пароль изменён на другом устройстве. Войдите снова с новым паролем."
@@ -1295,78 +1273,37 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     void (async () => {
       try {
         const engineInfo = await invoke<ProfileInfo>("engine_info");
+        if (cancelled) return;
         // The pinned node survives restarts: the native engine starts from the
         // address baked into the build, so a user who connected to their own
-        // node would otherwise fall back to that address on every start. In the
-        // PWA the page is already served by the node, so there is nothing to do.
-        let resolvedInfo = engineInfo;
-        let savedNode = loadPinnedNode(localStoragePinStorage());
-        const firstBridgeVisit = pageBridge && !savedNode;
-        if (!isTauri() && !savedNode && !pageBridge) {
-          const base = engineInfo.server_url || location.origin;
-          const fresh = await fetchNodeInfo(base, { timeoutMs: 6000 }).catch(() => null);
-          if (fresh) {
-            const pin = pinnedFromInfo(base, fresh);
-            savePinnedNode(localStoragePinStorage(), pin);
-            setPinnedNode(pin);
-          }
-        }
-        if (firstBridgeVisit) {
+        // node would otherwise fall back to that address on every start.
+        const savedNode = loadPinnedNode(localStoragePinStorage());
+        const base = savedNode?.url ?? engineInfo.server_url;
+        setInfo(engineInfo);
+        let verified: PinnedNode | null = null;
+        if (savedNode || !isTauri()) {
           try {
-            savedNode = pinnedFromInfo(engineInfo.server_url, await fetchNodeInfo(engineInfo.server_url));
-            savePinnedNode(localStoragePinStorage(), savedNode);
-            setPinnedNode(savedNode);
-          } catch (error) {
-            setNodeConnectSeed(engineInfo.server_url);
-            setNodeConnectNote(errorMessage(error));
-            setNodeConnectOpen(true);
-            return;
-          }
-        }
-        if (isTauri() && savedNode && savedNode.url !== engineInfo.server_url) {
-          resolvedInfo = await invoke<ProfileInfo>("set_server_url", {
-            url: savedNode.url,
-          }).catch(() => engineInfo);
-        }
-        setInfo(resolvedInfo);
-        // TOFU on every start: re-read the node identity and compare it with
-        // the pinned key. A signed answer with another key (or one that does
-        // not match its own id) opens the node screen instead of silently
-        // sending the saved session to a swapped node. A timeout or clock skew
-        // is a normal offline start and must not block login.
-        let nodeKeySuspect = false;
-        if (!firstBridgeVisit && savedNode && savedNode.url === resolvedInfo.server_url) {
-          try {
-            const fresh = await fetchNodeInfo(savedNode.url, { timeoutMs: 6000 });
-            if (fresh.public_key !== savedNode.publicKey) {
-              nodeKeySuspect = true;
-            } else {
-              const refreshed = pinnedFromInfo(savedNode.url, fresh, savedNode.pinnedAt);
-              savePinnedNode(localStoragePinStorage(), refreshed);
-              setPinnedNode(refreshed);
+            if (!isTauri() && base !== engineInfo.server_url) {
+              throw new Error("Сохранённый адрес узла не совпадает с базой API.");
             }
+            const fresh = await fetchNodeInfo(base, { timeoutMs: 6000 });
+            if (cancelled) return;
+            if (savedNode && (fresh.public_key !== savedNode.publicKey || fresh.node_id !== savedNode.nodeId)) {
+              throw new Error("Ключ узла изменился. Проверьте новый отпечаток, прежде чем подключаться.");
+            }
+            const resolved = await invoke<ProfileInfo>("set_server_url", { url: base, publicKey: fresh.public_key });
+            if (resolved.server_url !== base) throw new Error("Адрес узла не подтверждён.");
+            setInfo(resolved);
+            verified = pinnedFromInfo(base, fresh, savedNode?.pinnedAt);
+            savePinnedNode(localStoragePinStorage(), verified);
+            setPinnedNode(verified);
           } catch (error) {
-            nodeKeySuspect =
-              error instanceof NodeSetupError &&
-              [
-                "bad_key",
-                "bad_signature",
-                "node_id_mismatch",
-                "fingerprint_mismatch",
-                "bad_response",
-              ].includes(error.code);
-          }
-          if (nodeKeySuspect) {
-            setPinnedNode(savedNode);
-            setSetupLink(null);
-            setNodeConnectNote(
-              "Ключ узла изменился с момента последнего подключения. " +
-                "Проверьте новый отпечаток, прежде чем подключаться.",
-            );
-            setNodeConnectKey((value) => value + 1);
+            setNodeConnectSeed(isTauri() ? base : engineInfo.server_url);
+            setNodeConnectNote(errorMessage(error));
             setNodeConnectOpen(true);
             return;
           }
@@ -1418,11 +1355,11 @@ export default function App() {
             if (background !== "0") setBackgroundServiceEnabled(true);
           }
         }
-        await Promise.all([refreshStorage(), refreshChats()]);
-        const user = await invoke<UserDto | null>("restore_session");
+        if (cancelled) return;
+        const user = verified ? await invoke<UserDto | null>("restore_session") : null;
         if (user) {
           setMe(user);
-          await Promise.all([refreshBlocked(), refreshInvites(), rehydrateUploads()]);
+          await Promise.all([refreshStorage(), refreshChats(), refreshBlocked(), refreshInvites(), rehydrateUploads()]);
         }
         // A window rebuilt from the Windows cold tray starts with a blank
         // “connecting” indicator while the socket may still be live in Rust.
@@ -1472,6 +1409,7 @@ export default function App() {
       else handleEvent(event.payload);
     });
     return () => {
+      cancelled = true;
       void unlisten.then((fn) => fn());
       eventQueueRef.current?.dispose();
     };
@@ -2057,12 +1995,13 @@ export default function App() {
     info: NodeInfo;
     setup: SetupLink | null;
   }) {
-    // Selecting another node ends the current session first: the old token
-    // belongs to the previous node and must not be replayed against the new one.
-    // Re-trusting the same address (a rotated key) keeps the session.
-    if (me && url !== info?.server_url) await doLogout();
-    setPinnedNode(pinnedFromInfo(url, node));
-    await invoke("set_server_url", { url });
+    const resolved = await invoke<ProfileInfo>("set_server_url", { url, publicKey: node.public_key });
+    if (resolved.server_url !== url) throw new Error("Адрес узла не подтверждён.");
+    if (!resolved.user_id) resetSessionUi();
+    setInfo(resolved);
+    const pin = pinnedFromInfo(url, node);
+    savePinnedNode(localStoragePinStorage(), pin);
+    setPinnedNode(pin);
     const fresh = await invoke<ServerInfoResponse>("server_info").catch(() => null);
     setServerInfo(
       fresh ?? {
@@ -2288,6 +2227,32 @@ export default function App() {
   async function doLogout() {
     await clearFcmToken().catch(() => undefined);
     await invoke("logout").catch(() => undefined);
+    resetSessionUi();
+  }
+
+  function resetSessionUi() {
+    markFeedDetached(false);
+    setForwardTarget(null);
+    setEditTarget(null);
+    setChatInfoOpen(false);
+    setHighlightId(null);
+    setCommentsHighlightId(null);
+    callHistorySentRef.current.clear();
+    setOnline(false);
+    setStats(null);
+    setUploads({});
+    setFileDownloads({});
+    downloadingRef.current.clear();
+    cancelledDownloadsRef.current.clear();
+    fileViewsRef.current.clear();
+    setSearchHits([]);
+    setSearchQuery("");
+    setCommentsTarget(null);
+    setComments([]);
+    setBlockedIds([]);
+    setTypingByChat({});
+    setTwoFactorChallenge(null);
+    setTwoFactorCode("");
     setMe(null);
     setActiveId(null);
     activeRef.current = null;

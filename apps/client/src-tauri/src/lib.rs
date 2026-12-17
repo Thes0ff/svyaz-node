@@ -1369,13 +1369,10 @@ async fn ice_config(state: tauri::State<'_, AppState>) -> Result<IceConfigRespon
 async fn set_server_url(
     state: tauri::State<'_, AppState>,
     url: String,
+    public_key: String,
 ) -> Result<ProfileInfo, String> {
     let engine = state.engine.clone();
-    blocking(move || {
-        engine.set_server_url(&url).map_err(err)?;
-        Ok(engine.profile_info())
-    })
-    .await
+    blocking(move || engine.set_verified_node(&url, &public_key).map_err(err)).await
 }
 
 #[tauri::command]
@@ -4829,32 +4826,7 @@ pub fn run() {
                 }
             });
 
-            // Silent re-login with the saved token.
-            let engine = engine.clone();
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                match engine.restore_session().await {
-                    Ok(Some(user)) => {
-                        tracing::info!("session restored for {}", user.username);
-                    }
-                    Ok(None) => {
-                        let _ = handle.emit(
-                            "engine-event",
-                            EngineEvent::Log {
-                                message: "нет сохранённой сессии — войдите по никнейму".into(),
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        let _ = handle.emit(
-                            "engine-event",
-                            EngineEvent::Log {
-                                message: format!("сервер недоступен: {e}"),
-                            },
-                        );
-                    }
-                }
-            });
+            // App verifies the pinned node before requesting session restoration.
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

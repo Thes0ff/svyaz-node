@@ -101,7 +101,8 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn parts_in(engine: &Engine) -> Vec<PathBuf> {
-    let dir = engine.cache().media_dir();
+    let cache = engine.cache();
+    let dir = cache.media_dir();
     std::fs::read_dir(dir)
         .map(|entries| {
             entries

@@ -7,7 +7,7 @@ use messeger_shared::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::search::{LocalSearch, SearchInput};
 
@@ -332,6 +332,7 @@ type SearchMeta = (String, String, String, i64, Option<String>, Option<String>);
 pub const CAS_SAVED_BYTES_KEY: &str = "cas_saved_bytes";
 
 pub struct ClientDb {
+    profile: Option<Arc<ClientDb>>,
     conn: Mutex<Connection>,
     path: PathBuf,
     /// Local tantivy index mirrored from `messages` (never leaves the device).
@@ -340,7 +341,21 @@ pub struct ClientDb {
 
 impl ClientDb {
     pub fn open(path: impl AsRef<Path>) -> ClientDbResult<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_inner(path.as_ref(), true)
+    }
+
+    pub(crate) fn profile(path: &Path) -> ClientDbResult<Self> {
+        Self::open_inner(path, false)
+    }
+
+    pub(crate) fn history(path: &Path, profile: Arc<Self>) -> ClientDbResult<Self> {
+        let mut db = Self::open_inner(path, path != Path::new(":memory:"))?;
+        db.profile = Some(profile);
+        Ok(db)
+    }
+
+    fn open_inner(path: &Path, index: bool) -> ClientDbResult<Self> {
+        let path = path.to_path_buf();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -357,11 +372,15 @@ impl ClientDb {
         conn.pragma_update(None, "mmap_size", 201_326_592)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut db = Self {
+            profile: None,
             conn: Mutex::new(conn),
             path: path.clone(),
             search: LocalSearch::disabled(),
         };
         db.migrate()?;
+        if !index {
+            return Ok(db);
+        }
         // The full-text index is opened only after the additive migrations, so
         // the rebuild can safely select `media_name`/`deleted` columns.
         let indexable = db.count_indexable_messages().unwrap_or(0);
@@ -800,8 +819,18 @@ impl ClientDb {
 
     // -- settings ---------------------------------------------------------
 
+    fn settings_conn(&self, key: &str) -> MutexGuard<'_, Connection> {
+        if matches!(key, "user_id" | "username" | "known_own_devices")
+            || key.starts_with("escrow_")
+            || key.starts_with("cas_refs:")
+        {
+            return self.conn();
+        }
+        self.profile.as_deref().unwrap_or(self).conn()
+    }
+
     pub fn get_setting(&self, key: &str) -> ClientDbResult<Option<String>> {
-        let conn = self.conn();
+        let conn = self.settings_conn(key);
         Ok(conn
             .query_row(
                 "SELECT value FROM settings WHERE key = ?1",
@@ -812,7 +841,7 @@ impl ClientDb {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> ClientDbResult<()> {
-        let conn = self.conn();
+        let conn = self.settings_conn(key);
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -822,7 +851,7 @@ impl ClientDb {
     }
 
     pub fn delete_setting(&self, key: &str) -> ClientDbResult<()> {
-        let conn = self.conn();
+        let conn = self.settings_conn(key);
         conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
         Ok(())
     }

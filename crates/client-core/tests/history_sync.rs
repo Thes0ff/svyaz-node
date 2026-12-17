@@ -21,6 +21,55 @@ fn engine(dir: &Path, profile: &str, server_url: String) -> Engine {
 }
 
 #[tokio::test]
+async fn wave1a_history_and_auto_sync_are_account_scoped() {
+    let server = tempfile::tempdir().unwrap();
+    let (addr, _handle) = spawn_test_server(default_test_config(server.path()))
+        .await
+        .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let pc = engine(profile.path(), "shared", format!("http://{addr}"));
+    pc.register("alice", "password-123", None, None)
+        .await
+        .unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+    let peer = engine(peer_dir.path(), "peer", pc.server_url());
+    peer.register("peer", "password-123", None, None)
+        .await
+        .unwrap();
+    let chat = pc.create_chat("peer").await.unwrap();
+    let sent = pc
+        .send_text(&chat.id, "private history", None)
+        .await
+        .unwrap();
+    let alice_db = pc.db().clone();
+    let media = pc.cache().media_dir().to_owned();
+    pc.logout().unwrap();
+    assert!(pc.db().chat(&chat.id).unwrap().is_none());
+    pc.register("bobby", "password-123", None, None)
+        .await
+        .unwrap();
+    assert_ne!(media, pc.cache().media_dir());
+    assert_ne!(alice_db.path(), pc.db().path());
+    assert!(pc.list_chats().unwrap().iter().all(|c| c.id != chat.id));
+    assert!(pc
+        .db()
+        .recent_text_messages(500)
+        .unwrap()
+        .iter()
+        .all(|m| m.id != sent.id));
+    assert!(alice_db
+        .recent_text_messages(500)
+        .unwrap()
+        .iter()
+        .any(|m| m.id == sent.id));
+    pc.logout().unwrap();
+    pc.login("alice", "password-123").await.unwrap();
+    assert_eq!(alice_db.path(), pc.db().path());
+    assert_eq!(pc.cache().media_dir(), media);
+    assert_eq!(pc.message(&sent.id).unwrap().unwrap().body, sent.body);
+}
+
+#[tokio::test]
 async fn new_device_receives_history_automatically() {
     let server_dir = tempfile::tempdir().expect("server dir");
     let (addr, _handle) = spawn_test_server(default_test_config(server_dir.path()))

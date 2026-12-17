@@ -599,10 +599,13 @@ fn ws_worker_is_reusable(
 
 pub struct Engine {
     cfg: EngineConfig,
-    db: Arc<ClientDb>,
-    cache: Arc<MediaCache>,
-    /// Local plaintext chunk store used to deduplicate outbound media.
-    cas: Arc<crate::chunk_cas::ChunkCas>,
+    profile: Arc<ClientDb>,
+    signed_out: Arc<History>,
+    history: RwLock<Arc<History>>,
+    history_pull: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    node_key: RwLock<Option<String>>,
+    transition: Mutex<()>,
+    generation: AtomicU64,
     identity: RwLock<Arc<crate::crypto::IdentityKeys>>,
     /// Stage 4A: permanent portable Ed25519 identity root key. Independent of
     /// the device's X25519 key and of any node.
@@ -665,22 +668,47 @@ struct SyncBundleFile {
     messages: Vec<MessageView>,
 }
 
-impl Engine {
-    pub fn new(cfg: EngineConfig) -> Result<Self, EngineError> {
-        std::fs::create_dir_all(&cfg.profile_dir)?;
-        std::fs::create_dir_all(cfg.media_dir())?;
-        std::fs::create_dir_all(cfg.tmp_dir())?;
+#[derive(Serialize, Deserialize)]
+struct SavedSession {
+    base: String,
+    key: String,
+    user_id: String,
+    token: String,
+}
 
-        let db = Arc::new(ClientDb::open(cfg.db_path())?);
-        if db.get_setting("max_cache_bytes")?.is_none() {
-            db.set_setting("max_cache_bytes", &DEFAULT_CACHE_LIMIT_BYTES.to_string())?;
-        }
-        if db.get_setting(SETTING_AUTO_DOWNLOAD)?.is_none() {
-            db.set_setting(
-                SETTING_AUTO_DOWNLOAD,
-                &DEFAULT_AUTO_DOWNLOAD_MAX_BYTES.to_string(),
-            )?;
-        }
+struct History {
+    dir: PathBuf,
+    db: Arc<ClientDb>,
+    cache: Arc<MediaCache>,
+    cas: Arc<crate::chunk_cas::ChunkCas>,
+}
+
+impl History {
+    fn open(
+        cfg: &EngineConfig,
+        profile: Arc<ClientDb>,
+        owner: Option<&SavedSession>,
+    ) -> Result<Self, EngineError> {
+        // Never infer ownership of the old, potentially mixed profile history.
+        let (dir, path) = match owner {
+            Some(session) => {
+                let scope = (&session.base, &session.key, &session.user_id);
+                let bytes =
+                    serde_json::to_vec(&scope).map_err(|e| EngineError::Other(e.to_string()))?;
+                let dir = cfg
+                    .profile_dir
+                    .join("accounts")
+                    .join(hex::encode(Sha256::digest(bytes)));
+                let path = dir.join("client.db");
+                (dir, path)
+            }
+            None => (
+                cfg.profile_dir.join("signed-out"),
+                PathBuf::from(":memory:"),
+            ),
+        };
+        std::fs::create_dir_all(dir.join("tmp"))?;
+        let db = Arc::new(ClientDb::history(&path, profile)?);
         // Self-heal profiles written by 0.1.6 and older: the history window used
         // to be read from the head of the chat, so long chats looked frozen and
         // a provisional outgoing `seq` could leave `chats.last_seq` drifted.
@@ -698,15 +726,36 @@ impl Engine {
             Ok(_) => {}
             Err(e) => warn!("downloaded file prune skipped: {e}"),
         }
-        // The relay address is embedded at build time (`MESSEGER_SERVER_URL`) or
-        // supplied by the dev environment. It is never edited in the UI, so a
-        // saved value from an older profile is deliberately ignored.
-        let server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
-        let cache = Arc::new(MediaCache::new(db.clone(), cfg.media_dir())?);
+        let cache = Arc::new(MediaCache::new(db.clone(), dir.join("media"))?);
         let cas = Arc::new(crate::chunk_cas::ChunkCas::new(
             db.clone(),
-            cfg.profile_dir.join("chunks"),
+            dir.join("chunks"),
         )?);
+        Ok(Self {
+            dir,
+            db,
+            cache,
+            cas,
+        })
+    }
+}
+
+impl Engine {
+    pub fn new(cfg: EngineConfig) -> Result<Self, EngineError> {
+        std::fs::create_dir_all(&cfg.profile_dir)?;
+        let db = Arc::new(ClientDb::profile(&cfg.db_path())?);
+        db.delete_setting("token")?;
+        if db.get_setting("max_cache_bytes")?.is_none() {
+            db.set_setting("max_cache_bytes", &DEFAULT_CACHE_LIMIT_BYTES.to_string())?;
+        }
+        if db.get_setting(SETTING_AUTO_DOWNLOAD)?.is_none() {
+            db.set_setting(
+                SETTING_AUTO_DOWNLOAD,
+                &DEFAULT_AUTO_DOWNLOAD_MAX_BYTES.to_string(),
+            )?;
+        }
+        let server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
+        let signed_out = Arc::new(History::open(&cfg, db.clone(), None)?);
         let identity = Arc::new(crate::crypto::load_or_create_identity(&db)?);
         let identity_root = crate::crypto::load_or_create_identity_root(&db)?;
         let raw_http = reqwest::Client::builder()
@@ -722,9 +771,13 @@ impl Engine {
 
         let engine = Self {
             cfg,
-            db,
-            cache,
-            cas,
+            profile: db,
+            history: RwLock::new(signed_out.clone()),
+            signed_out,
+            history_pull: Mutex::new(None),
+            node_key: RwLock::new(None),
+            transition: Mutex::new(()),
+            generation: AtomicU64::new(0),
             identity: RwLock::new(identity),
             identity_root: RwLock::new(identity_root),
             http,
@@ -749,15 +802,14 @@ impl Engine {
             audio,
             native_call: Mutex::new(None),
         };
-        engine.restore_token_from_disk()?;
         Ok(engine)
     }
 
-    fn restore_token_from_disk(&self) -> Result<(), EngineError> {
-        if let Some(token) = self.db.get_setting("token")? {
-            *self.token.write().unwrap_or_else(|p| p.into_inner()) = Some(token);
-        }
-        Ok(())
+    fn history(&self) -> Arc<History> {
+        self.history
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
@@ -768,12 +820,16 @@ impl Engine {
         &self.cfg
     }
 
-    pub fn db(&self) -> &Arc<ClientDb> {
-        &self.db
+    pub fn db(&self) -> Arc<ClientDb> {
+        self.history().db.clone()
     }
 
-    pub fn cache(&self) -> &Arc<MediaCache> {
-        &self.cache
+    pub fn cache(&self) -> Arc<MediaCache> {
+        self.history().cache.clone()
+    }
+
+    fn cas(&self) -> Arc<crate::chunk_cas::ChunkCas> {
+        self.history().cas.clone()
     }
 
     /// Current transport selector and live front door for the settings screen.
@@ -823,13 +879,13 @@ impl Engine {
         settings: AudioSettings,
     ) -> Result<AudioSettings, EngineError> {
         let saved = self.audio.set_settings(settings)?;
-        self.db.set_setting(
+        self.db().set_setting(
             SETTING_AUDIO_NOISE,
             if saved.noise_suppression { "1" } else { "0" },
         )?;
-        self.db
+        self.db()
             .set_setting(SETTING_AUDIO_INPUT, &saved.input_device_id)?;
-        self.db
+        self.db()
             .set_setting(SETTING_AUDIO_OUTPUT, &saved.output_device_id)?;
         Ok(saved)
     }
@@ -862,7 +918,7 @@ impl Engine {
     /// WebView's WebRTC.
     pub fn native_calls_enabled(&self) -> bool {
         setting_is_on(
-            self.db
+            self.db()
                 .get_setting(SETTING_AUDIO_NATIVE_CALLS)
                 .ok()
                 .flatten(),
@@ -872,7 +928,7 @@ impl Engine {
 
     /// Persist the native-call preference and return the saved value.
     pub fn set_native_calls_enabled(&self, enabled: bool) -> Result<bool, EngineError> {
-        self.db
+        self.db()
             .set_setting(SETTING_AUDIO_NATIVE_CALLS, if enabled { "1" } else { "0" })?;
         Ok(enabled)
     }
@@ -993,7 +1049,7 @@ impl Engine {
         &self,
         root: crate::crypto::IdentityRootKey,
     ) -> Result<(), EngineError> {
-        crate::crypto::persist_identity_root(&self.db, &root)?;
+        crate::crypto::persist_identity_root(&self.db(), &root)?;
         *self
             .identity_root
             .write()
@@ -1097,7 +1153,7 @@ impl Engine {
             .map(|value| value.migration_seq.max(0) as u64)
             .unwrap_or(0);
 
-        let chats = self.db.list_chats()?;
+        let chats = self.db().list_chats()?;
         let mut contacts: Vec<SnapshotContact> = Vec::new();
         let mut snapshot_chats: Vec<SnapshotChat> = Vec::new();
         let mut groups: Vec<SnapshotGroup> = Vec::new();
@@ -1244,18 +1300,18 @@ impl Engine {
             self.install_identity_root(root)?;
         }
         if !snapshot.old_username.trim().is_empty() {
-            self.db
+            self.db()
                 .set_setting("migration_old_username", &snapshot.old_username)?;
         }
         if !snapshot.old_node_id.trim().is_empty() {
-            self.db
+            self.db()
                 .set_setting("migration_old_node_id", &snapshot.old_node_id)?;
         }
         if !snapshot.old_node_url.trim().is_empty() {
-            self.db
+            self.db()
                 .set_setting("migration_old_node_url", &snapshot.old_node_url)?;
         }
-        self.db.set_setting(
+        self.db().set_setting(
             "migration_old_migration_seq",
             &snapshot.migration_seq.to_string(),
         )?;
@@ -1281,7 +1337,7 @@ impl Engine {
             }
         }
         if let Ok(json) = serde_json::to_string(&hints) {
-            let _ = self.db.set_setting("migration_peer_hints", &json);
+            let _ = self.db().set_setting("migration_peer_hints", &json);
         }
         Ok(snapshot)
     }
@@ -1308,7 +1364,7 @@ impl Engine {
     /// Peer node hints remembered from the imported snapshot (contacts and
     /// federated group owners).
     pub fn migration_peer_hints(&self) -> Vec<MigrationPeerHint> {
-        self.db
+        self.db()
             .get_setting("migration_peer_hints")
             .ok()
             .flatten()
@@ -1339,19 +1395,19 @@ impl Engine {
         let (old_username, old_node_id, _old_node_url, base_seq) = if new_node_id == current_node_id
         {
             let stored_user = self
-                .db
+                .db()
                 .get_setting("migration_old_username")?
                 .unwrap_or_default();
             let stored_node = self
-                .db
+                .db()
                 .get_setting("migration_old_node_id")?
                 .unwrap_or_default();
             let stored_url = self
-                .db
+                .db()
                 .get_setting("migration_old_node_url")?
                 .unwrap_or_default();
             let stored_seq = self
-                .db
+                .db()
                 .get_setting("migration_old_migration_seq")?
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0);
@@ -1469,8 +1525,8 @@ impl Engine {
         let mut secret = imported.secret_bytes;
         let identity = crate::crypto::IdentityKeys::from_secret_bytes(secret);
         secret.zeroize();
-        crate::crypto::persist_identity(&self.db, &identity)?;
-        self.db.set_setting("device_id", &imported.device_id)?;
+        crate::crypto::persist_identity(&self.db(), &identity)?;
+        self.db().set_setting("device_id", &imported.device_id)?;
         *self.identity.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(identity);
         if let Some(mut root_secret) = imported.identity_root_secret {
             let root = crate::crypto::IdentityRootKey::from_secret_bytes(root_secret);
@@ -1505,6 +1561,18 @@ impl Engine {
 
     /// Persist a new relay address (login screen / phone pointing at the PC's LAN IP).
     pub fn set_server_url(&self, url: &str) -> Result<String, EngineError> {
+        self.select_node(url, None)
+    }
+
+    pub fn set_verified_node(&self, url: &str, key: &str) -> Result<ProfileInfo, EngineError> {
+        if key.trim().is_empty() {
+            return Err(EngineError::NotAuthenticated);
+        }
+        self.select_node(url, Some(key))?;
+        Ok(self.profile_info())
+    }
+
+    fn select_node(&self, url: &str, key: Option<&str>) -> Result<String, EngineError> {
         let trimmed = url.trim().trim_end_matches('/');
         let parsed = reqwest::Url::parse(trimmed)
             .map_err(|e| EngineError::Other(format!("некорректный адрес сервера: {e}")))?;
@@ -1516,7 +1584,22 @@ impl Engine {
         if parsed.host_str().is_none() {
             return Err(EngineError::Other("в адресе сервера нет хоста".into()));
         }
-        self.db.set_setting("server_url", trimmed)?;
+        let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+        let mut current = self.node_key.write().unwrap_or_else(|p| p.into_inner());
+        let changed = self.server_url() != trimmed || key.is_some() && current.as_deref() != key;
+        if changed {
+            // A cold engine starts with the build-time URL, not necessarily the pinned one.
+            let cold_match = current.is_none()
+                && self.token().is_none()
+                && self
+                    .saved_session()?
+                    .is_some_and(|s| s.base == trimmed && Some(s.key.as_str()) == key);
+            if !cold_match {
+                self.reset_session()?;
+            }
+            *current = key.map(str::to_owned);
+        }
+        self.profile.set_setting("server_url", trimmed)?;
         *self.server_url.write().unwrap_or_else(|p| p.into_inner()) = trimmed.to_string();
         self.log(format!("адрес сервера: {trimmed}"));
         Ok(trimmed.to_string())
@@ -1548,8 +1631,18 @@ impl Engine {
         &self,
         req: crate::http::RequestBuilder,
     ) -> Result<crate::http::RequestBuilder, EngineError> {
-        let token = self.token().ok_or(EngineError::NotAuthenticated)?;
+        let token = self.token.read().unwrap_or_else(|p| p.into_inner());
+        let token = token.as_ref().ok_or(EngineError::NotAuthenticated)?;
+        if !req.targets_api(&self.server_url()) {
+            return Err(EngineError::NotAuthenticated);
+        }
         Ok(req.bearer_auth(token))
+    }
+
+    fn session_parts(&self) -> Result<(String, String, Arc<History>), EngineError> {
+        let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+        let token = self.token().ok_or(EngineError::NotAuthenticated)?;
+        Ok((self.server_url(), token, self.history()))
     }
 
     // -- auth -------------------------------------------------------------
@@ -1575,44 +1668,107 @@ impl Engine {
     /// Stable per-installation UUID kept in local SQLite. It never changes when
     /// the same profile logs in again, so the relay keeps one key per device.
     pub fn device_id(&self) -> String {
-        if let Ok(Some(saved)) = self.db.get_setting("device_id") {
+        if let Ok(Some(saved)) = self.db().get_setting("device_id") {
             if !saved.trim().is_empty() {
                 return saved;
             }
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let _ = self.db.set_setting("device_id", &id);
+        let _ = self.db().set_setting("device_id", &id);
         id
     }
 
-    async fn finish_auth(&self, data: LoginResponse) -> Result<UserDto, EngineError> {
-        self.db.set_setting("token", &data.token)?;
-        let _ = self.db.delete_setting("pending_login_username");
-        self.db.set_setting("username", &data.user.username)?;
-        self.db.set_setting("user_id", &data.user.id)?;
-        *self.token.write().unwrap_or_else(|p| p.into_inner()) = Some(data.token);
+    fn saved_session(&self) -> Result<Option<SavedSession>, EngineError> {
+        Ok(self
+            .profile
+            .get_setting("session_v1")?
+            .and_then(|raw| serde_json::from_str(&raw).ok()))
+    }
+
+    async fn verified_key(&self) -> Result<String, EngineError> {
+        let info = self.node_identity_info().await?;
+        messeger_crypto::verify_identity_signature(
+            &info.public_key,
+            info.signing_payload().as_bytes(),
+            &info.signature,
+        )?;
+        if self
+            .node_key
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|key| key != &info.public_key)
+        {
+            return Err(EngineError::NotAuthenticated);
+        }
+        Ok(info.public_key)
+    }
+
+    fn check_generation(&self, generation: u64) -> Result<(), EngineError> {
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return Err(EngineError::NotAuthenticated);
+        }
+        Ok(())
+    }
+
+    fn activate(
+        &self,
+        generation: u64,
+        saved: SavedSession,
+        user: &UserDto,
+    ) -> Result<u64, EngineError> {
+        let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_generation(generation)?;
+        if saved.base != self.server_url() || saved.user_id != user.id || user.id.is_empty() {
+            return Err(EngineError::NotAuthenticated);
+        }
+        if self.current_user().is_some() {
+            self.reset_session()?;
+        }
+        let history = History::open(&self.cfg, self.profile.clone(), Some(&saved))?;
+        let raw = serde_json::to_string(&saved).map_err(|e| EngineError::Other(e.to_string()))?;
+        self.profile.set_setting("session_v1", &raw)?;
+        *self.history.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(history);
+        *self.node_key.write().unwrap_or_else(|p| p.into_inner()) = Some(saved.key);
+        *self.token.write().unwrap_or_else(|p| p.into_inner()) = Some(saved.token);
+        *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(user.clone());
+        Ok(self.generation.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    async fn finish_auth(
+        &self,
+        data: LoginResponse,
+        generation: u64,
+    ) -> Result<UserDto, EngineError> {
+        let saved = SavedSession {
+            base: self.server_url(),
+            key: self.verified_key().await?,
+            user_id: data.user.id.clone(),
+            token: data.token,
+        };
+        let generation = self.activate(generation, saved, &data.user)?;
+        let _ = self.db().delete_setting("pending_login_username");
+        self.db().set_setting("username", &data.user.username)?;
+        self.db().set_setting("user_id", &data.user.id)?;
         // Adopt the server device id only when the profile has none yet. A
         // recovered install keeps the restored (original) device identity, and
         // an ordinary login already sent its own id.
         if !data.device_id.trim().is_empty()
             && self
-                .db
+                .db()
                 .get_setting("device_id")?
                 .map(|v| v.trim().is_empty())
                 .unwrap_or(true)
         {
-            self.db.set_setting("device_id", &data.device_id)?;
+            self.db().set_setting("device_id", &data.device_id)?;
         }
-        *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(data.user.clone());
         // Stage 4A: make sure the account's portable identity root is bound.
         // Old accounts are bound lazily on the first login; accounts already
         // bound to another root keep working untouched.
         if let Err(e) = self.ensure_identity_bound().await {
             debug!("identity bind deferred: {e}");
         }
-        // After a logout the index directory is gone; rebuild it from the
-        // local history on the next login without blocking the UI.
-        self.db.ensure_search_index();
+        self.check_generation(generation)?;
 
         self.emit(EngineEvent::Auth {
             user: data.user.clone(),
@@ -1645,6 +1801,7 @@ impl Engine {
         // on the server so an administrator reset restores history. Best effort
         // and a no-op once it exists / in strict mode.
         self.upload_identity_escrow_best_effort().await;
+        self.check_generation(generation)?;
         Ok(data.user)
     }
 
@@ -1673,29 +1830,31 @@ impl Engine {
 
     /// Remember which own devices exist so the next new device can be detected.
     async fn seed_known_devices(&self) {
+        let db = self.db();
         if let Ok(devices) = self.my_devices().await {
             let ids = devices
                 .iter()
                 .map(|d| d.device_id.as_str())
                 .collect::<Vec<_>>()
                 .join(",");
-            let _ = self.db.set_setting(KNOWN_OWN_DEVICES, &ids);
+            let _ = db.set_setting(KNOWN_OWN_DEVICES, &ids);
         }
     }
 
     /// Poll briefly for a sealed snapshot uploaded by another device. Covers the
     /// race where the “new device” notice was sent before this socket connected.
     fn spawn_history_pull(&self) {
+        let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
         let Some(token) = self.token() else {
             return;
         };
         let http = self.http.clone();
         let base = self.server_url();
-        let db = self.db.clone();
+        let db = self.db();
         let events = self.events.clone();
         let identity = self.identity();
         let device_id = self.device_id();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             for _ in 0..10 {
                 if pull_auto_history(&http, &base, &token, &db, &events, &identity, &device_id)
                     .await
@@ -1705,6 +1864,14 @@ impl Engine {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
+        if let Some(old) = self
+            .history_pull
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(task)
+        {
+            old.abort();
+        }
     }
 
     async fn node_identity_info(&self) -> Result<NodeInfoResponse, EngineError> {
@@ -1735,6 +1902,7 @@ impl Engine {
     }
 
     pub async fn login(&self, username: &str, password: &str) -> Result<LoginOutcome, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
         let resp = self
             .http
@@ -1782,7 +1950,7 @@ impl Engine {
         // `LoginChallenge` instead.
         if let Ok(challenge) = serde_json::from_slice::<LoginChallenge>(&bytes) {
             if challenge.requires_2fa {
-                let _ = self.db.set_setting("pending_login_username", username);
+                let _ = self.db().set_setting("pending_login_username", username);
                 return Ok(LoginOutcome::TwoFactor {
                     challenge_token: challenge.challenge_token,
                 });
@@ -1790,7 +1958,9 @@ impl Engine {
         }
         let data: LoginResponse = serde_json::from_slice(&bytes)
             .map_err(|e| EngineError::Other(format!("ответ сервера: {e}")))?;
-        Ok(LoginOutcome::Done(self.finish_auth(data).await?))
+        Ok(LoginOutcome::Done(
+            self.finish_auth(data, generation).await?,
+        ))
     }
 
     /// Second step of a two-factor login: six-digit TOTP or a backup code.
@@ -1799,8 +1969,9 @@ impl Engine {
         challenge_token: &str,
         code: &str,
     ) -> Result<UserDto, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let username = self
-            .db
+            .db()
             .get_setting("pending_login_username")?
             .unwrap_or_default();
         let (pubkey, timestamp, signature) = if username.trim().is_empty() {
@@ -1844,13 +2015,13 @@ impl Engine {
                     .send()
                     .await?;
                 let data: LoginResponse = parse_json(resp).await?;
-                return self.finish_auth(data).await;
+                return self.finish_auth(data, generation).await;
             }
             return Err(api_error_from(bytes, status));
         }
         let data: LoginResponse = serde_json::from_slice(&bytes)
             .map_err(|e| EngineError::Other(format!("ответ сервера: {e}")))?;
-        self.finish_auth(data).await
+        self.finish_auth(data, generation).await
     }
 
     pub async fn register(
@@ -1876,6 +2047,7 @@ impl Engine {
         invite_code: Option<&str>,
         accepted_legal_version: Option<u32>,
     ) -> Result<UserDto, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
         let resp = self
             .http
@@ -1902,7 +2074,7 @@ impl Engine {
             .send()
             .await?;
         let data: LoginResponse = parse_json(resp).await?;
-        self.finish_auth(data).await
+        self.finish_auth(data, generation).await
     }
 
     /// Redeem the one-time bootstrap token printed by the node on first start
@@ -1915,6 +2087,7 @@ impl Engine {
         password: &str,
         display_name: Option<&str>,
     ) -> Result<UserDto, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let username = username.trim();
         let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
         let resp = self
@@ -1949,27 +2122,36 @@ impl Engine {
         }
         let data: LoginResponse = serde_json::from_slice(&bytes)
             .map_err(|e| EngineError::Other(format!("ответ сервера: {e}")))?;
-        self.finish_auth(data).await
+        self.finish_auth(data, generation).await
     }
 
     /// Silent re-login on app start when a saved token is still valid.
     pub async fn restore_session(&self) -> Result<Option<UserDto>, EngineError> {
-        let Some(token) = self.token() else {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let Some(saved) = self.saved_session()? else {
             return Ok(None);
         };
+        if saved.base != self.server_url() || saved.key != self.verified_key().await? {
+            return Ok(None);
+        }
+        self.check_generation(generation)?;
+        if let Some(user) = self.current_user() {
+            return Ok(Some(user));
+        }
         let resp = self
             .http
-            .get(self.url("/api/me"))
-            .bearer_auth(&token)
+            .get(endpoint(&saved.base, "/api/me"))
+            .bearer_auth(&saved.token)
             .send()
             .await?;
         if !resp.status().is_success() {
-            self.db.delete_setting("token")?;
-            *self.token.write().unwrap_or_else(|p| p.into_inner()) = None;
+            let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+            self.check_generation(generation)?;
+            self.profile.delete_setting("session_v1")?;
             return Ok(None);
         }
         let user: UserDto = parse_json(resp).await?;
-        *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(user.clone());
+        let generation = self.activate(generation, saved, &user)?;
         if let Err(e) = self.ensure_identity_bound().await {
             debug!("identity bind deferred: {e}");
         }
@@ -1981,6 +2163,7 @@ impl Engine {
             warn!("device key publication deferred until the socket is ready: {e}");
         }
         let _ = self.refresh_blocked_users().await;
+        self.check_generation(generation)?;
         self.emit(EngineEvent::Auth { user: user.clone() });
         let escrow_new = self.adopt_escrow_for_history().await.unwrap_or(false);
         // Messages that arrived while the app was closed: a saved token alone
@@ -1995,15 +2178,37 @@ impl Engine {
         self.start_ws();
         self.seed_known_devices().await;
         self.spawn_history_pull();
+        self.check_generation(generation)?;
         Ok(Some(user))
     }
 
     fn forget_escrow(&self) {
-        let _ = self.db.delete_setting(SETTING_ESCROW_SECRET);
-        let _ = self.db.delete_setting(SETTING_ESCROW_DEVICE_ID);
+        let _ = self.db().delete_setting(SETTING_ESCROW_SECRET);
+        let _ = self.db().delete_setting(SETTING_ESCROW_DEVICE_ID);
     }
 
     pub fn logout(&self) -> Result<(), EngineError> {
+        let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+        self.reset_session()
+    }
+
+    fn reset_session(&self) -> Result<(), EngineError> {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.switch_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(task) = self
+            .history_pull
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+        for cancels in [&self.upload_cancels, &self.download_cancels] {
+            for (_, flag) in cancels.lock().unwrap_or_else(|p| p.into_inner()).drain() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        *self.active_chat.write().unwrap_or_else(|p| p.into_inner()) = None;
         // The mic test must never survive the session that started it.
         self.audio.stop_mic_test();
         self.stop_native_call();
@@ -2012,13 +2217,16 @@ impl Engine {
         self.http.transport().forget();
         *self.current_call.write().unwrap_or_else(|p| p.into_inner()) = None;
         *self.ice_cache.write().unwrap_or_else(|p| p.into_inner()) = None;
-        self.db.delete_setting("token")?;
         *self.token.write().unwrap_or_else(|p| p.into_inner()) = None;
         *self.me.write().unwrap_or_else(|p| p.into_inner()) = None;
         // The next account must publish its own key before sending anything.
         self.device_key_published.store(false, Ordering::SeqCst);
         // Plaintext search data must not survive the session that produced it.
-        self.db.purge_search_index();
+        self.db().purge_search_index();
+        *self.history.write().unwrap_or_else(|p| p.into_inner()) = self.signed_out.clone();
+        self.profile.delete_setting("session_v1")?;
+        self.profile.delete_setting("token")?;
+        self.profile.delete_setting("pending_login_username")?;
         Ok(())
     }
 
@@ -2184,8 +2392,8 @@ impl Engine {
             return Err(EngineError::Other("пустой идентификатор устройства".into()));
         }
         let identity = crate::crypto::IdentityKeys::from_secret_b64(secret_b64)?;
-        crate::crypto::persist_identity(&self.db, &identity)?;
-        self.db.set_setting("device_id", device_id)?;
+        crate::crypto::persist_identity(&self.db(), &identity)?;
+        self.db().set_setting("device_id", device_id)?;
         *self.identity.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(identity);
         if let Some(mut seed) = root_secret {
             let root = crate::crypto::IdentityRootKey::from_secret_bytes(seed);
@@ -2211,8 +2419,9 @@ impl Engine {
         Ok(())
     }
 
-    async fn adopt_session_token(&self, token: &str) -> Result<(), EngineError> {
-        self.db.set_setting("token", token)?;
+    fn adopt_session_token(&self, token: &str, generation: u64) -> Result<(), EngineError> {
+        let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_generation(generation)?;
         *self.token.write().unwrap_or_else(|p| p.into_inner()) = Some(token.to_string());
         Ok(())
     }
@@ -2226,6 +2435,7 @@ impl Engine {
         code: &str,
         new_password: &str,
     ) -> Result<RecoveryOutcome, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let resp = self
             .http
             .post(self.url("/api/auth/recover/admin"))
@@ -2240,7 +2450,7 @@ impl Engine {
             .send()
             .await?;
         let result: RecoveryResult = parse_json(resp).await?;
-        self.adopt_session_token(&result.session.token).await?;
+        self.adopt_session_token(&result.session.token, generation)?;
         let mut restored = false;
         if let Some(mut backup) = result.identity_backup {
             let installed = self.install_identity(&backup.device_id, &backup.identity_secret, None);
@@ -2249,7 +2459,7 @@ impl Engine {
             self.rebind_current_session().await?;
             restored = true;
         }
-        let user = self.finish_auth(result.session).await?;
+        let user = self.finish_auth(result.session, generation).await?;
         Ok(RecoveryOutcome {
             user,
             strict: result.strict,
@@ -2266,6 +2476,7 @@ impl Engine {
         recovery_key: &str,
         new_password: &str,
     ) -> Result<RecoveryOutcome, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let verifier = crate::crypto::recovery_auth_verifier(recovery_key)?;
         let resp = self
             .http
@@ -2281,7 +2492,7 @@ impl Engine {
             .send()
             .await?;
         let result: RecoveryResult = parse_json(resp).await?;
-        self.adopt_session_token(&result.session.token).await?;
+        self.adopt_session_token(&result.session.token, generation)?;
         let mut restored = false;
         if let Some(wrapped) = result.wrapped_backup.as_deref() {
             let mut backup = crate::crypto::unwrap_identity_with_recovery(recovery_key, wrapped)?;
@@ -2294,7 +2505,7 @@ impl Engine {
             self.rebind_current_session().await?;
             restored = true;
         }
-        let user = self.finish_auth(result.session).await?;
+        let user = self.finish_auth(result.session, generation).await?;
         // The server burns a used recovery key. Mint a replacement right away so
         // the account is never left without recovery material.
         let new_recovery_key = self.create_recovery_key(new_password).await.ok();
@@ -2437,8 +2648,8 @@ impl Engine {
         request: FeedbackRequest,
     ) -> Result<FeedbackCreated, EngineError> {
         let mut req = self.http.post(self.url("/api/feedback")).json(&request);
-        if let Some(token) = self.token() {
-            req = req.bearer_auth(token);
+        if self.token().is_some() {
+            req = self.authed(req)?;
         }
         parse_json(req.send().await?).await
     }
@@ -2537,10 +2748,10 @@ impl Engine {
     /// Repair a device key that failed to publish earlier (interrupted login,
     /// server restart, old build). Returns `true` when the key was re-sent.
     pub async fn ensure_device_key_published(&self) -> Result<bool, EngineError> {
-        let token = self.token().ok_or(EngineError::NotAuthenticated)?;
+        let (base, token, _) = self.session_parts()?;
         let sent = publish_device_key_if_missing(
             &self.http,
-            &self.server_url(),
+            &base,
             &token,
             &self.device_id(),
             &self.identity(),
@@ -2554,8 +2765,7 @@ impl Engine {
     /// fatal; restore logs it and leaves the flag clear so every `Ready` retries
     /// the publication without blocking an offline start (P0-3).
     async fn publish_device_key_with_retry(&self) -> Result<bool, EngineError> {
-        let token = self.token().ok_or(EngineError::NotAuthenticated)?;
-        let base = self.server_url();
+        let (base, token, _) = self.session_parts()?;
         let identity = self.identity();
         let device_id = self.device_id();
         let result = retry_device_key(3, || {
@@ -2613,6 +2823,8 @@ impl Engine {
     // -- sync -------------------------------------------------------------
 
     pub async fn sync_all(&self) -> Result<(), EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let db = self.db();
         let me = self.require_me()?;
         let resp = self
             .authed(self.http.get(self.url("/api/chats")))?
@@ -2620,7 +2832,8 @@ impl Engine {
             .await?;
         let chats: Vec<ChatDto> = parse_json(resp).await?;
         for chat in &chats {
-            self.db.upsert_chat(chat)?;
+            self.check_generation(generation)?;
+            db.upsert_chat(chat)?;
             if chat.cleared_before_seq > 0 {
                 let _ = self.apply_cleared_before_seq(&chat.id, chat.cleared_before_seq);
             }
@@ -2628,6 +2841,7 @@ impl Engine {
         self.emit_chats();
 
         for chat in &chats {
+            self.check_generation(generation)?;
             if let Err(e) = self.sync_chat(&chat.id, &me.id).await {
                 debug!("sync chat {} failed: {e}", chat.id);
             }
@@ -2637,7 +2851,7 @@ impl Engine {
     }
 
     async fn sync_chat(&self, chat_id: &str, me_id: &str) -> Result<(), EngineError> {
-        let after = self.db.last_seq(chat_id)?;
+        let after = self.db().last_seq(chat_id)?;
         if let Err(e) = self.sync_chat_deletions(chat_id).await {
             debug!("sync deletions {chat_id} failed: {e}");
         }
@@ -2663,7 +2877,7 @@ impl Engine {
         if !self.is_current_chat_switch(generation) {
             return;
         }
-        let after = match self.db.last_seq(&chat_id) {
+        let after = match self.db().last_seq(&chat_id) {
             Ok(seq) => seq,
             Err(error) => {
                 debug!("background last_seq {chat_id}: {error}");
@@ -2694,13 +2908,13 @@ impl Engine {
         cancel: SwitchCancel<'_>,
     ) -> Result<usize, EngineError> {
         let me = self.require_me()?;
-        let token = self.token().ok_or(EngineError::NotAuthenticated)?;
+        let (base, token, history) = self.session_parts()?;
         let applied = fetch_deletions(
             &self.http,
-            &self.server_url(),
+            &base,
             &token,
-            &self.db,
-            &self.cache,
+            &history.db,
+            &history.cache,
             &me.id,
             chat_id,
             cancel,
@@ -2725,13 +2939,13 @@ impl Engine {
         after: i64,
         cancel: SwitchCancel<'_>,
     ) -> Result<(), EngineError> {
-        let token = self.token().ok_or(EngineError::NotAuthenticated)?;
+        let (base, token, history) = self.session_parts()?;
         fetch_chat_after(
             &self.http,
-            &self.server_url(),
+            &base,
             &token,
-            &self.db,
-            &self.cache,
+            &history.db,
+            &history.cache,
             &self.events,
             &self.identity(),
             me_id,
@@ -2768,8 +2982,8 @@ impl Engine {
             backup.identity_secret.zeroize();
             return Err(error.into());
         }
-        let known = self.db.get_setting(SETTING_ESCROW_DEVICE_ID)?;
-        let mut secret_known = self.db.get_setting(SETTING_ESCROW_SECRET)?;
+        let known = self.db().get_setting(SETTING_ESCROW_DEVICE_ID)?;
+        let mut secret_known = self.db().get_setting(SETTING_ESCROW_SECRET)?;
         let unchanged = known.as_deref() == Some(backup.device_id.as_str())
             && secret_known.as_deref() == Some(backup.identity_secret.as_str());
         if let Some(secret) = secret_known.as_mut() {
@@ -2780,10 +2994,10 @@ impl Engine {
             return Ok(false);
         }
         let stored = self
-            .db
+            .db()
             .set_setting(SETTING_ESCROW_SECRET, &backup.identity_secret)
             .and_then(|_| {
-                self.db
+                self.db()
                     .set_setting(SETTING_ESCROW_DEVICE_ID, &backup.device_id)
             });
         backup.identity_secret.zeroize();
@@ -2799,7 +3013,7 @@ impl Engine {
     /// `upsert_message` keeps existing plaintext and clears `decrypt_error`.
     pub async fn redecrypt_history(&self) -> Result<(), EngineError> {
         let me = self.require_me()?;
-        let chats = self.db.chats_with_decrypt_errors()?;
+        let chats = self.db().chats_with_decrypt_errors()?;
         for chat_id in &chats {
             if let Err(e) = self.sync_chat_from_guarded(chat_id, &me.id, 0, None).await {
                 debug!("redecrypt {chat_id} failed: {e}");
@@ -2819,7 +3033,7 @@ impl Engine {
     // -- chats ------------------------------------------------------------
 
     pub fn list_chats(&self) -> Result<Vec<ChatView>, EngineError> {
-        Ok(self.db.list_chats()?)
+        Ok(self.db().list_chats()?)
     }
 
     /// Unread messages across every non-muted chat. Muted chats never raise the
@@ -2829,7 +3043,7 @@ impl Engine {
         if self.current_user().is_none() {
             return 0;
         }
-        self.db
+        self.db()
             .list_chats()
             .map(|chats| {
                 chats
@@ -2859,7 +3073,7 @@ impl Engine {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(chat_id) = chat_id {
-            if self.db.mark_read(&chat_id).is_ok() {
+            if self.db().mark_read(&chat_id).is_ok() {
                 self.mark_chat_read(&chat_id);
                 self.emit_chats();
             }
@@ -2887,9 +3101,9 @@ impl Engine {
             }
             Err(error) => return Err(error),
         };
-        self.db.upsert_chat(&chat)?;
+        self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db
+        self.db()
             .chat(&chat.id)?
             .ok_or_else(|| EngineError::Other("чат не сохранился".into()))
     }
@@ -3139,9 +3353,9 @@ impl Engine {
             .send()
             .await?;
         let chat: ChatDto = parse_json(resp).await?;
-        self.db.upsert_chat(&chat)?;
+        self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db
+        self.db()
             .chat(&chat.id)?
             .ok_or_else(|| EngineError::Other("чат не сохранился".into()))
     }
@@ -3161,7 +3375,7 @@ impl Engine {
             .send()
             .await?;
         let _: serde_json::Value = parse_json(resp).await?;
-        self.db.hide_chat(chat_id).ok();
+        self.db().hide_chat(chat_id).ok();
         self.emit_chats();
         Ok(())
     }
@@ -3244,9 +3458,9 @@ impl Engine {
             .send()
             .await?;
         let chat: ChatDto = parse_json(resp).await?;
-        self.db.upsert_chat(&chat)?;
+        self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db
+        self.db()
             .chat(&chat.id)?
             .ok_or_else(|| EngineError::Other("группа не сохранилась".into()))
     }
@@ -3271,9 +3485,9 @@ impl Engine {
             .send()
             .await?;
         let chat: ChatDto = parse_json(resp).await?;
-        self.db.upsert_chat(&chat)?;
+        self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db
+        self.db()
             .chat(&chat.id)?
             .ok_or_else(|| EngineError::Other("канал не сохранился".into()))
     }
@@ -3320,7 +3534,7 @@ impl Engine {
         let me = self.require_me()?;
         let limit = limit.unwrap_or(20).clamp(1, 50);
         let mut out: Vec<UserSearchResult> = Vec::new();
-        for chat in self.db.list_chats()? {
+        for chat in self.db().list_chats()? {
             if out.len() >= limit {
                 break;
             }
@@ -3378,9 +3592,9 @@ impl Engine {
             .send()
             .await?;
         let chat: ChatDto = parse_json(resp).await?;
-        self.db.upsert_chat(&chat)?;
+        self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db
+        self.db()
             .chat(&chat.id)?
             .ok_or_else(|| EngineError::Other("группа не сохранилась".into()))
     }
@@ -3457,9 +3671,9 @@ impl Engine {
             .send()
             .await?;
         let chat: ChatDto = parse_json(resp).await?;
-        self.db.upsert_chat(&chat)?;
+        self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db
+        self.db()
             .chat(&chat.id)?
             .ok_or_else(|| EngineError::Other("чат не сохранился".into()))
     }
@@ -3476,7 +3690,7 @@ impl Engine {
     /// "which chat is visible" state must never be set out of order.
     pub fn enter_chat(&self, chat_id: &str) -> Result<(), EngineError> {
         *self.active_chat.write().unwrap_or_else(|p| p.into_inner()) = Some(chat_id.to_string());
-        self.db.mark_read(chat_id)?;
+        self.db().mark_read(chat_id)?;
         self.mark_chat_read(chat_id);
         self.emit_chats();
         Ok(())
@@ -3503,7 +3717,7 @@ impl Engine {
         if !enabled {
             return;
         }
-        let seq = self.db.last_seq(chat_id).unwrap_or(0);
+        let seq = self.db().last_seq(chat_id).unwrap_or(0);
         if seq > 0 {
             let _ = self.send_client_event(ClientEvent::MarkChatRead {
                 chat_id: chat_id.to_string(),
@@ -3519,7 +3733,7 @@ impl Engine {
 
     pub fn messages(&self, chat_id: &str, limit: i64) -> Result<Vec<MessageView>, EngineError> {
         let me = self.require_me()?;
-        let mut msgs = self.db.messages(chat_id, limit)?;
+        let mut msgs = self.db().messages(chat_id, limit)?;
         for m in &mut msgs {
             m.is_mine = m.sender_id == me.id;
         }
@@ -3543,7 +3757,9 @@ impl Engine {
         limit: i64,
     ) -> Result<Vec<MessageView>, EngineError> {
         let me = self.require_me()?;
-        let mut msgs = self.db.older_messages(chat_id, before_message_id, limit)?;
+        let mut msgs = self
+            .db()
+            .older_messages(chat_id, before_message_id, limit)?;
         for m in &mut msgs {
             m.is_mine = m.sender_id == me.id;
         }
@@ -3557,7 +3773,7 @@ impl Engine {
         &self,
         message_id: &str,
     ) -> Result<Option<crate::db::MessageLocation>, EngineError> {
-        Ok(self.db.message_location(message_id)?)
+        Ok(self.db().message_location(message_id)?)
     }
 
     /// Open a chat **at** one message: the regular newest-500 feed is replaced
@@ -3584,17 +3800,17 @@ impl Engine {
         message_id: &str,
     ) -> Result<Vec<MessageView>, EngineError> {
         let me = self.require_me()?;
-        let located = self.db.message_location(message_id)?;
+        let located = self.db().message_location(message_id)?;
         let mut msgs = match located {
             Some(location) if location.chat_id == chat_id && location.thread_root_id.is_none() => {
-                let window = self.db.messages_around(chat_id, message_id, 500, 250)?;
+                let window = self.db().messages_around(chat_id, message_id, 500, 250)?;
                 if window.is_empty() {
-                    self.db.messages(chat_id, 500)?
+                    self.db().messages(chat_id, 500)?
                 } else {
                     window
                 }
             }
-            _ => self.db.messages(chat_id, 500)?,
+            _ => self.db().messages(chat_id, 500)?,
         };
         for m in &mut msgs {
             m.is_mine = m.sender_id == me.id;
@@ -3800,7 +4016,7 @@ impl Engine {
 
     pub fn message(&self, id: &str) -> Result<Option<MessageView>, EngineError> {
         let me = self.current_user();
-        let mut view = self.db.message(id)?;
+        let mut view = self.db().message(id)?;
         if let Some(v) = &mut view {
             v.is_mine = me.as_ref().map(|u| u.id == v.sender_id).unwrap_or(false);
         }
@@ -3824,10 +4040,10 @@ impl Engine {
             return Err(EngineError::Other("пустое сообщение".into()));
         }
         let existing = self
-            .db
+            .db()
             .message(message_id)?
             .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
-        let chat = self.db.chat(&existing.chat_id)?;
+        let chat = self.db().chat(&existing.chat_id)?;
         let is_official = chat.as_ref().map(|c| c.is_official).unwrap_or(false);
         let is_admin = chat.as_ref().map(|c| c.role.is_admin()).unwrap_or(false);
         if is_official {
@@ -3875,7 +4091,7 @@ impl Engine {
         let dto: MessageDto = parse_json(resp).await?;
         let envelope_json = dto.e2e.as_ref().and_then(|e| serde_json::to_string(e).ok());
         let edited_at = dto.edited_at.unwrap_or_else(now_ms);
-        self.db
+        self.db()
             .apply_edit(message_id, body, envelope_json.as_deref(), edited_at)?;
         self.emit_message(message_id);
         self.emit_chats();
@@ -3892,7 +4108,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let me = self.require_me()?;
         let existing = self
-            .db
+            .db()
             .message(message_id)?
             .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
         if for_everyone {
@@ -3912,14 +4128,14 @@ impl Engine {
                 });
             }
         }
-        self.cache.remove_for_message(message_id)?;
+        self.cache().remove_for_message(message_id)?;
         // A group admin may wipe someone else's unread message: the badge must
         // drop here, because the echoed tombstone finds no local row to count.
         if existing.sender_id != me.id && existing.thread_root_id.is_none() {
-            let _ = self.db.decrement_unread(&existing.chat_id);
+            let _ = self.db().decrement_unread(&existing.chat_id);
         }
-        self.db.delete_message_local(message_id)?;
-        self.db.recompute_chat_tail(&existing.chat_id)?;
+        self.db().delete_message_local(message_id)?;
+        self.db().recompute_chat_tail(&existing.chat_id)?;
         self.emit(EngineEvent::MessageDeleted {
             chat_id: existing.chat_id,
             message_id: message_id.to_string(),
@@ -3946,7 +4162,7 @@ impl Engine {
             .send()
             .await?;
         let reactions: Vec<ReactionDto> = parse_json(resp).await?;
-        self.db.set_reactions(message_id, &reactions)?;
+        self.db().set_reactions(message_id, &reactions)?;
         self.emit_message(message_id);
         Ok(reactions)
     }
@@ -3974,9 +4190,9 @@ impl Engine {
             .send()
             .await?;
         let chat: ChatDto = parse_json(resp).await?;
-        self.db.upsert_chat(&chat)?;
+        self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db
+        self.db()
             .chat(chat_id)?
             .ok_or_else(|| EngineError::Other("чат не найден".into()))
     }
@@ -4048,25 +4264,25 @@ impl Engine {
     // -- local PIN lock ----------------------------------------------------
 
     pub fn pin_enabled(&self) -> Result<bool, EngineError> {
-        Ok(self.db.get_setting("pin_hash")?.is_some())
+        Ok(self.db().get_setting("pin_hash")?.is_some())
     }
 
     pub fn set_pin(&self, pin: &str) -> Result<(), EngineError> {
         let (salt, mut hash) = crate::crypto::hash_pin(pin)?;
         let stored = self
-            .db
+            .db()
             .set_setting("pin_salt", &salt)
-            .and_then(|_| self.db.set_setting("pin_hash", &hash));
+            .and_then(|_| self.db().set_setting("pin_hash", &hash));
         hash.zeroize();
         stored?;
         Ok(())
     }
 
     pub fn verify_pin(&self, pin: &str) -> Result<bool, EngineError> {
-        let Some(mut hash) = self.db.get_setting("pin_hash")? else {
+        let Some(mut hash) = self.db().get_setting("pin_hash")? else {
             return Ok(true);
         };
-        let salt = self.db.get_setting("pin_salt")?.unwrap_or_default();
+        let salt = self.db().get_setting("pin_salt")?.unwrap_or_default();
         let verified = crate::crypto::verify_pin(pin, &salt, &hash);
         hash.zeroize();
         Ok(verified)
@@ -4077,20 +4293,21 @@ impl Engine {
         if !self.verify_pin(pin)? {
             return Ok(false);
         }
-        self.db.delete_setting("pin_hash")?;
-        self.db.delete_setting("pin_salt")?;
+        self.db().delete_setting("pin_hash")?;
+        self.db().delete_setting("pin_salt")?;
         Ok(true)
     }
 
     // -- blacklist ---------------------------------------------------------
 
     pub async fn refresh_blocked_users(&self) -> Result<Vec<BlockedUserDto>, EngineError> {
+        let db = self.db();
         let resp = self
             .authed(self.http.get(self.url("/api/users/blocked")))?
             .send()
             .await?;
         let users: Vec<BlockedUserDto> = parse_json(resp).await?;
-        self.db.set_blocked_users(&users)?;
+        db.set_blocked_users(&users)?;
         Ok(users)
     }
 
@@ -4123,17 +4340,23 @@ impl Engine {
     /// Encrypt the local history and park it on the relay for 15 minutes so a
     /// second device of the same account can pull it once.
     pub async fn export_sync_bundle(&self, passphrase: &str) -> Result<(), EngineError> {
+        let (db, request) = {
+            let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                self.db(),
+                self.authed(self.http.post(self.url("/api/sync/history-bundle")))?,
+            )
+        };
         let payload = SyncBundleFile {
             version: 1,
             exported_at: now_ms(),
-            chats: self.db.list_chats()?,
-            messages: self.db.all_messages(10_000)?,
+            chats: db.list_chats()?,
+            messages: db.all_messages(10_000)?,
         };
         let json = serde_json::to_string(&payload)
             .map_err(|e| EngineError::Other(format!("sync payload: {e}")))?;
         let bundle = crate::crypto::export_sync_bundle(passphrase, &json)?;
-        let resp = self
-            .authed(self.http.post(self.url("/api/sync/history-bundle")))?
+        let resp = request
             .json(&SyncBundleRequest {
                 bundle,
                 target_device_id: None,
@@ -4147,10 +4370,14 @@ impl Engine {
     /// Download the newest bundle from another device and merge it locally.
     /// Returns the number of messages merged.
     pub async fn import_sync_bundle(&self, passphrase: &str) -> Result<usize, EngineError> {
-        let resp = self
-            .authed(self.http.get(self.url("/api/sync/history-bundle")))?
-            .send()
-            .await?;
+        let (db, request) = {
+            let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                self.db(),
+                self.authed(self.http.get(self.url("/api/sync/history-bundle")))?,
+            )
+        };
+        let resp = request.send().await?;
         let bundle: Option<SyncBundleDto> = parse_json(resp).await?;
         let Some(bundle) = bundle else {
             return Err(EngineError::Other(
@@ -4161,11 +4388,11 @@ impl Engine {
         let payload: SyncBundleFile = serde_json::from_str(&json)
             .map_err(|e| EngineError::Other(format!("sync payload: {e}")))?;
         for chat in &payload.chats {
-            self.db.insert_synced_chat(chat)?;
+            db.insert_synced_chat(chat)?;
         }
         let mut imported = 0usize;
         for message in &payload.messages {
-            if self.db.insert_synced_message(message).is_ok() {
+            if db.insert_synced_message(message).is_ok() {
                 imported += 1;
             }
         }
@@ -4175,9 +4402,9 @@ impl Engine {
 
     /// Local disappearing-message TTL for one chat.
     pub fn set_disappear_ttl(&self, chat_id: &str, ttl_secs: i64) -> Result<ChatView, EngineError> {
-        self.db.set_disappear_ttl(chat_id, ttl_secs)?;
+        self.db().set_disappear_ttl(chat_id, ttl_secs)?;
         let chat = self
-            .db
+            .db()
             .chat(chat_id)?
             .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
         self.emit_chats();
@@ -4429,13 +4656,13 @@ impl Engine {
         chat_id: &str,
         category: &str,
     ) -> Result<Vec<MessageView>, EngineError> {
-        self.db
+        self.db()
             .list_chat_media(chat_id, category)
             .map_err(EngineError::from)
     }
 
     pub fn chat_media_counts(&self, chat_id: &str) -> Result<Vec<MediaCategoryCount>, EngineError> {
-        self.db
+        self.db()
             .chat_media_counts(chat_id)
             .map_err(EngineError::from)
     }
@@ -4522,7 +4749,7 @@ impl Engine {
         query: &str,
         limit: i64,
     ) -> Result<Vec<SearchHit>, EngineError> {
-        Ok(self.db.search_messages(chat_id, query, limit)?)
+        Ok(self.db().search_messages(chat_id, query, limit)?)
     }
 
     /// Decrypted cache bytes for export-to-device (Windows save dialog / Android).
@@ -4530,20 +4757,20 @@ impl Engine {
         &self,
         message_id: &str,
     ) -> Result<Option<(Vec<u8>, crate::db::MediaRow)>, EngineError> {
-        Ok(self.cache.read_by_message(message_id)?)
+        Ok(self.cache().read_by_message(message_id)?)
     }
 
     /// A decrypted copy of this attachment, but only while the file still exists
     /// where it was saved. A moved/deleted file silently forgets the row, so the
     /// UI falls back to “Скачать” instead of showing a dead “Открыть” button.
     pub fn downloaded_file(&self, message_id: &str) -> Result<Option<DownloadedFile>, EngineError> {
-        let Some(row) = self.db.downloaded_file(message_id)? else {
+        let Some(row) = self.db().downloaded_file(message_id)? else {
             return Ok(None);
         };
         if std::path::Path::new(&row.path).exists() {
             Ok(Some(row))
         } else {
-            self.db.clear_downloaded_file(message_id)?;
+            self.db().clear_downloaded_file(message_id)?;
             Ok(None)
         }
     }
@@ -4575,8 +4802,9 @@ impl Engine {
         message_id: &str,
         dir: &std::path::Path,
     ) -> Result<DownloadedFile, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let view = self
-            .db
+            .db()
             .message(message_id)?
             .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
         let chat_id = view.chat_id.clone();
@@ -4615,12 +4843,12 @@ impl Engine {
         // Own outgoing file (or one auto-downloaded earlier): the plaintext is
         // already on disk, so copy the bytes without pulling them into RAM or
         // asking the relay for the same file again.
-        if let Some((source, _row)) = self.cache.live_path_by_message(message_id)? {
+        if let Some((source, _row)) = self.cache().live_path_by_message(message_id)? {
             let path = crate::files::unique_target_path(dir, &name);
             std::fs::copy(&source, &path)
                 .map_err(|e| EngineError::Other(blob_save_message(io_fail(e))))?;
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let _ = self.db.set_message_media_meta(
+            let _ = self.db().set_message_media_meta(
                 message_id,
                 &mime,
                 size as i64,
@@ -4650,7 +4878,7 @@ impl Engine {
 
         // Unwrap the E2E envelope so the downloader knows the media key. A null
         // envelope means a legacy open blob: the relay body is the file itself.
-        let payload = match self.db.message_envelope(message_id)? {
+        let payload = match self.db().message_envelope(message_id)? {
             Some(raw) => {
                 let envelope: messeger_shared::E2eEnvelope = serde_json::from_str(&raw)
                     .map_err(|e| EngineError::Other(format!("E2E-конверт: {e}")))?;
@@ -4662,7 +4890,7 @@ impl Engine {
                         .decrypt(&envelope, &view.chat_id, &me.id, &device_id)
                     {
                         Err(CryptoError::NoWrappedKey) => decrypt_with_escrow(
-                            &self.db,
+                            &self.db(),
                             &envelope,
                             &view.chat_id,
                             &me.id,
@@ -4708,13 +4936,15 @@ impl Engine {
             .unwrap_or_else(|p| p.into_inner())
             .insert(message_id.to_string(), cancel.clone());
         let part = self
-            .cache
+            .cache()
             .media_dir()
             .join(format!("{}.download", safe_media_id(&media_id)));
+        let (base, token, _) = self.session_parts()?;
+        self.check_generation(generation)?;
         let result = save_blob_streaming(
             &self.http,
-            &self.server_url(),
-            self.token().as_deref().unwrap_or_default(),
+            &base,
+            &token,
             &media_id,
             &part,
             dir,
@@ -4727,6 +4957,7 @@ impl Engine {
             &chat_id,
         )
         .await;
+        self.check_generation(generation)?;
         self.download_cancels
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -4735,7 +4966,7 @@ impl Engine {
         match result {
             Ok((path, size)) => {
                 if let Some(payload) = payload.as_ref() {
-                    let _ = self.db.set_message_media_meta(
+                    let _ = self.db().set_message_media_meta(
                         message_id,
                         &mime,
                         size as i64,
@@ -4762,7 +4993,7 @@ impl Engine {
                 Err(EngineError::Other("скачивание отменено".into()))
             }
             Err(BlobSaveError::Expired) => {
-                let _ = self.db.set_media_state_for_message(message_id, "expired");
+                let _ = self.db().set_media_state_for_message(message_id, "expired");
                 emit_file_progress(
                     &self.events,
                     message_id,
@@ -4812,7 +5043,7 @@ impl Engine {
             .and_then(|name| name.to_str())
             .unwrap_or("file")
             .to_string();
-        self.db.set_downloaded_file(
+        self.db().set_downloaded_file(
             message_id,
             chat_id,
             &path.to_string_lossy(),
@@ -4821,7 +5052,7 @@ impl Engine {
             mime,
         )?;
         let row = self
-            .db
+            .db()
             .downloaded_file(message_id)?
             .ok_or_else(|| EngineError::Other("не удалось сохранить запись о файле".into()))?;
         emit_file_progress(
@@ -4843,13 +5074,10 @@ impl Engine {
     /// Release the relay copy once this device holds the file (same contract as
     /// an automatic download). Failures are irrelevant: the TTL will clean up.
     async fn ack_media(&self, media_id: &str) {
-        let Some(token) = self.token() else {
+        let Ok((base, token, _)) = self.session_parts() else {
             return;
         };
-        let url = format!(
-            "{}/api/media/{media_id}/delivered",
-            self.server_url().trim_end_matches('/')
-        );
+        let url = format!("{base}/api/media/{media_id}/delivered");
         match self.http.post(url).bearer_auth(token).send().await {
             Ok(resp) if resp.status().is_success() => {}
             Ok(resp) => warn!("media ack rejected: {}", resp.status()),
@@ -4858,8 +5086,8 @@ impl Engine {
     }
 
     fn drop_chat_local(&self, chat_id: &str) -> Result<(), EngineError> {
-        self.cache.remove_for_chat(chat_id)?;
-        self.db.delete_chat(chat_id)?;
+        self.cache().remove_for_chat(chat_id)?;
+        self.db().delete_chat(chat_id)?;
         self.emit(EngineEvent::ChatRemoved {
             chat_id: chat_id.to_string(),
         });
@@ -4886,7 +5114,7 @@ impl Engine {
             .await?;
         let keys: Vec<ChatMemberKey> = parse_json(resp).await?;
         let is_saved = self
-            .db
+            .db()
             .chat(chat_id)?
             .map(|chat| chat.kind == "saved")
             .unwrap_or(false);
@@ -5059,6 +5287,7 @@ impl Engine {
         post_id: &str,
         before_seq: Option<i64>,
     ) -> Result<Vec<MessageView>, EngineError> {
+        let (base, token, history) = self.session_parts()?;
         let mut req = self
             .authed(
                 self.http
@@ -5071,8 +5300,9 @@ impl Engine {
         let resp = req.send().await?;
         let comments: Vec<MessageDto> = parse_json(resp).await?;
         let me = self.require_me()?;
-        let base = self.server_url();
-        let token = self.token().unwrap_or_default();
+        if !Arc::ptr_eq(&history, &self.history()) {
+            return Err(EngineError::NotAuthenticated);
+        }
         let device_id = self.device_id();
         let identity = self.identity();
         for dto in &comments {
@@ -5080,8 +5310,8 @@ impl Engine {
                 &self.http,
                 &base,
                 &token,
-                &self.db,
-                &self.cache,
+                &history.db,
+                &history.cache,
                 &self.events,
                 &identity,
                 &me.id,
@@ -5090,7 +5320,9 @@ impl Engine {
             )
             .await;
         }
-        let mut rows = self.db.thread_messages(chat_id, post_id, before_seq, 200)?;
+        let mut rows = self
+            .db()
+            .thread_messages(chat_id, post_id, before_seq, 200)?;
         for row in &mut rows {
             row.is_mine = row.sender_id == me.id;
         }
@@ -5121,8 +5353,10 @@ impl Engine {
         let updated: ChannelViewsResponse = parse_json(resp).await?;
         let me = self.require_me()?;
         for item in &updated.views {
-            let _ = self.db.set_views_count(&item.message_id, item.views_count);
-            if let Ok(Some(mut view)) = self.db.message(&item.message_id) {
+            let _ = self
+                .db()
+                .set_views_count(&item.message_id, item.views_count);
+            if let Ok(Some(mut view)) = self.db().message(&item.message_id) {
                 view.is_mine = view.sender_id == me.id;
                 let _ = self.events.send(EngineEvent::Message(Box::new(view)));
             }
@@ -5164,6 +5398,7 @@ impl Engine {
         thread_root_id: Option<&str>,
         client_id: Option<&str>,
     ) -> Result<MessageView, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let me = self.require_me()?;
         let body = body.trim();
         if body.is_empty() {
@@ -5172,7 +5407,7 @@ impl Engine {
         // The built-in «Объявления узла» channel is public by design: posts and
         // comments travel as plaintext, every other chat stays E2EE.
         let is_official = self
-            .db
+            .db()
             .chat(chat_id)?
             .map(|chat| chat.is_official)
             .unwrap_or(false);
@@ -5190,7 +5425,8 @@ impl Engine {
             .filter(|id| !id.trim().is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        self.db.insert_local_text_message_full(
+        self.check_generation(generation)?;
+        self.db().insert_local_text_message_full(
             &id,
             chat_id,
             &me.id,
@@ -5221,23 +5457,24 @@ impl Engine {
                 .send()
                 .await?;
             let dto: MessageDto = parse_json(resp).await?;
+            self.check_generation(generation)?;
             // The server never echoes E2E plaintext; keep our local copy.
             let local = local_encrypted.then_some(body);
-            self.db.upsert_message(&dto, &me.id, local, None, false)?;
+            self.db().upsert_message(&dto, &me.id, local, None, false)?;
             Ok::<(), EngineError>(())
         }
         .await;
 
         match result {
             Ok(()) => {
-                self.db.set_message_status(&id, "sent")?;
+                self.db().set_message_status(&id, "sent")?;
                 self.emit_message(&id);
                 Ok(self
                     .message(&id)?
                     .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?)
             }
             Err(e) => {
-                self.db.set_message_status(&id, "failed")?;
+                self.db().set_message_status(&id, "failed")?;
                 self.emit_message(&id);
                 Err(e)
             }
@@ -5310,6 +5547,8 @@ impl Engine {
         forwarded_from: Option<&str>,
         thread_root_id: Option<&str>,
     ) -> Result<MessageView, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let (base, token, _) = self.session_parts()?;
         let me = self.require_me()?;
         if bytes.is_empty() {
             return Err(EngineError::Other("пустой файл".into()));
@@ -5318,7 +5557,7 @@ impl Engine {
         // must never leak into it.
         if thread_root_id.is_some()
             && self
-                .db
+                .db()
                 .chat(chat_id)?
                 .map(|chat| chat.is_official)
                 .unwrap_or(false)
@@ -5331,7 +5570,7 @@ impl Engine {
         let local_media_id = uuid::Uuid::new_v4().to_string();
 
         // Compression/transcoding is CPU heavy -> keep the async runtime free.
-        let work_dir = self.cfg.tmp_dir();
+        let work_dir = self.history().dir.join("tmp");
         let kind_for_job = kind;
         let prepare = tokio::task::spawn_blocking(move || {
             prepare_media(kind_for_job, &mime, bytes, &work_dir)
@@ -5341,6 +5580,7 @@ impl Engine {
         let prepared: PreparedMedia =
             prepare.map_err(|e| EngineError::Other(format!("сжатие: {e}")))?;
 
+        self.check_generation(generation)?;
         let sha256 = hex::encode(Sha256::digest(&prepared.bytes));
         let size_bytes = prepared.bytes.len() as i64;
 
@@ -5348,24 +5588,21 @@ impl Engine {
         // original (both on the node and in the local cache).
         let preview_upload = if kind == MediaKind::Photo {
             match generate_preview(&prepared.bytes).await {
-                Some(preview) => upload_encrypted_preview(
-                    &self.http,
-                    &self.server_url(),
-                    self.token().as_deref().unwrap_or_default(),
-                    chat_id,
-                    preview,
-                )
-                .await
-                .unwrap_or_else(|e| {
-                    warn!("[client] preview upload skipped: {e}");
-                    None
-                }),
+                Some(preview) => {
+                    upload_encrypted_preview(&self.http, &base, &token, chat_id, preview)
+                        .await
+                        .unwrap_or_else(|e| {
+                            warn!("[client] preview upload skipped: {e}");
+                            None
+                        })
+                }
                 None => None,
             }
         } else {
             None
         };
 
+        self.check_generation(generation)?;
         if prepared.bytes.len() as u64 > MEDIA_CHUNKED_THRESHOLD_BYTES {
             return self
                 .send_media_chunked(
@@ -5412,7 +5649,7 @@ impl Engine {
 
         // Only the plaintext copy is cached locally; the relay gets ciphertext.
         let outcome: StoreOutcome = self
-            .cache
+            .cache()
             .store(
                 &local_media_id,
                 &message_id,
@@ -5435,7 +5672,8 @@ impl Engine {
             });
         }
 
-        self.db.insert_local_media_message_thread(
+        self.check_generation(generation)?;
+        self.db().insert_local_media_message_thread(
             &message_id,
             chat_id,
             &me.id,
@@ -5450,11 +5688,11 @@ impl Engine {
             thread_root_id,
         )?;
         if let Some(author) = forwarded_from {
-            self.db
+            self.db()
                 .set_message_forwarded_from(&message_id, Some(author))?;
         }
         if let Some(preview) = preview_upload.as_ref() {
-            if let Err(e) = cache_preview_locally(&self.cache, &self.db, &message_id, preview) {
+            if let Err(e) = cache_preview_locally(&self.cache(), &self.db(), &message_id, preview) {
                 warn!("[client] local preview cache: {e}");
             }
         }
@@ -5504,15 +5742,18 @@ impl Engine {
                 .send()
                 .await?;
             let dto: MessageDto = parse_json(resp).await?;
+            self.check_generation(generation)?;
             if let Some(server_media) = &dto.media {
                 // Re-key the local cache row to the server-assigned media id.
-                let _ = self.db.rekey_media(&local_media_id, &server_media.media_id);
-                self.db
+                let _ = self
+                    .db()
+                    .rekey_media(&local_media_id, &server_media.media_id);
+                self.db()
                     .set_message_media_id(&message_id, &server_media.media_id)?;
             }
-            self.db.upsert_message(&dto, &me.id, None, None, false)?;
+            self.db().upsert_message(&dto, &me.id, None, None, false)?;
             // The relay only knows ciphertext size; keep the real local metadata.
-            self.db.set_message_media_meta(
+            self.db().set_message_media_meta(
                 &message_id,
                 &prepared.mime,
                 size_bytes,
@@ -5530,7 +5771,7 @@ impl Engine {
         match result {
             Ok(()) => {
                 self.emit_upload(&message_id, chat_id, "done", total, total);
-                self.db.set_message_status(&message_id, "sent")?;
+                self.db().set_message_status(&message_id, "sent")?;
                 self.emit_message(&message_id);
                 self.emit_chats();
                 self.emit_storage();
@@ -5540,8 +5781,8 @@ impl Engine {
             Err(_) if cancel.load(Ordering::SeqCst) => {
                 // The user gave up on this upload: drop the local draft row.
                 self.emit_upload(&message_id, chat_id, "cancelled", 0, total);
-                let _ = self.cache.remove_for_message(&message_id);
-                let _ = self.db.delete_message_local(&message_id);
+                let _ = self.cache().remove_for_message(&message_id);
+                let _ = self.db().delete_message_local(&message_id);
                 self.emit(EngineEvent::MessageDeleted {
                     chat_id: chat_id.to_string(),
                     message_id: message_id.clone(),
@@ -5552,7 +5793,7 @@ impl Engine {
             }
             Err(e) => {
                 self.emit_upload(&message_id, chat_id, "failed", 0, total);
-                self.db.set_message_status(&message_id, "failed")?;
+                self.db().set_message_status(&message_id, "failed")?;
                 self.emit_message(&message_id);
                 Err(e)
             }
@@ -5576,6 +5817,7 @@ impl Engine {
         thread_root_id: Option<&str>,
         me: &UserDto,
     ) -> Result<MessageView, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let message_id = uuid::Uuid::new_v4().to_string();
         let local_media_id = uuid::Uuid::new_v4().to_string();
         let sha256 = hex::encode(Sha256::digest(&prepared.bytes));
@@ -5609,7 +5851,7 @@ impl Engine {
 
         // The plaintext copy stays in the normal cache; the relay gets chunks.
         let outcome: StoreOutcome = self
-            .cache
+            .cache()
             .store(
                 &local_media_id,
                 &message_id,
@@ -5630,7 +5872,8 @@ impl Engine {
             self.emit(EngineEvent::Warning { message });
         }
 
-        self.db.insert_local_media_message_thread(
+        self.check_generation(generation)?;
+        self.db().insert_local_media_message_thread(
             &message_id,
             chat_id,
             &me.id,
@@ -5645,11 +5888,11 @@ impl Engine {
             thread_root_id,
         )?;
         if let Some(author) = forwarded_from {
-            self.db
+            self.db()
                 .set_message_forwarded_from(&message_id, Some(author))?;
         }
         if let Some(preview) = preview_upload.as_ref() {
-            if let Err(e) = cache_preview_locally(&self.cache, &self.db, &message_id, preview) {
+            if let Err(e) = cache_preview_locally(&self.cache(), &self.db(), &message_id, preview) {
                 warn!("[client] local preview cache: {e}");
             }
         }
@@ -5669,7 +5912,7 @@ impl Engine {
             Err(e) => warn!("[client] dedup index: {e}"),
         }
 
-        let uploads_dir = self.cfg.profile_dir.join("uploads");
+        let uploads_dir = self.history().dir.join("uploads");
         std::fs::create_dir_all(&uploads_dir)?;
         let container_path = uploads_dir.join(format!("{message_id}.svyz"));
         std::fs::write(&container_path, &container)?;
@@ -5703,7 +5946,7 @@ impl Engine {
             created_at: now,
             updated_at: now,
         };
-        self.db.upsert_pending_upload(&row)?;
+        self.db().upsert_pending_upload(&row)?;
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.upload_cancels
@@ -5721,6 +5964,7 @@ impl Engine {
             "uploading",
         );
         let result = self.upload_chunked_container(&row).await;
+        self.check_generation(generation)?;
         self.upload_cancels
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -5765,7 +6009,7 @@ impl Engine {
             .await?;
         let init_resp: MediaUploadInitResponse = parse_json(resp).await?;
         let upload_id = init_resp.upload_id;
-        self.db.set_pending_upload_state(
+        self.db().set_pending_upload_state(
             &row.message_id,
             Some(&upload_id),
             "uploading",
@@ -5933,22 +6177,22 @@ impl Engine {
                 if let Some(server_media) = &dto.media {
                     if !row.local_media_id.is_empty() {
                         let _ = self
-                            .db
+                            .db()
                             .rekey_media(&row.local_media_id, &server_media.media_id);
-                        self.db
+                        self.db()
                             .set_message_media_id(&row.message_id, &server_media.media_id)?;
                     }
                 }
-                self.db.upsert_message(&dto, &me.id, None, None, false)?;
-                self.db.set_message_media_meta(
+                self.db().upsert_message(&dto, &me.id, None, None, false)?;
+                self.db().set_message_media_meta(
                     &row.message_id,
                     &row.mime,
                     row.plaintext_size,
                     row.duration_ms,
                     row.file_name.as_deref(),
                 )?;
-                self.db.set_message_status(&row.message_id, "sent")?;
-                self.db.delete_pending_upload(&row.message_id)?;
+                self.db().set_message_status(&row.message_id, "sent")?;
+                self.db().delete_pending_upload(&row.message_id)?;
                 let _ = std::fs::remove_file(&row.container_path);
                 self.cas_release_message(&row.message_id);
                 self.emit_upload_full(
@@ -5980,11 +6224,11 @@ impl Engine {
                     if cancelled { "paused" } else { "failed" },
                 );
                 if cancelled {
-                    self.db.delete_pending_upload(&row.message_id)?;
+                    self.db().delete_pending_upload(&row.message_id)?;
                     let _ = std::fs::remove_file(&row.container_path);
                     self.cas_release_message(&row.message_id);
-                    let _ = self.cache.remove_for_message(&row.message_id);
-                    let _ = self.db.delete_message_local(&row.message_id);
+                    let _ = self.cache().remove_for_message(&row.message_id);
+                    let _ = self.db().delete_message_local(&row.message_id);
                     self.emit(EngineEvent::MessageDeleted {
                         chat_id: row.chat_id.clone(),
                         message_id: row.message_id.clone(),
@@ -5992,8 +6236,8 @@ impl Engine {
                     self.emit_chats();
                     self.emit_storage();
                 } else {
-                    self.db.set_message_status(&row.message_id, "failed")?;
-                    self.db.set_pending_upload_state(
+                    self.db().set_message_status(&row.message_id, "failed")?;
+                    self.db().set_pending_upload_state(
                         &row.message_id,
                         None,
                         "failed",
@@ -6008,12 +6252,13 @@ impl Engine {
 
     /// Retry an unfinished chunked upload from the first missing frame.
     pub async fn resume_upload(&self, message_id: &str) -> Result<MessageView, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let row = self
-            .db
+            .db()
             .pending_upload(message_id)?
             .ok_or_else(|| EngineError::Other("нет незавершённой загрузки".into()))?;
         if !std::path::Path::new(&row.container_path).exists() {
-            self.db.delete_pending_upload(message_id)?;
+            self.db().delete_pending_upload(message_id)?;
             self.cas_release_message(message_id);
             return Err(EngineError::Other(
                 "черновик загрузки потерян — отправьте файл заново".into(),
@@ -6035,6 +6280,7 @@ impl Engine {
             "uploading",
         );
         let result = self.upload_chunked_container(&row).await;
+        self.check_generation(generation)?;
         self.upload_cancels
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -6044,27 +6290,29 @@ impl Engine {
 
     /// Every unfinished chunked upload, for the “retry” affordance.
     pub fn pending_uploads(&self) -> Result<Vec<PendingUploadRow>, EngineError> {
-        Ok(self.db.pending_uploads()?)
+        Ok(self.db().pending_uploads()?)
     }
 
     fn cas_pin_message(&self, message_id: &str, bytes: &[u8]) -> Result<u64, EngineError> {
-        let report = self.cas.put_plaintext(bytes)?;
+        let report = self.cas().put_plaintext(bytes)?;
         let json = serde_json::to_string(&report.hashes)
             .map_err(|e| EngineError::Other(format!("cas refs: {e}")))?;
-        self.db
+        self.db()
             .set_setting(&format!("cas_refs:{message_id}"), &json)?;
         Ok(report.saved_bytes)
     }
 
     fn cas_release_message(&self, message_id: &str) {
         let key = format!("cas_refs:{message_id}");
-        if let Ok(Some(json)) = self.db.get_setting(&key) {
+        if let Ok(Some(json)) = self.db().get_setting(&key) {
             if let Ok(hashes) = serde_json::from_str::<Vec<String>>(&json) {
-                self.cas.release(&hashes);
+                self.cas().release(&hashes);
             }
-            let _ = self.db.delete_setting(&key);
+            let _ = self.db().delete_setting(&key);
         }
-        let _ = self.cas.enforce_budget(crate::chunk_cas::CAS_BUDGET_BYTES);
+        let _ = self
+            .cas()
+            .enforce_budget(crate::chunk_cas::CAS_BUDGET_BYTES);
     }
 
     fn emit_upload(&self, message_id: &str, chat_id: &str, stage: &str, sent: u64, total: u64) {
@@ -6125,7 +6373,7 @@ impl Engine {
     ) -> Result<MessageView, EngineError> {
         let me = self.require_me()?;
         let view = self
-            .db
+            .db()
             .message(message_id)?
             .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
         if view.decrypt_error.is_some() {
@@ -6208,7 +6456,7 @@ impl Engine {
     // -- avatars / pins ---------------------------------------------------
 
     fn avatars_dir(&self) -> PathBuf {
-        let dir = self.cfg.profile_dir.join("avatars");
+        let dir = self.history().dir.join("avatars");
         let _ = std::fs::create_dir_all(&dir);
         dir
     }
@@ -6324,7 +6572,7 @@ impl Engine {
         // The relay also broadcasts `ChatUpdated`, but updating the local row
         // here makes the new photo appear even before the WS frame is handled
         // (and keeps the list correct if the socket is reconnecting).
-        self.db
+        self.db()
             .set_chat_avatar(chat_id, Some(&out.avatar_id), Some(&out.avatar_hash))?;
         self.emit_chats();
         Ok(out)
@@ -6344,7 +6592,7 @@ impl Engine {
                 message: "не удалось удалить аватар".into(),
             });
         }
-        self.db.set_chat_avatar(chat_id, None, None)?;
+        self.db().set_chat_avatar(chat_id, None, None)?;
         self.emit_chats();
         Ok(())
     }
@@ -6371,7 +6619,7 @@ impl Engine {
                 },
             });
         }
-        self.db.set_pinned_message(chat_id, Some(message_id))?;
+        self.db().set_pinned_message(chat_id, Some(message_id))?;
         self.emit_chats();
         Ok(())
     }
@@ -6396,7 +6644,7 @@ impl Engine {
                 },
             });
         }
-        self.db.set_pinned_message(chat_id, None)?;
+        self.db().set_pinned_message(chat_id, None)?;
         self.emit_chats();
         Ok(())
     }
@@ -6404,9 +6652,9 @@ impl Engine {
     // -- local mute / drafts ---------------------------------------------
 
     pub fn set_chat_muted(&self, chat_id: &str, muted: bool) -> Result<ChatView, EngineError> {
-        self.db.set_chat_muted(chat_id, muted)?;
+        self.db().set_chat_muted(chat_id, muted)?;
         let chat = self
-            .db
+            .db()
             .chat(chat_id)?
             .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
         self.emit_chats();
@@ -6415,7 +6663,7 @@ impl Engine {
 
     pub fn set_chat_draft(&self, chat_id: &str, draft: Option<&str>) -> Result<(), EngineError> {
         let cleaned = draft.map(str::trim).filter(|d| !d.is_empty());
-        self.db.set_chat_draft(chat_id, cleaned)?;
+        self.db().set_chat_draft(chat_id, cleaned)?;
         Ok(())
     }
 
@@ -6425,9 +6673,9 @@ impl Engine {
         chat_id: &str,
         pinned: bool,
     ) -> Result<ChatView, EngineError> {
-        self.db.set_chat_pinned_chat(chat_id, pinned)?;
+        self.db().set_chat_pinned_chat(chat_id, pinned)?;
         let chat = self
-            .db
+            .db()
             .chat(chat_id)?
             .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
         self.emit_chats();
@@ -6440,9 +6688,9 @@ impl Engine {
         chat_id: &str,
         archived: bool,
     ) -> Result<ChatView, EngineError> {
-        self.db.set_chat_archived(chat_id, archived)?;
+        self.db().set_chat_archived(chat_id, archived)?;
         let chat = self
-            .db
+            .db()
             .chat(chat_id)?
             .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
         self.emit_chats();
@@ -6456,9 +6704,9 @@ impl Engine {
         chat_id: &str,
         unread: bool,
     ) -> Result<ChatView, EngineError> {
-        self.db.set_chat_marked_unread(chat_id, unread)?;
+        self.db().set_chat_marked_unread(chat_id, unread)?;
         let chat = self
-            .db
+            .db()
             .chat(chat_id)?
             .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
         self.emit_chats();
@@ -6470,8 +6718,8 @@ impl Engine {
     /// effective boundary is mirrored to the account's other devices best-effort;
     /// the local wipe never waits for the relay.
     pub fn clear_chat_history(&self, chat_id: &str) -> Result<(), EngineError> {
-        self.cache.remove_for_chat(chat_id)?;
-        let boundary = self.db.clear_chat_history(chat_id)?;
+        self.cache().remove_for_chat(chat_id)?;
+        let boundary = self.db().clear_chat_history(chat_id)?;
         let _ = self.send_client_event(ClientEvent::ClearChatHistory {
             chat_id: chat_id.to_string(),
             cleared_before_seq: boundary,
@@ -6489,16 +6737,16 @@ impl Engine {
     /// and newer messages above the boundary survive.
     fn apply_cleared_before_seq(&self, chat_id: &str, boundary: i64) -> Result<bool, EngineError> {
         let current = self
-            .db
+            .db()
             .chat(chat_id)?
             .map(|chat| chat.cleared_before_seq)
             .unwrap_or(0);
         if boundary <= current {
             return Ok(false);
         }
-        let removed = self.db.clear_chat_history_until(chat_id, boundary)?;
+        let removed = self.db().clear_chat_history_until(chat_id, boundary)?;
         for message_id in &removed {
-            let _ = self.cache.remove_for_message(message_id);
+            let _ = self.cache().remove_for_message(message_id);
         }
         self.emit(EngineEvent::ChatHistoryUpdated {
             chat_id: chat_id.to_string(),
@@ -6511,9 +6759,9 @@ impl Engine {
     /// “Удалить чат” in a direct chat: wipe the local history and hide the row.
     /// The relay is untouched; a new incoming message brings the chat back.
     pub fn delete_chat_local(&self, chat_id: &str) -> Result<(), EngineError> {
-        self.cache.remove_for_chat(chat_id)?;
-        self.db.clear_chat_history(chat_id)?;
-        self.db.hide_chat(chat_id)?;
+        self.cache().remove_for_chat(chat_id)?;
+        self.db().clear_chat_history(chat_id)?;
+        self.db().hide_chat(chat_id)?;
         self.emit(EngineEvent::ChatRemoved {
             chat_id: chat_id.to_string(),
         });
@@ -6525,26 +6773,26 @@ impl Engine {
     // -- cache / storage --------------------------------------------------
 
     pub fn storage_stats(&self) -> Result<StorageStats, EngineError> {
-        Ok(self.cache.stats()?)
+        Ok(self.cache().stats()?)
     }
 
     pub fn set_cache_limit(&self, requested: u64) -> Result<StorageStats, EngineError> {
-        let (limit, report) = self.cache.set_limit(requested)?;
+        let (limit, report) = self.cache().set_limit(requested)?;
         self.log(format!(
             "лимит кэша: {} (вытеснено файлов: {}, освобождено {})",
             messeger_shared::format_bytes(limit),
             report.evicted.len(),
             messeger_shared::format_bytes(report.bytes_freed)
         ));
-        let stats = self.cache.stats()?;
+        let stats = self.cache().stats()?;
         self.emit(EngineEvent::Storage(stats.clone()));
         Ok(stats)
     }
 
     pub fn clear_cache(&self) -> Result<StorageStats, EngineError> {
-        let ids = self.cache.clear_all()?;
+        let ids = self.cache().clear_all()?;
         self.log(format!("кэш очищен: {} файлов", ids.len()));
-        let stats = self.cache.stats()?;
+        let stats = self.cache().stats()?;
         self.emit(EngineEvent::Storage(stats.clone()));
         Ok(stats)
     }
@@ -6558,7 +6806,7 @@ impl Engine {
         include_protected: bool,
     ) -> Result<StorageStats, EngineError> {
         let report = self
-            .cache
+            .cache()
             .clear_filtered(chat_id.as_deref(), &types, include_protected)?;
         self.log(format!(
             "выборочная очистка: {} файлов, {} · защищённые {}",
@@ -6570,7 +6818,7 @@ impl Engine {
                 "сохранены"
             }
         ));
-        let stats = self.cache.stats()?;
+        let stats = self.cache().stats()?;
         self.emit(EngineEvent::Storage(stats.clone()));
         Ok(stats)
     }
@@ -6582,22 +6830,22 @@ impl Engine {
         protected: bool,
     ) -> Result<StorageStats, EngineError> {
         let view = self
-            .db
+            .db()
             .message(message_id)?
             .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
         let media_id = view
             .media_id
             .ok_or_else(|| EngineError::Other("у сообщения нет медиа".into()))?;
-        if !self.cache.set_protected(&media_id, protected)? {
+        if !self.cache().set_protected(&media_id, protected)? {
             return Err(EngineError::Other("медиа ещё не сохранено в кэше".into()));
         }
-        let stats = self.cache.stats()?;
+        let stats = self.cache().stats()?;
         self.emit(EngineEvent::Storage(stats.clone()));
         Ok(stats)
     }
 
     pub fn auto_download_max_bytes(&self) -> u64 {
-        self.db
+        self.db()
             .get_setting(SETTING_AUTO_DOWNLOAD)
             .ok()
             .flatten()
@@ -6621,7 +6869,7 @@ impl Engine {
                 .max()
                 .unwrap_or(0)
         };
-        self.db
+        self.db()
             .set_setting(SETTING_AUTO_DOWNLOAD, &value.to_string())?;
         Ok(value)
     }
@@ -6631,8 +6879,9 @@ impl Engine {
         &self,
         message_id: &str,
     ) -> Result<MediaPayload, EngineError> {
+        let (base, token, history) = self.session_parts()?;
         let view = self
-            .db
+            .db()
             .message(message_id)?
             .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
         let media_id = view
@@ -6662,7 +6911,7 @@ impl Engine {
             duration_ms: view.media_duration_ms,
         };
         let me = self.require_me()?;
-        let payload = match self.db.message_envelope(message_id)? {
+        let payload = match self.db().message_envelope(message_id)? {
             Some(raw) => {
                 let envelope: messeger_shared::E2eEnvelope = serde_json::from_str(&raw)
                     .map_err(|e| EngineError::Other(format!("E2E-конверт: {e}")))?;
@@ -6673,7 +6922,7 @@ impl Engine {
                         .decrypt(&envelope, &view.chat_id, &me.id, &device_id)
                     {
                         Err(CryptoError::NoWrappedKey) => decrypt_with_escrow(
-                            &self.db,
+                            &self.db(),
                             &envelope,
                             &view.chat_id,
                             &me.id,
@@ -6691,10 +6940,10 @@ impl Engine {
         };
         store_incoming(
             &self.http,
-            &self.server_url(),
-            self.token().as_deref().unwrap_or_default(),
-            &self.db,
-            &self.cache,
+            &base,
+            &token,
+            &history.db,
+            &history.cache,
             &self.events,
             &media,
             message_id,
@@ -6710,7 +6959,7 @@ impl Engine {
     /// payload. The desktop shell fetches the bytes through [`Self::media_bytes`]
     /// as a raw `ArrayBuffer`, so only the web build still uses base64.
     pub fn media_payload_meta(&self, message_id: &str) -> Result<MediaPayload, EngineError> {
-        if let Some(row) = self.cache.meta_by_message(message_id)? {
+        if let Some(row) = self.cache().meta_by_message(message_id)? {
             return Ok(MediaPayload {
                 status: "local".into(),
                 mime: row.mime,
@@ -6718,7 +6967,7 @@ impl Engine {
                 data_b64: None,
             });
         }
-        if let Some(view) = self.db.message(message_id)? {
+        if let Some(view) = self.db().message(message_id)? {
             let status = match view.media_state.as_str() {
                 "evicted" => "evicted",
                 "deferred" => "deferred",
@@ -6743,7 +6992,7 @@ impl Engine {
     /// Raw decrypted bytes of a cached file, or `None` when it is not on disk.
     pub fn media_bytes(&self, message_id: &str) -> Result<Option<Vec<u8>>, EngineError> {
         Ok(self
-            .cache
+            .cache()
             .read_by_message(message_id)?
             .map(|(bytes, _)| bytes))
     }
@@ -6769,7 +7018,7 @@ impl Engine {
     /// Previews live outside the evictable media cache, so they remain readable
     /// after the original was evicted or the cache was cleared.
     pub fn preview_payload(&self, message_id: &str) -> Result<MediaPayload, EngineError> {
-        let Some(row) = self.db.media_preview(message_id)? else {
+        let Some(row) = self.db().media_preview(message_id)? else {
             return Ok(MediaPayload {
                 status: "missing".into(),
                 mime: String::new(),
@@ -6777,7 +7026,7 @@ impl Engine {
                 data_b64: None,
             });
         };
-        let Some(bytes) = self.cache.preview_bytes(&row.preview_media_id, &row.mime) else {
+        let Some(bytes) = self.cache().preview_bytes(&row.preview_media_id, &row.mime) else {
             return Ok(MediaPayload {
                 status: "missing".into(),
                 mime: row.mime,
@@ -6800,16 +7049,17 @@ impl Engine {
         &self,
         message_id: &str,
     ) -> Result<MediaPayload, EngineError> {
+        let (base, token, history) = self.session_parts()?;
         if let Ok(local) = self.preview_payload(message_id) {
             if local.status == "local" {
                 return Ok(local);
             }
         }
-        let Some(raw) = self.db.message_envelope(message_id)? else {
+        let Some(raw) = self.db().message_envelope(message_id)? else {
             return self.preview_payload(message_id);
         };
         let view = self
-            .db
+            .db()
             .message(message_id)?
             .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
         let envelope: messeger_shared::E2eEnvelope = serde_json::from_str(&raw)
@@ -6821,7 +7071,7 @@ impl Engine {
             .decrypt(&envelope, &view.chat_id, &me.id, &device_id)
         {
             Err(CryptoError::NoWrappedKey) => {
-                decrypt_with_escrow(&self.db, &envelope, &view.chat_id, &me.id, &device_id)
+                decrypt_with_escrow(&self.db(), &envelope, &view.chat_id, &me.id, &device_id)
                     .unwrap_or(Err(CryptoError::NoWrappedKey))?
             }
             other => other?,
@@ -6830,10 +7080,10 @@ impl Engine {
             .map_err(|e| EngineError::Other(format!("E2E payload: {e}")))?;
         ensure_preview_cached(
             &self.http,
-            &self.server_url(),
-            self.token().as_deref().unwrap_or_default(),
-            &self.db,
-            &self.cache,
+            &base,
+            &token,
+            &history.db,
+            &history.cache,
             message_id,
             &payload,
         )
@@ -6843,19 +7093,19 @@ impl Engine {
 
     /// Fold the SQLite write-ahead log back into the database (tray/exit/idle).
     pub fn checkpoint_db(&self) {
-        if let Err(error) = self.db.checkpoint_wal() {
+        if let Err(error) = self.db().checkpoint_wal() {
             tracing::warn!("wal checkpoint failed: {error}");
         }
     }
 
     fn emit_chats(&self) {
-        if let Ok(chats) = self.db.list_chats() {
+        if let Ok(chats) = self.db().list_chats() {
             self.emit(EngineEvent::Chats(chats));
         }
     }
 
     fn emit_storage(&self) {
-        if let Ok(stats) = self.cache.stats() {
+        if let Ok(stats) = self.cache().stats() {
             self.emit(EngineEvent::Storage(stats));
         }
     }
@@ -6879,6 +7129,7 @@ impl Engine {
     }
 
     pub fn start_ws(&self) {
+        let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
         let Some(token) = self.token() else {
             self.stop_ws();
             return;
@@ -6931,8 +7182,8 @@ impl Engine {
         let worker = WsWorker {
             base: self.server_url(),
             token,
-            db: self.db.clone(),
-            cache: self.cache.clone(),
+            db: self.db(),
+            cache: self.cache(),
             identity: self.identity(),
             http: self.http.clone(),
             events: self.events.clone(),
@@ -6947,6 +7198,7 @@ impl Engine {
             current_call: self.current_call.clone(),
             audio: self.audio.clone(),
             auto_sync_sent: HashSet::new(),
+            catch_up: tokio::task::JoinSet::new(),
             rx,
         };
         let handle = tokio::spawn(worker.run());
@@ -6977,6 +7229,14 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        if let Some(task) = self
+            .history_pull
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            task.abort();
+        }
         self.alive.store(false, Ordering::SeqCst);
     }
 }
@@ -8487,6 +8747,7 @@ struct WsWorker {
     audio: Arc<AudioEngine>,
     /// New own devices this socket already pushed a snapshot to (one per device).
     auto_sync_sent: HashSet<String>,
+    catch_up: tokio::task::JoinSet<()>,
     rx: tokio::sync::mpsc::UnboundedReceiver<ClientEvent>,
 }
 
@@ -8707,7 +8968,7 @@ impl WsWorker {
     /// Pull everything the relay stored while this socket was down. Runs in
     /// its own task so call signalling on the fresh socket is not delayed;
     /// `upsert_message` is idempotent, so overlap with live frames is harmless.
-    fn spawn_catch_up(&self) {
+    fn spawn_catch_up(&mut self) {
         let http = self.http.clone();
         let base = self.base.clone();
         let token = self.token.clone();
@@ -8717,7 +8978,8 @@ impl WsWorker {
         let identity = self.identity();
         let me_id = self.me_id.clone();
         let device_id = self.device_id.clone();
-        tokio::spawn(async move {
+        self.catch_up = tokio::task::JoinSet::new();
+        self.catch_up.spawn(async move {
             match catch_up_all(
                 &http, &base, &token, &db, &cache, &events, &identity, &me_id, &device_id,
             )
@@ -8818,7 +9080,7 @@ impl WsWorker {
                 ServerEvent::Pong => {}
                 ServerEvent::SessionRevoked { reason } => {
                     warn!("[ws] session revoked: {reason}");
-                    let _ = self.db.delete_setting("token");
+                    let _ = self.db.delete_setting("session_v1");
                     self.alive.store(false, Ordering::SeqCst);
                     let _ = self.events.send(EngineEvent::SessionRevoked { reason });
                     break;
@@ -9565,6 +9827,75 @@ mod tests {
             profile_dir: dir.to_path_buf(),
             server_url: "http://127.0.0.1:8088".into(),
         }
+    }
+
+    #[test]
+    fn wave1a_cold_token_stays_inactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(dir.path());
+        ClientDb::open(cfg.db_path())
+            .unwrap()
+            .set_setting("token", "legacy")
+            .unwrap();
+        let engine = Engine::new(cfg).unwrap();
+        assert!(engine.token().is_none());
+        assert!(engine
+            .authed(engine.http.get(engine.url("/api/me")))
+            .is_err());
+    }
+
+    #[test]
+    fn wave1a_return_to_first_node_clears_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(test_config(dir.path())).unwrap();
+        let first = engine.server_url();
+        engine.set_server_url("http://localhost:8089").unwrap();
+        *engine.token.write().unwrap() = Some("second".into());
+        engine.db().set_setting("token", "second").unwrap();
+        engine.alive.store(true, Ordering::SeqCst);
+        engine.set_server_url(&first).unwrap();
+        assert_eq!(engine.profile_info().server_url, first);
+        assert!(engine.token().is_none());
+        assert!(!engine.alive.load(Ordering::SeqCst));
+        assert!(engine.db().get_setting("token").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn wave1a_restore_checks_signed_node() {
+        let server = tempfile::tempdir().unwrap();
+        let config = messeger_server::api::default_test_config(server.path());
+        let (addr, _handle) = messeger_server::spawn_test_server(config).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("http://{addr}");
+        let engine = Engine::new(test_config(dir.path())).unwrap();
+        engine.set_server_url(&url).unwrap();
+        let user = engine
+            .register("alice", "password-123", None, None)
+            .await
+            .unwrap();
+        let mut saved = engine.saved_session().unwrap().unwrap();
+        engine.stop_ws();
+        drop(engine);
+
+        let cold = Engine::new(test_config(dir.path())).unwrap();
+        assert!(cold.token().is_none());
+        assert!(cold.restore_session().await.unwrap().is_none());
+        cold.set_verified_node(&url, &saved.key).unwrap();
+        let key = std::mem::replace(&mut saved.key, "wrong".into());
+        cold.profile
+            .set_setting("session_v1", &serde_json::to_string(&saved).unwrap())
+            .unwrap();
+        assert!(cold.restore_session().await.unwrap().is_none());
+        assert!(cold.token().is_none());
+        saved.key = key;
+        cold.profile
+            .set_setting("session_v1", &serde_json::to_string(&saved).unwrap())
+            .unwrap();
+        assert_eq!(cold.restore_session().await.unwrap().unwrap().id, user.id);
+        let info = cold.set_verified_node(&url, "rotated").unwrap();
+        assert!(info.user_id.is_none());
+        assert!(cold.saved_session().unwrap().is_none());
+        assert!(cold.token().is_none());
     }
 
     #[test]

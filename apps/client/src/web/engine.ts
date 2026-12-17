@@ -83,6 +83,7 @@ import type {
 } from "./api";
 import { Api, ApiFailure, isApiFailure } from "./api";
 import { WebStore, type StoredMessage, type StoredUpload } from "./db";
+import { historyName, readSession } from "./sessionScope";
 import * as crypto from "./crypto";
 import { WsClient, type RawServerEvent } from "./ws";
 import { emitEvent } from "./events";
@@ -235,6 +236,8 @@ function asRecord(value: unknown): Record<string, unknown> {
 export class WebEngine {
   readonly api = new Api();
   readonly store = new WebStore();
+  private readonly lifetime = new AbortController();
+  private nodeKey = "";
 
   private identity: Identity | null = null;
   private identityRoot: Identity | null = null;
@@ -312,21 +315,42 @@ export class WebEngine {
     this.deviceId = deviceId;
     this.deviceName = this.store.getSetting("device_name") || this.deviceName;
 
-    const token = this.store.getSetting("token");
-    if (token) this.api.token = token;
-    const savedUser = this.store.getSetting("user");
-    if (savedUser) {
-      try {
-        this.me = JSON.parse(savedUser) as UserDto;
-      } catch {
-        this.me = null;
-      }
+    await this.store.setSetting("token", null); // unbound legacy token
+  }
+
+  async selectNode(url: string, key: string): Promise<ProfileInfo> {
+    await this.init();
+    if (!key || url !== this.api.base) throw new Error("Адрес узла не совпадает с базой API");
+    if (this.nodeKey && key !== this.nodeKey) throw new Error("Завершите предыдущую сессию");
+    this.nodeKey = key;
+    if (!readSession(this.store.getSetting("session_v1"), url, key)) {
+      await this.store.setSetting("session_v1", null);
     }
+    return this.engineInfo();
+  }
+
+  async retire(key = this.nodeKey): Promise<WebEngine> {
+    this.lifetime.abort();
+    this.stopWs();
+    for (const abort of this.uploads.values()) abort();
+    for (const controller of this.fileDownloadAborts.values()) controller.abort();
+    this.avatarCache.clear();
+    await this.clearSession();
+    this.store.close();
+    const next = new WebEngine();
+    next.nodeKey = key;
+    await next.init();
+    return next;
+  }
+
+  matchesNode(url: string, key: string): boolean {
+    return this.api.base === url && (!this.nodeKey || key === this.nodeKey);
   }
 
   // -- event helpers ------------------------------------------------------
 
   private emit(event: unknown): void {
+    if (this.lifetime.signal.aborted) return;
     emitEvent("engine-event", event);
   }
 
@@ -533,9 +557,13 @@ export class WebEngine {
   }
 
   private async finishAuth(data: LoginResponseDto): Promise<UserDto> {
-    await this.store.setSetting("token", data.token);
+    const url = this.api.base, key = this.nodeKey, userId = data.user.id;
+    await this.store.openHistory(historyName(url, key, userId));
+    this.lifetime.signal.throwIfAborted();
+    await this.store.setSetting("session_v1", JSON.stringify({ url, key, userId, token: data.token }));
     await this.store.setSetting("pending_login_username", null);
     await this.store.setSetting("user", JSON.stringify(data.user));
+    this.lifetime.signal.throwIfAborted();
     this.api.token = data.token;
     if (data.device_id && !this.store.getSetting("device_id")) {
       this.deviceId = data.device_id;
@@ -574,11 +602,20 @@ export class WebEngine {
 
   async restoreSession(): Promise<UserDto | null> {
     await this.init();
-    const token = this.store.getSetting("token");
-    if (!token) return null;
-    this.api.token = token;
+    if (this.me) return this.me;
+    const saved = readSession(this.store.getSetting("session_v1"), this.api.base, this.nodeKey);
+    if (!saved) return null;
     try {
-      const user = await this.api.get<UserDto>("/api/me");
+      const user = await this.api.json<UserDto>("/api/me", {
+        headers: { Authorization: `Bearer ${saved.token}` }, redirect: "error",
+      });
+      if (user.id !== saved.userId) {
+        await this.clearSession();
+        return null;
+      }
+      await this.store.openHistory(historyName(saved.url, saved.key, user.id));
+      this.lifetime.signal.throwIfAborted();
+      this.api.token = saved.token;
       this.me = user;
       await this.store.setSetting("user", JSON.stringify(user));
       await this.ensureIdentityBound().catch((error) => {
@@ -606,30 +643,29 @@ export class WebEngine {
     }
   }
 
-  async logout(): Promise<void> {
+  async logout(): Promise<WebEngine> {
     try {
       await this.api.post("/api/auth/logout");
     } catch {
       /* the relay may be offline; local logout still wins */
     }
-    this.stopWs();
-    await this.clearSession();
-    await this.forgetEscrow();
+    if (this.me) await this.forgetEscrow().catch(() => undefined);
+    return this.retire();
   }
 
   private async clearSession(): Promise<void> {
     this.currentCall = null;
-    await this.store.setSetting("token", null);
-    await this.store.setSetting("user", null);
     this.api.token = null;
     this.me = null;
+    await this.store.setSetting("session_v1", null);
+    await this.store.setSetting("pending_login_username", null);
   }
 
   // -- websocket ----------------------------------------------------------
 
   private startWs(): void {
     this.stopWs();
-    if (!this.api.token || !this.me) return;
+    if (this.lifetime.signal.aborted || !this.api.token || !this.me) return;
     this.ws = new WsClient(this.api.base, this.api.token, {
       onEvent: (event) => void this.handleServerEvent(event),
       onOpen: (reconnect) => {
@@ -1206,20 +1242,21 @@ export class WebEngine {
       this.ws.wake();
       this.catchUp(reason);
     };
+    const options = { signal: this.lifetime.signal };
     document.addEventListener("visibilitychange", () => {
       // Background tabs are throttled and may be frozen by the OS, so the relay
       // must not keep announcing them as active. The reverse is immediate too.
       this.setPresence(document.visibilityState === "hidden" ? "offline" : "online");
       wake("visible");
-    });
+    }, options);
     window.addEventListener("pageshow", () => {
       this.setPresence("online");
       wake("pageshow");
-    });
-    window.addEventListener("pagehide", () => this.setPresence("offline"));
-    window.addEventListener("focus", () => wake("focus"));
-    window.addEventListener("online", () => wake("online"));
-    window.addEventListener("offline", () => diag.info("net", "offline"));
+    }, options);
+    window.addEventListener("pagehide", () => this.setPresence("offline"), options);
+    window.addEventListener("focus", () => wake("focus"), options);
+    window.addEventListener("online", () => wake("online"), options);
+    window.addEventListener("offline", () => diag.info("net", "offline"), options);
   }
 
   private async pullAutoHistory(bundleId: string): Promise<void> {
@@ -3806,7 +3843,6 @@ export class WebEngine {
       new_password: newPassword,
       device_name: this.deviceName,
     });
-    await this.store.setSetting("token", result.session.token);
     this.api.token = result.session.token;
     let restored = false;
     if (result.identity_backup) {
@@ -3834,7 +3870,6 @@ export class WebEngine {
       new_password: newPassword,
       device_name: this.deviceName,
     });
-    await this.store.setSetting("token", result.session.token);
     this.api.token = result.session.token;
     let restored = false;
     if (result.wrapped_backup) {
@@ -4442,6 +4477,7 @@ export class WebEngine {
   // -- device sync bundle --------------------------------------------------
 
   async exportSyncBundle(passphrase: string): Promise<void> {
+    if (!this.me || !this.api.token) throw new Error("нужно войти в аккаунт");
     const payload = {
       version: 1,
       exported_at: nowMs(),
@@ -4449,6 +4485,7 @@ export class WebEngine {
       messages: [...this.store.messages.values()],
     };
     const bundle = await crypto.exportSyncBundle(passphrase, JSON.stringify(payload));
+    this.lifetime.signal.throwIfAborted();
     await this.api.post("/api/sync/history-bundle", { bundle, target_device_id: null });
   }
 
