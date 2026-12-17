@@ -2698,7 +2698,7 @@ export class WebEngine {
     let status: { chunks: number[]; completed: boolean } | null = null;
     if (uploadId) {
       try {
-        status = await this.api.get(`/api/media/uploads/${uploadId}`);
+        status = await this.api.get(`/api/media/uploads/${uploadId}`, signal);
       } catch (error) {
         if (isApiFailure(error) && error.status === 404) {
           uploadId = null;
@@ -2725,18 +2725,21 @@ export class WebEngine {
         reply_to_message_id: null,
         thread_root_id: record.thread_root_id ?? null,
         preview_media_id: record.preview_media_id ?? undefined,
-      });
+      }, signal);
       uploadId = init.upload_id;
       await this.store.putUpload({ ...record, upload_id: uploadId, state: "uploading" });
-      status = await this.api.get(`/api/media/uploads/${uploadId}`);
+      status = await this.api.get(`/api/media/uploads/${uploadId}`, signal);
     }
     const currentStatus = status;
     if (!uploadId || !currentStatus) {
       throw new Error("не удалось открыть сессию загрузки");
     }
-    if (currentStatus.completed) {
+    const complete = () => {
+      if (signal.aborted) throw new ApiFailure(0, "cancelled", "загрузка отменена");
+      this.uploads.delete(record.message_id);
       return this.api.post<MessageDto>(`/api/media/uploads/${uploadId}/complete`);
-    }
+    };
+    if (currentStatus.completed) return complete();
     const have = new Set(currentStatus.chunks);
     let chunksDone = have.size;
     let bytesSent = record.ranges.reduce(
@@ -2773,6 +2776,7 @@ export class WebEngine {
               `/api/media/uploads/${uploadId}/chunks/${index}`,
               body,
               { "X-Chunk-Blake3": hash, "Content-Type": "application/octet-stream" },
+              signal,
             );
             break;
           } catch (error) {
@@ -2804,7 +2808,7 @@ export class WebEngine {
     await Promise.all(
       Array.from({ length: UPLOAD_CONCURRENCY }, () => worker()),
     );
-    return this.api.post<MessageDto>(`/api/media/uploads/${uploadId}/complete`);
+    return complete();
   }
 
   private emitUploadFull(

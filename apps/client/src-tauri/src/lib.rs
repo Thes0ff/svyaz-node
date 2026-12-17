@@ -3388,6 +3388,34 @@ const QUIT_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_mill
 #[cfg(desktop)]
 const QUIT_NODE_GRACE: std::time::Duration = std::time::Duration::from_millis(1_500);
 
+#[cfg(desktop)]
+fn shutdown_workers(stop_node: impl FnOnce(), stop_client: impl FnOnce() + Send) {
+    std::thread::scope(|scope| {
+        let client = std::thread::Builder::new()
+            .name("quit-client".into())
+            .spawn_scoped(scope, stop_client);
+        stop_node();
+        if let Ok(worker) = client {
+            let _ = worker.join();
+        }
+    });
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn wave4b_node_shutdown() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut stopped = false;
+    let result = &mut stopped;
+    shutdown_workers(
+        move || {
+            let _ = tx.send(());
+        },
+        move || *result = rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok(),
+    );
+    assert!(stopped);
+}
+
 /// Mirrors the UI: true from the moment a call room appears (ringing or joined)
 /// until it ends. Cold-tray destruction is disabled while this is set.
 #[cfg(desktop)]
@@ -4404,21 +4432,21 @@ fn begin_quit(app: &tauri::AppHandle, hide_main: bool) {
             .name("quit-shutdown".into())
             .spawn(move || {
                 let started = std::time::Instant::now();
-                let Some(state) = handle.try_state::<AppState>() else {
-                    handle.exit(0);
-                    return;
-                };
-                let engine = state.engine.clone();
-                // Release the microphone/speakers, then the socket, then fold
-                // the WAL back. Each step is idempotent and already off the UI
-                // thread here; the watchdog bounds the whole sequence.
-                engine.stop_audio_mic_test();
-                engine.stop_native_call();
-                engine.stop_ws();
-                if started.elapsed() < QUIT_SHUTDOWN_BUDGET {
-                    engine.checkpoint_db();
-                }
-                local_server::stop_on_exit_bounded(&handle, QUIT_NODE_GRACE);
+                shutdown_workers(
+                    || local_server::stop_on_exit_bounded(&handle, QUIT_NODE_GRACE),
+                    || {
+                        let Some(state) = handle.try_state::<AppState>() else {
+                            return;
+                        };
+                        let engine = state.engine.clone();
+                        engine.stop_audio_mic_test();
+                        engine.stop_native_call();
+                        engine.stop_ws();
+                        if started.elapsed() < QUIT_SHUTDOWN_BUDGET {
+                            engine.checkpoint_db();
+                        }
+                    },
+                );
                 shell_log::event(
                     "tray_quit_done",
                     &format!("elapsed_ms={}", started.elapsed().as_millis()),

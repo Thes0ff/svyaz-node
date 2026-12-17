@@ -212,7 +212,10 @@ export class Api {
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     let response: Response;
     try {
-      response = await fetch(`${this.base}${path}`, { ...init, headers, signal: init.signal ?? controller.signal });
+      response = await fetch(`${this.base}${path}`, {
+        ...init, headers,
+        signal: init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal,
+      });
     } catch (error) {
       const timedOut = controller.signal.aborted;
       diag.warn("http", timedOut ? "timeout" : "network error", {
@@ -273,7 +276,7 @@ export class Api {
   }
 
   /** Raw binary PUT (chunked media frames), unlike `put()` which sends JSON. */
-  async putBytes<T>(path: string, body: Blob, extra?: HeadersInit): Promise<T> {
+  async putBytes<T>(path: string, body: Blob, extra?: HeadersInit, signal?: AbortSignal): Promise<T> {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS * 3);
     let response: Response;
@@ -282,7 +285,7 @@ export class Api {
         method: "PUT",
         headers: this.headers(extra),
         body,
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       });
     } catch (error) {
       const timedOut = controller.signal.aborted;
@@ -306,8 +309,8 @@ export class Api {
     return (await response.json()) as T;
   }
 
-  get<T>(path: string): Promise<T> {
-    return this.json<T>(path);
+  get<T>(path: string, signal?: AbortSignal): Promise<T> {
+    return this.json<T>(path, { signal });
   }
 
   /**
@@ -346,8 +349,9 @@ export class Api {
     return { promise, abort: () => xhr.abort() };
   }
 
-  post<T>(path: string, body?: unknown): Promise<T> {
+  post<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     return this.json<T>(path, {
+      signal,
       method: "POST",
       body: body === undefined ? undefined : JSON.stringify(body),
     });

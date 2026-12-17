@@ -251,7 +251,10 @@ export function useGroupCall(meId: string | null): GroupCallController {
     setLocalStream(stream);
   };
 
+  const generation = useRef(0);
   const teardown = useCallback(() => {
+    generation.current++;
+    stateRef.current = "idle";
     clearOfferTimer();
     clearNativeIceTimer();
     const native = nativeRef.current;
@@ -375,18 +378,24 @@ export function useGroupCall(meId: string | null): GroupCallController {
   /** WebRTC path for the SFU room (also used after a native fallback). */
   const joinWebRtc = useCallback(
     async (target: string, iceServers: RTCIceServer[], rejoin: boolean) => {
+      const attempt = generation.current;
       transportRef.current = "webrtc";
       setTransport("webrtc");
       if (rejoin) {
         // The SFU only offers after a join; leave first so it treats this as a
         // fresh peer instead of a duplicate m-line set.
         await invoke("group_call_leave", { chatId: target }).catch(() => undefined);
+        if (attempt !== generation.current) return;
       }
       pcRef.current?.close();
       pcRef.current = null;
       joinedRef.current = false;
 
       const local = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (attempt !== generation.current) {
+        for (const track of local.getTracks()) track.stop();
+        return;
+      }
       const audioTrack = local.getAudioTracks()[0] ?? null;
       localStreamRef.current = local;
       audioTrackRef.current = audioTrack;
@@ -430,6 +439,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       };
 
       await invoke("group_call_join", { chatId: target });
+      if (attempt !== generation.current) return;
       joinedRef.current = true;
       void invoke("set_call_active", { active: true }).catch(() => undefined);
       clearOfferTimer();
@@ -485,11 +495,13 @@ export function useGroupCall(meId: string | null): GroupCallController {
   const fallbackFromNative = useCallback(
     async (reason: string) => {
       if (nativeFallbackRef.current) return;
+      const attempt = generation.current;
       nativeFallbackRef.current = true;
       clearNativeIceTimer();
       const native = nativeRef.current;
       nativeRef.current = null;
       if (native) await native.stop();
+      if (attempt !== generation.current) return;
       // Stopping the native plane must not look like the end of the call: the
       // WebRTC SFU room below continues, so keep the cold-tray guard set (N1).
       void invoke("set_call_active", { active: true }).catch(() => undefined);
@@ -507,7 +519,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       try {
         await joinWebRtc(target, groupIceRef.current, true);
       } catch {
-        finish(true);
+        if (attempt === generation.current) finish(true);
       }
     },
     [finish, joinWebRtc],
@@ -520,6 +532,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
   /** Native plane for the SFU room: Rust owns mic/speakers and str0m. */
   const joinNative = useCallback(
     async (target: string, iceServers: RTCIceServer[]) => {
+      const attempt = generation.current;
       transportRef.current = "native";
       setTransport("native");
       nativeFallbackRef.current = false;
@@ -532,8 +545,14 @@ export function useGroupCall(meId: string | null): GroupCallController {
       const handle = await startNativeCall({
         mode: "sfu",
         iceServers: toNativeIceServers(iceServers),
-        onEvent: (event) => handleNativeEvent(target, event),
+        onEvent: (event) => {
+          if (attempt === generation.current) handleNativeEvent(target, event);
+        },
       }).catch(() => null);
+      if (attempt !== generation.current) {
+        if (handle && !nativeRef.current) await handle.stop();
+        return;
+      }
       if (!handle) {
         // The Rust plane did not start at all: the room can still run on
         // WebRTC, so nobody loses the call over a broken beta switch.
@@ -558,12 +577,14 @@ export function useGroupCall(meId: string | null): GroupCallController {
       }, 7_000);
 
       await invoke("group_call_join", { chatId: target });
+      if (attempt !== generation.current) return;
       joinedRef.current = true;
 
       // The SFU offer can arrive while `group_call_join` is still in flight.
       const offer = pendingNativeOfferRef.current;
       pendingNativeOfferRef.current = null;
       if (offer) await handle.applySdp("offer", offer).catch(() => undefined);
+      if (attempt !== generation.current) return;
       for (const candidate of pendingNativeIceRef.current) {
         void handle.addIce(candidate).catch(() => undefined);
       }
@@ -588,6 +609,8 @@ export function useGroupCall(meId: string | null): GroupCallController {
   const join = useCallback(
     async (target: string) => {
       if (stateRef.current !== "idle") return;
+      const attempt = ++generation.current;
+      stateRef.current = "joining";
       // Must run synchronously in the click handler for iOS Safari PWA.
       unlockAudioPlayback();
       setState("joining");
@@ -609,9 +632,11 @@ export function useGroupCall(meId: string | null): GroupCallController {
         } catch {
           /* fall back to the manual list */
         }
+        if (attempt !== generation.current) return;
         const manual = parseManualIce(
           await invoke<string | null>("get_setting", { key: "ice_servers" }).catch(() => null),
         );
+        if (attempt !== generation.current) return;
         // Stage 3B: a federated group call is relayed by the owner node, whose
         // ephemeral TURN credentials are not in `ice_config` of this node. Fetch
         // the room from this node (which proxies an S2S `group_call.config`) so
@@ -619,11 +644,13 @@ export function useGroupCall(meId: string | null): GroupCallController {
         let ownerIce: IceConfigResponse["ice_servers"] = [];
         try {
           const info = await invoke<GroupCallInfo>("get_group_call", { chatId: target });
+          if (attempt !== generation.current) return;
           ownerIce = info.ice_servers ?? [];
           setOwnerNodeName(info.owner_node_name ?? null);
         } catch {
           /* offline or a direct chat: local config still works */
         }
+        if (attempt !== generation.current) return;
         const iceServers = mergeIceServers(
           resolveIceServers(fromServer, manual),
           normalizeIceServers(ownerIce),
@@ -637,7 +664,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
         // devices in the room); the best-effort lookup never blocks the join.
         void invoke<ChatE2eInfo>("chat_e2e_info", { chatId: target })
           .then((info) => {
-            if (chatRef.current !== target) return;
+            if (attempt !== generation.current || chatRef.current !== target) return;
             const own = info.members
               .find((member) => member.is_me)
               ?.devices.find((device) => device.is_me)?.device_id;
@@ -648,6 +675,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
 
         const nativeEnabled =
           isTauri() && (await invoke<boolean>("native_call_get_enabled").catch(() => false));
+        if (attempt !== generation.current) return;
         const choice = selectCallTransport({
           isTauri: isTauri(),
           nativeEnabled,
@@ -663,6 +691,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           await joinWebRtc(target, iceServers, false);
         }
       } catch (reason) {
+        if (attempt !== generation.current) return;
         teardown();
         chatRef.current = null;
         setChatId(null);

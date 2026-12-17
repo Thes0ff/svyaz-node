@@ -169,6 +169,25 @@ fn progress_body(
     crate::http::Body::wrap_stream(stream)
 }
 
+async fn cancellable_upload<T>(
+    cancel: &AtomicBool,
+    work: impl std::future::Future<Output = Result<T, EngineError>>,
+) -> Result<T, EngineError> {
+    tokio::pin!(work);
+    while !cancel.load(Ordering::SeqCst) {
+        tokio::select! {
+            result = &mut work => {
+                if cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                return result;
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+    }
+    Err(upload_cancelled())
+}
+
 fn upload_cancelled() -> EngineError {
     EngineError::Other("загрузка отменена".into())
 }
@@ -5030,10 +5049,10 @@ impl Engine {
         // already on disk, so copy the bytes without pulling them into RAM or
         // asking the relay for the same file again.
         if let Some((source, _row)) = self.cache().live_path_by_message(message_id)? {
-            let path = crate::files::unique_target_path(dir, &name);
-            std::fs::copy(&source, &path)
-                .map_err(|e| EngineError::Other(blob_save_message(io_fail(e))))?;
-            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            let size = std::io::copy(&mut std::fs::File::open(source)?, tmp.as_file_mut())?;
+            let path = publish_download(tmp, dir, &name)
+                .map_err(|e| EngineError::Other(blob_save_message(e)))?;
             let _ = self.db().set_message_media_meta(
                 message_id,
                 &mime,
@@ -6163,6 +6182,46 @@ impl Engine {
         &self,
         row: &PendingUploadRow,
     ) -> Result<MessageDto, EngineError> {
+        let cancel = self
+            .upload_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&row.message_id)
+            .cloned()
+            .ok_or_else(upload_cancelled)?;
+        let upload_id = cancellable_upload(&cancel, self.upload_frames(row, &cancel)).await?;
+        // Serialize the publication decision with cancel_upload. Once the POST
+        // is committed to, cancellation can no longer be promised.
+        {
+            let mut active = self
+                .upload_cancels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if cancel.load(Ordering::SeqCst)
+                || !active
+                    .get(&row.message_id)
+                    .is_some_and(|v| Arc::ptr_eq(v, &cancel))
+            {
+                return Err(upload_cancelled());
+            }
+            active.remove(&row.message_id);
+        }
+        parse_json(
+            self.authed(
+                self.http
+                    .post(self.url(&format!("/api/media/uploads/{upload_id}/complete"))),
+            )?
+            .send()
+            .await?,
+        )
+        .await
+    }
+
+    async fn upload_frames(
+        &self,
+        row: &PendingUploadRow,
+        cancel: &AtomicBool,
+    ) -> Result<String, EngineError> {
         let container = std::fs::read(&row.container_path)?;
         let ranges = chunk_frame_ranges(&container)?;
         if ranges.len() as i64 != row.chunk_count {
@@ -6213,15 +6272,7 @@ impl Engine {
         .await?;
         if status.completed {
             // Crashed between `complete` and cleanup: the message already exists.
-            return parse_json(
-                self.authed(
-                    self.http
-                        .post(self.url(&format!("/api/media/uploads/{upload_id}/complete"))),
-                )?
-                .send()
-                .await?,
-            )
-            .await;
+            return Ok(upload_id);
         }
         let have: HashSet<u32> = status.chunks.iter().copied().collect();
         let chunks_done = have.len() as u32;
@@ -6230,13 +6281,6 @@ impl Engine {
             .filter_map(|index| ranges.get(*index as usize))
             .map(|range| (range.end - range.start) as u64)
             .sum();
-        let cancel = self
-            .upload_cancels
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&row.message_id)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         self.emit_upload_full(
             &row.message_id,
             &row.chat_id,
@@ -6253,19 +6297,17 @@ impl Engine {
             .collect();
         let container = Arc::new(container);
         let ranges = Arc::new(ranges);
-        let upload_id = Arc::new(upload_id);
         let mut stream = futures_util::stream::iter(pending.into_iter().map(|index| {
             let container = container.clone();
             let ranges = ranges.clone();
-            let upload_id = upload_id.clone();
-            let cancel = cancel.clone();
+            let upload_id = &upload_id;
             let engine = self;
             async move {
                 let range = ranges[index as usize].clone();
                 let len = (range.end - range.start) as u64;
                 let body = container[range].to_vec();
                 engine
-                    .put_upload_chunk(&upload_id, index, body, &cancel)
+                    .put_upload_chunk(upload_id, index, body, cancel)
                     .await
                     .map(|status| (index, len, status))
             }
@@ -6289,16 +6331,8 @@ impl Engine {
             );
         }
 
-        let dto: MessageDto = parse_json(
-            self.authed(
-                self.http
-                    .post(self.url(&format!("/api/media/uploads/{upload_id}/complete"))),
-            )?
-            .send()
-            .await?,
-        )
-        .await?;
-        Ok(dto)
+        drop(stream);
+        Ok(upload_id)
     }
 
     /// PUT one encrypted frame. `X-Chunk-Blake3` lets the relay verify the body
@@ -8358,6 +8392,7 @@ async fn download_blob_resumable(
 }
 
 /// Everything the streaming save can report back.
+#[derive(Debug)]
 enum BlobSaveError {
     /// The relay no longer holds the blob (TTL expired).
     Expired,
@@ -8407,31 +8442,55 @@ fn crypto_fail(e: CryptoError) -> BlobSaveError {
     BlobSaveError::Failed(format!("расшифровка: {e}"))
 }
 
-fn sibling_part(path: &std::path::Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|name| name.to_os_string())
-        .unwrap_or_default();
-    name.push(".part");
-    path.with_file_name(name)
-}
-
-/// Write a small buffer atomically: `.part` first, then rename.
-fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), BlobSaveError> {
-    let tmp = sibling_part(path);
-    std::fs::write(&tmp, bytes).map_err(io_fail)?;
-    std::fs::rename(&tmp, path).map_err(io_fail)
-}
-
-/// Rename across the profile and download volumes (Windows refuses `rename`
-/// when the source and target live on different drives).
-fn move_file_atomic(from: &std::path::Path, to: &std::path::Path) -> Result<(), BlobSaveError> {
-    if std::fs::rename(from, to).is_ok() {
-        return Ok(());
+fn publish_download(
+    mut tmp: tempfile::NamedTempFile,
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<PathBuf, BlobSaveError> {
+    // The suggested name can be taken between the lookup and publication.
+    let mut path = crate::files::unique_target_path(dir, name);
+    loop {
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let next = crate::files::unique_target_path(dir, name);
+                if next == path {
+                    return Err(io_fail(e.error));
+                }
+                path = next;
+                tmp = e.file;
+            }
+            Err(e) => return Err(io_fail(e.error)),
+        }
     }
-    std::fs::copy(from, to).map_err(io_fail)?;
-    std::fs::remove_file(from).map_err(io_fail)?;
-    Ok(())
+}
+
+fn download_partial(
+    status: reqwest::StatusCode,
+    range: Option<&str>,
+    start: u64,
+) -> Result<bool, BlobSaveError> {
+    if status == reqwest::StatusCode::OK {
+        return Ok(false);
+    }
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        if let Some((span, total)) = range
+            .and_then(|v| v.strip_prefix("bytes "))
+            .and_then(|v| v.split_once('/'))
+        {
+            if let Some((first, last)) = span.split_once('-') {
+                if let (Ok(first), Ok(last)) = (first.parse::<u64>(), last.parse::<u64>()) {
+                    if first == start
+                        && last >= first
+                        && (total == "*" || total.parse::<u64>().is_ok_and(|n| n > last))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Err(BlobSaveError::Failed(format!("ответ сервера: {status}")))
 }
 
 /// One progress frame for an attachment download.
@@ -8475,7 +8534,7 @@ fn verify_plaintext_sha(payload: &MessagePayload, actual: &str) -> Result<(), Bl
 /// BLAKE3 root and the relay-provided SHA-256.
 fn decrypt_part_to_file(
     part: &std::path::Path,
-    out: &std::path::Path,
+    out: &mut std::fs::File,
     payload: &MessagePayload,
 ) -> Result<u64, BlobSaveError> {
     use std::io::{BufReader, BufWriter, Read as _, Write as _};
@@ -8509,8 +8568,7 @@ fn decrypt_part_to_file(
                 "nonce контейнера не совпадает с сообщением".into(),
             ));
         }
-        let tmp = sibling_part(out);
-        let mut dst = BufWriter::new(std::fs::File::create(&tmp).map_err(io_fail)?);
+        let mut dst = BufWriter::new(out);
         let mut blake = blake3::Hasher::new();
         let mut sha = Sha256::new();
         let mut size = 0u64;
@@ -8532,25 +8590,21 @@ fn decrypt_part_to_file(
         drop(dst);
         let mut extra = [0u8; 1];
         if src.read(&mut extra).unwrap_or(0) != 0 {
-            let _ = std::fs::remove_file(&tmp);
             return Err(BlobSaveError::Failed(
                 "лишние байты после фрагментов".into(),
             ));
         }
         if size != header.plaintext_size {
-            let _ = std::fs::remove_file(&tmp);
             return Err(BlobSaveError::Failed(
                 "размер после расшифровки не совпадает".into(),
             ));
         }
         if blake.finalize().as_bytes() != &header.root {
-            let _ = std::fs::remove_file(&tmp);
             return Err(BlobSaveError::Failed(
                 "хеш контейнера медиа не совпадает".into(),
             ));
         }
         verify_plaintext_sha(payload, &hex::encode(sha.finalize()))?;
-        std::fs::rename(&tmp, out).map_err(io_fail)?;
         Ok(size)
     } else {
         // Legacy single blob: the AEAD frame needs the whole ciphertext at once.
@@ -8558,7 +8612,7 @@ fn decrypt_part_to_file(
         let plain = decrypt_media(&raw, key_b64, nonce_b64).map_err(crypto_fail)?;
         verify_plaintext_sha(payload, &hex::encode(Sha256::digest(&plain)))?;
         let size = plain.len() as u64;
-        write_file_atomic(out, &plain)?;
+        out.write_all(&plain).map_err(io_fail)?;
         Ok(size)
     }
 }
@@ -8628,7 +8682,13 @@ async fn download_blob_to_part(
             retried = true;
             continue;
         }
-        let partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        let partial = download_partial(
+            status,
+            resp.headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            start,
+        )?;
         let total = if partial {
             resp.content_length()
                 .map(|len| start + len)
@@ -8739,16 +8799,15 @@ async fn save_blob_streaming(
             error: None,
         },
     );
-    let path = crate::files::unique_target_path(dir, name);
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io_fail)?;
     let size = match payload {
-        Some(payload) => decrypt_part_to_file(part, &path, payload)?,
+        Some(payload) => decrypt_part_to_file(part, tmp.as_file_mut(), payload)?,
         None => {
-            // Open relay blob: the body is already the file.
-            let size = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-            move_file_atomic(part, &path)?;
-            size
+            let mut src = std::fs::File::open(part).map_err(io_fail)?;
+            std::io::copy(&mut src, tmp.as_file_mut()).map_err(io_fail)?
         }
     };
+    let path = publish_download(tmp, dir, name)?;
     let _ = std::fs::remove_file(part);
     Ok((path, size))
 }
@@ -9987,6 +10046,51 @@ pub fn default_server_url() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn wave4b_last_put() {
+        use super::*;
+        let cancel = AtomicBool::new(false);
+        let result = cancellable_upload(&cancel, async {
+            cancel.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert!(is_upload_cancelled(&result.unwrap_err()));
+    }
+
+    #[test]
+    fn wave4b_resume_status() {
+        use reqwest::StatusCode as S;
+        for status in [
+            S::UNAUTHORIZED,
+            S::TOO_MANY_REQUESTS,
+            S::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(super::download_partial(status, None, 4).is_err());
+        }
+        assert!(super::download_partial(S::PARTIAL_CONTENT, None, 4).is_err());
+        assert!(super::download_partial(S::PARTIAL_CONTENT, Some("bytes 0-7/8"), 4).is_err());
+        assert!(super::download_partial(S::PARTIAL_CONTENT, Some("bytes 4-7/8"), 4).unwrap());
+        assert!(!super::download_partial(S::OK, None, 4).unwrap());
+    }
+
+    #[test]
+    fn wave4b_no_clobber() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("file.part");
+        std::fs::write(&part, b"mine").unwrap();
+        let mut a = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let mut b = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        a.write_all(b"a").unwrap();
+        b.write_all(b"b").unwrap();
+        let first = super::publish_download(a, dir.path(), "file").unwrap();
+        let second = super::publish_download(b, dir.path(), "file").unwrap();
+        assert_eq!(std::fs::read(first).unwrap(), b"a");
+        assert_eq!(std::fs::read(second).unwrap(), b"b");
+        assert_eq!(std::fs::read(part).unwrap(), b"mine");
+    }
+
     #[test]
     fn bridge_prefix_survives_http_and_ws() {
         for base in [

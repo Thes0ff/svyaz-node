@@ -296,12 +296,23 @@ export function useCall(
   // Restore an in-progress room after a UI reload / reconnect.
   useEffect(() => {
     if (!me) return;
+    let disposed = false;
     void invoke<CallDto | null>("get_active_call")
       .then((current) => {
-        if (current) setCall(current);
+        if (!disposed && current) setCall(current);
       })
       .catch(() => undefined);
-  }, [me?.id]);
+    return () => {
+      disposed = true;
+      if (callRef.current) cancelCallNotification(callRef.current.call_id);
+      callRef.current = null;
+      pendingStartRef.current = false;
+      startedCallIdRef.current = null;
+      setCall(null);
+      teardown();
+      void invoke("set_call_active", { active: false }).catch(() => undefined);
+    };
+  }, [me?.id, teardown]);
 
   // Rust must know a call is on screen: the Windows cold tray only unloads the
   // WebView when it is not, because destroying it would drop WebRTC.
@@ -586,7 +597,7 @@ export function useCall(
   useEffect(() => {
     const c = call;
     const myId = me?.id;
-    if (!c || !myId) return;
+    if (!c || !myId || callRef.current !== c) return;
 
     const mine = c.participants.find((p) => p.user_id === myId);
     if (!mine) return;
