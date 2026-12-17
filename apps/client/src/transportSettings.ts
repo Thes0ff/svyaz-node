@@ -68,7 +68,9 @@ export function formatRtt(rttMs: number | undefined | null): string | null {
 /** One line under the dot: what is live right now, plus RTT when known. */
 export function transportStatusLine(
   settings: Pick<TransportSettings, "active_transport" | "rtt_ms">,
+  serverUrl?: string,
 ): string {
+  if (settings.active_transport === "https" && serverUrl?.startsWith("http:")) return "HTTP (резерв)";
   const label = activeTransportLabel(settings.active_transport);
   const rtt = formatRtt(settings.rtt_ms);
   if (settings.active_transport === "dpi_quic" && rtt) {

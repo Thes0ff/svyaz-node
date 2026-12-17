@@ -236,6 +236,7 @@ export default function App() {
   const [loginPassword, setLoginPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
+  const nativeShell = isTauri() || isNativeAndroid();
   const [inviteCode, setInviteCode] = useState("");
   const [inviteCheck, setInviteCheck] = useState<InviteCheck>({ state: "idle" });
   const [authMode, setAuthMode] = useState<AuthMode>("login");
@@ -1322,7 +1323,7 @@ export default function App() {
           savedToast,
           onboardingDone,
         ] = await Promise.all([
-          invoke<ServerInfoResponse>("server_info").catch(() => null),
+          nativeShell && !savedNode ? null : invoke<ServerInfoResponse>("server_info").catch(() => null),
           invoke<number[]>("cache_limit_options").catch(() => [] as number[]),
           invoke<boolean>("pin_status").catch(() => false),
           invoke<string | null>("get_setting", { key: "theme" }),
@@ -1533,7 +1534,9 @@ export default function App() {
       if (bridge.__messegerInviteApplied === code) return;
       bridge.__messegerInviteApplied = code;
       const target = inviteNodeAddress(raw);
-      if (target && target !== loadPinnedNode(localStoragePinStorage())?.url) {
+      const saved = loadPinnedNode(localStoragePinStorage());
+      if ((!saved && nativeShell) || (target && target !== saved?.url)) {
+        setNodeConnectIntro(target ? null : "Уточните адрес узла у отправителя и сверьте отпечаток ключа. Код подставится при регистрации.");
         setSetupLink(null);
         setNodeConnectKey(value => value + 1);
         setNodeConnectSeed(target);
@@ -1754,7 +1757,7 @@ export default function App() {
 
   // Check an invite link before the registration form can be submitted.
   useEffect(() => {
-    if (me || authMode !== "register" || !inviteRequired) {
+    if (me || authMode !== "register" || !inviteRequired || nodeConnectOpen || (nativeShell && !pinnedNode)) {
       setInviteCheck({ state: "idle" });
       return;
     }
@@ -1776,7 +1779,7 @@ export default function App() {
         .catch(() => setInviteCheck({ state: "invalid", message: "Не удалось проверить ссылку" }));
     }, 500);
     return () => window.clearTimeout(handle);
-  }, [inviteCode, authMode, inviteRequired, me]);
+  }, [inviteCode, authMode, inviteRequired, me, nodeConnectOpen, nativeShell, pinnedNode]);
 
   useEffect(() => {
     if (!warning) return;
@@ -3381,6 +3384,7 @@ export default function App() {
           intro={nodeConnectIntro}
           pinned={pinnedNode}
           onClose={() => {
+            if (nodeConnectSeed && nodeConnectSeed !== pinnedNode?.url) setInviteCode("");
             setNodeConnectOpen(false);
             setSetupLink(null);
             setNodeConnectNote(null);
@@ -3433,16 +3437,18 @@ export default function App() {
   }
 
   // First run in the installed app: nothing is known yet — no session, no pinned
-  // node, no invite. The PWA is served by its own node, so it keeps the login
+  // node. The PWA is served by its own node, so it keeps the login
   // form: its three cards would only offer it the node it is already on.
-  const nativeShell = isTauri() || isNativeAndroid();
+  if (nativeShell && !info && !pinnedNode) {
+    return <div className="app-frame"><WindowTitleBar />{error && <div className="login-error">{error}</div>}</div>;
+  }
   if (
     showStartScreen({
       nativeShell,
       booted: Boolean(info),
       loggedIn: Boolean(me),
       hasPinnedNode: Boolean(pinnedNode),
-      hasInvite: Boolean(inviteCode),
+      hasInvite: Boolean(inviteCode && pinnedNode),
       setupWizardOpen: Boolean(setupWizard),
     })
   ) {

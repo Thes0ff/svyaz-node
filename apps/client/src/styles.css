@@ -14233,8 +14233,30 @@ html.desktop-titlebar .login {
   text-decoration: underline;
 }
 
+.login.node-connect {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-y: auto;
+}
+
 .node-connect-card {
-  width: 520px;
+  width: min(100%, 520px);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.node-connect-card .node-card-head,
+.node-connect-card .node-fingerprint-row {
+  flex-wrap: wrap;
+}
+
+.node-connect-card .node-badge,
+.node-connect-card .node-connect-actions > button {
+  max-width: 100%;
+  white-space: normal;
+}
+
+.node-connect-card .node-fingerprint {
+  white-space: nowrap;
 }
 
 .node-connect-actions {

@@ -96,40 +96,43 @@ function ico(images) {
 }
 
 const written = [];
+const res = join(client, "src-tauri", "gen", "android", "app", "src", "main", "res");
 function put(path, data) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, data);
   written.push(path.replace(root + "\\", "").replace(root + "/", ""));
 }
 
+const androidOnly = process.argv.includes("--android-only");
 const rounded = compose();
 const png = (svg, size) => render(svg, size).png;
 
-// ---- Tauri / Windows -------------------------------------------------------
-const tauri = join(client, "src-tauri", "icons");
-put(join(tauri, "icon.png"), png(rounded, 512));
-put(join(tauri, "32x32.png"), png(rounded, 32));
-put(join(tauri, "128x128.png"), png(rounded, 128));
-put(join(tauri, "128x128@2x.png"), png(rounded, 256));
-put(
-  join(tauri, "icon.ico"),
-  ico([16, 24, 32, 48, 64, 128, 256].map((size) => ({ size, png: png(rounded, size) }))),
-);
+if (!androidOnly) {
+  // ---- Tauri / Windows -------------------------------------------------------
+  const tauri = join(client, "src-tauri", "icons");
+  put(join(tauri, "icon.png"), png(rounded, 512));
+  put(join(tauri, "32x32.png"), png(rounded, 32));
+  put(join(tauri, "128x128.png"), png(rounded, 128));
+  put(join(tauri, "128x128@2x.png"), png(rounded, 256));
+  put(
+    join(tauri, "icon.ico"),
+    ico([16, 24, 32, 48, 64, 128, 256].map((size) => ({ size, png: png(rounded, size) }))),
+  );
 
-// ---- Web / PWA -------------------------------------------------------------
-const pub = join(client, "public");
-const icons = join(pub, "icons");
-put(join(pub, "favicon.svg"), master.replace(/<!--[\s\S]*?-->\s*/g, "").replace("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", ""));
-put(join(pub, "favicon.ico"), ico([16, 32, 48].map((size) => ({ size, png: png(rounded, size) }))));
-put(join(icons, "icon-192.png"), png(rounded, 192));
-put(join(icons, "icon-512.png"), png(rounded, 512));
-// Maskable: full-bleed solid tile, glyph well inside the 80 % safe circle.
-put(join(icons, "icon-maskable-512.png"), opaquePng(render(compose({ shape: "square", scale: 0.92 }), 512)));
-// iOS: opaque, square (iOS rounds the corners itself).
-put(join(icons, "apple-touch-icon.png"), opaquePng(render(compose({ shape: "square", scale: 0.96 }), 180)));
+  // ---- Web / PWA -------------------------------------------------------------
+  const pub = join(client, "public");
+  const icons = join(pub, "icons");
+  put(join(pub, "favicon.svg"), master.replace(/<!--[\s\S]*?-->\s*/g, "").replace("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", ""));
+  put(join(pub, "favicon.ico"), ico([16, 32, 48].map((size) => ({ size, png: png(rounded, size) }))));
+  put(join(icons, "icon-192.png"), png(rounded, 192));
+  put(join(icons, "icon-512.png"), png(rounded, 512));
+  // Maskable: full-bleed solid tile, glyph well inside the 80 % safe circle.
+  put(join(icons, "icon-maskable-512.png"), opaquePng(render(compose({ shape: "square", scale: 0.92 }), 512)));
+  // iOS: opaque, square (iOS rounds the corners itself).
+  put(join(icons, "apple-touch-icon.png"), opaquePng(render(compose({ shape: "square", scale: 0.96 }), 180)));
+}
 
 // ---- Android ---------------------------------------------------------------
-const res = join(client, "src-tauri", "gen", "android", "app", "src", "main", "res");
 if (existsSync(join(res, ".."))) {
   const densities = { mdpi: 1, hdpi: 1.5, xhdpi: 2, xxhdpi: 3, xxxhdpi: 4 };
   for (const [name, k] of Object.entries(densities)) {
@@ -161,6 +164,7 @@ if (existsSync(join(res, ".."))) {
     `<?xml version="1.0" encoding="utf-8"?>\n<vector xmlns:android="http://schemas.android.com/apk/res/android"\n    android:width="24dp"\n    android:height="24dp"\n    android:viewportWidth="512"\n    android:viewportHeight="512">\n    <path\n        android:pathData="${arcPath}"\n        android:strokeColor="#FFFFFFFF"\n        android:strokeWidth="${strokeW}"\n        android:strokeLineCap="round" />\n    <path\n        android:fillColor="#FFFFFFFF"\n        android:pathData="M${cx - r},${cy}a${r},${r} 0 1,0 ${2 * r},0a${r},${r} 0 1,0 ${-2 * r},0z" />\n</vector>\n`,
   );
 } else {
+  if (androidOnly) throw new Error("Run tauri android init before generating launcher icons");
   console.log("[icons] Android project not generated yet — skipped res/ (run again after `tauri android init`).");
 }
 

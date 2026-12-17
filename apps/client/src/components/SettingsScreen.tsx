@@ -34,6 +34,8 @@ import Icon from "./Icon";
 import { currentVersionMessage } from "../updateCheck";
 import {
   DEFAULT_UPDATE_FEED,
+  PWA_RELEASE_API,
+  webReleaseInfo,
   fileNameFromUrl,
   isInstallableAsset,
   isSafeUpdateUrl,
@@ -1405,6 +1407,15 @@ function UpdateSettings() {
     setUpdate(null);
     setChecked(false);
     try {
+      if (!isTauri() && feedUrl === DEFAULT_UPDATE_FEED) {
+        const response = await fetch(PWA_RELEASE_API, { cache: "no-store", credentials: "omit", redirect: "error" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const version = currentVersion || (await invoke<string>("app_version"));
+        setCurrentVersion(version);
+        setUpdate(webReleaseInfo(await response.json(), version));
+        setChecked(true);
+        return;
+      }
       let text: string;
       if (isTauri()) {
         text = await invoke<string>("check_app_update", { feedUrl });

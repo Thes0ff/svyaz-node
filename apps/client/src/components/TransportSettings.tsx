@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke, isTauri, listen } from "../bridge";
-import type { EngineEvent, TransportMode, TransportSettings } from "../types";
+import type { EngineEvent, ProfileInfo, TransportMode, TransportSettings } from "../types";
 import Icon from "./Icon";
 import {
   TRANSPORT_MODE_OPTIONS,
@@ -16,6 +16,8 @@ import {
  * shows a short note instead, because a PWA cannot open raw UDP sockets.
  */
 export default function TransportSettingsCard() {
+  const [serverUrl, setServerUrl] = useState("");
+  const protocolText = (text: string) => serverUrl?.startsWith("http:") ? text.replaceAll("HTTPS", "HTTP") : text;
   const native = isTauri();
   const [settings, setSettings] = useState<TransportSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -26,9 +28,14 @@ export default function TransportSettingsCard() {
     let stopped = false;
     let unlisten: (() => void) | undefined;
 
-    void invoke<TransportSettings>("get_transport_settings")
-      .then((value) => {
-        if (!stopped) setSettings(value);
+    void Promise.all([
+      invoke<TransportSettings>("get_transport_settings"),
+      invoke<ProfileInfo>("engine_info"),
+    ])
+      .then(([value, profile]) => {
+        if (stopped) return;
+        setServerUrl(profile.server_url);
+        setSettings(value);
       })
       .catch((reason) => {
         if (!stopped) setError(String(reason));
@@ -100,11 +107,11 @@ export default function TransportSettingsCard() {
               />
               <div>
                 <div className="setting-title">
-                  {settings ? transportStatusLine(settings) : "Проверка транспорта…"}
+                  {settings ? transportStatusLine(settings, serverUrl) : "Проверка транспорта…"}
                 </div>
                 <div className="muted small">
                   {settings
-                    ? transportHint(settings)
+                    ? protocolText(transportHint(settings))
                     : "Определяем доступные способы подключения к серверу."}
                 </div>
               </div>
@@ -122,8 +129,8 @@ export default function TransportSettingsCard() {
                   disabled={busy}
                   onClick={() => void choose(option.value)}
                 >
-                  <span className="transport-mode-label">{option.label}</span>
-                  <span className="muted small">{option.hint}</span>
+                  <span className="transport-mode-label">{protocolText(option.label)}</span>
+                  <span className="muted small">{protocolText(option.hint)}</span>
                 </button>
               ))}
             </div>

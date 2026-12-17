@@ -420,7 +420,7 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
     } else if is_web_app {
         // PWA: hashed assets and the WASM crypto module from the same origin,
         // blob/data URLs for local media previews, and the same-origin socket.
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' ws: wss: https://api.github.com/repos/Thes0ff/svyaz-node/releases/latest; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     } else {
         "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
     };

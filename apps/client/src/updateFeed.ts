@@ -25,6 +25,19 @@ export const DEFAULT_UPDATE_FEED = UPDATE_FEED_URL;
 /** Release page offered when an asset cannot be installed automatically. */
 export const DEFAULT_RELEASES_PAGE = RELEASES_PAGE_URL;
 
+// GitHub release downloads lack browser CORS headers. The PWA only needs
+// the published tag; installation stays with the service worker.
+export const PWA_RELEASE_API = RELEASES_PAGE_URL.replace("https://github.com/", "https://api.github.com/repos/");
+
+export function webReleaseInfo(release: { tag_name?: unknown }, current: string): AppUpdateInfo {
+  const latest = parseManifestVersion(release.tag_name);
+  if (!latest) throw new Error("Не удалось определить версию релиза");
+  return {
+    current, latest, available: compareVersions(latest, current) > 0,
+    notes: "", pubDate: null, url: DEFAULT_RELEASES_PAGE, sha256: "", releasePage: DEFAULT_RELEASES_PAGE,
+  };
+}
+
 /** A manifest larger than this is not a release file. */
 export const MANIFEST_MAX_BYTES = 512 * 1024;
 

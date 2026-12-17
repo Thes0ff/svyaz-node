@@ -379,11 +379,11 @@ async fn node_with_feed(
 #[tokio::test]
 async fn update_check_reports_versions_and_rejects_unsafe_feeds() {
     let manifest = json!({
-        "version": "0.6.3",
+        "version": "0.6.4",
         "notes": "Правовые документы и независимые обновления",
         "server": {
-            "version": "0.6.3",
-            "url": "https://github.com/Thes0ff/svyaz-node/releases/download/v0.6.3/svyaz-server-linux-x86_64",
+            "version": "0.6.4",
+            "url": "https://github.com/Thes0ff/svyaz-node/releases/download/v0.6.4/svyaz-server-linux-x86_64",
             "sha256": "a".repeat(64),
         }
     })
@@ -406,7 +406,7 @@ async fn update_check_reports_versions_and_rejects_unsafe_feeds() {
         .await
         .unwrap();
     assert_eq!(check["current_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(check["latest_version"], "0.6.3");
+    assert_eq!(check["latest_version"], "0.6.4");
     assert_eq!(check["update_available"], true);
     assert!(check["release_url"]
         .as_str()

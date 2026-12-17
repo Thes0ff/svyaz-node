@@ -7,6 +7,7 @@ import BrandLogo from "./BrandLogo";
 import NodePackSummary from "./NodePackSummary";
 import LocalServerQuickBar from "./LocalServerQuickBar";
 import { invoke, isTauri } from "../bridge";
+import { isNativeAndroid } from "../native";
 import { isNetworkConnectionError, LOCAL_SERVER_RECHECK_EVENT } from "../localServer";
 import type { ProfileInfo } from "../types";
 import {
@@ -125,6 +126,11 @@ export default function NodeConnectScreen({
     setResult(null);
     setTrustNew(false);
     setBrowserOpenUrl(null);
+    if ((isNativeAndroid() || (isTauri() && /Android/i.test(navigator.userAgent))) && url.startsWith("http:")) {
+      setBusy(false);
+      setError("В приложении Android соединения по HTTP заблокированы. Укажите адрес узла с HTTPS.");
+      return;
+    }
     try {
       const info = await fetchNodeInfo(url);
       if (setup && setup.nodeId !== info.node_id) {
