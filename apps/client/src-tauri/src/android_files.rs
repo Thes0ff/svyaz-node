@@ -15,6 +15,53 @@ use std::path::Path;
 const FLAG_GRANT_READ_URI_PERMISSION: i32 = 0x0000_0001;
 const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
 
+/// Hand an HTTP(S) link to Android without navigating the app WebView.
+pub fn open_url(url: &str) -> Result<(), String> {
+    let url = tauri::Url::parse(url).map_err(|_| "Некорректная ссылка")?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err("Разрешены только HTTP(S)-ссылки".into());
+    }
+    let context = ndk_context::android_context();
+    // SAFETY: wry registers the VM and activity before Tauri dispatches commands.
+    let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) }.map_err(|e| e.to_string())?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let activity = unsafe { JObject::from_raw(context.context().cast()) };
+    env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+        let link = env.new_string(url.as_str())?;
+        let uri = env
+            .call_static_method(
+                "android/net/Uri",
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[JValue::Object(&link)],
+            )?
+            .l()?;
+        let action = env.new_string("android.intent.action.VIEW")?;
+        let intent = env.new_object(
+            "android/content/Intent",
+            "(Ljava/lang/String;Landroid/net/Uri;)V",
+            &[JValue::Object(&action), JValue::Object(&uri)],
+        )?;
+        env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(FLAG_ACTIVITY_NEW_TASK)],
+        )?;
+        env.call_method(
+            &activity,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)],
+        )?;
+        Ok(())
+    })
+    .map_err(|_| {
+        let _ = env.exception_clear();
+        "Не удалось открыть ссылку. Проверьте, установлен ли браузер.".to_owned()
+    })
+}
+
 /// Open the file with the system default handler (`ACTION_VIEW`).
 pub fn open_file(path: &Path, mime: &str) -> Result<(), String> {
     dispatch(path, mime, Launch::View)

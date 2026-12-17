@@ -1321,7 +1321,7 @@ function AdminNodePack() {
           {nodeUpdate.notes ? ` ${nodeUpdate.notes}` : ""}
           {nodeUpdate.sha256 ? ` · sha256 ${nodeUpdate.sha256.slice(0, 12)}…` : ""}
           {nodeUpdate.release_url && (
-            <button className="ghost small-btn" type="button" onClick={() => openExternal(nodeUpdate.release_url as string)}>
+            <button className="ghost small-btn" type="button" onClick={() => void openExternal(nodeUpdate.release_url as string, setUpdateError)}>
               Открыть страницу релиза
             </button>
           )}
@@ -1519,11 +1519,11 @@ function UpdateSettings() {
                 {installing ? "Загружаем…" : "Скачать и установить"}
               </button>
             )}
-            <button className="ghost" type="button" onClick={() => openExternal(update.releasePage)}>
+            <button className="ghost" type="button" onClick={() => void openExternal(update.releasePage, setError)}>
               Открыть страницу релиза
             </button>
             {platform === "android" && (
-              <button className="primary" type="button" onClick={() => openExternal(update.url)}>
+              <button className="primary" type="button" onClick={() => void openExternal(update.url, setError)}>
                 Скачать APK
               </button>
             )}

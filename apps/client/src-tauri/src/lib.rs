@@ -2323,11 +2323,13 @@ async fn notify(app: tauri::AppHandle, title: String, body: String) -> Result<()
 /// Open a web link in the system browser. Only http(s) URLs are accepted so a
 /// crafted message body cannot launch arbitrary handlers on the host.
 #[tauri::command]
-fn open_external(url: String) -> Result<(), String> {
+async fn open_external(url: String) -> Result<(), String> {
     let url = url.trim();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("разрешены только http(s)-ссылки".into());
     }
+    #[cfg(target_os = "android")]
+    android_files::open_url(url)?;
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("cmd")
@@ -2342,7 +2344,10 @@ fn open_external(url: String) -> Result<(), String> {
             .spawn()
             .map_err(|e| e.to_string())?;
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "android", target_os = "ios"))
+    ))]
     {
         std::process::Command::new("xdg-open")
             .arg(url)
@@ -2350,6 +2355,17 @@ fn open_external(url: String) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn open_external_rejects_non_web_handlers() {
+    for url in [
+        "intent://update",
+        "file:///update.apk",
+        "javascript:void(0)",
+    ] {
+        assert!(open_external(url.to_owned()).await.is_err());
+    }
 }
 
 #[tauri::command]

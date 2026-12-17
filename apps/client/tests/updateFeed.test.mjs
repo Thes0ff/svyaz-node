@@ -3,6 +3,8 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 
 import {
   DEFAULT_UPDATE_FEED,
@@ -17,6 +19,40 @@ import {
 } from "../src/updateFeed.ts";
 
 const SHA = "a".repeat(64);
+
+test("Android 0.6.2 → 0.6.3: both update links reach ACTION_VIEW and report failures", async () => {
+  const stub = `export async function invoke(cmd, args) {
+    window.calls.push([cmd, args]);
+    if (window.fail) throw new Error('no handler');
+  }`;
+  const hooks = registerHooks({ resolve(id, context, next) {
+    return id === "./bridge" ? { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true } : next(id, context);
+  }});
+  globalThis.window = { calls: [] };
+  try {
+    const { openExternal } = await import("../src/links.ts");
+    for (const url of [manifest().android.url, "https://updates.example.org/build.apk?a=1&b=2"]) {
+      const info = resolveAppUpdate(parseUpdateManifest(manifest({ android: { url } })), "0.6.2", "android");
+      assert.equal(info.available, true);
+      await openExternal(info.releasePage);
+      await openExternal(info.url);
+      assert.deepEqual(window.calls.splice(0), [
+        ["open_external", { url: "https://github.com/Thes0ff/svyaz-node/releases/latest" }],
+        ["open_external", { url }],
+      ]);
+    }
+    window.fail = true;
+    let failed = false;
+    await openExternal(manifest().android.url, () => { failed = true; });
+    assert.ok(failed, "the settings screen must receive launch errors");
+    const source = file => readFileSync(new URL(`../src-tauri/src/${file}.rs`, import.meta.url), "utf8");
+    assert.match(source("lib"), /fn open_external\b[^]*?android_files::open_url\(/);
+    assert.match(source("android_files"), /fn open_url\b[^]*?android\.intent\.action\.VIEW[^]*?startActivity/);
+  } finally {
+    hooks.deregister();
+    delete globalThis.window;
+  }
+});
 
 function manifest(overrides = {}) {
   return {

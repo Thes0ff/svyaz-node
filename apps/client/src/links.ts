@@ -1,22 +1,15 @@
 // Opening external links must never navigate the Tauri WebView (that would
-// replace the whole app with the page). Desktop uses the native opener command;
-// Android exposes a tiny JavaScript bridge from MainActivity.
+// replace the whole app with the page). Android dispatches ACTION_VIEW in Rust.
 import { invoke } from "./bridge";
 
-export function openExternal(raw: string): void {
+export async function openExternal(raw: string, onError?: (message: string) => void): Promise<void> {
   const url = raw.trim();
-  if (!/^https?:\/\//i.test(url)) return;
-
-  const bridge = (
-    window as unknown as { MessegerLinks?: { open?: (value: string) => void } }
-  ).MessegerLinks;
-  if (bridge?.open) {
-    try {
-      bridge.open(url);
-      return;
-    } catch {
-      /* fall through to the desktop command */
-    }
+  try {
+    if (!/^https?:\/\//i.test(url)) throw new Error("Некорректная ссылка");
+    await invoke("open_external", { url });
+  } catch {
+    const message = "Не удалось открыть ссылку. Проверьте, установлен ли браузер.";
+    if (onError) onError(message);
+    else console.warn(message);
   }
-  void invoke("open_external", { url }).catch(() => undefined);
 }
