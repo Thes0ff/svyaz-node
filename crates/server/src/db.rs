@@ -4682,6 +4682,37 @@ impl Db {
     ) -> DbResult<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let seq = Self::insert_thread_message_tx(
+            &tx,
+            id,
+            chat_id,
+            sender_id,
+            kind,
+            body,
+            media_id,
+            e2e_envelope,
+            created_at,
+            reply_to_message_id,
+            thread_root_id,
+        )?;
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_thread_message_tx(
+        tx: &Connection,
+        id: &str,
+        chat_id: &str,
+        sender_id: &str,
+        kind: MessageKind,
+        body: Option<&str>,
+        media_id: Option<&str>,
+        e2e_envelope: Option<&str>,
+        created_at: i64,
+        reply_to_message_id: Option<&str>,
+        thread_root_id: Option<&str>,
+    ) -> DbResult<i64> {
         let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE chat_id = ?1",
             params![chat_id],
@@ -4712,8 +4743,75 @@ impl Db {
                 params![created_at, chat_id],
             )?;
         }
-        tx.commit()?;
         Ok(next_seq)
+    }
+
+    pub(crate) fn require_media_e2e(&self, chat_id: &str, encrypted: bool) -> DbResult<()> {
+        if encrypted {
+            return Ok(());
+        }
+        Self::check_plain_media(&self.conn(), chat_id)
+    }
+
+    fn check_plain_media(conn: &Connection, chat_id: &str) -> DbResult<()> {
+        let (remote, group): (bool, bool) = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_members cm JOIN users u ON u.id = cm.user_id
+                           WHERE cm.chat_id = ?1 AND u.remote_node_id IS NOT NULL),
+                    owner_node_id IS NOT NULL FROM chats WHERE id = ?1",
+            [chat_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if remote {
+            return Err(DbError::Invalid(
+                "переписка с другим узлом требует сквозного шифрования".into(),
+            ));
+        }
+        if group {
+            return Err(DbError::Invalid(
+                "группа между узлами требует сквозного шифрования".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_media_message(
+        &self,
+        req: &crate::relay::AcceptMedia,
+        media: &MediaInfo,
+        path: &str,
+        created_at: i64,
+    ) -> DbResult<i64> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if req.e2e_envelope.is_none() {
+            Self::check_plain_media(&tx, &req.chat_id)?;
+        }
+        Self::insert_media_blob_tx(
+            &tx,
+            media,
+            &req.message_id,
+            &req.chat_id,
+            &req.sender_id,
+            path,
+            created_at,
+            0,
+            false,
+        )?;
+        let seq = Self::insert_thread_message_tx(
+            &tx,
+            &req.message_id,
+            &req.chat_id,
+            &req.sender_id,
+            MessageKind::Media,
+            None,
+            Some(&media.media_id),
+            req.e2e_envelope.as_deref(),
+            created_at,
+            req.reply_to_message_id.as_deref(),
+            req.thread_root_id.as_deref(),
+        )?;
+        tx.commit()?;
+        Ok(seq)
     }
 
     /// Stage 3A: insert a message with the sequence number chosen by the group
@@ -4738,6 +4836,39 @@ impl Db {
     ) -> DbResult<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let seq = Self::insert_federated_group_message_tx(
+            &tx,
+            id,
+            chat_id,
+            sender_id,
+            kind,
+            body,
+            media_id,
+            e2e_envelope,
+            created_at,
+            reply_to_message_id,
+            thread_root_id,
+            canonical_seq,
+        )?;
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_federated_group_message_tx(
+        tx: &Connection,
+        id: &str,
+        chat_id: &str,
+        sender_id: &str,
+        kind: MessageKind,
+        body: Option<&str>,
+        media_id: Option<&str>,
+        e2e_envelope: Option<&str>,
+        created_at: i64,
+        reply_to_message_id: Option<&str>,
+        thread_root_id: Option<&str>,
+        canonical_seq: Option<i64>,
+    ) -> DbResult<i64> {
         let next_seq = match canonical_seq {
             Some(seq) => seq,
             None => tx.query_row(
@@ -4759,7 +4890,6 @@ impl Db {
                 "UPDATE messages SET seq = ?2 WHERE id = ?1",
                 params![id, next_seq],
             )?;
-            tx.commit()?;
             return Ok(next_seq);
         }
         tx.execute(
@@ -4787,8 +4917,72 @@ impl Db {
                 params![created_at, chat_id],
             )?;
         }
-        tx.commit()?;
         Ok(next_seq)
+    }
+
+    /// A retry must see either the message and its inbox marker, or neither.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_incoming_message(
+        &self,
+        node: &str,
+        event: &crate::federation::FederationEventEnvelope,
+        id: &str,
+        chat_id: &str,
+        sender_id: &str,
+        kind: MessageKind,
+        body: Option<&str>,
+        media_id: Option<&str>,
+        e2e_envelope: Option<&str>,
+        created_at: i64,
+        reply_to_message_id: Option<&str>,
+        thread_root_id: Option<&str>,
+        canonical_seq: Option<i64>,
+    ) -> DbResult<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if !Self::insert_federation_event_tx(
+            &tx,
+            node,
+            &event.event_id,
+            &event.event_type,
+            event.created_at,
+            &event.payload.to_string(),
+            now_ms(),
+        )? {
+            return Ok(false);
+        }
+        if canonical_seq.is_some() {
+            Self::insert_federated_group_message_tx(
+                &tx,
+                id,
+                chat_id,
+                sender_id,
+                kind,
+                body,
+                media_id,
+                e2e_envelope,
+                created_at,
+                reply_to_message_id,
+                thread_root_id,
+                canonical_seq,
+            )?;
+        } else {
+            Self::insert_thread_message_tx(
+                &tx,
+                id,
+                chat_id,
+                sender_id,
+                kind,
+                body,
+                media_id,
+                e2e_envelope,
+                created_at,
+                reply_to_message_id,
+                thread_root_id,
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Insert a server-generated timeline event (group changes). Returns the
@@ -5364,7 +5558,31 @@ impl Db {
         expires_at: i64,
         is_preview: bool,
     ) -> DbResult<()> {
-        let conn = self.conn();
+        Self::insert_media_blob_tx(
+            &self.conn(),
+            media,
+            message_id,
+            chat_id,
+            sender_id,
+            tmp_path,
+            created_at,
+            expires_at,
+            is_preview,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_media_blob_tx(
+        conn: &Connection,
+        media: &MediaInfo,
+        message_id: &str,
+        chat_id: &str,
+        sender_id: &str,
+        tmp_path: &str,
+        created_at: i64,
+        expires_at: i64,
+        is_preview: bool,
+    ) -> DbResult<()> {
         conn.execute(
             "INSERT INTO media_blobs
                 (media_id, message_id, chat_id, sender_id, type, mime, size_bytes, tmp_path,
@@ -5684,10 +5902,13 @@ impl Db {
     /// Repoint a blob after it was migrated from `tmp_relay/` into `blobs/`.
     pub fn set_media_path(&self, media_id: &str, path: &str) -> DbResult<()> {
         let conn = self.conn();
-        conn.execute(
-            "UPDATE media_blobs SET tmp_path = ?2 WHERE media_id = ?1",
+        let changed = conn.execute(
+            "UPDATE media_blobs SET tmp_path = ?2 WHERE media_id = ?1 AND status <> 'deleted'",
             params![media_id, path],
         )?;
+        if changed != 1 {
+            return Err(DbError::NotFound(media_id.into()));
+        }
         Ok(())
     }
 
@@ -6144,7 +6365,27 @@ impl Db {
         payload_json: &str,
         received_at: i64,
     ) -> DbResult<bool> {
-        let conn = self.conn();
+        Self::insert_federation_event_tx(
+            &self.conn(),
+            sender_node_id,
+            event_id,
+            event_type,
+            created_at,
+            payload_json,
+            received_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_federation_event_tx(
+        conn: &Connection,
+        sender_node_id: &str,
+        event_id: &str,
+        event_type: &str,
+        created_at: i64,
+        payload_json: &str,
+        received_at: i64,
+    ) -> DbResult<bool> {
         let changed = conn.execute(
             "INSERT OR IGNORE INTO federation_inbox\n                 (sender_node_id, event_id, event_type, created_at, payload_json, received_at)\n             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -6736,9 +6977,7 @@ fn backfill_session_ids(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Stage 7.1: acks are per device now. Older tables keyed by `user_id` cannot
-/// express two devices of one account, so an ephemeral ack table is rebuilt.
-/// Blobs that lose their acks are simply reaped by the relay TTL.
+/// Preserve user-level acknowledgements on all known devices and legacy accounts.
 fn migrate_media_recipients_to_devices(conn: &Connection) -> rusqlite::Result<()> {
     let columns: Vec<String> = {
         let mut stmt = conn.prepare("PRAGMA table_info(media_recipients)")?;
@@ -6749,8 +6988,9 @@ fn migrate_media_recipients_to_devices(conn: &Connection) -> rusqlite::Result<()
     if has_device {
         return Ok(());
     }
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS media_recipients;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE media_recipients RENAME TO media_recipients_old;
          CREATE TABLE media_recipients (
             media_id    TEXT NOT NULL REFERENCES media_blobs(media_id) ON DELETE CASCADE,
             device_id   TEXT NOT NULL,
@@ -6759,10 +6999,17 @@ fn migrate_media_recipients_to_devices(conn: &Connection) -> rusqlite::Result<()
             delivered_at INTEGER,
             PRIMARY KEY (media_id, device_id)
          );
+         INSERT INTO media_recipients(media_id, device_id, user_id, state, delivered_at)
+         SELECT r.media_id, COALESCE(d.device_id, 'legacy:' || r.user_id),
+                r.user_id, r.state, r.delivered_at
+           FROM media_recipients_old r
+           JOIN media_blobs b ON b.media_id = r.media_id
+           LEFT JOIN user_devices d ON d.user_id = r.user_id;
+         DROP TABLE media_recipients_old;
          CREATE INDEX IF NOT EXISTS idx_media_recipients_device
             ON media_recipients(device_id, state);",
     )?;
-    Ok(())
+    tx.commit()
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
@@ -6872,6 +7119,84 @@ fn map_message(r: &Row<'_>) -> rusqlite::Result<MessageDto> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave2b_inbox_atomic_with_message() {
+        let db = Db::open_in_memory().unwrap();
+        let alice = db.get_or_create_user("alice").unwrap();
+        let bob = db.get_or_create_user("bob").unwrap();
+        let chat = db.get_or_create_direct_chat(&alice.id, &bob.id).unwrap();
+        for (event, seq) in [("dm.message", None), ("group.fanout", Some(2))] {
+            let envelope = crate::federation::FederationEventEnvelope {
+                event_id: event.into(),
+                event_type: event.into(),
+                created_at: 1,
+                payload: serde_json::json!({}),
+            };
+            let apply = || {
+                db.insert_incoming_message(
+                    "peer",
+                    &envelope,
+                    event,
+                    &chat,
+                    &alice.id,
+                    MessageKind::Text,
+                    None,
+                    None,
+                    Some("sealed"),
+                    1,
+                    None,
+                    None,
+                    seq,
+                )
+            };
+            db.conn()
+                .execute_batch(
+                    "CREATE TRIGGER fail_message BEFORE INSERT ON messages
+                 BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+                )
+                .unwrap();
+            assert!(apply().is_err());
+            assert!(!db.federation_event_seen("peer", event).unwrap());
+            db.conn()
+                .execute_batch("DROP TRIGGER fail_message")
+                .unwrap();
+            assert!(apply().unwrap());
+            assert!(!apply().unwrap());
+            assert!(db.federation_event_seen("peer", event).unwrap());
+        }
+        assert_eq!(db.messages_after(&chat, 0, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wave2b_legacy_recipient_states() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE media_blobs(media_id TEXT PRIMARY KEY);
+             INSERT INTO media_blobs VALUES ('m');
+             CREATE TABLE user_devices(user_id TEXT, device_id TEXT);
+             INSERT INTO user_devices VALUES ('u','a'), ('u','b');
+             CREATE TABLE media_recipients(media_id TEXT, user_id TEXT, state TEXT, delivered_at INTEGER);
+             INSERT INTO media_recipients VALUES ('m','u','delivered',42), ('m','v','pending',NULL);",
+        ).unwrap();
+        migrate_media_recipients_to_devices(&conn).unwrap();
+        migrate_media_recipients_to_devices(&conn).unwrap();
+        let rows: Vec<(String, String, Option<i64>)> = conn
+            .prepare("SELECT device_id,state,delivered_at FROM media_recipients ORDER BY device_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("a".into(), "delivered".into(), Some(42)),
+                ("b".into(), "delivered".into(), Some(42)),
+                ("legacy:v".into(), "pending".into(), None),
+            ]
+        );
+    }
 
     #[test]
     fn wave2a_first_backup_only_in_server_mode() {

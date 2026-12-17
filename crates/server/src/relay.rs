@@ -202,6 +202,8 @@ pub struct BlobRange {
 
 #[derive(Clone)]
 pub struct RelayStore {
+    // Publishers run concurrently; GC needs an exclusive view of files and rows.
+    publication: Arc<std::sync::RwLock<()>>,
     db: Arc<Db>,
     blobs: Arc<LocalFsBlobStore>,
     /// Upload staging (`tmp_relay/uploads`). Finished blobs never live here.
@@ -224,6 +226,7 @@ impl RelayStore {
         std::fs::create_dir_all(&uploads_dir)
             .map_err(|e| DbError::Invalid(format!("create upload dir {uploads_dir:?}: {e}")))?;
         Ok(Self {
+            publication: Arc::default(),
             db,
             blobs: Arc::new(blobs),
             uploads_dir,
@@ -313,6 +316,7 @@ impl RelayStore {
     }
 
     fn accept_inner(&self, req: AcceptMedia, source: Option<PathBuf>) -> DbResult<AcceptResult> {
+        let _publication = self.publication.read().unwrap_or_else(|e| e.into_inner());
         if !self.db.is_member(&req.chat_id, &req.sender_id)? {
             return Err(DbError::NotFound(format!("chat {}", req.chat_id)));
         }
@@ -349,7 +353,7 @@ impl RelayStore {
         let media = MediaInfo {
             media_id: media_id.clone(),
             kind: req.kind,
-            mime: req.mime,
+            mime: req.mime.clone(),
             size_bytes,
             sha256,
             width: req.width,
@@ -357,16 +361,18 @@ impl RelayStore {
             duration_ms: req.duration_ms,
         };
 
-        self.db.insert_media_blob(
+        let seq = match self.db.commit_media_message(
+            &req,
             &media,
-            &req.message_id,
-            &req.chat_id,
-            &req.sender_id,
             self.blob_path(&media_id).to_string_lossy().as_ref(),
             created_at,
-            0,
-            false,
-        )?;
+        ) {
+            Ok(seq) => seq,
+            Err(error) => {
+                let _ = self.blobs.delete_blocking(&media_id);
+                return Err(error);
+            }
+        };
         self.db.set_media_blake3(&media_id, &computed_blake3)?;
         if let Some(preview_id) = req.preview_media_id.as_deref() {
             // A preview is optional and never blocks the original message: a bad
@@ -378,18 +384,6 @@ impl RelayStore {
                 warn!("[blob] preview {preview_id} not linked: {e}");
             }
         }
-        let seq = self.db.insert_thread_message(
-            &req.message_id,
-            &req.chat_id,
-            &req.sender_id,
-            MessageKind::Media,
-            None,
-            Some(&media_id),
-            req.e2e_envelope.as_deref(),
-            created_at,
-            req.reply_to_message_id.as_deref(),
-            req.thread_root_id.as_deref(),
-        )?;
 
         let members = self.db.chat_member_ids(&req.chat_id)?;
         let mut recipients = Vec::new();
@@ -483,6 +477,7 @@ impl RelayStore {
     /// Store an encrypted preview as a standalone blob. The original upload
     /// links it to the message with `preview_media_id`.
     pub fn accept_preview(&self, req: AcceptPreview) -> DbResult<MediaInfo> {
+        let _publication = self.publication.read().unwrap_or_else(|e| e.into_inner());
         if !self.db.is_member(&req.chat_id, &req.sender_id)? {
             return Err(DbError::NotFound(format!("chat {}", req.chat_id)));
         }
@@ -552,6 +547,7 @@ impl RelayStore {
         bytes: &[u8],
         recipients: &[(String, String)],
     ) -> DbResult<String> {
+        let _publication = self.publication.read().unwrap_or_else(|e| e.into_inner());
         self.blobs
             .put_blocking(media_id, bytes)
             .map_err(map_blob_error)?;
@@ -598,6 +594,7 @@ impl RelayStore {
     /// Delete-for-everyone cleanup: unlink every blob of a message (including its
     /// preview) and mark the rows deleted. Returns how many files were removed.
     pub fn delete_blobs_for_message(&self, message_id: &str) -> DbResult<usize> {
+        let _exclusive = self.publication.write().unwrap_or_else(|e| e.into_inner());
         let ids = self.db.media_ids_for_message(message_id)?;
         let mut removed = 0;
         for media_id in ids {
@@ -791,6 +788,7 @@ impl RelayStore {
             info!("[blob] GC unfinished upload={upload_id} (24h ttl)");
         }
         self.gc_upload_dirs();
+        let _exclusive = self.publication.write().unwrap_or_else(|e| e.into_inner());
         report.migrated = self.migrate_legacy_blobs();
 
         let configured_retention_days = crate::policies::retention_days(&self.db)?;
@@ -853,20 +851,15 @@ impl RelayStore {
             }
         }
 
-        // Remove stray files (a crashed upload or a legacy `.part`).
+        // Check candidates against current ownership while publishers are excluded.
+        let candidates = self.blobs.live_files();
         let live: std::collections::HashSet<PathBuf> = self
             .db
             .all_live_media_paths()?
             .into_iter()
             .map(PathBuf::from)
             .collect();
-        for path in self.blobs.live_files() {
-            if path.extension().and_then(|e| e.to_str()) == Some("part") {
-                if std::fs::remove_file(&path).is_ok() {
-                    report.orphans_deleted += 1;
-                }
-                continue;
-            }
+        for path in candidates {
             if !live.contains(&path) && std::fs::remove_file(&path).is_ok() {
                 report.orphans_deleted += 1;
             }
@@ -923,19 +916,30 @@ impl RelayStore {
             if !source.is_file() {
                 continue;
             }
-            match self.blobs.put_file_blocking(&media_id, &source) {
-                Ok(meta) => {
-                    let destination = self.blob_path(&media_id);
+            let Ok(destination) = self.blobs.path_for(&media_id) else {
+                continue;
+            };
+            let part = destination.with_extension("part");
+            match std::fs::copy(&source, &part).and_then(|size| {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&part)?
+                    .sync_all()?;
+                std::fs::rename(&part, &destination)?;
+                Ok(size)
+            }) {
+                Ok(size) => {
                     if self
                         .db
                         .set_media_path(&media_id, destination.to_string_lossy().as_ref())
                         .is_ok()
                     {
+                        let _ = std::fs::remove_file(&source);
                         moved += 1;
                         info!(
                             "[blob] migrated media={} size={} into permanent store",
                             media_id,
-                            messeger_shared::format_bytes(meta.size_bytes)
+                            messeger_shared::format_bytes(size)
                         );
                     }
                 }
@@ -1157,6 +1161,97 @@ mod tests {
                 preview_media_id: None,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn wave2b_plaintext_media_rejected() {
+        let (_dir, db, relay, alice, _, chat) = fixture(90);
+        db.set_chat_owner_node(&chat, Some("peer")).unwrap();
+        assert!(db.require_media_e2e(&chat, false).is_err());
+        let result = relay.accept(AcceptMedia {
+            message_id: "plain".into(),
+            chat_id: chat.clone(),
+            sender_id: alice.clone(),
+            sender_device_id: format!("legacy:{alice}"),
+            kind: MediaKind::Photo,
+            mime: "image/jpeg".into(),
+            width: None,
+            height: None,
+            duration_ms: None,
+            bytes: vec![1],
+            blake3: None,
+            e2e_envelope: None,
+            reply_to_message_id: None,
+            thread_root_id: None,
+            preview_media_id: None,
+        });
+        assert!(matches!(result, Err(DbError::Invalid(_))));
+        assert!(db.message_by_id("plain").unwrap().is_none());
+        assert!(db.all_live_media_paths().unwrap().is_empty());
+        assert!(relay.blobs.live_files().is_empty());
+    }
+
+    #[test]
+    fn wave2b_gc_waits_for_publication() {
+        let (_dir, db, relay, alice, _, chat) = fixture(90);
+        let guard = relay.publication.read().unwrap();
+        let path = relay.blob_path("active");
+        let part = path.with_extension("part");
+        std::fs::write(&part, b"active").unwrap();
+        let gc = relay.clone();
+        let (done, result) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || done.send(gc.gc().unwrap()).unwrap());
+        assert!(matches!(
+            result.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        std::fs::rename(part, &path).unwrap();
+        let media = MediaInfo {
+            media_id: "active".into(),
+            kind: MediaKind::Photo,
+            mime: "image/jpeg".into(),
+            size_bytes: 6,
+            sha256: String::new(),
+            width: None,
+            height: None,
+            duration_ms: None,
+        };
+        db.insert_media_blob(
+            &media,
+            "m",
+            &chat,
+            &alice,
+            path.to_str().unwrap(),
+            now_ms(),
+            0,
+            false,
+        )
+        .unwrap();
+        drop(guard);
+        worker.join().unwrap();
+        assert_eq!(result.recv().unwrap().orphans_deleted, 0);
+        assert_eq!(std::fs::read(path).unwrap(), b"active");
+    }
+
+    #[test]
+    fn wave2b_migration_keeps_source_on_error() {
+        let (_dir, db, relay, alice, _, chat) = fixture(90);
+        let id = upload(&relay, &alice, &chat, b"old").media.media_id;
+        let source = relay.legacy_dir.join("old");
+        std::fs::rename(relay.blob_path(&id), &source).unwrap();
+        db.set_media_path(&id, source.to_str().unwrap()).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_path BEFORE UPDATE OF tmp_path ON media_blobs
+             BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+            )
+            .unwrap();
+        assert_eq!(relay.gc().unwrap().migrated, 0);
+        assert_eq!(std::fs::read(&source).unwrap(), b"old");
+        db.conn().execute_batch("DROP TRIGGER fail_path").unwrap();
+        assert_eq!(relay.gc().unwrap().migrated, 1);
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(relay.blob_path(&id)).unwrap(), b"old");
     }
 
     #[test]

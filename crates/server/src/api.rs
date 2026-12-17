@@ -1277,6 +1277,22 @@ async fn federation_events(
         .map_err(federation_api_error)?;
     let envelope: FederationEventEnvelope = serde_json::from_slice(&body)
         .map_err(|e| ApiError::bad_request(format!("некорректный конверт: {e}")))?;
+    if matches!(
+        envelope.event_type.as_str(),
+        federation::EVENT_DM_MESSAGE | federation::EVENT_GROUP_FANOUT
+    ) {
+        if envelope.event_id.trim().is_empty() {
+            return Err(federation_api_error(
+                federation::FederationError::BadHeader("event_id"),
+            ));
+        }
+        if state
+            .db
+            .federation_event_seen(&sender.node_id, &envelope.event_id)?
+        {
+            return Ok(Json(serde_json::json!({"ok": true, "status": "duplicate"})));
+        }
+    }
     match envelope.event_type.as_str() {
         "federation.ping" | "federation.echo" => {
             let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
@@ -1329,20 +1345,7 @@ async fn federation_events(
             // *before* the event enters the inbox: a rejected request must give
             // the sender a real 403 code, not an accepted-but-dropped event.
             validate_incoming_dm(&state, &sender, &payload, &recipient)?;
-            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
-                .map_err(federation_api_error)?;
-            if inserted {
-                // Once the event is in the inbox it is consumed: a handler
-                // error must not turn into an endless outbox retry.
-                if let Err(e) = handle_incoming_dm(&state, &sender, &payload, &recipient) {
-                    tracing::warn!(
-                        "[federation] dm.message {} dropped: {} ({})",
-                        payload.message_id,
-                        e.message,
-                        e.code
-                    );
-                }
-            }
+            let inserted = handle_incoming_dm(&state, &sender, &envelope, &payload, &recipient)?;
             Ok(Json(serde_json::json!({
                 "ok": true,
                 "status": if inserted { "accepted" } else { "duplicate" },
@@ -1509,18 +1512,7 @@ async fn federation_events(
                     federation::FederationError::SpoofedOwner(payload.owner_node_id),
                 ));
             }
-            let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
-                .map_err(federation_api_error)?;
-            if inserted {
-                if let Err(e) = handle_group_fanout(&state, &sender, &payload) {
-                    tracing::warn!(
-                        "[federation] group.fanout {} dropped: {} ({})",
-                        payload.message_id,
-                        e.message,
-                        e.code
-                    );
-                }
-            }
+            let inserted = handle_group_fanout(&state, &sender, &envelope, &payload)?;
             Ok(Json(serde_json::json!({
                 "ok": true,
                 "status": if inserted { "accepted" } else { "duplicate" },
@@ -4677,8 +4669,9 @@ fn handle_group_submit(
 fn handle_group_fanout(
     state: &Arc<AppState>,
     sender: &federation::VerifiedSender,
+    envelope: &FederationEventEnvelope,
     payload: &GroupFanoutPayload,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     if payload.owner_node_id != sender.node_id {
         return Err(federation_api_error(
             federation::FederationError::SpoofedOwner(payload.owner_node_id.clone()),
@@ -4715,7 +4708,9 @@ fn handle_group_fanout(
     if state.db.message_by_id(&payload.message_id)?.is_some() {
         // The origin stored the row before submitting: move it onto the
         // canonical seq and finish.
-        state.db.insert_federated_group_message(
+        return Ok(state.db.insert_incoming_message(
+            &sender.node_id,
+            envelope,
             &payload.message_id,
             &payload.chat_id,
             &shadow.id,
@@ -4727,8 +4722,7 @@ fn handle_group_fanout(
             payload.reply_to_message_id.as_deref(),
             payload.thread_root_id.as_deref(),
             Some(payload.seq),
-        )?;
-        return Ok(());
+        )?);
     }
     let kind = MessageKind::from_str_opt(&payload.kind).unwrap_or(MessageKind::Text);
     let local_media_id = match (&payload.media, &payload.media_origin_id) {
@@ -4779,7 +4773,9 @@ fn handle_group_fanout(
         ),
         None => None,
     };
-    state.db.insert_federated_group_message(
+    if !state.db.insert_incoming_message(
+        &sender.node_id,
+        envelope,
         &payload.message_id,
         &payload.chat_id,
         &shadow.id,
@@ -4791,7 +4787,9 @@ fn handle_group_fanout(
         payload.reply_to_message_id.as_deref(),
         payload.thread_root_id.as_deref(),
         Some(payload.seq),
-    )?;
+    )? {
+        return Ok(false);
+    }
     let message = state
         .db
         .message_by_id(&payload.message_id)?
@@ -4815,7 +4813,7 @@ fn handle_group_fanout(
             push_web_offline(state, &member, "message", &payload.chat_id);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Notify every member node about a membership/metadata change. The full owner
@@ -6389,9 +6387,10 @@ fn handle_incoming_decision(
 fn handle_incoming_dm(
     state: &Arc<AppState>,
     sender: &federation::VerifiedSender,
+    envelope: &FederationEventEnvelope,
     payload: &DmMessagePayload,
     recipient: &UserDto,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let now = now_ms();
     let kind = MessageKind::from_str_opt(&payload.kind).unwrap_or(MessageKind::Text);
     if !matches!(
@@ -6448,7 +6447,8 @@ fn handle_incoming_dm(
         return Err(ApiError::forbidden("переписка принадлежит другому узлу"));
     }
     if state.db.message_by_id(&payload.message_id)?.is_some() {
-        return Ok(());
+        return federation::accept_event(state, &sender.node_id, envelope, now_ms())
+            .map_err(federation_api_error);
     }
     // First contact: a validated proof of work put the stranger's chat into the
     // recipient's «Запросы» folder with exactly one introduction inside.
@@ -6511,7 +6511,9 @@ fn handle_incoming_dm(
         },
         None => None,
     };
-    let seq = state.db.insert_thread_message(
+    if !state.db.insert_incoming_message(
+        &sender.node_id,
+        envelope,
         &payload.message_id,
         &chat_id,
         &shadow.id,
@@ -6522,7 +6524,10 @@ fn handle_incoming_dm(
         payload.created_at,
         reply_to,
         None,
-    )?;
+        None,
+    )? {
+        return Ok(false);
+    }
     let message = state
         .db
         .message_by_id(&payload.message_id)?
@@ -6547,7 +6552,6 @@ fn handle_incoming_dm(
         );
         push_web_offline(state, &recipient.id, "message", &chat_id);
     }
-    let _ = seq;
     // Delivery receipt back to the sender's node: it proves the message is no
     // longer only in flight (the outbox marks itself delivered anyway).
     enqueue_dm_receipt(
@@ -6560,7 +6564,7 @@ fn handle_incoming_dm(
         Some(&payload.message_id),
         None,
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// Apply a `dm.receipt` from a peer: `read` moves the shadow member's read
@@ -12098,6 +12102,7 @@ async fn upload_media(
     // never know the original MIME type or filename.
     let e2e_envelope = validate_e2e_envelope(e2e_raw)?;
     let encrypted = e2e_envelope.is_some();
+    state.db.require_media_e2e(&chat_id, encrypted)?;
     let mime = if encrypted {
         "application/octet-stream".to_string()
     } else {
@@ -12486,6 +12491,9 @@ async fn media_upload_complete(
             "файл превышает лимит узла",
         ));
     }
+    state
+        .db
+        .require_media_e2e(&row.chat_id, row.e2e_envelope.is_some())?;
     if row.completed_media_id.is_some() {
         return state
             .db
@@ -12626,17 +12634,7 @@ async fn publish_accepted_media(
 ) -> Result<MessageDto, ApiError> {
     let message_id = accepted.message.id.clone();
     let remote_member = state.db.chat_remote_member(chat_id)?;
-    if remote_member.is_some() && accepted.message.e2e.is_none() {
-        return Err(ApiError::bad_request(
-            "переписка с другим узлом требует сквозного шифрования",
-        ));
-    }
     let federated_group = state.db.chat_owner_node(chat_id)?.is_some();
-    if federated_group && accepted.message.e2e.is_none() {
-        return Err(ApiError::bad_request(
-            "группа между узлами требует сквозного шифрования",
-        ));
-    }
     touch_presence(state, &me.id);
     if let Some(root_id) = accepted.message.thread_root_id.clone() {
         let count = state.db.comments_count(chat_id, &root_id)?;
