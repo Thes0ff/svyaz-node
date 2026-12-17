@@ -4,7 +4,7 @@
 
 use base64::Engine as _;
 use messeger_client_core::crypto::load_or_create_identity;
-use messeger_client_core::{ClientDb, Engine, EngineConfig, MessageView};
+use messeger_client_core::{Engine, EngineConfig, MessageView};
 use messeger_server::api::default_test_config;
 use messeger_server::spawn_test_server;
 use messeger_shared::{E2eEnvelope, MediaKind};
@@ -182,8 +182,9 @@ async fn group_message_and_media_are_readable_only_by_members() {
         "no wrapped key may be addressed to the outsider"
     );
 
-    let eve_db = ClientDb::open(eve_dir.path().join("client.db")).expect("eve db");
-    let eve_identity = load_or_create_identity(&eve_db).expect("eve identity");
+    // Load each persisted key from the account DB selected at login.
+    let eve_identity = load_or_create_identity(&eve.db()).expect("eve identity");
+    assert_eq!(eve_identity.public_b64(), eve.identity_public_key());
     assert!(
         eve_identity
             .decrypt(&envelope, chat_id, &eve_user.id, &eve.device_id())
@@ -192,8 +193,8 @@ async fn group_message_and_media_are_readable_only_by_members() {
     );
 
     // Sanity: a legitimate member can read the same envelope directly.
-    let bob_db = ClientDb::open(bob_dir.path().join("client.db")).expect("bob db");
-    let bob_identity = load_or_create_identity(&bob_db).expect("bob identity");
+    let bob_identity = load_or_create_identity(&bob.db()).expect("bob identity");
+    assert_eq!(bob_identity.public_b64(), bob.identity_public_key());
     let plain = bob_identity
         .decrypt(&envelope, chat_id, &bob_user.id, &bob.device_id())
         .expect("bob decrypts the envelope");

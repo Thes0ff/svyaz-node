@@ -820,8 +820,15 @@ impl ClientDb {
     // -- settings ---------------------------------------------------------
 
     fn settings_conn(&self, key: &str) -> MutexGuard<'_, Connection> {
-        if matches!(key, "user_id" | "username" | "known_own_devices")
-            || key.starts_with("escrow_")
+        if matches!(
+            key,
+            "user_id"
+                | "username"
+                | "known_own_devices"
+                | "identity_secret"
+                | "identity_public"
+                | "device_id"
+        ) || key.starts_with("escrow_")
             || key.starts_with("cas_refs:")
         {
             return self.conn();
@@ -847,6 +854,27 @@ impl ClientDb {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    pub(crate) fn set_key_pair(
+        &self,
+        secret: (&str, &str),
+        public: (&str, &str),
+        device_id: Option<&str>,
+    ) -> ClientDbResult<()> {
+        let mut conn = self.settings_conn(secret.0);
+        let tx = conn.transaction()?;
+        for (key, value) in [secret, public]
+            .into_iter()
+            .chain(device_id.map(|id| ("device_id", id)))
+        {
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

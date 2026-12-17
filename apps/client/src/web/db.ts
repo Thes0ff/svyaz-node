@@ -173,7 +173,7 @@ export class WebStore {
   }
 
   private scoped(key: string): boolean {
-    return /^(hidden_chat:|deleted_cursor:|escrow_|user$)/.test(key);
+    return /^(hidden_chat:|deleted_cursor:|escrow_|user$|identity_secret$|identity_public$|device_id$)/.test(key);
   }
 
   private async loadSettings(db: IDBDatabase): Promise<void> {
@@ -191,6 +191,23 @@ export class WebStore {
 
   getSetting(key: string): string | null {
     return this.settings.get(key) ?? null;
+  }
+
+  async legacyDevice(): Promise<[string | null, string | null, string | null]> {
+    const kv = this.profile.transaction(STORE_KV).objectStore(STORE_KV);
+    const read = async (key: string) => (await request(kv.get(key))) ?? null;
+    return Promise.all([read("identity_secret"), read("identity_public"), read("device_id")]);
+  }
+
+  async saveKeyPair(secret: string, publicKey: string, deviceId?: string): Promise<void> {
+    const entries = deviceId === undefined
+      ? [["identity_root_secret", secret], ["identity_root_public", publicKey]]
+      : [["identity_secret", secret], ["identity_public", publicKey], ["device_id", deviceId]];
+    const db = deviceId === undefined ? this.profile : this.db;
+    const tx = db.transaction(STORE_KV, "readwrite");
+    for (const [key, value] of entries) tx.objectStore(STORE_KV).put(value, key);
+    await transaction(tx);
+    for (const [key, value] of entries) this.settings.set(key, value);
   }
 
   async setSetting(key: string, value: string | null): Promise<void> {

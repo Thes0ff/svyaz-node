@@ -1186,8 +1186,7 @@ async fn import_account_snapshot(
 ) -> Result<AccountSnapshotData, String> {
     let engine = state.engine.clone();
     blocking(move || {
-        engine
-            .import_account_snapshot(&file, &password)
+        tauri::async_runtime::block_on(engine.import_account_snapshot(&file, &password))
             .map_err(err)
     })
     .await
@@ -1201,9 +1200,10 @@ async fn import_account_snapshot_with_recovery_key(
 ) -> Result<AccountSnapshotData, String> {
     let engine = state.engine.clone();
     blocking(move || {
-        engine
-            .import_account_snapshot_with_recovery_key(&file, &recovery_key)
-            .map_err(err)
+        tauri::async_runtime::block_on(
+            engine.import_account_snapshot_with_recovery_key(&file, &recovery_key),
+        )
+        .map_err(err)
     })
     .await
 }

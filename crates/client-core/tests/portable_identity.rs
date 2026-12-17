@@ -89,6 +89,7 @@ async fn account_snapshot_roundtrip_wrong_password_and_peer_hints() {
     assert!(
         fresh
             .import_account_snapshot(&snapshot_file, "wrong-password-123")
+            .await
             .is_err(),
         "a wrong password must be rejected"
     );
@@ -100,6 +101,7 @@ async fn account_snapshot_roundtrip_wrong_password_and_peer_hints() {
 
     let imported = fresh
         .import_account_snapshot(&snapshot_file, SNAPSHOT_PASSWORD)
+        .await
         .expect("import snapshot");
     assert_eq!(
         fresh.identity_root_public_key(),
@@ -166,6 +168,7 @@ async fn account_snapshot_roundtrip_wrong_password_and_peer_hints() {
     let hints_engine = engine(hints_dir.path(), "alice_hints", url.clone());
     let applied = hints_engine
         .apply_account_snapshot(crafted.clone())
+        .await
         .expect("apply crafted snapshot");
     assert_eq!(
         applied
@@ -194,9 +197,11 @@ async fn account_snapshot_roundtrip_wrong_password_and_peer_hints() {
     let recovery_engine = engine(recovery_dir.path(), "alice_recovery", url);
     assert!(recovery_engine
         .import_account_snapshot_with_recovery_key(&recovery_file, "WRONG-KEY")
+        .await
         .is_err());
     let imported_recovery = recovery_engine
         .import_account_snapshot_with_recovery_key(&recovery_file, &recovery_key)
+        .await
         .expect("import recovery snapshot");
     assert_eq!(
         recovery_engine.identity_root_public_key(),
@@ -251,6 +256,7 @@ async fn portable_identity_graceful_move_through_the_engine() {
     let fresh = engine(new_dir.path(), "alice_new", new_url.clone());
     fresh
         .import_account_snapshot(&snapshot_file, SNAPSHOT_PASSWORD)
+        .await
         .expect("import snapshot");
     assert_eq!(fresh.identity_root_public_key(), root_public);
     fresh

@@ -84,6 +84,7 @@ import type {
 import { Api, ApiFailure, isApiFailure } from "./api";
 import { WebStore, type StoredMessage, type StoredUpload } from "./db";
 import { historyName, readSession } from "./sessionScope";
+import { checkSnapshotRoot, loadPair } from "./identityKeys";
 import * as crypto from "./crypto";
 import { WsClient, type RawServerEvent } from "./ws";
 import { emitEvent } from "./events";
@@ -240,6 +241,7 @@ export class WebEngine {
   private nodeKey = "";
 
   private identity: Identity | null = null;
+  private importedDevice = false;
   private identityRoot: Identity | null = null;
   private deviceId = "";
   private deviceName = detectDeviceName();
@@ -272,47 +274,14 @@ export class WebEngine {
     await this.store.init();
     await crypto.initCrypto();
 
-    let secret = this.store.getSetting("identity_secret");
-    if (!secret) {
-      const fresh = await crypto.generateIdentity();
-      secret = fresh.secret_b64;
-      await this.store.setSetting("identity_secret", secret);
-    }
-    this.identity = { secret_b64: secret, public_b64: await crypto.derivePublic(secret) };
-
-    // Stage 4A: permanent portable Ed25519 identity root key. Older profiles
-    // get their root created lazily; a corrupted pair is replaced atomically.
-    let rootSecret = this.store.getSetting("identity_root_secret");
-    let rootPublic = this.store.getSetting("identity_root_public");
-    let rootValid = false;
-    if (rootSecret && rootPublic) {
-      try {
-        const derived = await crypto.deriveIdentityRootPublic(rootSecret);
-        if (derived.trim() === rootPublic.trim()) {
-          this.identityRoot = { secret_b64: rootSecret, public_b64: derived.trim() };
-          rootValid = true;
-        }
-      } catch {
-        /* regenerate below */
-      }
-    }
-    if (!rootValid) {
-      const freshRoot = await crypto.generateIdentityRoot();
-      await this.store.setSetting("identity_root_secret", freshRoot.secret_b64);
-      await this.store.setSetting("identity_root_public", freshRoot.public_b64);
-      this.identityRoot = {
-        secret_b64: freshRoot.secret_b64,
-        public_b64: freshRoot.public_b64,
-      };
-    }
-
-    let deviceId = this.store.getSetting("device_id");
-    if (!deviceId) {
-      deviceId = newId();
-      await this.store.setSetting("device_id", deviceId);
-      await this.store.setSetting("device_name", this.deviceName);
-    }
-    this.deviceId = deviceId;
+    // The persistent device belongs to the verified account's history DB.
+    this.identity = await crypto.generateIdentity();
+    this.deviceId = newId();
+    const rootPublic = this.store.getSetting("identity_root_public");
+    const root = await loadPair(this.store.getSetting("identity_root_secret"), rootPublic,
+      crypto.deriveIdentityRootPublic, crypto.generateIdentityRoot);
+    if (root.public_b64 !== rootPublic) await this.store.saveKeyPair(root.secret_b64, root.public_b64);
+    this.identityRoot = root;
     this.deviceName = this.store.getSetting("device_name") || this.deviceName;
 
     await this.store.setSetting("token", null); // unbound legacy token
@@ -556,19 +525,49 @@ export class WebEngine {
     return this.finishAuth(data);
   }
 
-  private async finishAuth(data: LoginResponseDto): Promise<UserDto> {
-    const url = this.api.base, key = this.nodeKey, userId = data.user.id;
+  private async openDevice(userId: string, recovered?: crypto.ImportedBackup): Promise<void> {
+    const url = this.api.base, key = this.nodeKey;
+    const saved = readSession(this.store.getSetting("session_v1"), url, key);
     await this.store.openHistory(historyName(url, key, userId));
     this.lifetime.signal.throwIfAborted();
+    if (recovered) {
+      await this.installIdentity(recovered.device_id, recovered.secret_b64, recovered.identity_root_secret, true);
+      return;
+    }
+    let secret = this.store.getSetting("identity_secret");
+    let publicKey = this.store.getSetting("identity_public");
+    let id = this.store.getSetting("device_id");
+    const empty = secret === null && publicKey === null && id === null;
+    const legacy = empty && saved?.userId === userId;
+    if (this.importedDevice || (empty && !legacy)) {
+      const pair = this.requireIdentity();
+      await this.store.saveKeyPair(pair.secret_b64, pair.public_b64, this.deviceId);
+      this.importedDevice = false;
+      return;
+    }
+    if (legacy) [secret, publicKey, id] = await this.store.legacyDevice();
+    if (!id?.trim() || !secret) throw new Error("Отсутствует ключ или идентификатор устройства");
+    const pair = await loadPair(secret, publicKey, crypto.derivePublic, crypto.generateIdentity);
+    if (legacy || publicKey !== pair.public_b64) await this.store.saveKeyPair(secret, pair.public_b64, id);
+    this.identity = pair;
+    this.deviceId = id;
+  }
+
+  private async finishAuth(data: LoginResponseDto, recovered?: crypto.ImportedBackup): Promise<UserDto> {
+    const url = this.api.base, key = this.nodeKey, userId = data.user.id;
+    const provisional = this.requireIdentity();
+    const imported = this.importedDevice || Boolean(recovered);
+    await this.openDevice(userId, recovered);
+    this.lifetime.signal.throwIfAborted();
+    this.api.token = data.token;
+    if (this.deviceId !== data.device_id || provisional !== this.identity) {
+      await this.rebindCurrentSession(this.deviceId, this.requireIdentity().public_b64);
+      this.lifetime.signal.throwIfAborted();
+    }
     await this.store.setSetting("session_v1", JSON.stringify({ url, key, userId, token: data.token }));
     await this.store.setSetting("pending_login_username", null);
     await this.store.setSetting("user", JSON.stringify(data.user));
     this.lifetime.signal.throwIfAborted();
-    this.api.token = data.token;
-    if (data.device_id && !this.store.getSetting("device_id")) {
-      this.deviceId = data.device_id;
-      await this.store.setSetting("device_id", data.device_id);
-    }
     this.me = data.user;
     // Stage 4A: lazily bind the portable identity root for older accounts;
     // an account already bound to another root is left untouched.
@@ -585,7 +584,7 @@ export class WebEngine {
     } catch (error) {
       this.emit({ type: "log", data: { message: `sync: ${errorText(error)}` } });
     }
-    if (adopted) await this.redecryptHistory();
+    if (imported || adopted) await this.redecryptHistory();
     await this.refreshBlockedUsers().catch(() => undefined);
     this.startWs();
     await this.uploadIdentityEscrow().catch(() => undefined);
@@ -613,9 +612,11 @@ export class WebEngine {
         await this.clearSession();
         return null;
       }
-      await this.store.openHistory(historyName(saved.url, saved.key, user.id));
+      const imported = this.importedDevice;
+      await this.openDevice(user.id);
       this.lifetime.signal.throwIfAborted();
       this.api.token = saved.token;
+      if (imported) await this.rebindCurrentSession(this.deviceId, this.requireIdentity().public_b64);
       this.me = user;
       await this.store.setSetting("user", JSON.stringify(user));
       await this.ensureIdentityBound().catch((error) => {
@@ -630,7 +631,7 @@ export class WebEngine {
       // the PWA was closed stayed invisible until the next manual login.
       void (async () => {
         const adopted = await this.adoptEscrowForHistory().catch(() => false);
-        if (adopted) await this.redecryptHistory();
+        if (imported || adopted) await this.redecryptHistory();
       })();
       this.catchUp("restore");
       this.resyncPush();
@@ -1288,8 +1289,11 @@ export class WebEngine {
   }
 
   private async uploadIdentityEscrow(): Promise<void> {
-    if (!this.api.token) return;
+    const token = this.api.token;
+    if (!token || !this.me) return;
     const status = await this.api.get<SecurityStatus>("/api/security/status").catch(() => null);
+    this.lifetime.signal.throwIfAborted();
+    if (token !== this.api.token) return;
     if (!status || status.backup_mode === "strict") return;
     const identity = this.requireIdentity();
     await this.api
@@ -1416,10 +1420,12 @@ export class WebEngine {
    * history that existed before it. Returns true when a new escrow was stored.
    */
   private async adoptEscrowForHistory(): Promise<boolean> {
+    const token = this.api.token;
+    if (!token || !this.me) return false;
     const backup = await this.api
       .get<{ device_id: string; identity_secret: string } | null>("/api/account/identity-backup")
       .catch(() => undefined);
-    if (backup === undefined) return false;
+    if (backup === undefined || this.lifetime.signal.aborted || this.api.token !== token) return false;
     if (!backup) {
       await this.forgetEscrow();
       return false;
@@ -2023,7 +2029,7 @@ export class WebEngine {
   // -- device key repair ---------------------------------------------------
 
   /** Re-send this device's E2E key when the earlier publication was lost. */
-  private async ensureDeviceKeyPublished(): Promise<void> {
+  private async ensureDeviceKeyPublished(required = false): Promise<void> {
     const identity = this.identity;
     if (!identity || !this.api.token) return;
     try {
@@ -2031,7 +2037,8 @@ export class WebEngine {
       const mine = devices.find((device) => device.device_id === this.deviceId);
       if (mine?.public_key?.trim() === identity.public_b64) return;
       await this.api.post("/api/auth/device-key", { public_key: identity.public_b64 });
-    } catch {
+    } catch (error) {
+      if (required) throw error;
       /* a failed repair must not block the session */
     }
   }
@@ -3796,38 +3803,58 @@ export class WebEngine {
     deviceId: string,
     secretB64: string,
     rootSecretB64: string | null = null,
+    recovering = false,
   ): Promise<void> {
     if (!deviceId.trim()) throw new Error("пустой идентификатор устройства");
     const publicB64 = await crypto.derivePublic(secretB64);
-    await this.store.setSetting("identity_secret", secretB64);
-    await this.store.setSetting("identity_public", publicB64);
-    await this.store.setSetting("device_id", deviceId);
+    const root = rootSecretB64 === null ? null : {
+      secret_b64: rootSecretB64, public_b64: await crypto.deriveIdentityRootPublic(rootSecretB64),
+    };
+    this.lifetime.signal.throwIfAborted();
+    if (this.me) {
+      await this.rebindCurrentSession(deviceId, publicB64);
+      this.lifetime.signal.throwIfAborted();
+      this.stopWs();
+    }
+    if (this.me || recovering) await this.store.saveKeyPair(secretB64, publicB64, deviceId);
+    else this.importedDevice = true;
     this.identity = { secret_b64: secretB64, public_b64: publicB64 };
     this.deviceId = deviceId;
-    if (rootSecretB64 !== null) {
-      const rootPublic = await crypto.deriveIdentityRootPublic(rootSecretB64);
-      await this.store.setSetting("identity_root_secret", rootSecretB64);
-      await this.store.setSetting("identity_root_public", rootPublic);
-      this.identityRoot = { secret_b64: rootSecretB64, public_b64: rootPublic };
+    if (root) {
+      await this.store.saveKeyPair(root.secret_b64, root.public_b64);
+      this.identityRoot = root;
+    }
+    await this.syncRestoredDevice();
+  }
+
+  private async syncRestoredDevice(): Promise<void> {
+    if (!this.me || !this.api.token) return;
+    try {
+      await this.ensureDeviceKeyPublished(true);
+    } finally {
+      this.lifetime.signal.throwIfAborted();
+      this.startWs();
+      this.catchUp("identity-import");
+      await this.redecryptHistory();
     }
   }
 
-  private async rebindCurrentSession(): Promise<void> {
-    const identity = this.requireIdentity();
+  private async rebindCurrentSession(deviceId: string, publicKey: string): Promise<void> {
     await this.api.post("/api/auth/rebind-device", {
-      device_id: this.deviceId,
+      device_id: deviceId,
       device_name: this.deviceName,
-      public_key: identity.public_b64,
+      public_key: publicKey,
     });
   }
 
   async restoreIdentityFromEscrow(): Promise<boolean> {
+    const token = this.api.token;
+    if (!this.me || !token) return false;
     const backup = await this.api.get<{ device_id: string; identity_secret: string } | null>(
       "/api/account/identity-backup",
     );
-    if (!backup) return false;
+    if (!backup || this.api.token !== token || this.lifetime.signal.aborted) return false;
     await this.installIdentity(backup.device_id, backup.identity_secret);
-    await this.rebindCurrentSession();
     return true;
   }
 
@@ -3843,17 +3870,11 @@ export class WebEngine {
       new_password: newPassword,
       device_name: this.deviceName,
     });
-    this.api.token = result.session.token;
-    let restored = false;
-    if (result.identity_backup) {
-      await this.installIdentity(
-        result.identity_backup.device_id,
-        result.identity_backup.identity_secret,
-      );
-      await this.rebindCurrentSession();
-      restored = true;
-    }
-    const user = await this.finishAuth(result.session);
+    const backup = result.identity_backup;
+    const restored = Boolean(backup);
+    const user = await this.finishAuth(result.session, backup ? {
+      device_id: backup.device_id, secret_b64: backup.identity_secret,
+    } : undefined);
     return { user, strict: result.strict, restored_identity: restored, new_recovery_key: null };
   }
 
@@ -3870,19 +3891,11 @@ export class WebEngine {
       new_password: newPassword,
       device_name: this.deviceName,
     });
-    this.api.token = result.session.token;
-    let restored = false;
-    if (result.wrapped_backup) {
-      const backup = await crypto.unwrapIdentityWithRecovery(recoveryKey.trim(), result.wrapped_backup);
-      await this.installIdentity(
-        backup.device_id,
-        backup.secret_b64,
-        backup.identity_root_secret ?? null,
-      );
-      await this.rebindCurrentSession();
-      restored = true;
-    }
-    const user = await this.finishAuth(result.session);
+    const backup = result.wrapped_backup
+      ? await crypto.unwrapIdentityWithRecovery(recoveryKey.trim(), result.wrapped_backup)
+      : undefined;
+    const restored = Boolean(backup);
+    const user = await this.finishAuth(result.session, backup);
     const newKey = await this.createRecoveryKey(newPassword).catch(() => null);
     return { user, strict: result.strict, restored_identity: restored, new_recovery_key: newKey };
   }
@@ -3902,19 +3915,7 @@ export class WebEngine {
 
   async importIdentityBackup(backup: string, password: string): Promise<string> {
     const imported = await crypto.importBackup(backup, password);
-    await this.store.setSetting("identity_secret", imported.secret_b64);
-    await this.store.setSetting("device_id", imported.device_id);
-    this.identity = {
-      secret_b64: imported.secret_b64,
-      public_b64: await crypto.derivePublic(imported.secret_b64),
-    };
-    this.deviceId = imported.device_id;
-    if (imported.identity_root_secret) {
-      const rootPublic = await crypto.deriveIdentityRootPublic(imported.identity_root_secret);
-      await this.store.setSetting("identity_root_secret", imported.identity_root_secret);
-      await this.store.setSetting("identity_root_public", rootPublic);
-      this.identityRoot = { secret_b64: imported.identity_root_secret, public_b64: rootPublic };
-    }
+    await this.installIdentity(imported.device_id, imported.secret_b64, imported.identity_root_secret);
     return imported.device_id;
   }
 
@@ -3992,14 +3993,11 @@ export class WebEngine {
     const node = await this.api
       .get<{ node_id?: string }>("/api/node/info")
       .catch(() => null);
-    let status: IdentityStatus | null = null;
-    try {
-      status = await this.identityStatus();
-    } catch {
-      status = null;
-    }
+    const status = await this.identityStatus();
     const root = this.requireIdentityRoot();
+    checkSnapshotRoot(status.identity_pubkey, root.public_b64);
     const identity = this.requireIdentity();
+    const deviceId = this.deviceId;
     const chats = this.store.listChats();
     const contacts: SnapshotContact[] = [];
     const snapshotChats: SnapshotChat[] = [];
@@ -4077,9 +4075,9 @@ export class WebEngine {
       old_username: me?.username ?? "",
       old_node_id: node?.node_id?.trim() ?? "",
       old_node_url: this.api.base,
-      device_id: this.deviceId,
+      device_id: deviceId,
       identity_secret: identity.secret_b64,
-      migration_seq: Math.max(status?.migration_seq ?? 0, 0),
+      migration_seq: Math.max(status.migration_seq ?? 0, 0),
       exported_at: nowMs(),
       contacts,
       chats: snapshotChats,
@@ -4101,10 +4099,12 @@ export class WebEngine {
   }
 
   async applyAccountSnapshot(snapshot: AccountSnapshotData): Promise<AccountSnapshotData> {
+    this.lifetime.signal.throwIfAborted();
     if (!snapshot.identity_root_secret || !snapshot.identity_root_secret.trim()) {
       throw new Error("в снимке нет корневого ключа личности");
     }
     const rootPublic = await crypto.deriveIdentityRootPublic(snapshot.identity_root_secret);
+    this.lifetime.signal.throwIfAborted();
     if (!snapshot.identity_pubkey || !snapshot.identity_pubkey.trim()) {
       snapshot.identity_pubkey = rootPublic;
     } else if (snapshot.identity_pubkey.trim() !== rootPublic) {
@@ -4117,9 +4117,9 @@ export class WebEngine {
         snapshot.identity_root_secret,
       );
     } else {
-      await this.store.setSetting("identity_root_secret", snapshot.identity_root_secret);
-      await this.store.setSetting("identity_root_public", rootPublic);
+      await this.store.saveKeyPair(snapshot.identity_root_secret, rootPublic);
       this.identityRoot = { secret_b64: snapshot.identity_root_secret, public_b64: rootPublic };
+      await this.syncRestoredDevice();
     }
     if (snapshot.old_username?.trim()) {
       await this.store.setSetting("migration_old_username", snapshot.old_username);

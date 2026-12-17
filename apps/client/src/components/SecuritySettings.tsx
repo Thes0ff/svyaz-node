@@ -1108,7 +1108,7 @@ function PortableIdentityCard({ onChangeNode }: { onChangeNode: () => void }) {
               {bindBusy ? "Привязываем…" : "Привязать личность"}
             </button>
           )}
-          <button type="button" className="ghost" onClick={() => setExportOpen(true)}>
+          <button type="button" className="ghost" disabled={boundOther} onClick={() => setExportOpen(true)}>
             Экспорт снимка
           </button>
           <button type="button" className="ghost" onClick={() => setImportOpen(true)}>
