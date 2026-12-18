@@ -659,7 +659,7 @@ fn decorate_chat(state: &AppState, chat: &mut ChatDto) {
 }
 
 /// Personal snapshot of one chat (direct chats are titled after the peer).
-fn chat_snapshot_for(state: &AppState, chat_id: &str, user_id: &str) -> Option<ChatDto> {
+pub(crate) fn chat_snapshot_for(state: &AppState, chat_id: &str, user_id: &str) -> Option<ChatDto> {
     let mut chat = state
         .db
         .chats_for_user(user_id)
@@ -921,6 +921,13 @@ fn resolve_send_target(
         }
         return Ok(SendTarget::Normal);
     }
+    if chat_id == crate::community::CHAT {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Новости Связи доступны только для чтения",
+        ));
+    }
     if is_official && encrypted {
         return Err(ApiError::bad_request(
             "официальный канал публикует открытые сообщения",
@@ -1080,6 +1087,7 @@ async fn node_info(
     let public = serde_json::json!({
         "registration_mode": policy.registration_mode,
         "guest_calls_enabled": policy.guest_calls_enabled,
+        "official_news_enabled": policy.official_news_enabled,
         "max_upload_mb": policy.max_upload_mb,
         "federation_policy": policy.federation_policy,
     });
@@ -11315,6 +11323,10 @@ async fn leave_chat(
     }
 
     let remaining = state.db.member_count(&chat_id)?;
+    // Keep the feed and its revision history even if every reader leaves.
+    if remaining == 0 && chat_id == crate::community::CHAT {
+        return Ok(Json(serde_json::json!({ "closed": false })));
+    }
     if remaining == 0 {
         // Nobody left: the owner first tells every remaining member node that
         // the group is gone (an empty member list makes their projection vanish

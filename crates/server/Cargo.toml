@@ -49,6 +49,7 @@ sha1 = "0.10"
 chacha20poly1305 = { workspace = true }
 hkdf = { workspace = true }
 rand = { workspace = true }
+zeroize = { workspace = true }
 # Streaming release downloads without buffering 200 MB in RAM.
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 # Blind APNs delivery: pure-Rust P-256 ECDSA + HTTP/2, no OpenSSL.

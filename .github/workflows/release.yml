@@ -360,6 +360,7 @@ jobs:
           pattern: "*"
       - name: Write SHA256SUMS.txt
         run: |
+          cp install.sh dist/install.sh
           cd dist
           files=$(find . -maxdepth 1 -type f ! -name SHA256SUMS.txt ! -name latest.json -printf '%f\n' | sort)
           test -n "$files"

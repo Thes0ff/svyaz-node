@@ -35,6 +35,9 @@ fn main() -> Result<()> {
         .with_ansi(true)
         .init();
 
+    if messeger_server::community::cli(std::env::args().skip(1))? {
+        return Ok(());
+    }
     let Some(cli) = parse_args()? else {
         return Ok(());
     };

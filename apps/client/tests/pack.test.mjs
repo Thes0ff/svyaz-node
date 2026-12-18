@@ -1,5 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+
+test("official news switch defaults on and preserves both choices", () => {
+  const ui = readFileSync(new URL("../src/components/SettingsScreen.tsx", import.meta.url), "utf8");
+  assert.match(ui, /checked=\{pack.policies.official_news_enabled\}[\s\S]{0,250}official_news_enabled: checked[\s\S]{0,60}Получать официальные новости Связи/);
+  assert.equal(normalizePack({}).policies.official_news_enabled, true);
+  for (const enabled of [false, true]) {
+    const pack = normalizePack({ policies: { official_news_enabled: enabled } });
+    assert.equal(pack.policies.official_news_enabled, enabled);
+  }
+});
 import {
   PACK_PRESETS,
   applyPackPreset,
@@ -37,7 +48,7 @@ test("normalizes every full policy field and preserves unlimited values", () => 
     federation_policy: "blocklist", media_retention_days: null, max_users: null,
   } });
   assert.deepEqual(pack.policies, {
-    registration_mode: "closed", guest_calls_enabled: false, max_upload_mb: 200,
+    registration_mode: "closed", guest_calls_enabled: false, official_news_enabled: true, max_upload_mb: 200,
     federation_policy: "blocklist", media_retention_days: null, max_users: null,
   });
 });

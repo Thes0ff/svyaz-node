@@ -11,6 +11,7 @@ pub mod blob_store;
 pub mod bridge;
 pub mod call;
 pub mod callpush;
+pub mod community;
 pub mod db;
 pub mod download_page;
 pub mod dpi;
@@ -898,6 +899,7 @@ pub async fn run(config: ServerConfig) -> Result<()> {
     federation::spawn(state.clone());
     federation::spawn_directory_sync(state.clone());
     network::spawn(state.clone());
+    tokio::spawn(community::run(state.clone()));
     tokio::spawn(bridge::manage(state.clone(), app.clone()));
     axum::serve(
         listener,

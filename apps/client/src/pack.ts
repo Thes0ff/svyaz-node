@@ -11,6 +11,7 @@ export interface Branding {
 export interface PublicPolicies {
   registration_mode: "open" | "invite_only" | "closed";
   guest_calls_enabled: boolean;
+  official_news_enabled: boolean;
   max_upload_mb: number;
   federation_policy: "open" | "allowlist" | "blocklist" | "disabled";
 }
@@ -66,22 +67,22 @@ export const PACK_PRESETS = [
   {
     id: "private", label: "Семейный / личный", preview: "Приглашения · небольшие лимиты · гостевые звонки",
     legal: { require_acceptance: false },
-    policies: { registration_mode: "invite_only", guest_calls_enabled: true, max_upload_mb: 25, media_retention_days: 90, max_users: 20, federation_policy: "disabled" },
+    policies: { registration_mode: "invite_only", guest_calls_enabled: true, official_news_enabled: true, max_upload_mb: 25, media_retention_days: 90, max_users: 20, federation_policy: "disabled" },
   },
   {
     id: "community", label: "Игровое сообщество", preview: "Открытая или приглашённая регистрация · увеличенная загрузка · гостевые звонки",
     legal: { require_acceptance: false },
-    policies: { registration_mode: "invite_only", guest_calls_enabled: true, max_upload_mb: 100, media_retention_days: 180, max_users: 500, federation_policy: "allowlist" },
+    policies: { registration_mode: "invite_only", guest_calls_enabled: true, official_news_enabled: true, max_upload_mb: 100, media_retention_days: 180, max_users: 500, federation_policy: "allowlist" },
   },
   {
     id: "open", label: "Публичный узел", preview: "Открытая регистрация · ограниченная загрузка и хранение · открытая федерация · согласие с документами",
     legal: { require_acceptance: true },
-    policies: { registration_mode: "open", guest_calls_enabled: false, max_upload_mb: 25, media_retention_days: 30, max_users: null, federation_policy: "open" },
+    policies: { registration_mode: "open", guest_calls_enabled: false, official_news_enabled: true, max_upload_mb: 25, media_retention_days: 30, max_users: null, federation_policy: "open" },
   },
 ] as const;
 
 const DEFAULT_POLICIES: Policies = {
-  registration_mode: "invite_only", guest_calls_enabled: true, max_upload_mb: 25,
+  registration_mode: "invite_only", guest_calls_enabled: true, official_news_enabled: true, max_upload_mb: 25,
   media_retention_days: 90, max_users: 20, federation_policy: "disabled",
 };
 
@@ -113,6 +114,7 @@ export function normalizePack(value: unknown): Pack {
   return {
     policies: {
       registration_mode: registration,
+      official_news_enabled: p.official_news_enabled !== false,
       guest_calls_enabled: p.guest_calls_enabled === undefined ? DEFAULT_POLICIES.guest_calls_enabled : p.guest_calls_enabled === true,
       max_upload_mb: typeof p.max_upload_mb === "number" && Number.isFinite(p.max_upload_mb) ? Math.max(1, Math.min(200, p.max_upload_mb)) : DEFAULT_POLICIES.max_upload_mb,
       federation_policy: federation,

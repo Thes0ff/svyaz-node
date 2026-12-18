@@ -759,6 +759,22 @@ impl Db {
         // never able to log in) so chats, members, devices and messages keep
         // working unchanged. The registry below maps the remote identity to it.
         ensure_column(&conn, "users", "remote_node_id", "TEXT")?;
+        // is_official: 1 = local announcements (legacy), 2 = signed community feed.
+        // NULL message_id records history skipped on initial subscription.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS community_posts (
+                external_id TEXT PRIMARY KEY,
+                external_revision INTEGER NOT NULL,
+                message_id TEXT UNIQUE REFERENCES messages(id) ON DELETE SET NULL
+             );
+             CREATE TRIGGER IF NOT EXISTS community_enroll AFTER INSERT ON users
+             WHEN NEW.remote_node_id IS NULL BEGIN
+                INSERT OR IGNORE INTO chat_members(chat_id,user_id,joined_at,role,last_read_seq)
+                SELECT id, NEW.id, NEW.created_at, 'member',
+                       COALESCE((SELECT MAX(seq) FROM messages WHERE chat_id=chats.id),0)
+                FROM chats WHERE is_official=2;
+             END;",
+        )?;
         ensure_column(&conn, "media_blobs", "remote_node_id", "TEXT")?;
         ensure_column(&conn, "media_blobs", "remote_media_id", "TEXT")?;
         ensure_column(&conn, "media_blobs", "remote_blake3", "TEXT")?;
@@ -4777,7 +4793,7 @@ impl Db {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn insert_thread_message_tx(
+    pub(crate) fn insert_thread_message_tx(
         tx: &Connection,
         id: &str,
         chat_id: &str,
@@ -5612,7 +5628,7 @@ impl Db {
         };
         conn.execute(
             "INSERT OR IGNORE INTO chat_members (chat_id, user_id, joined_at, role)
-             SELECT ?1, id, ?2, 'member' FROM users",
+             SELECT ?1, id, ?2, 'member' FROM users WHERE id <> 'system:community'",
             params![chat_id, now_ms()],
         )?;
         Ok(chat_id)

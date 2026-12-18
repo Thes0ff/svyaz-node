@@ -13,9 +13,15 @@ pub struct Policies {
     pub registration_mode: String,
     pub federation_policy: String,
     pub guest_calls_enabled: bool,
+    #[serde(default = "news_default")]
+    pub official_news_enabled: bool,
     pub max_upload_mb: u32,
     pub max_users: Option<u32>,
     pub media_retention_days: Option<u32>,
+}
+
+fn news_default() -> bool {
+    true
 }
 
 impl Policies {
@@ -357,6 +363,7 @@ pub(crate) fn current(conn: &Connection, config: &ServerConfig) -> DbResult<Poli
         }
         .into(),
         guest_calls_enabled: true,
+        official_news_enabled: true,
         max_upload_mb: (MAX_MEDIA_BYTES >> 20) as u32,
         max_users: None,
         media_retention_days: None,
