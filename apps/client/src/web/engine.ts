@@ -92,7 +92,7 @@ import { diag } from "../diagnostics";
 import { sliceAround } from "../messageJump";
 
 const PROTOCOL_VERSION = 2;
-const APP_VERSION = "0.6.4";
+const APP_VERSION = "0.6.5";
 
 /** Call-related error codes (stage 3B); the PWA resets its call UI on them. */
 const CALL_ERROR_CODES = new Set([

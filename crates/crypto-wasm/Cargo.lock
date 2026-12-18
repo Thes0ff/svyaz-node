@@ -490,7 +490,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "messeger-crypto"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "argon2",
  "base64",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-crypto-wasm"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "base64",
  "getrandom 0.2.17",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-media-sanitize"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "image",
  "thiserror",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-shared"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "serde",
  "serde_json",
