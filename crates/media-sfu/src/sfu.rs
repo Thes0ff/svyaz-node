@@ -363,6 +363,13 @@ impl SfuHandle {
             .unwrap_or_default()
     }
 
+    pub fn active_room_count(&self) -> usize {
+        self.rooms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
     pub fn room(&self, chat_id: &str) -> Option<RoomSnapshot> {
         self.rooms
             .lock()

@@ -193,6 +193,18 @@ export function parseUpdateManifest(raw: unknown, options: { allowHttp?: boolean
   return { version, notes, pub_date: pubDate, platforms, server, android };
 }
 
+// The admin endpoint returns the server section of the node's configured feed.
+export function serverUpdateForAdmin(
+  feed: { server: Pick<ManifestAsset, "version" | "notes"> | null } | null,
+  nodeVersion: string,
+  role: "admin" | "user",
+) {
+  const current = parseManifestVersion(nodeVersion);
+  const version = parseManifestVersion(feed?.server?.version);
+  if (role !== "admin" || !current || !version || compareVersions(version, current) <= 0) return null;
+  return { version, notes: feed?.server?.notes ?? "" };
+}
+
 /** Pick the asset for a target: `desktop`, `android` or `server`. */
 export function pickManifestAsset(
   manifest: UpdateManifest,

@@ -21,6 +21,7 @@ fn install(scenario: &str) {
     };
     let sandbox = r#"
 OPT_DIR="$PWD/opt" ENV_DIR="$PWD/etc" UNIT_FILE="$PWD/unit"
+UPDATER_BIN="$PWD/bin/svyaz-update"
 BINARY="$OPT_DIR/server" WEB_DIR="$OPT_DIR/web" ENV_FILE="$ENV_DIR/server.env"
 DATA_DIR="$PWD/default" TMP_BIN="$PWD/new" TMP_WEB="$PWD/web.tar.gz"
 mkdir -p "$WEB_DIR" "$ENV_DIR" "$PWD/custom path" release
@@ -53,6 +54,13 @@ if [[ $SCENARIO == corrupt ]]; then echo broken > "$TMP_WEB"; fi
     let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
     if scenario == "success" {
         assert!(status.success());
+        for file in [
+            "bin/svyaz-update",
+            "svyaz-update.service",
+            "svyaz-update.timer",
+        ] {
+            assert!(!read(file).is_empty());
+        }
         assert!(read("unit").contains("custom path"));
         assert!(read("etc/server.env").contains("custom path"));
         assert_eq!(read("opt/web/index.html").trim(), "new");

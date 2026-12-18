@@ -41,9 +41,11 @@ import {
   isSafeUpdateUrl,
   parseUpdateManifest,
   resolveAppUpdate,
+  serverUpdateForAdmin,
   type AppUpdateInfo,
 } from "../updateFeed";
 import { openExternal } from "../links";
+import { localServerStatus } from "../localServer";
 import { isWindowsDesktop } from "../windowsDesktop"
 import type { PinnedNode } from "../nodeSetup";;
 import { DEFAULT_BRANDING, DEFAULT_LEGAL, PACK_PRESETS, applyPackPreset, normalizePack, presetRequiresLegal, type LegalDocs, type Pack, type FederationRule } from "../pack";
@@ -1129,7 +1131,9 @@ function AdminAccess({ meId }: { meId: string | null }) {
   );
 }
 
-function AdminNodePack() {
+function AdminNodePack({ platform, role }: { platform: string; role: "admin" | "user" }) {
+  const [sidecar, setSidecar] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [pack, setPack] = useState<Pack>(() => normalizePack(null));
   const [target, setTarget] = useState("");
   const [ruleType, setRuleType] = useState<"allow" | "block">("allow");
@@ -1171,14 +1175,25 @@ function AdminNodePack() {
     setUpdateError(null);
     setNodeUpdate(null);
     try {
-      setNodeUpdate(await stage5<NodeUpdateCheck>("GET", "/api/admin/update-check"));
+      setCopied(false);
+      const [update, node, local] = await Promise.all([
+        stage5<NodeUpdateCheck>("GET", "/api/admin/update-check"),
+        stage5<{ version: string; node_id: string }>("GET", "/api/node/info"),
+        isWindowsDesktop(platform) ? localServerStatus().catch(() => null) : null,
+      ]);
+      setSidecar(Boolean(local?.running && node.node_id && node.node_id === local.node_id));
+      setNodeUpdate({ ...update, current_version: node.version });
     } catch (err) {
       setUpdateError(errorMessage(err));
     } finally {
       setUpdateBusy(false);
     }
-  }, []);
+  }, [platform]);
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => { if (platform && role === "admin") void checkNodeUpdate(); }, [checkNodeUpdate, platform, role]);
+  const notice = serverUpdateForAdmin(nodeUpdate && {
+    server: { version: nodeUpdate.latest_version, notes: nodeUpdate.notes ?? "" },
+  }, nodeUpdate?.current_version ?? "", role);
 
   function updateBrand(key: keyof typeof DEFAULT_BRANDING, value: string) {
     setPack((current) => ({ ...current, branding: { ...current.branding, [key]: value } }));
@@ -1311,18 +1326,25 @@ function AdminNodePack() {
     </div>
     <div className="admin-users"><div className="setting-title">Обновления узла</div>
       <p className="muted small">
-        Проверка выполняется только по кнопке: узел один раз читает манифест релизов
-        и сравнивает его со своей версией. Фоновых запросов нет.
+        При открытии настроек узел проверяет свою ленту релизов.
       </p>
       <button className="ghost" type="button" disabled={updateBusy} onClick={() => void checkNodeUpdate()}>
         {updateBusy ? "Проверяем…" : "Проверить обновления узла"}
       </button>
       {nodeUpdate && (
         <div className="muted small" style={{ marginTop: 8 }}>
-          {nodeUpdate.update_available
-            ? `Доступна версия ${nodeUpdate.latest_version} (у вас ${nodeUpdate.current_version}).`
-            : `Узел обновлён: ${nodeUpdate.current_version}.`}
-          {nodeUpdate.notes ? ` ${nodeUpdate.notes}` : ""}
+          {notice ? <>
+            <strong>Доступно обновление сервера v{notice.version}</strong>
+            {notice.notes && <p>{notice.notes}</p>}
+            {sidecar ? <p>Чтобы обновить локальный узел, обновите приложение «Связь».</p> : (
+              <button className="ghost small-btn" type="button" onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText("sudo svyaz-update");
+                  setCopied(true);
+                } catch { setUpdateError("Скопируйте команду вручную: sudo svyaz-update"); }
+              }}>{copied ? "Команда скопирована" : "Скопировать sudo svyaz-update"}</button>
+            )}
+          </> : `Узел обновлён: ${nodeUpdate.current_version}.`}
           {nodeUpdate.sha256 ? ` · sha256 ${nodeUpdate.sha256.slice(0, 12)}…` : ""}
           {nodeUpdate.release_url && (
             <button className="ghost small-btn" type="button" onClick={() => void openExternal(nodeUpdate.release_url as string, setUpdateError)}>
@@ -2397,7 +2419,7 @@ export default function SettingsScreen({
         <>
           <h3 className="section-title">Приглашения и доступ</h3>
           <DirectoryNodeCard />
-          <AdminNodePack />
+          <AdminNodePack platform={platform} role={me.is_server_admin ? "admin" : "user"} />
           <MediaStorageCard />
           <BridgeSettings />
           <AdminAccess meId={me?.id ?? null} />

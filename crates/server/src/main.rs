@@ -28,7 +28,12 @@ struct Cli {
     print_setup: bool,
 }
 
+mod release;
+
 fn main() -> Result<()> {
+    if release::cli(std::env::args().skip(1))? {
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_target(false)
         .with_level(true)
@@ -168,6 +173,9 @@ fn print_help() {
          \x20 svyaz-server --bridge-upstream-url <URL>  HTTPS-адрес моста\n\
          \x20 svyaz-server --setup-info-file <PATH>\n\
          \x20                               писать состояние первого запуска в JSON\n\
+         \x20 svyaz-server release-keygen --out PATH\n\
+         \x20 svyaz-server release-sign (--key-env NAME | --key PATH) --file PATH --out PATH\n\
+         \x20 svyaz-server release-verify --file PATH --sig PATH\n\
          \x20 svyaz-server --version           версия сервера\n\
          \x20 svyaz-server --help              эта справка\n\
          \n\

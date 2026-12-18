@@ -78,7 +78,7 @@ const manifest = {
 };
 
 const server = pick("svyaz-server-linux-x86_64");
-if (server) manifest.server = asset(server, "svyaz-server для Linux x86_64");
+if (server) manifest.server = { ...asset(server, manifest.notes), auto_update: true };
 
 const android = pick(".apk");
 if (android) manifest.android = asset(android, "Android APK (arm64)");

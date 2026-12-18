@@ -358,19 +358,31 @@ jobs:
           path: dist
           merge-multiple: true
           pattern: "*"
-      - name: Write SHA256SUMS.txt
-        run: |
-          cp install.sh dist/install.sh
-          cd dist
-          files=$(find . -maxdepth 1 -type f ! -name SHA256SUMS.txt ! -name latest.json -printf '%f\n' | sort)
-          test -n "$files"
-          sha256sum $files > SHA256SUMS.txt
-          cat SHA256SUMS.txt
       - name: Write latest.json
         env:
           REPO: ${{ github.repository }}
           VERSION: ${{ github.ref_name }}
         run: node scripts/release-manifest.mjs dist
+      - name: Write SHA256SUMS.txt
+        run: |
+          cmp install.sh deploy/install.sh
+          bash deploy/test-update.sh
+          cp install.sh deploy/svyaz-update.sh dist/
+          cd dist
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Sign server checksums when configured
+        env:
+          SVYAZ_SERVER_SIGNING_KEY: ${{ secrets.SVYAZ_SERVER_SIGNING_KEY }}
+        working-directory: dist
+        run: |
+          if [ -n "$SVYAZ_SERVER_SIGNING_KEY" ]; then
+            chmod +x svyaz-server-linux-x86_64
+            ./svyaz-server-linux-x86_64 release-sign --key-env SVYAZ_SERVER_SIGNING_KEY \
+              --file SHA256SUMS.txt --out SHA256SUMS.txt.sig
+            unset SVYAZ_SERVER_SIGNING_KEY
+            ./svyaz-server-linux-x86_64 release-verify --file SHA256SUMS.txt --sig SHA256SUMS.txt.sig
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: svyaz-release

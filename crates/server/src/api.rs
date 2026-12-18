@@ -83,6 +83,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let big_limit = (MAX_MEDIA_BYTES as usize) + 2 * 1024 * 1024;
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/node/active-calls", get(active_calls))
         .route("/api/server-info", get(server_info))
         .route("/api/node/info", get(node_info))
         .route("/api/node/local-network", get(node_local_network))
@@ -991,6 +992,52 @@ fn broadcast_thread_update(state: &AppState, chat_id: &str, root_message_id: &st
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
+
+fn direct_loopback(peer: SocketAddr, headers: &HeaderMap) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    // Bridge requests carry a synthetic ConnectInfo with port zero.
+    peer.port() != 0
+        && (peer.ip() == Ipv4Addr::LOCALHOST || peer.ip() == Ipv6Addr::LOCALHOST)
+        && !headers.keys().any(|name| {
+            let name = name.as_str();
+            name.starts_with("x-forwarded")
+                || matches!(name, "forwarded" | "via" | "x-real-ip" | "cf-connecting-ip")
+        })
+}
+
+async fn active_calls(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !direct_loopback(peer, &headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let rooms = state
+        .media
+        .as_ref()
+        .and_then(|media| media.sfu())
+        .map_or(0, |sfu| sfu.active_room_count());
+    Ok(Json(serde_json::json!({
+        "active_calls": state.calls.active_count() + rooms + state.federated_calls.active_room_count()
+    })))
+}
+
+#[test]
+fn active_calls_loopback_only() {
+    let mut headers = HeaderMap::new();
+    let local = "127.0.0.1:1234".parse().unwrap();
+    assert!(direct_loopback(local, &headers));
+    assert!(!direct_loopback("127.0.0.1:0".parse().unwrap(), &headers));
+    assert!(direct_loopback("[::1]:1".parse().unwrap(), &headers));
+    assert!(!direct_loopback("127.0.0.2:1".parse().unwrap(), &headers));
+    assert!(!direct_loopback("192.0.2.1:1".parse().unwrap(), &headers));
+    for name in ["x-forwarded-for", "forwarded", "x-real-ip", "via"] {
+        headers.clear();
+        headers.insert(name, HeaderValue::from_static("127.0.0.1"));
+        assert!(!direct_loopback(local, &headers));
+    }
+}
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let gc = state.config.clone();

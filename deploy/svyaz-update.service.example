@@ -1,0 +1,9 @@
+[Unit]
+Description=Svyaz server update
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/svyaz-update --auto
+PrivateTmp=true

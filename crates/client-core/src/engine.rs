@@ -3414,6 +3414,7 @@ impl Engine {
         let allowed = match (method, segments.as_slice()) {
             ("GET" | "PATCH", ["", "api", "admin", "policies" | "branding" | "legal"])
             | ("GET", ["", "api", "admin", "update-check"])
+            | ("GET", ["", "api", "node", "info"])
             | ("GET" | "POST" | "DELETE", ["", "api", "admin", "federation", "rules"])
             | ("GET", ["", "api", "admin", "pack", "export"])
             | (

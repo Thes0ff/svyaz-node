@@ -16,9 +16,22 @@ import {
   pickManifestAsset,
   platformKeys,
   resolveAppUpdate,
+  serverUpdateForAdmin,
 } from "../src/updateFeed.ts";
 
 const SHA = "a".repeat(64);
+
+test("server update uses connected node version and admin role", () => {
+  const feed = parseUpdateManifest(manifest({
+    version: "0.6.1", notes: "Fix",
+    server: { version: "0.6.10", url: "https://updates.example.org/server", sha256: SHA },
+  }));
+  assert.deepEqual(serverUpdateForAdmin(feed, "0.6.9", "admin"), { version: "0.6.10", notes: "Fix" });
+  assert.equal(serverUpdateForAdmin(feed, "0.6.9", "user"), null);
+  assert.equal(serverUpdateForAdmin(feed, "0.6.10", "admin"), null);
+  assert.equal(serverUpdateForAdmin(feed, "0.7.0", "admin"), null);
+  assert.equal(serverUpdateForAdmin(feed, "", "admin"), null);
+});
 
 test("Android 0.6.2 → 0.6.3: both update links reach ACTION_VIEW and report failures", async () => {
   const stub = `export async function invoke(cmd, args) {

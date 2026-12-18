@@ -51,6 +51,15 @@ impl FederatedCallState {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub fn active_room_count(&self) -> usize {
+        self.lock()
+            .sessions
+            .keys()
+            .map(|(chat, _)| chat)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
     /// Remember which local socket represents one device in a remote SFU room.
     pub fn register(&self, chat_id: &str, device_id: &str, session_id: &str) {
         let key = (chat_id.to_string(), device_id.to_string());
