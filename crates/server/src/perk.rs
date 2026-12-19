@@ -1,4 +1,4 @@
-//! Offline cosmetics. Sign the literal ASCII prefix and encoded payload, including the dot.
+﻿//! Offline cosmetics. Sign the literal ASCII prefix and encoded payload, including the dot.
 use anyhow::{ensure, Context, Result};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{env, fs, io::Write};
 use zeroize::Zeroizing;
 
-const PERK_SIGNING_PUBKEY_B64: &str = "";
+const PERK_SIGNING_PUBKEY_B64: &str = "Gv9SGXA63bxTTq76+t/RbhZxADdySOn/WQFI3+e/GLk=";
 const PREFIX: &str = "svyaz-perk-1.";
 
 #[derive(Serialize, Deserialize)]
