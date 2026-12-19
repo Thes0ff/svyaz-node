@@ -117,7 +117,7 @@ cleanup() {
     if [ -n "${stage}" ]; then rm -rf -- "${stage}"; fi
   done
 }
-trap cleanup EXIT
+trap 'cleanup 9>&-' EXIT
 
 [ "$(id -u)" -eq 0 ] || die "запустите через sudo"
 
@@ -168,6 +168,8 @@ done
 
 exec 9>/run/svyaz-update.lock
 flock -n 9 || die "Уже выполняется установка или обновление"
+# Bash retains the lock on a saved close-on-exec descriptor for this block.
+{
 if [[ $AUTO_UPDATE == keep && -t 0 ]]; then
   read -r -p "Включить ночные обновления узла? [Y/n] " answer || answer=keep
   case "$answer" in
@@ -623,6 +625,10 @@ main() {
   elif [[ $# != 0 ]]; then die "Использование: svyaz-update [--auto]"; fi
   exec 9>/run/svyaz-update.lock
   flock -n 9 || die "Уже выполняется установка или обновление"
+  update_locked 9>&-
+}
+
+update_locked() {
   command -v python3 >/dev/null || die "Установите python3"
   layout=svyaz-node unit=svyaz-node.service
   if [[ ! -x /opt/svyaz-node/svyaz-server ]]; then layout=svyaz unit=svyaz-server.service; fi
@@ -641,7 +647,7 @@ main() {
   valid_version "$current" || die "Неизвестная версия сервера"
   stage='' switching=0 db_changed=0
   tmp=$(mktemp -d)
-  trap cleanup EXIT
+  trap 'cleanup 9>&-' EXIT
   trap 'exit 1' INT TERM HUP
   cd "$tmp"
   feed=${SVYAZ_RELEASE_URL:-${SVYAZ_REPO_URL:-https://github.com/Thes0ff/svyaz-node}/releases/latest/download}
@@ -984,3 +990,4 @@ say "  SFU/TURN внешний IP: ${EXTERNAL_IP}"
 say ""
 say "Порты уже открыты в ufw (если он активен). Не забудьте открыть их и в фаерволе провайдера."
 say "Автобэкапы, мониторинг VPS и Админ-пак — наш Boosty: https://boosty.to/svyaznode"
+} 9>&-

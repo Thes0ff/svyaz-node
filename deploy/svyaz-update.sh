@@ -119,6 +119,10 @@ main() {
   elif [[ $# != 0 ]]; then die "Использование: svyaz-update [--auto]"; fi
   exec 9>/run/svyaz-update.lock
   flock -n 9 || die "Уже выполняется установка или обновление"
+  update_locked 9>&-
+}
+
+update_locked() {
   command -v python3 >/dev/null || die "Установите python3"
   layout=svyaz-node unit=svyaz-node.service
   if [[ ! -x /opt/svyaz-node/svyaz-server ]]; then layout=svyaz unit=svyaz-server.service; fi
@@ -137,7 +141,7 @@ main() {
   valid_version "$current" || die "Неизвестная версия сервера"
   stage='' switching=0 db_changed=0
   tmp=$(mktemp -d)
-  trap cleanup EXIT
+  trap 'cleanup 9>&-' EXIT
   trap 'exit 1' INT TERM HUP
   cd "$tmp"
   feed=${SVYAZ_RELEASE_URL:-${SVYAZ_REPO_URL:-https://github.com/Thes0ff/svyaz-node}/releases/latest/download}

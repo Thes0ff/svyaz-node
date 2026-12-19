@@ -8,10 +8,10 @@
  *  - focus/open the app on notification tap.
  */
 
-const VERSION = "svyaz-node-0.6.5";
+const VERSION = "svyaz-node-0.6.6";
 const SHELL_CACHE = `${VERSION}-shell`;
 const ASSET_CACHE = `${VERSION}-assets`;
-const SHELL_FILES = ["/", "/manifest.webmanifest", "/icons/icon-192.png?v=0.6.5"];
+const SHELL_FILES = ["/", "/manifest.webmanifest", "/icons/icon-192.png?v=0.6.6"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -162,8 +162,8 @@ self.addEventListener("push", (event) => {
     typeof data.tag === "string" && data.tag ? data.tag : isCall && callId ? `call-${callId}` : chatId || kind;
   const options = {
     body,
-    icon: "/icons/icon-192.png?v=0.6.5",
-    badge: "/icons/icon-192.png?v=0.6.5",
+    icon: "/icons/icon-192.png?v=0.6.6",
+    badge: "/icons/icon-192.png?v=0.6.6",
     tag,
     renotify: true,
     requireInteraction: isCall,
