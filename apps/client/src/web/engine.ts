@@ -1936,6 +1936,8 @@ export class WebEngine {
         });
       }
       members.push({
+        perk_tier: key.perk_tier,
+        perk_expires_at: key.perk_expires_at,
         user_id: key.user_id,
         username: key.username,
         fingerprint: key.public_key ? await crypto.fingerprint(key.public_key).catch(() => null) : null,
@@ -3534,6 +3536,8 @@ export class WebEngine {
       for (const key of keys) {
         if (key.user_id === me.id || out.some((c) => c.user_id === key.user_id)) continue;
         out.push({
+          perk_tier: key.perk_tier,
+          perk_expires_at: key.perk_expires_at,
           user_id: key.user_id,
           username: key.username,
           display_name: key.display_name,

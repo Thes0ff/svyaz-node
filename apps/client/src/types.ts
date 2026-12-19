@@ -1,6 +1,11 @@
 // Wire types mirroring the Rust DTOs (serde, snake_case).
 
-export interface UserDto {
+export interface Perk {
+  perk_tier?: "spark" | "beacon" | "architect";
+  perk_expires_at?: number | null;
+}
+
+export interface UserDto extends Perk {
   id: string;
   username: string;
   display_name: string;
@@ -13,8 +18,6 @@ export interface UserDto {
   read_receipts_enabled?: boolean;
   discoverable?: boolean;
   dm_privacy?: string;
-  perk_tier?: "spark" | "beacon" | "architect";
-  perk_expires_at?: number;
   /** Node legal documents accepted by this account (`0` = never). */
   legal_accepted_version?: number;
   legal_accepted_at?: number | null;
@@ -62,7 +65,7 @@ export interface FederatedUserInfo {
 }
 
 /** One row of `GET /api/users/search` — never carries secrets. */
-export interface UserSearchResult {
+export interface UserSearchResult extends Perk {
   user_id: string;
   username: string;
   display_name: string;
@@ -462,7 +465,7 @@ export interface E2eDeviceInfo {
   is_me: boolean;
 }
 
-export interface E2eMemberInfo {
+export interface E2eMemberInfo extends Perk {
   user_id: string;
   username: string;
   fingerprint: string | null;

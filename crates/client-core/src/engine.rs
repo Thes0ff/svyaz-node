@@ -584,6 +584,10 @@ pub struct E2eMemberInfo {
     pub avatar_id: Option<String>,
     #[serde(default)]
     pub avatar_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perk_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perk_expires_at: Option<i64>,
 }
 
 /// Header data for the `🔒 E2E` panel: own + peer key fingerprints.
@@ -3770,6 +3774,8 @@ impl Engine {
                     avatar_hash: key.avatar_hash,
                     node_id: None,
                     node_name: None,
+                    perk_tier: key.perk_tier,
+                    perk_expires_at: key.perk_expires_at,
                 });
                 if out.len() >= limit {
                     break;
@@ -4422,6 +4428,12 @@ impl Engine {
             .json(&serde_json::json!({"token":token}))
             .send()
             .await?;
+        if matches!(resp.status().as_u16(), 404 | 405) {
+            return Err(EngineError::Other(format!(
+                "HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
         let user: UserDto = parse_json(resp).await?;
         *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(user.clone());
         Ok(user)
@@ -5455,6 +5467,8 @@ impl Engine {
                     devices,
                     avatar_id: k.avatar_id,
                     avatar_hash: k.avatar_hash,
+                    perk_tier: k.perk_tier,
+                    perk_expires_at: k.perk_expires_at,
                 }
             })
             .collect::<Vec<_>>();

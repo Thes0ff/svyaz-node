@@ -34,6 +34,7 @@ import {
 } from "../groupCall";
 import type {
   ChatE2eInfo,
+  E2eMemberInfo,
   ChatView as Chat,
   LoadedMedia,
   MessageView,
@@ -125,7 +126,7 @@ interface MessageFeedProps {
   peerReadSeq: number;
   highlightId: string | null;
   names: Map<string, string>;
-  avatars: Map<string, { avatarId: string | null; hash: string | null }>;
+  avatars: Map<string, E2eMemberInfo>;
   replyPreviews: Map<string, ReplyPreview | null>;
   onOpenPhoto: (item: LightboxItem) => void;
   onReact: (m: MessageView, emoji: string) => void;
@@ -423,14 +424,7 @@ export default function ChatView({
   }, [messages]);
 
   const avatars = useMemo(() => {
-    const map = new Map<string, { avatarId: string | null; hash: string | null }>();
-    for (const member of e2eInfo?.members ?? []) {
-      map.set(member.user_id, {
-        avatarId: member.avatar_id ?? null,
-        hash: member.avatar_hash ?? null,
-      });
-    }
-    return map;
+    return new Map(e2eInfo?.members.map(member => [member.user_id, member]));
   }, [e2eInfo]);
 
   const replyPreviewFor = useCallback(
@@ -982,6 +976,7 @@ export default function ChatView({
         ) : (
           <Avatar
             className={`small-avatar${isGroup ? " group-avatar" : ""}`}
+            user={chat.kind === "direct" && chat.peer_id ? avatars.get(chat.peer_id) : undefined}
             avatarId={chat.avatar_id}
             hash={chat.avatar_hash}
             name={chat.title}

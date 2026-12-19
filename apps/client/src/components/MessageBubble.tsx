@@ -7,7 +7,8 @@ import { claimPlayback, releasePlayback } from "../audio";
 import { commentsFooterLabel, commentsFooterVisible } from "../channels";
 import { resolveFileTransfer, type FileAction, type FileTransferView } from "../fileTransferState";
 import { formatBytes, formatTime, senderColor as colorFor } from "../format";
-import type { LoadedMedia, MessageView, UploadState } from "../types";
+import type { E2eMemberInfo, LoadedMedia, MessageView, UploadState } from "../types";
+import PerkBadge from "./PerkBadge";
 import { uploadHint, uploadLabel, uploadPercent } from "../uploadProgress";
 import Avatar from "./Avatar";
 import AudioFilePlayer from "./AudioFilePlayer";
@@ -116,7 +117,7 @@ function MessageBubble({
   commentsEnabled?: boolean;
   onOpenComments?: (m: MessageView) => void;
   senderName?: string;
-  senderAvatar?: { avatarId: string | null; hash: string | null };
+  senderAvatar?: E2eMemberInfo;
   meId: string;
   peerReadSeq?: number;
   highlight?: boolean;
@@ -204,12 +205,13 @@ function MessageBubble({
           <div className="sender-line">
             <Avatar
               className="bubble-avatar"
-              avatarId={senderAvatar?.avatarId}
-              hash={senderAvatar?.hash}
+              user={senderAvatar}
+              avatarId={senderAvatar?.avatar_id}
+              hash={senderAvatar?.avatar_hash}
               name={senderName}
             />
             <span className="sender-name" style={{ color: colorFor(m.sender_id) }}>
-              {senderName}
+              {senderName}<PerkBadge user={senderAvatar} />
             </span>
           </div>
         )}

@@ -24,6 +24,8 @@ import TransportSettingsCard from "./TransportSettings";
 import AudioSettingsCard from "./AudioSettingsCard";
 import { AdminFeedback, DiagnosticsPanel, FeedbackCard } from "./SupportSettings";
 import { BoostyPerksCard, SupportProjectCard } from "./SupportProject";
+import PerkSettings from "./PerkSettings";
+import PerkBadge from "./PerkBadge";
 import LocalServerPanel from "./LocalServerPanel";
 import NodePackSummary from "./NodePackSummary";
 import BridgeSettings from "./BridgeSettings";
@@ -1584,6 +1586,7 @@ export default function SettingsScreen({
   onAvatarUpload,
   onAvatarDelete,
   onSaveProfile,
+  onPerkUpdate,
   onReadReceipts,
   onLogout,
   onBlockedChanged,
@@ -1608,6 +1611,7 @@ export default function SettingsScreen({
   onAvatarUpload: (file: File) => void;
   onAvatarDelete: () => void;
   onSaveProfile: (displayName: string, bio: string) => Promise<void>;
+  onPerkUpdate: (user: UserDto) => void;
   onReadReceipts: (enabled: boolean) => void;
   onLogout: () => Promise<void>;
   onBlockedChanged: () => void;
@@ -1817,12 +1821,13 @@ export default function SettingsScreen({
         <div className="card profile-card">
         <Avatar
           className="profile-avatar-large"
+          user={me}
           avatarId={me?.avatar_id}
           hash={me?.avatar_hash}
           name={me?.username ?? "Профиль"}
         />
         <div className="profile-card-body">
-          <div className="setting-title">{me?.display_name || me?.username || "Профиль"}</div>
+          <div className="setting-title">{me?.display_name || me?.username || "Профиль"}<PerkBadge user={me} /></div>
           <p className="muted small">
             Фото сжимается на этом устройстве до 256×256 JPEG и только потом отправляется.
           </p>
@@ -2407,6 +2412,7 @@ export default function SettingsScreen({
 
       <SupportProjectCard />
       <BoostyPerksCard />
+      {me && <PerkSettings key={me.id} me={me} onUpdate={onPerkUpdate} />}
 
       <h3 className="section-title">Обновление приложения</h3>
       <UpdateSettings />

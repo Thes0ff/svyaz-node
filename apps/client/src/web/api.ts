@@ -19,6 +19,7 @@ import type {
   RecoveryMode,
   ServerInfoResponse,
   UserDto,
+  Perk,
 } from "../types";
 import type { E2eEnvelope } from "./envelope";
 import { diag, sanitizeUrl } from "../diagnostics";
@@ -122,7 +123,7 @@ export interface ChatMemberDeviceDto {
   public_key: string | null;
 }
 
-export interface ChatMemberKeyDto {
+export interface ChatMemberKeyDto extends Perk {
   user_id: string;
   username: string;
   display_name: string;

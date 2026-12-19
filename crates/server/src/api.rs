@@ -1159,6 +1159,16 @@ async fn node_info(
     );
     response["profile_signature"] = state.node.sign(&payload).into();
     response["policies"] = public;
+    let supporters = if policy.official_news_enabled {
+        state
+            .db
+            .node_setting("community_supporters")?
+            .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    response["supporters"] = serde_json::json!(supporters);
     response["branding"] = branding;
     response["legal"] = legal;
     Ok(Json(response))

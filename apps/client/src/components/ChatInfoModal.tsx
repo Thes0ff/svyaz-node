@@ -14,6 +14,7 @@ import type {
   UserSearchResult,
 } from "../types";
 import Avatar, { useAvatarUrl } from "./Avatar";
+import PerkBadge from "./PerkBadge";
 import Icon, { type IconName } from "./Icon";
 import UserPicker from "./UserPicker";
 
@@ -368,6 +369,7 @@ export default function ChatInfoModal({
             >
               <Avatar
                 className="profile-avatar-large"
+                user={peer}
                 avatarId={chat.avatar_id}
                 hash={chat.avatar_hash}
                 name={chat.title}
@@ -402,7 +404,7 @@ export default function ChatInfoModal({
             )}
           </div>
           <div className="chat-info-head-body">
-            <div className="setting-title">{chat.title}</div>
+            <div className="setting-title">{chat.title}<PerkBadge user={peer} /></div>
             <div className="muted small">{subtitle}</div>
             {(canEditAvatar || avatarPresent || avatarError) && (
               <div className="chat-info-avatar-actions">
@@ -447,7 +449,7 @@ export default function ChatInfoModal({
               <div className="chat-info-members">
                 {members.slice(0, 6).map((member) => (
                   <span className="chat-info-member" key={member.user_id}>
-                    {member.username}
+                    {member.username}<PerkBadge user={member} />
                     {member.is_me ? " (вы)" : ""}
                   </span>
                 ))}

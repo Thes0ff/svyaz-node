@@ -449,6 +449,7 @@ export default function Sidebar({
           <span className="profile-avatar-wrap">
             <Avatar
               className="profile-avatar"
+              user={me}
               avatarId={me.avatar_id}
               hash={me.avatar_hash}
               name={me.username}

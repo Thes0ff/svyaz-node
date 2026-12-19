@@ -956,6 +956,11 @@ pub struct UserSearchResult {
     pub node_id: Option<String>,
     #[serde(default)]
     pub node_name: Option<String>,
+    /// Cosmetic supporter perk; expiry is filtered by the server before exposure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perk_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perk_expires_at: Option<i64>,
 }
 
 /// One incoming group invitation as seen by the invitee.
@@ -1227,6 +1232,10 @@ pub struct ChatMemberKey {
     pub avatar_id: Option<String>,
     #[serde(default)]
     pub avatar_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perk_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perk_expires_at: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------

@@ -11,6 +11,9 @@
 [data-theme="dark"] {
   /* -- новые семантические токены ---------------------------------------- */
   --bg-app: #0b0e14;
+  --perk-spark: #fac462;
+  --perk-beacon: #52daca;
+  --perk-architect: #c3a2ff;
   --bg-sidebar: #10141d;
   --bg-surface: #151a25;
   --bg-elevated: #1c2230;
@@ -69,6 +72,9 @@
 
 [data-theme="light"] {
   --bg-app: #eef1f6;
+  --perk-spark: #a65c00;
+  --perk-beacon: #00796f;
+  --perk-architect: #7441bc;
   --bg-sidebar: #ffffff;
   --bg-surface: #ffffff;
   --bg-elevated: #f2f5fa;
@@ -7462,6 +7468,42 @@ button.icon:hover:not(:disabled) {
 .support-card .support-text {
   color: var(--muted);
 }
+
+[data-perk="spark"] { --perk-color: var(--perk-spark); }
+[data-perk="beacon"] { --perk-color: var(--perk-beacon); }
+[data-perk="architect"] { --perk-color: var(--perk-architect); }
+.avatar[data-perk] {
+  outline: 2px solid var(--perk-color);
+  outline-offset: 1px;
+}
+.bubble-avatar[data-perk] { outline-width: 1px; }
+.perk-badge {
+  color: var(--perk-color);
+  display: inline-block;
+  margin-inline-start: .3em;
+  font-size: .95em;
+  line-height: 1;
+  vertical-align: baseline;
+}
+.perk-settings, .perk-settings input, .perk-settings form { min-width: 0; }
+.perk-settings { overflow-wrap: anywhere; }
+.perk-actions, .perk-names {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.perk-actions code { user-select: text; -webkit-user-select: text; }
+.perk-settings summary {
+  display: list-item;
+  cursor: pointer;
+  border-top: 1px solid var(--line);
+  padding-block: 12px 4px;
+}
+.perk-thanks { padding-top: 8px; }
+.perk-levels, .perk-names { list-style: none; padding: 0; margin: 0; }
+.perk-levels { line-height: 1.8; }
+.perk-names li { background: var(--bg-elev-2); padding: 4px 10px; border-radius: var(--radius); }
 
 .support-card .support-cta {
   align-self: flex-start;

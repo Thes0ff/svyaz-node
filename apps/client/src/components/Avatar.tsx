@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "../bridge";
+import type { Perk } from "../types";
+import { usePerk } from "./PerkBadge";
 
 // Content-addressed avatar cache: a re-upload changes the hash, so stale bytes
 // are never shown and no explicit invalidation is needed.
@@ -76,6 +78,7 @@ export function useAvatarUrl(avatarId?: string | null, hash?: string | null): st
 }
 
 export default function Avatar({
+  user,
   avatarId,
   hash,
   name,
@@ -87,13 +90,16 @@ export default function Avatar({
   name: string;
   className?: string;
   title?: string;
+  user?: Perk | null;
 }) {
+  const level = usePerk(user);
+  const tooltip = level ? `${title ?? name} · ${level.label}` : title ?? name;
   const url = useAvatarUrl(avatarId, hash);
   const extra = className?.trim() ? ` ${className.trim()}` : "";
 
   if (url) {
     return (
-      <span className={`avatar avatar-img-wrap${extra}`} title={title ?? name}>
+      <span className={`avatar avatar-img-wrap${extra}`} data-perk={level?.tier} title={tooltip}>
         <img className="avatar-img" src={url} alt={name} />
       </span>
     );
@@ -103,7 +109,8 @@ export default function Avatar({
     <span
       className={`avatar avatar-initials${extra}`}
       style={{ background: colorFor(name || "?") }}
-      title={title ?? name}
+      data-perk={level?.tier}
+      title={tooltip}
     >
       {initialsOf(name)}
     </span>

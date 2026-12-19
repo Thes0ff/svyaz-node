@@ -58,7 +58,7 @@ struct Feed {
     schema: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     signature: String,
-    supporters: Vec<serde_json::Value>,
+    supporters: Vec<String>,
 }
 
 impl Feed {
@@ -66,7 +66,7 @@ impl Feed {
         ensure!(bytes.len() <= LIMIT, "news.json too large");
         let feed: Self = serde_json::from_slice(bytes)?;
         ensure!(
-            feed.schema == 1 && feed.supporters.is_empty(),
+            feed.schema == 1 && feed.supporters.iter().all(|name| !name.trim().is_empty()),
             "unsupported news schema"
         );
         let mut ids = HashSet::new();
@@ -95,12 +95,12 @@ impl Feed {
     }
 }
 
-fn verify(bytes: &[u8], public: &str) -> Result<Vec<Post>> {
+fn verify(bytes: &[u8], public: &str) -> Result<(Vec<Post>, Vec<String>)> {
     let mut feed = Feed::parse(bytes)?;
     let signature = Signature::from_slice(&B64.decode(&feed.signature)?)?;
     let key = VerifyingKey::try_from(B64.decode(public)?.as_slice())?;
     key.verify_strict(&feed.payload()?, &signature)?;
-    Ok(feed.posts)
+    Ok((feed.posts, feed.supporters))
 }
 
 fn keygen(path: &Path) -> Result<String> {
@@ -176,7 +176,12 @@ struct Changes {
     messages: Vec<(String, bool)>, // message id, edited
 }
 
-fn import(db: &Db, config: &ServerConfig, mut posts: Vec<Post>) -> Result<Option<Changes>> {
+fn import(
+    db: &Db,
+    config: &ServerConfig,
+    mut posts: Vec<Post>,
+    supporters: Vec<String>,
+) -> Result<Option<Changes>> {
     posts.sort_by_key(|p| p.published_at);
     let mut conn = db.conn();
     let tx = conn.transaction()?;
@@ -184,6 +189,11 @@ fn import(db: &Db, config: &ServerConfig, mut posts: Vec<Post>) -> Result<Option
     if !policies::current(&tx, config)?.official_news_enabled {
         return Ok(None);
     }
+    tx.execute(
+        "INSERT INTO node_settings(key,value,updated_at) VALUES ('community_supporters',?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+        params![serde_json::to_string(&supporters)?, now_ms()],
+    )?;
     let initial: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM community_posts)",
         [],
@@ -341,8 +351,8 @@ async fn sync(
         ensure!(bytes.len() + chunk.len() <= LIMIT, "news.json too large");
         bytes.extend_from_slice(&chunk);
     }
-    let posts = verify(&bytes, public)?;
-    if let Some(changes) = import(&state.db, &state.config, posts)? {
+    let (posts, supporters) = verify(&bytes, public)?;
+    if let Some(changes) = import(&state.db, &state.config, posts, supporters)? {
         *etag = tag;
         notify(state, changes)?;
     }
@@ -392,8 +402,8 @@ mod tests {
         let config = ServerConfig::default();
         let user = db.get_or_create_user("alice").unwrap();
         let local = db.ensure_official_channel().unwrap();
-        import(&db, &config, posts(5)).unwrap();
-        import(&db, &config, posts(5)).unwrap();
+        import(&db, &config, posts(5), vec![]).unwrap();
+        import(&db, &config, posts(5), vec![]).unwrap();
         assert_eq!(db.count_chat_messages(CHAT).unwrap(), 3);
         assert_eq!(db.official_channel_id().unwrap(), Some(local));
         let chat = db
@@ -415,14 +425,14 @@ mod tests {
     fn new_post_and_higher_revision_only() {
         let db = Db::open_in_memory().unwrap();
         let config = ServerConfig::default();
-        import(&db, &config, posts(1)).unwrap();
-        let changes = import(&db, &config, posts(2)).unwrap().unwrap();
+        import(&db, &config, posts(1), vec![]).unwrap();
+        let changes = import(&db, &config, posts(2), vec![]).unwrap().unwrap();
         let id = &changes.messages[0].0;
         let mut updated = posts(2);
         updated[0].revision = 2;
         updated[0].body = "new".into();
-        import(&db, &config, updated).unwrap();
-        import(&db, &config, posts(2)).unwrap();
+        import(&db, &config, updated, vec![]).unwrap();
+        import(&db, &config, posts(2), vec![]).unwrap();
         assert_eq!(db.count_chat_messages(CHAT).unwrap(), 2);
         let message = db.message_by_id(id).unwrap().unwrap();
         assert_eq!(message.body.as_deref(), Some("**title**\nnew"));
@@ -437,7 +447,9 @@ mod tests {
         assert!(policy.official_news_enabled);
         policy.official_news_enabled = false;
         policies::save(&db.conn(), "policies", &policy).unwrap();
-        assert!(import(&db, &config, posts(1)).unwrap().is_none());
+        assert!(import(&db, &config, posts(1), vec!["Valid".into()])
+            .unwrap()
+            .is_none());
         assert!(db.chat_channel_flags(CHAT).unwrap().is_none());
     }
 
@@ -458,10 +470,11 @@ mod tests {
         let mut feed = Feed {
             schema: 1,
             posts: posts(1),
-            supporters: vec![],
+            supporters: vec!["A supporter".into()],
             signature: String::new(),
         };
         feed.signature = B64.encode(signing.sign(&feed.payload().unwrap()).to_bytes());
+        let supporters_feed = feed.supporters.clone();
         let signed = serde_json::to_string(&feed).unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let requests = count.clone();
@@ -492,6 +505,14 @@ mod tests {
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut tag = None;
         sync(&state, &url, &public, &mut tag).await.unwrap();
+        assert_eq!(
+            state
+                .db
+                .node_setting("community_supporters")
+                .unwrap()
+                .unwrap(),
+            serde_json::to_string(&supporters_feed).unwrap()
+        );
         assert!(sync(&state, &url, &public, &mut tag).await.is_err());
         sync(&state, &url, &public, &mut tag).await.unwrap();
         assert_eq!(state.db.count_chat_messages(CHAT).unwrap(), 1);
@@ -519,5 +540,32 @@ mod tests {
         assert!(verify(signed.replace("hello", "fake").as_bytes(), &public).is_err());
         std::fs::write(&file, draft.replace("news", "bad")).unwrap();
         assert!(sign(&key, &file).is_err());
+    }
+
+    #[test]
+    fn feed_supporters_are_strings_and_are_signature_protected() {
+        let signing = SigningKey::generate(&mut rand::rngs::OsRng);
+        let public = B64.encode(signing.verifying_key().as_bytes());
+        let mut feed = Feed {
+            schema: 1,
+            posts: posts(1),
+            supporters: vec!["Alice".into()],
+            signature: String::new(),
+        };
+        feed.signature = B64.encode(signing.sign(&feed.payload().unwrap()).to_bytes());
+        assert_eq!(
+            verify(&serde_json::to_vec(&feed).unwrap(), &public)
+                .unwrap()
+                .1,
+            vec!["Alice"]
+        );
+        feed.supporters.clear();
+        assert!(verify(&serde_json::to_vec(&feed).unwrap(), &public).is_err());
+        let invalid =
+            serde_json::to_vec(&serde_json::json!({"schema":1,"posts":[],"supporters":[" "]}))
+                .unwrap();
+        assert!(Feed::parse(&invalid).is_err());
+        let invalid_type = br#"{"schema":1,"posts":[],"supporters":[1]}"#;
+        assert!(Feed::parse(invalid_type).is_err());
     }
 }

@@ -3630,6 +3630,16 @@ export default function App() {
               onAvatarUpload={(file) => void uploadMyAvatar(file)}
               onAvatarDelete={() => void removeMyAvatar()}
               onSaveProfile={saveProfile}
+              onPerkUpdate={user => {
+                if (meRef.current?.id !== user.id) return;
+                setMe(user);
+                setE2eInfo(info => info && ({
+                  ...info,
+                  members: info.members.map(member => member.user_id === user.id ? {
+                    ...member, perk_tier: user.perk_tier, perk_expires_at: user.perk_expires_at,
+                  } : member),
+                }));
+              }}
               onReadReceipts={(enabled) => void changeReadReceipts(enabled)}
               onLogout={doLogout}
               onBlockedChanged={() => void refreshBlocked()}

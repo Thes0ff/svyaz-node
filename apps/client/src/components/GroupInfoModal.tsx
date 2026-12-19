@@ -9,6 +9,7 @@ import type {
   UserSearchResult,
 } from "../types";
 import Avatar from "./Avatar";
+import PerkBadge from "./PerkBadge";
 import Icon from "./Icon";
 import UserPicker from "./UserPicker";
 
@@ -366,12 +367,13 @@ export default function GroupInfoModal({
               <div className="e2e-row group-row" key={member.user_id}>
                 <Avatar
                   className="e2e-avatar"
+                  user={member}
                   avatarId={member.avatar_id}
                   hash={member.avatar_hash}
                   name={member.username}
                 />
                 <span className="e2e-name">
-                  {member.username}
+                  {member.username}<PerkBadge user={member} />
                   {member.is_me ? " (вы)" : ""}
                   {member.role === "admin" && (
                     <span className="e2e-role" title="Администратор группы">

@@ -2881,7 +2881,8 @@ impl Db {
         let pattern = format!("%{escaped}%");
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT u.id, u.username, u.display_name, u.avatar_id, u.avatar_hash
+            "SELECT u.id, u.username, u.display_name, u.avatar_id, u.avatar_hash,
+                    u.perk_tier, u.perk_expires_at
              FROM users u
               WHERE u.id <> ?1
                 AND u.remote_node_id IS NULL
@@ -2895,8 +2896,11 @@ impl Db {
              ORDER BY u.username ASC
              LIMIT ?3",
         )?;
+        let now = now_ms();
         let rows = stmt
             .query_map(params![exclude_id, pattern, limit.clamp(1, 50)], |r| {
+                let end: Option<i64> = r.get(6)?;
+                let expired = end.is_some_and(|expires| expires <= now);
                 Ok(UserSearchResult {
                     user_id: r.get(0)?,
                     username: r.get(1)?,
@@ -2905,6 +2909,8 @@ impl Db {
                     avatar_hash: r.get(4)?,
                     node_id: None,
                     node_name: None,
+                    perk_tier: if expired { None } else { r.get(5)? },
+                    perk_expires_at: if expired { None } else { end },
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -4237,6 +4243,8 @@ impl Db {
                 devices,
                 avatar_id: user.avatar_id,
                 avatar_hash: user.avatar_hash,
+                perk_tier: user.perk_tier,
+                perk_expires_at: user.perk_expires_at,
             });
         }
         out.sort_by(|a, b| a.username.cmp(&b.username));
@@ -7383,6 +7391,29 @@ fn map_message(r: &Row<'_>) -> rusqlite::Result<MessageDto> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perk_visibility_in_search_and_members() {
+        let db = Db::open_in_memory().unwrap();
+        let me = db.get_or_create_user("alice").unwrap();
+        let peer = db.get_or_create_user("bob").unwrap();
+        let chat = db.get_or_create_direct_chat(&me.id, &peer.id).unwrap();
+        for end in [None, Some(now_ms() + 60_000), Some(1)] {
+            db.set_perk(&peer.id, Some(("spark".into(), end))).unwrap();
+            let row = db.search_users("bob", &me.id, 1).unwrap().pop().unwrap();
+            let member = db
+                .chat_member_keys(&chat)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.user_id == peer.id)
+                .unwrap();
+            let expected = if end == Some(1) { None } else { Some("spark") };
+            assert_eq!(row.perk_tier.as_deref(), expected);
+            assert_eq!(row.perk_expires_at, expected.and(end));
+            assert_eq!(member.perk_tier, row.perk_tier);
+            assert_eq!(member.perk_expires_at, row.perk_expires_at);
+        }
+    }
 
     #[test]
     fn wave3b_submit_atomic() {

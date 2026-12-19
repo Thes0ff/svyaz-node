@@ -167,6 +167,7 @@ export default function UserPicker({
               >
                 <Avatar
                   className="user-picker-avatar"
+                  user={user}
                   avatarId={user.avatar_id}
                   hash={user.avatar_hash}
                   name={user.username}
