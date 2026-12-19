@@ -229,8 +229,8 @@ export async function showWebTestNotification(): Promise<void> {
   const reg = await registration();
   await reg.showNotification("Связь", {
     body: "Тестовое уведомление: всё работает",
-    icon: "/icons/icon-192.png?v=0.6.6",
-    badge: "/icons/icon-192.png?v=0.6.6",
+    icon: "/icons/icon-192.png?v=0.6.7",
+    badge: "/icons/icon-192.png?v=0.6.7",
     tag: "svyaz-node-test",
   });
   diag.info("push", "test notification shown");

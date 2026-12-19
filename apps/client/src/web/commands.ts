@@ -770,8 +770,8 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       try {
         new Notification(str(args, "title") || "Связь", {
           body: str(args, "body"),
-          icon: "/icons/icon-192.png?v=0.6.6",
-          badge: "/icons/icon-192.png?v=0.6.6",
+          icon: "/icons/icon-192.png?v=0.6.7",
+          badge: "/icons/icon-192.png?v=0.6.7",
         });
       } catch {
         /* some browsers require the service worker path */
