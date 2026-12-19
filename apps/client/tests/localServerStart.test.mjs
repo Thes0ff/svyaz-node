@@ -361,8 +361,8 @@ test("public access helpers explain internet, bridge, VPN and manual URLs", () =
     config,
   });
   assert.equal(upnp.mode, "upnp");
-  assert.equal(upnp.title, "Доступен из интернета");
-  assert.equal(upnp.url, "http://203.0.113.7:8088");
+  assert.match(upnp.title, /требуется HTTPS/);
+  assert.equal(upnp.url, null);
 
   const bridge = publicAccessInfo({
     reachability: "public_bridge",
@@ -388,9 +388,10 @@ test("public access helpers explain internet, bridge, VPN and manual URLs", () =
   assert.equal(vpnNetworkName("http://100.64.1.2:8088"), "Tailscale / CGNAT VPN");
   assert.match(publicPortHint(8088), /TCP 8088.*UDP 3578.*UDP 3579/);
 
-  assert.deepEqual(publicUrlInputState("http://203.0.113.7:8088/"), {
+  assert.equal(publicUrlInputState("http://203.0.113.7:8088/").ok, false);
+  assert.deepEqual(publicUrlInputState("http://192.168.1.7:8088/"), {
     ok: true,
-    value: "http://203.0.113.7:8088",
+    value: "http://192.168.1.7:8088",
     error: null,
   });
   assert.deepEqual(publicUrlInputState("  "), { ok: true, value: null, error: null });

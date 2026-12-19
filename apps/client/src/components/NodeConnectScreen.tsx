@@ -7,7 +7,6 @@ import BrandLogo from "./BrandLogo";
 import NodePackSummary from "./NodePackSummary";
 import LocalServerQuickBar from "./LocalServerQuickBar";
 import { invoke, isTauri } from "../bridge";
-import { isNativeAndroid } from "../native";
 import { isNetworkConnectionError, LOCAL_SERVER_RECHECK_EVENT } from "../localServer";
 import type { ProfileInfo } from "../types";
 import {
@@ -17,6 +16,7 @@ import {
   capabilityNames,
   checkPinnedNode,
   fetchNodeInfo,
+  localHttpRetry,
   parseNodeAddress,
   parseSetupLink,
   type NodeInfo,
@@ -80,6 +80,8 @@ export default function NodeConnectScreen({
 }) {
   const [input, setInput] = useState(initialLink?.url ?? initialUrl ?? "");
   const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState<string | null>(null);
+  const pendingSetup = useRef<SetupLink | null>(initialLink);
   const [error, setError] = useState<string | null>(initialError ?? null);
   const [result, setResult] = useState<VerifiedNode | null>(null);
   const [trustNew, setTrustNew] = useState(false);
@@ -108,16 +110,19 @@ export default function NodeConnectScreen({
   }, []);
 
   async function check(raw?: string) {
+    setRetry(null);
+    setBrowserOpenUrl(null);
     const text = (raw ?? input).trim();
     if (!text) {
       setError("Введите адрес узла или вставьте ссылку настройки.");
       return;
     }
-    const setup = raw !== undefined ? parseSetupLink(raw) : parseSetupLink(text);
+    const setup = parseSetupLink(text) ?? (raw === undefined ? pendingSetup.current : null);
+    pendingSetup.current = setup;
     const url = setup ? setup.url : parseNodeAddress(text);
     if (!url) {
       setError(
-        "Не удалось разобрать адрес. Вставьте https://… или ссылку svyaz-node://setup…",
+        "Проверьте адрес узла. Для публичного узла требуется HTTPS.",
       );
       return;
     }
@@ -125,12 +130,7 @@ export default function NodeConnectScreen({
     setError(null);
     setResult(null);
     setTrustNew(false);
-    setBrowserOpenUrl(null);
-    if ((isNativeAndroid() || (isTauri() && /Android/i.test(navigator.userAgent))) && url.startsWith("http:")) {
-      setBusy(false);
-      setError("В приложении Android соединения по HTTP заблокированы. Укажите адрес узла с HTTPS.");
-      return;
-    }
+    if (setup) setInput(url);
     try {
       const info = await fetchNodeInfo(url);
       if (setup && setup.nodeId !== info.node_id) {
@@ -156,10 +156,15 @@ export default function NodeConnectScreen({
     } catch (err) {
       const message = errorText(err);
       setError(message);
-      if (isNetworkConnectionError(message)) {
+      const network = err instanceof NodeSetupError && err.code === "network";
+      if (network) {
+        const fallback = localHttpRetry(url);
+        if (fallback) setRetry(fallback);
+      }
+      if (network || isNetworkConnectionError(message)) {
         window.dispatchEvent(new CustomEvent(LOCAL_SERVER_RECHECK_EVENT));
       }
-      if (!isTauri()) {
+      if (network && !isTauri()) {
         const profile = await invoke<ProfileInfo>("engine_info").catch(() => null);
         const currentOrigin = parseNodeAddress(profile?.server_url ?? "");
         if (!currentOrigin || url !== currentOrigin) {
@@ -228,7 +233,7 @@ export default function NodeConnectScreen({
         const raw = codes[0]?.rawValue;
         if (raw) {
           stopScan();
-          setInput(raw.trim());
+          setInput(parseSetupLink(raw)?.url ?? raw.trim());
           void check(raw);
           return;
         }
@@ -294,7 +299,7 @@ export default function NodeConnectScreen({
             <h1>Подключение к узлу</h1>
             <p className="muted small">
               {intro ??
-                "Отсканируйте QR-код из терминала сервера или вставьте ссылку настройки / адрес узла."}
+                "Отсканируйте QR-код в настройках «Связи» на ПК или введите адрес узла."}
             </p>
           </div>
         </div>
@@ -315,8 +320,15 @@ export default function NodeConnectScreen({
               <span className="muted small">Адрес или ссылка настройки</span>
               <input
                 value={input}
-                onChange={(event) => setInput(event.target.value)}
-                placeholder="https://chat.example.com или svyaz-node://setup?…"
+                onChange={(event) => {
+                  setInput(event.target.value);
+                  pendingSetup.current = null;
+                  setRetry(null);
+                  setError(null);
+                  setBrowserOpenUrl(null);
+                }}
+                disabled={busy}
+                placeholder="192.168.0.188 или node.example.ru"
                 spellCheck={false}
                 autoCapitalize="none"
                 autoCorrect="off"
@@ -342,7 +354,7 @@ export default function NodeConnectScreen({
               <div className="node-scan">
                 <video ref={videoRef} muted playsInline />
                 <p className="muted small">
-                  Наведите камеру на QR-код в терминале сервера.
+                  Наведите камеру на QR-код узла.
                 </p>
                 <button type="button" className="ghost small-btn" onClick={stopScan}>
                   Остановить камеру
@@ -352,6 +364,11 @@ export default function NodeConnectScreen({
 
             {scanError && <div className="login-error">{scanError}</div>}
             {error && <div className="login-error">{error}</div>}
+            {retry && <button type="button" className="ghost" disabled={busy} onClick={() => {
+              setInput(retry);
+              const setup = pendingSetup.current;
+              void check(setup ? buildSetupLink({ ...setup, url: retry }) : retry);
+            }}>Попробовать по HTTP (локальная сеть)</button>}
             {browserOpenUrl && !result && (
               <button
                 type="button"
@@ -374,6 +391,7 @@ export default function NodeConnectScreen({
               <div>
                 <div className="node-card-name">{result.info.node_name}</div>
                 <div className="muted small">{result.url}</div>
+                {result.url.startsWith("http://") && <div className="muted small">Локальная сеть (без HTTPS)</div>}
               </div>
               <span
                 className={

@@ -784,12 +784,14 @@ impl Engine {
             )?;
         }
         let server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
+        crate::node_url::node_base(&server_url)?;
         let signed_out = Arc::new(History::open(&cfg, db.clone(), None)?);
         // A pre-login device is disposable. Only a verified session can open
         // the account's persistent X25519 key.
         let identity = Arc::new(crate::crypto::IdentityKeys::generate());
         let identity_root = crate::crypto::load_or_create_identity_root(&db)?;
         let raw_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(180))
             .build()?;
         let (events, _) = broadcast::channel(512);
@@ -1638,16 +1640,7 @@ impl Engine {
 
     fn select_node(&self, url: &str, key: Option<&str>) -> Result<String, EngineError> {
         let trimmed = url.trim().trim_end_matches('/');
-        let parsed = reqwest::Url::parse(trimmed)
-            .map_err(|e| EngineError::Other(format!("некорректный адрес сервера: {e}")))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(EngineError::Other(
-                "адрес сервера должен начинаться с http:// или https://".into(),
-            ));
-        }
-        if parsed.host_str().is_none() {
-            return Err(EngineError::Other("в адресе сервера нет хоста".into()));
-        }
+        crate::node_url::node_base(trimmed)?;
         let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
         let mut current = self.node_key.write().unwrap_or_else(|p| p.into_inner());
         let changed = self.server_url() != trimmed || key.is_some() && current.as_deref() != key;
@@ -4755,7 +4748,11 @@ impl Engine {
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(EngineError::Other("недопустимый адрес обновления".into()));
         }
-        let mut resp = self.http.get(parsed).send().await?;
+        // Release assets may redirect to a separate HTTPS download host.
+        let mut resp = update_client(Duration::from_secs(180))?
+            .get(parsed)
+            .send()
+            .await?;
         if !resp.status().is_success() {
             return Err(EngineError::Other(format!(
                 "загрузка обновления: HTTP {}",
@@ -4797,7 +4794,7 @@ impl Engine {
 
     /// Fetch the independent release manifest (`latest.json`) without trusting
     /// it: **https only** (plain `http` solely for a loopback dev feed), no
-    /// credentials, one revalidated redirect and a 512 KiB cap. The returned
+    /// credentials, HTTPS-only redirects and a 512 KiB cap. The returned
     /// text is parsed by `updateFeed.ts`, which also compares versions.
     pub async fn fetch_update_manifest(&self, url: &str) -> Result<String, EngineError> {
         const MAX_BYTES: usize = 512 * 1024;
@@ -4817,10 +4814,7 @@ impl Engine {
                 "недопустимый адрес ленты обновлений".into(),
             ));
         }
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|error| EngineError::Other(error.to_string()))?;
+        let client = update_client(Duration::from_secs(15))?;
         let resp = client
             .get(parsed)
             .header("Accept", "application/json")
@@ -7563,6 +7557,24 @@ fn endpoint(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
 }
 
+fn update_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url();
+            if attempt.previous().len() <= 10
+                && url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+}
+
 pub(crate) fn ws_base(http_base: &str) -> String {
     let http_base = http_base.trim_end_matches('/');
     if let Some(rest) = http_base.strip_prefix("https://") {
@@ -7576,6 +7588,7 @@ pub(crate) fn ws_base(http_base: &str) -> String {
 
 /// Dial the ordinary WSS 443 socket (the fallback and the only web transport).
 async fn dial_https_ws(url: &str) -> Result<HttpsWs, EngineError> {
+    crate::node_url::transport_url(url, true)?;
     let (socket, _) =
         tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url))
             .await
@@ -7586,6 +7599,7 @@ async fn dial_https_ws(url: &str) -> Result<HttpsWs, EngineError> {
 
 /// Public `/api/server-info` lookup for the login screen (before any token).
 pub async fn fetch_server_info(server_url: &str) -> Result<ServerInfoResponse, EngineError> {
+    crate::node_url::node_base(server_url)?;
     let http = crate::http::Client::builder()
         .timeout(Duration::from_secs(8))
         .build()?;
@@ -10086,6 +10100,23 @@ pub fn default_server_url() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn lan_ws_connects_and_public_ws_is_rejected() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+        let url = format!(
+            "{}/ws?token=test",
+            super::ws_base(&format!("http://{address}"))
+        );
+        let _socket = super::dial_https_ws(&url).await.unwrap();
+        let _peer = server.await.unwrap();
+        assert!(super::dial_https_ws("ws://example.org/ws").await.is_err());
+    }
+
     #[tokio::test]
     async fn wave4b_last_put() {
         use super::*;

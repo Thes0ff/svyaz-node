@@ -140,21 +140,7 @@ impl LocalServerConfig {
     /// error (`port 0`, an empty name, a filesystem root as data dir).
     pub fn validate(&self) -> Result<(), String> {
         if let Some(raw) = &self.public_url {
-            let url = reqwest::Url::parse(raw).map_err(|_| {
-                "Укажите внешний адрес в формате http://… или https://…".to_string()
-            })?;
-            if !matches!(url.scheme(), "http" | "https")
-                || url.host_str().is_none()
-                || url.username() != ""
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(
-                    "Укажите внешний адрес в формате http://… или https://… без хвостового /"
-                        .to_string(),
-                );
-            }
+            messeger_client_core::node_url::node_base(raw).map_err(|e| e.to_string())?;
             if raw.ends_with('/') {
                 return Err("Внешний адрес должен быть без хвостового /".to_string());
             }
@@ -587,6 +573,7 @@ fn encode_component(value: &str) -> String {
 /// Rebuild the deep link the server printed. Only a fresh token is used: an
 /// already-claimed node has no `setup_token`, so the panel offers “подключиться”.
 pub fn setup_link(file: &SetupFile) -> Option<String> {
+    messeger_client_core::node_url::node_base(&file.url).ok()?;
     let token = file
         .setup_token
         .as_deref()
@@ -771,6 +758,7 @@ fn local_ip_strings() -> Vec<String> {
 
 async fn fetch_network(port: u16) -> Option<NetworkAnswer> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(1_500))
         .build()
         .ok()?;
@@ -787,6 +775,7 @@ async fn fetch_network(port: u16) -> Option<NetworkAnswer> {
 
 async fn fetch_node_info(port: u16) -> Option<NodeInfoAnswer> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(1_500))
         .build()
         .ok()?;
@@ -924,7 +913,6 @@ pub async fn status(state: &LocalServerState) -> Result<LocalServerStatus, Strin
     let setup = read_setup_file(profile);
     if let Some(file) = setup.as_ref() {
         status.setup_required = file.setup_required && file.setup_token.is_some();
-        status.setup_link = setup_link(file);
         status.node_id = Some(file.node_id.clone());
         if status.local_node_id.is_none() {
             status.local_node_id = Some(file.node_id.clone());
@@ -954,16 +942,6 @@ pub async fn status(state: &LocalServerState) -> Result<LocalServerStatus, Strin
             status.bridge_status = network.bridge_status;
             status.bridge_public_url = network.bridge_public_url;
             status.bridge_error = network.bridge_error;
-            if let (Some(mut file), Some(url)) = (
-                setup,
-                status
-                    .external_url
-                    .as_ref()
-                    .or(status.bridge_public_url.as_ref()),
-            ) {
-                file.url = url.clone();
-                status.setup_link = setup_link(&file);
-            }
         }
         if status.node_id.is_none() {
             if let Some(info) = fetch_node_info(config.port).await {
@@ -974,11 +952,33 @@ pub async fn status(state: &LocalServerState) -> Result<LocalServerStatus, Strin
             }
         }
     }
+    let valid_lan = |url: &String| {
+        messeger_client_core::node_url::node_base(url).is_ok_and(|base| {
+            base.host_str()
+                .is_some_and(messeger_client_core::node_url::is_local_or_private_host)
+        })
+    };
+    status.lan_urls.retain(valid_lan);
     if status.lan_urls.is_empty() {
         status.lan_urls = lan_ipv4_addresses()
             .into_iter()
             .map(|ip| format!("http://{ip}:{}", config.port))
+            .filter(valid_lan)
             .collect();
+    }
+    if let Some(mut file) = setup {
+        // UPnP may advertise an unusable public HTTP URL. Prefer a secure
+        // external endpoint, then fall back to the node's LAN address.
+        if let Some(url) = status
+            .external_url
+            .iter()
+            .chain(&status.bridge_public_url)
+            .chain(&status.lan_urls)
+            .find(|url| messeger_client_core::node_url::node_base(url).is_ok())
+        {
+            file.url.clone_from(url);
+        }
+        status.setup_link = setup_link(&file);
     }
     status.data_dir = config.data_dir_path(profile).to_string_lossy().into_owned();
     status.data_bytes = cached_dir_size(state, Path::new(&status.data_dir));
@@ -1491,6 +1491,8 @@ mod tests {
         assert!(config.validate().is_ok());
 
         config.public_url = Some("http://203.0.113.7:8088".to_string());
+        assert!(config.validate().is_err());
+        config.public_url = Some("http://192.168.1.7:8088".to_string());
         assert!(config.validate().is_ok());
         config.public_url = Some("https://26.12.34.56:8088".to_string());
         assert!(
@@ -1548,6 +1550,9 @@ mod tests {
         assert!(link.contains("url=http%3A%2F%2F192.168.1.5%3A8088"));
         assert!(link.contains("node_id=svyaz1abc"));
         assert!(link.ends_with("token=abcdefghijkl"));
+        let mut public = file.clone();
+        public.url = "http://example.org".into();
+        assert!(setup_link(&public).is_none());
 
         let claimed = SetupFile {
             setup_token: None,

@@ -554,6 +554,8 @@ impl RequestBuilder {
         if let Some(error) = self.error {
             return Err(error);
         }
+        crate::node_url::transport_url(&self.url, false)
+            .map_err(|e| Error::Hyper(e.to_string()))?;
         // A bridge terminates HTTPS/WSS, not the home node's UDP transport.
         if self.url.contains("/bridge/") {
             return self.send_https().await;
@@ -808,7 +810,7 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> Result<Client, Error> {
-        let mut builder = reqwest::Client::builder();
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         if let Some(timeout) = self.timeout {
             builder = builder.timeout(timeout);
         }

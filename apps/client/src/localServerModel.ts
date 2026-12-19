@@ -7,6 +7,7 @@
 // which re-exports this module.
 
 import { INSTALL_SCRIPT_URL } from "./projectLinks.ts";
+import { parseNodeAddress } from "./nodeSetup.ts";
 
 /** Persisted configuration; mirrors `local_server::LocalServerConfig`. */
 export interface LocalServerConfig {
@@ -339,6 +340,9 @@ export function publicAccessInfo(
   >,
 ): PublicAccessInfo {
   if (status.reachability === "public_upnp" && status.external_url) {
+    if (!parseNodeAddress(status.external_url)) {
+      return { mode: "upnp", url: null, ...httpsRequired };
+    }
     return {
       mode: "upnp",
       url: status.external_url,
@@ -358,6 +362,7 @@ export function publicAccessInfo(
   }
   if (status.reachability === "public_configured" || status.config.public_url) {
     const url = status.external_url ?? status.config.public_url;
+    if (url && !parseNodeAddress(url)) return { mode: "configured", url: null, ...httpsRequired };
     return {
       mode: "configured",
       url,
@@ -544,7 +549,7 @@ export function publicUrlInputState(raw: string): PublicUrlInputState {
   try {
     const parsed = new URL(trimmed);
     if (
-      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parseNodeAddress(trimmed) || !/^https?:\/\//i.test(trimmed) ||
       !parsed.hostname ||
       parsed.username ||
       parsed.password ||
@@ -558,7 +563,7 @@ export function publicUrlInputState(raw: string): PublicUrlInputState {
     return {
       ok: false,
       value: null,
-      error: "Укажите адрес в формате http://… или https://… без хвостового /",
+      error: "Проверьте адрес. Для публичного узла требуется HTTPS.",
     };
   }
 }
@@ -582,6 +587,12 @@ export function missingServerMessage(isDevBuild: boolean): { title: string; text
   };
 }
 
+const httpsRequired = {
+  title: "Для доступа из интернета требуется HTTPS",
+  text: "Настройте HTTPS или узел-мост. В одной сети Wi-Fi используйте локальный адрес.",
+  tone: "warn",
+} as const;
+
 /**
  * Honest wording for how the node can be reached. `public_upnp` is the only
  * state that claims internet access; everything else says “same Wi-Fi” instead
@@ -595,6 +606,7 @@ export function reachabilityInfo(
     case "public_bridge":
       return { title: "Доступен через мост", text: "Можно подключиться из мобильной сети.", tone: "ok" };
     case "public_upnp":
+      if (externalUrl && !parseNodeAddress(externalUrl)) return httpsRequired;
       return {
         title: "Доступен из интернета",
         text: externalUrl

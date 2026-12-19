@@ -273,6 +273,7 @@ jobs:
             pnpm exec tauri android init
           fi
           node ../../scripts/generate-icons.mjs --android-only
+          node ../../scripts/android-network-config.mjs src-tauri/gen/android
           python3 - <<'PY'
           from pathlib import Path
           import re

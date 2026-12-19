@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Self-hosted nodes may be configured with HTTP, including LAN/dev nodes. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

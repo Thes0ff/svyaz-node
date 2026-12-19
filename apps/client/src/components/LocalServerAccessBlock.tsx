@@ -50,6 +50,7 @@ export default function LocalServerAccessBlock({
   }, [status.config.bridge_upstream_url]);
 
   const access = publicAccessInfo(status);
+  const vpnUrls = status.vpn_urls.filter(url => publicUrlInputState(url).ok);
   const publicState = publicUrlInputState(publicDraft);
   const bridgeState = bridgeUpstreamInputState(bridgeDraft);
   const savedPublic = status.config.public_url ?? "";
@@ -272,8 +273,7 @@ export default function LocalServerAccessBlock({
             <div className="node-note warn">
               <strong>Прямой доступ — только для белого IP.</strong>
               <p className="muted small">
-                Он не работает за CGNAT и требует открытого порта на роутере. Без HTTPS
-                звонки в браузере (WebRTC) недоступны.
+                Он не работает за CGNAT. Для доступа из интернета нужны HTTPS и открытый порт на роутере.
               </p>
             </div>
 
@@ -313,7 +313,7 @@ export default function LocalServerAccessBlock({
                     setError(null);
                     setNotice(null);
                   }}
-                  placeholder="http://203.0.113.7:8088"
+                  placeholder="https://203.0.113.7:8443"
                   spellCheck={false}
                   autoCapitalize="none"
                   autoCorrect="off"
@@ -360,10 +360,10 @@ export default function LocalServerAccessBlock({
               </button>
             </div>
 
-            {status.vpn_urls.length > 0 && (
+            {vpnUrls.length > 0 && (
               <div className="local-access-subsection">
                 <div className="setting-title">Готовые адреса виртуальных сетей</div>
-                {status.vpn_urls.map((url) => (
+                {vpnUrls.map((url) => (
                   <div className="address-copy-row" key={url}>
                     <span className="muted small">{vpnNetworkName(url)}</span>
                     <code>{url}</code>

@@ -4,7 +4,7 @@
 // The server answers `GET /api/node/info` with an Ed25519 signature over the
 // canonical `svyaz-node-info-v1` payload (see
 // `crates/shared/src/lib.rs::NodeInfoResponse::signing_payload`). This module
-// reproduces that payload byte for byte, checks the signature with WebCrypto,
+// reproduces that payload byte for byte, checks the signature with Rust or WebCrypto,
 // recomputes `node_id`/`fingerprint` from `public_key` and only then lets the
 // UI pin the node. Because it is plain TypeScript it runs unchanged in the
 // Tauri WebView, in the PWA and in the Node test runner.
@@ -31,7 +31,9 @@ export const pageBridge = typeof location === "undefined" ? "" : bridgePath(loca
 export const PINNED_NODE_KEY = "svyaz-node-pinned" + pageBridge;
 
 export function socketUrl(base: string, token: string): string {
-  const root = base.replace(/\/+$/, "").replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+  const address = parseNodeAddress(base);
+  if (!address) throw new Error("Проверьте адрес узла. Для публичного узла требуется HTTPS.");
+  const root = address.replace(/^http/, "ws");
   return `${root}/ws?token=${encodeURIComponent(token)}`;
 }
 
@@ -42,7 +44,9 @@ export function inviteNodeAddress(raw: string): string | null {
       return parseNodeAddress(url.searchParams.get("url") ?? "");
     }
     const prefix = bridgePath(url.pathname);
-    if (prefix && url.pathname.startsWith(`${prefix}/invite/`)) return parseNodeAddress(url.origin + prefix);
+    if (prefix && url.pathname.startsWith(`${prefix}/invite/`)) {
+      return parseNodeAddress(raw.split("/invite/")[0]);
+    }
   } catch { /* bare invite code */ }
   return null;
 }
@@ -388,6 +392,13 @@ async function verifyEd25519(
   signature: Uint8Array,
   payload: Uint8Array,
 ): Promise<boolean> {
+  // Android WebView versions differ in WebCrypto Ed25519 support.
+  if (nativeShell()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<boolean>("verify_node_signature", {
+      publicKey: Array.from(publicKey), signature: Array.from(signature), payload: Array.from(payload),
+    });
+  }
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) {
     throw new NodeSetupError(
@@ -538,33 +549,37 @@ export async function verifyNodeInfo(
   return { ...info, fingerprint: info.fingerprint.toUpperCase() };
 }
 
+function nativeShell(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** Fixed public endpoints only. Native requests never cross the WebView's mixed-content boundary. */
+export async function nodeDocument(base: string, document: "info" | "legal", timeoutMs: number): Promise<Response> {
+  const url = parseNodeAddress(base);
+  if (!url) throw new NodeSetupError("bad_response", "Проверьте адрес. Для публичного узла требуется HTTPS.");
+  try {
+    if (nativeShell()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const [status, body] = await invoke<[number, string]>("fetch_node_document", { url, document, timeoutMs });
+      return new Response(body || null, { status });
+    }
+    return await fetch(`${url}/api/node/${document}`, {
+      cache: "no-store", redirect: "error", credentials: "omit",
+      headers: { Accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch {
+    throw new NodeSetupError("network", isLocalOrPrivateHost(new URL(url).hostname)
+      ? "Узел недоступен. Проверьте, что телефон и ПК в одном Wi-Fi, VPN отключён и порт 8088 на ПК открыт."
+      : "Узел недоступен. Проверьте адрес и подключение к интернету.");
+  }
+}
+
 /** Fetch, normalise and verify `GET <base>/api/node/info`. */
 export async function fetchNodeInfo(
   baseUrl: string,
   options: { timeoutMs?: number; now?: number } = {},
 ): Promise<NodeInfo> {
-  const base = baseUrl.trim().replace(/\/+$/, "");
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10_000);
-  let response: Response;
-  try {
-    response = await fetch(`${base}/api/node/info`, {
-      method: "GET",
-      cache: "no-store",
-      headers: { Accept: "application/json" },
-      signal: controller.signal,
-    });
-  } catch (error) {
-    const timedOut = controller.signal.aborted;
-    throw new NodeSetupError(
-      "network",
-      timedOut
-        ? "Узел не ответил за 10 секунд. Проверьте адрес и доступность сервера."
-        : `Не удалось связаться с узлом: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  } finally {
-    clearTimeout(timer);
-  }
+  const response = await nodeDocument(baseUrl, "info", options.timeoutMs ?? 10_000);
   if (!response.ok) {
     throw new NodeSetupError(
       "http",
@@ -579,7 +594,7 @@ export async function fetchNodeInfo(
   } catch {
     throw new NodeSetupError("bad_response", "Узел вернул не JSON.");
   }
-  return verifyNodeInfoPayload(base, raw, { now: options.now });
+  return verifyNodeInfoPayload(parseNodeAddress(baseUrl)!, raw, { now: options.now });
 }
 
 /**
@@ -627,29 +642,47 @@ function stripWrapping(raw: string): string {
     .trim();
 }
 
-function hasScheme(value: string): boolean {
-  return /^[a-z][a-z0-9+.-]*:/i.test(value);
+/** Keep in sync with client-core/node_url.rs. Check before WHATWG expands short/octal IPv4. */
+export function isLocalOrPrivateHost(host: string): boolean {
+  if (host === "::1" || host === "[::1]" || /^localhost$/i.test(host)) return true;
+  if (host.length <= 253 && /\.local$/i.test(host)) {
+    return host.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
+  }
+  const parts = host.split(".");
+  if (parts.length !== 4 || !parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255)) return false;
+  const [a, b] = parts.map(Number);
+  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) || (a === 169 && b === 254);
+}
+
+export function localHttpRetry(base: string): string | null {
+  const address = parseNodeAddress(base);
+  if (!address?.startsWith("https://")) return null;
+  const url = new URL(address);
+  if (!isLocalOrPrivateHost(url.hostname)) return null;
+  return parseNodeAddress(`${url.host}${url.pathname}`);
 }
 
 /** Normalised `scheme://host[:port][/path]` without credentials or hash. */
 export function parseNodeAddress(raw: string): string | null {
   const text = stripWrapping(raw);
-  if (!text || /\s/.test(text)) return null;
-  let candidate = text;
-  if (!hasScheme(candidate)) {
-    // A bare `host:port` is a convenience for LAN development; production
-    // installations should always paste the full https address.
-    candidate = `https://${candidate}`;
-  }
+  if (!text || /[\s\\?#\x00-\x1f]/.test(text)) return null;
+  const explicit = /^https?:\/\//i.test(text);
+  const rest = text.replace(/^https?:\/\//i, "").replace(/^::1(?=\/|$)/, "[::1]");
+  const authority = rest.split("/")[0];
+  const match = /^(\[[^\]]+\]|[^:@%]+)(?::(\d+))?$/.exec(authority);
+  if (!match || (match[2] && Number(match[2]) === 0)) return null;
+  const local = isLocalOrPrivateHost(match[1]);
+  const candidate = explicit ? text : `${local ? "http" : "https"}://${rest}`;
   let url: URL;
   try {
     url = new URL(candidate);
   } catch {
     return null;
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-  if (!url.hostname) return null;
-  if (url.username || url.password) return null;
+  if (!url.hostname || url.username || url.password || local !== isLocalOrPrivateHost(url.hostname)) return null;
+  if (url.protocol === "http:" && !local) return null;
+  if (!explicit && local && !match[2]) url.port = "8088";
   const path = url.pathname.replace(/\/+$/, "");
   if (path.startsWith("/bridge/") && bridgePath(path) !== path) return null;
   return `${url.origin}${path === "/" ? "" : path}`;
@@ -671,7 +704,7 @@ export function parseSetupLink(raw: string): SetupLink | null {
   }
   const scheme = url.protocol.replace(/:$/, "").toLowerCase();
   if (!SETUP_LINK_SCHEMES.includes(scheme)) return null;
-  if (url.host.toLowerCase() !== "setup") return null;
+  if (url.host.toLowerCase() !== "setup" || url.username || url.password) return null;
   const target = url.searchParams.get("url")?.trim() ?? "";
   const nodeId = url.searchParams.get("node_id")?.trim() ?? "";
   const token = url.searchParams.get("token")?.trim() ?? "";
@@ -706,7 +739,7 @@ export function loadPinnedNode(storage: PinStorage | null): PinnedNode | null {
   }
   if (!isRecord(raw)) return null;
   if (
-    typeof raw.url !== "string" ||
+    typeof raw.url !== "string" || !parseNodeAddress(raw.url) ||
     typeof raw.nodeId !== "string" ||
     typeof raw.publicKey !== "string" ||
     typeof raw.fingerprint !== "string" ||

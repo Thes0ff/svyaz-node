@@ -3,6 +3,8 @@
 // React nodes — never HTML — so a hostile document body cannot inject markup,
 // script or an `javascript:` link. It runs unchanged in the Node test runner.
 
+import { nodeDocument } from "./nodeSetup.ts";
+
 export type LegalBlockKind = "heading" | "paragraph" | "bullet" | "quote";
 
 export interface LegalBlock {
@@ -101,15 +103,8 @@ export async function fetchLegalDocs(
 ): Promise<{ version: number; require_acceptance: boolean; contact: string; terms_markdown: string; privacy_markdown: string } | null> {
   const root = String(base ?? "").trim().replace(/\/+$/, "");
   if (!root) return null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 8000);
   try {
-    const response = await fetch(`${root}/api/node/legal`, {
-      method: "GET",
-      cache: "no-store",
-      headers: { Accept: "application/json" },
-      signal: controller.signal,
-    });
+    const response = await nodeDocument(root, "legal", options.timeoutMs ?? 8000);
     if (!response.ok) return null;
     const data: unknown = await response.json();
     if (!data || typeof data !== "object") return null;
@@ -124,7 +119,5 @@ export async function fetchLegalDocs(
     };
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }

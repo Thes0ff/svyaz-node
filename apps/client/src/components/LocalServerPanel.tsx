@@ -26,6 +26,7 @@ import {
 } from "../localServer";
 import { formatBytes } from "../format";
 import LocalServerAccessBlock from "./LocalServerAccessBlock";
+import { parseNodeAddress } from "../nodeSetup";
 
 export default function LocalServerPanel({ isAdmin }: { isAdmin: boolean }) {
   // The Rust commands refuse on mobile anyway; skipping the whole card also
@@ -41,6 +42,7 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [qr, setQr] = useState<string | null>(null);
+  const [lanQr, setLanQr] = useState<string | null>(null);
   const mounted = useRef(true);
 
   const apply = useCallback((next: LocalServerStatus) => {
@@ -94,6 +96,36 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
       cancelled = true;
     };
   }, [status?.setup_link]);
+
+  const validLanUrl = status?.lan_urls.map(parseNodeAddress).find(url => url?.startsWith("http://")) ?? null;
+  useEffect(() => {
+    if (!validLanUrl) {
+      setLanQr(null);
+      return;
+    }
+    let cancelled = false;
+    void QRCode.toDataURL(validLanUrl, { margin: 1, width: 200, errorCorrectionLevel: "M" })
+      .then((data) => {
+        if (!cancelled) setLanQr(data);
+      })
+      .catch(() => {
+        if (!cancelled) setLanQr(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [validLanUrl]);
+
+  async function copyLanAddress() {
+    if (!validLanUrl) return;
+    try {
+      await navigator.clipboard.writeText(validLanUrl);
+      setNotice("Адрес скопирован");
+      setError(null);
+    } catch {
+      setError("Не удалось скопировать адрес");
+    }
+  }
 
   const network = status ? reachabilityInfo(status.reachability, status.external_url) : null;
   const missing = status && !status.available ? missingServerMessage(status.is_dev_build) : null;
@@ -244,10 +276,23 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
                 }} />
             )}
 
-            {status.running && status.lan_urls.length > 0 && (
-              <div className="node-fingerprint-row local-lan-row">
-                <span className="muted small">Адрес для телефона в этой сети</span>
-                <span className="node-fingerprint">{status.lan_urls[0]}</span>
+            {status.running && validLanUrl && (
+              <div className="local-lan-block">
+                <div className="node-fingerprint-row local-lan-row">
+                  <span className="muted small">Адрес для телефона в этой сети</span>
+                  <span className="node-fingerprint">{validLanUrl}</span>
+                </div>
+                {lanQr && (
+                  <div className="local-qr">
+                    <img src={lanQr} alt="QR-код адреса узла в локальной сети" width={200} height={200} />
+                  </div>
+                )}
+                <p className="muted small">
+                  Отсканируйте камерой или в приложении Связь (телефон и ПК должны быть в одном Wi-Fi)
+                </p>
+                <button type="button" className="ghost small-btn" onClick={() => void copyLanAddress()}>
+                  Скопировать адрес
+                </button>
               </div>
             )}
 

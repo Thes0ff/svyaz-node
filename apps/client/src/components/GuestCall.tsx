@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createSdpQueue, normalizeIceServers, parseOfferSlots, slotTransceiverIndex } from "../groupCall";
 import type { IceServerConfig } from "../types";
+import { parseNodeAddress } from "../nodeSetup.ts";
 
 type Participant = {
   peer_id: number;
@@ -47,9 +48,13 @@ export default function GuestCall({ base, token }: { base: string; token: string
   const meter = useRef<HTMLMeterElement>(null);
   const activeRoom = useRef("");
 
-  const endpoint = (path: string) => `${base.replace(/\/$/, "")}${path}`;
+  const endpoint = (path: string) => {
+    const address = parseNodeAddress(base);
+    if (!address) throw new Error("Для публичного узла требуется HTTPS.");
+    return `${address}${path}`;
+  };
   const request = async <T,>(path: string, init?: RequestInit): Promise<T> => {
-    const response = await fetch(endpoint(path), init);
+    const response = await fetch(endpoint(path), { ...init, redirect: "error" });
     if (!response.ok) {
       const body = await response.json().catch(() => null) as { message?: string; error?: string } | null;
       throw new Error(body?.message ?? body?.error ?? `Ошибка сервера (${response.status})`);

@@ -32,12 +32,8 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 # Stage 1C: folder picker for the embedded node data directory.
 tauri-plugin-dialog = "2"
-# Stage 1C: the desktop supervisor probes the node it just started
-# (`/api/node/info`, `/api/node/local-network`).
-reqwest = { workspace = true }
 # Stage 1C: read `<data_dir>/node_identity.key` to recognise the local node
 # while it is stopped (same Ed25519 + BLAKE3 commitment as svyaz-server).
-ed25519-dalek = "2"
 blake3 = { workspace = true }
 hex = { workspace = true }
 
@@ -73,6 +69,8 @@ jni = "0.21"
 ndk-context = "0.1"
 
 [dependencies]
+reqwest = { workspace = true }
+ed25519-dalek = "2"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-notification = "2"
 serde = { workspace = true }

@@ -348,6 +348,7 @@ impl Transport {
     /// Re-read `GET /api/transport` over HTTPS and cache the answer. Returns
     /// whether the relay now advertises an obfuscated UDP listener.
     pub async fn refresh(&self, server_url: &str) -> Result<bool, EngineError> {
+        crate::node_url::node_base(server_url)?;
         let url = format!("{}/api/transport", server_url.trim_end_matches('/'));
         let response = self
             .https

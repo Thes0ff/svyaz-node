@@ -2,12 +2,14 @@
 // Shared by the desktop binary (`main.rs`) and the Android library entry point.
 
 use base64::Engine as _;
+#[cfg(desktop)]
+use messeger_client_core::EngineEvent;
 use messeger_client_core::{
     default_server_url, AudioDevices, AudioSettings, CallMode, ChatE2eInfo, ChatView,
-    ConnectionState, Engine, EngineConfig, EngineError, EngineEvent, ErrorCallback, LevelCallback,
-    LoginOutcome, MediaCategoryCount, MediaPayload, MessageView, NativeCallEvent,
-    NativeIceServerConfig, NativeIceState, ProfileInfo, SdpKind, SearchHit, StorageStats,
-    TransportMode, TransportSettings,
+    ConnectionState, Engine, EngineConfig, EngineError, ErrorCallback, LevelCallback, LoginOutcome,
+    MediaCategoryCount, MediaPayload, MessageView, NativeCallEvent, NativeIceServerConfig,
+    NativeIceState, ProfileInfo, SdpKind, SearchHit, StorageStats, TransportMode,
+    TransportSettings,
 };
 #[cfg(desktop)]
 use messeger_shared::CallParticipantState;
@@ -1364,6 +1366,93 @@ async fn list_invites(state: tauri::State<'_, AppState>) -> Result<Vec<InviteCod
 async fn ice_config(state: tauri::State<'_, AppState>) -> Result<IceConfigResponse, String> {
     let engine = state.engine.clone();
     engine.ice_config().await.map_err(err)
+}
+
+/// No generic fetch proxy: only the two public onboarding documents, no redirects.
+#[tauri::command]
+async fn fetch_node_document(
+    url: String,
+    document: String,
+    timeout_ms: u64,
+) -> Result<(u16, String), String> {
+    messeger_client_core::node_url::node_base(&url).map_err(err)?;
+    if !matches!(document.as_str(), "info" | "legal") {
+        return Err("Неизвестный документ узла".into());
+    }
+    let failed = |_| "Узел недоступен".to_string();
+    let mut response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_millis(timeout_ms.clamp(1, 15000)))
+        .build()
+        .map_err(failed)?
+        .get(format!("{}/api/node/{document}", url.trim_end_matches('/')))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(failed)?;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    if status.is_success() {
+        while let Some(chunk) = response.chunk().await.map_err(failed)? {
+            if bytes.len() + chunk.len() > 1024 * 1024 {
+                return Err("Слишком большой ответ узла".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+    }
+    Ok((
+        status.as_u16(),
+        String::from_utf8(bytes).map_err(|_| "Некорректный ответ узла")?,
+    ))
+}
+
+#[tauri::command]
+async fn verify_node_signature(public_key: [u8; 32], signature: Vec<u8>, payload: Vec<u8>) -> bool {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let (Ok(key), Ok(sig)) = (
+        VerifyingKey::from_bytes(&public_key),
+        Signature::from_slice(&signature),
+    ) else {
+        return false;
+    };
+    key.verify_strict(&payload, &sig).is_ok()
+}
+
+#[cfg(test)]
+mod node_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn lan_probe_stops_at_redirect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"GET /api/node/info "));
+            stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://example.org/\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        });
+        assert_eq!(
+            fetch_node_document(url, "info".into(), 3000)
+                .await
+                .unwrap()
+                .0,
+            307
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lan_signature_rejects_tampering() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = key.verifying_key().to_bytes();
+        let sig = key.sign(b"node").to_bytes().to_vec();
+        assert!(verify_node_signature(public, sig.clone(), b"node".to_vec()).await);
+        assert!(!verify_node_signature(public, sig, b"other".to_vec()).await);
+    }
 }
 
 /// Persist the relay address (kept for tooling; the consumer UI never shows it).
@@ -4961,6 +5050,8 @@ pub fn run() {
             create_invite,
             list_invites,
             ice_config,
+            fetch_node_document,
+            verify_node_signature,
             set_server_url,
             create_chat,
             resolve_federated_user,

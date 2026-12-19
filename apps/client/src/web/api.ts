@@ -5,7 +5,7 @@
 // production. A dev override (`?server=` or `localStorage.svyaz-node-dev-server`)
 // lets `vite` point at a local relay.
 
-import { pageBridge } from "../nodeSetup.ts";
+import { pageBridge, parseNodeAddress } from "../nodeSetup.ts";
 import { apiBase } from "./sessionScope";
 import type {
   ChatMemberRole,
@@ -189,7 +189,9 @@ export function isApiFailure(value: unknown): value is ApiFailure {
 }
 
 export function resolveBaseUrl(): string {
-  return apiBase(window, pageBridge, import.meta.env.DEV);
+  const base = parseNodeAddress(apiBase(window, pageBridge, import.meta.env.DEV));
+  if (!base) throw new Error("Для публичного узла требуется HTTPS.");
+  return base;
 }
 
 export class Api {
@@ -214,7 +216,7 @@ export class Api {
     let response: Response;
     try {
       response = await fetch(`${this.base}${path}`, {
-        ...init, headers,
+        ...init, headers, redirect: "error",
         signal: init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal,
       });
     } catch (error) {
@@ -238,7 +240,7 @@ export class Api {
   }
 
   async blob(path: string): Promise<{ bytes: Uint8Array; status: number }> {
-    const response = await fetch(`${this.base}${path}`, { headers: this.headers() });
+    const response = await fetch(`${this.base}${path}`, { headers: this.headers(), redirect: "error" });
     return { bytes: new Uint8Array(await response.arrayBuffer()), status: response.status };
   }
 
@@ -247,6 +249,7 @@ export class Api {
     const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS * 3);
     try {
       return await fetch(`${this.base}${path}`, {
+        redirect: "error",
         headers: this.headers(extra),
         signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       });
@@ -273,7 +276,7 @@ export class Api {
    * to take minutes, and the caller owns cancellation through `signal`.
    */
   stream(path: string, signal: AbortSignal, extra?: HeadersInit): Promise<Response> {
-    return fetch(`${this.base}${path}`, { headers: this.headers(extra), signal });
+    return fetch(`${this.base}${path}`, { headers: this.headers(extra), signal, redirect: "error" });
   }
 
   /** Raw binary PUT (chunked media frames), unlike `put()` which sends JSON. */
@@ -284,6 +287,7 @@ export class Api {
     try {
       response = await fetch(`${this.base}${path}`, {
         method: "PUT",
+        redirect: "error",
         headers: this.headers(extra),
         body,
         signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
@@ -320,6 +324,12 @@ export class Api {
    * backs the cancel button.
    */
   upload<T>(path: string, form: FormData, onProgress: (progress: UploadProgress) => void): UploadHandle<T> {
+    // XHR automatically follows 307/308 with the entire upload body.
+    if (this.base.startsWith("http:")) {
+      const controller = new AbortController();
+      const promise = this.json<T>(path, { method: "POST", body: form, signal: controller.signal });
+      return { promise, abort: () => controller.abort() };
+    }
     const xhr = new XMLHttpRequest();
     const promise = new Promise<T>((resolve, reject) => {
       xhr.open("POST", `${this.base}${path}`);

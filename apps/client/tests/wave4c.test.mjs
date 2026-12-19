@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import * as feed from "../src/updateFeed.ts";
+import { nodeDocument } from "../src/nodeSetup.ts";
 import { transportStatusLine } from "../src/transportSettings.ts";
 
 const read = path => readFileSync(new URL("../" + path, import.meta.url), "utf8");
@@ -16,9 +21,38 @@ test("wave4c_pwa_update", () => {
   assert.ok(/feedUrl === DEFAULT_UPDATE_FEED[\s\S]*fetch\(PWA_RELEASE_API[\s\S]*webReleaseInfo/.test(read("src/components/SettingsScreen.tsx")));
 });
 
-test("wave4c_android_http", () => {
-  const check = read("src/components/NodeConnectScreen.tsx").split("async function check(")[1].split("await fetchNodeInfo")[0];
-  assert.ok(/isNativeAndroid\(\)[\s\S]*url.startsWith\("http:"\)[\s\S]*setError\("[^"]*Android[^"]*HTTP[^"]*HTTPS[^"]*"\);\s*return;/.test(check));
+test("wave4c_android_http: LAN requests use IPC; public HTTP never reaches IPC", async (t) => {
+  const invoke = t.mock.fn(async () => [200, "{}"]);
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw Error("Mixed Content"); });
+  globalThis.window = { __TAURI_INTERNALS__: { invoke } };
+  t.after(() => { delete globalThis.window; });
+  const response = await nodeDocument("192.168.0.188", "info", 6000);
+  assert.equal(response.status, 200);
+  assert.deepEqual(invoke.mock.calls[0].arguments.slice(0, 2), ["fetch_node_document", {
+    url: "http://192.168.0.188:8088", document: "info", timeoutMs: 6000,
+  }]);
+  await assert.rejects(nodeDocument("http://example.org", "info", 6000), /HTTPS/);
+  assert.equal(invoke.mock.callCount(), 1);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("release and local builds stage the Android network config idempotently", (t) => {
+  const project = mkdtempSync(join(tmpdir(), "svyaz-android-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const main = join(project, "app/src/main");
+  mkdirSync(main, { recursive: true });
+  const manifest = join(main, "AndroidManifest.xml");
+  writeFileSync(manifest, '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application\n android:label="Svyaz"><activity android:name=".MainActivity"/></application></manifest>');
+  const script = fileURLToPath(new URL("../../../scripts/android-network-config.mjs", import.meta.url));
+  for (let i = 0; i < 2; i++) execFileSync(process.execPath, [script, project]);
+  const xml = readFileSync(manifest, "utf8");
+  assert.equal(xml.match(/android:networkSecurityConfig=/g)?.length, 1);
+  assert.match(xml, /<application android:networkSecurityConfig="@xml\/network_security_config"/);
+  assert.match(xml, /android:name="\.MainActivity"/);
+  assert.match(readFileSync(join(main, "res/xml/network_security_config.xml"), "utf8"), /cleartextTrafficPermitted="true"/);
+  for (const path of [".github/workflows/release.yml", "scripts/build-android.ps1", "scripts/build-android-release.ps1"]) {
+    assert.match(read(`../../${path}`), /android-network-config\.mjs/);
+  }
 });
 
 test("wave4c_invite_pin", () => {

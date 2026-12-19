@@ -26,6 +26,9 @@ import {
   nodeIdForPublicKey,
   normalizeNodeInfo,
   parseNodeAddress,
+  isLocalOrPrivateHost,
+  localHttpRetry,
+  fetchNodeInfo,
   bridgePath,
   inviteNodeAddress,
   socketUrl,
@@ -269,12 +272,12 @@ test("malformed base64 is rejected without throwing a raw error", async () => {
 });
 
 const SETUP_LINK =
-  "svyaz-node://setup?url=http%3A%2F%2F192.0.2.10%3A8443" +
+  "svyaz-node://setup?url=http%3A%2F%2F192.168.2.10%3A8443" +
   `&node_id=${NODE_ID}&token=abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG`;
 
 test("setup links decode url, node id and token", () => {
   assert.deepEqual(parseSetupLink(SETUP_LINK), {
-    url: "http://192.0.2.10:8443",
+    url: "http://192.168.2.10:8443",
     nodeId: NODE_ID,
     token: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
   });
@@ -283,7 +286,7 @@ test("setup links decode url, node id and token", () => {
 test("setup links survive copy-paste noise and legacy schemes", () => {
   assert.deepEqual(parseSetupLink(`  "${SETUP_LINK}"\n`)?.nodeId, NODE_ID);
   const legacy = SETUP_LINK.replace("svyaz-node://", "svyaz://");
-  assert.equal(parseSetupLink(legacy)?.url, "http://192.0.2.10:8443");
+  assert.equal(parseSetupLink(legacy)?.url, "http://192.168.2.10:8443");
   const upper = SETUP_LINK.replace("svyaz-node://setup", "SVYAZ-NODE://SETUP");
   assert.equal(parseSetupLink(upper)?.nodeId, NODE_ID);
 });
@@ -302,7 +305,7 @@ test("setup links validate every part and never echo the token", () => {
   assert.equal(parseSetupLink(SETUP_LINK.replace("&token=", "&tok=")), null);
   assert.equal(parseSetupLink(SETUP_LINK.replace(NODE_ID, "svyaz1bad")), null);
   assert.equal(
-    parseSetupLink(SETUP_LINK.replace("http%3A%2F%2F192.0.2.10%3A8443", "ftp%3A%2F%2Fx")),
+    parseSetupLink(SETUP_LINK.replace("http%3A%2F%2F192.168.2.10%3A8443", "ftp%3A%2F%2Fx")),
     null,
   );
   const missing = SETUP_LINK.replace(/&token=[^&]+/, "");
@@ -311,7 +314,7 @@ test("setup links validate every part and never echo the token", () => {
 
 test("plain addresses are normalised and unsafe schemes rejected", () => {
   assert.equal(parseNodeAddress("https://chat.example.com/"), "https://chat.example.com");
-  assert.equal(parseNodeAddress(" http://192.0.2.10:8443 "), "http://192.0.2.10:8443");
+  assert.equal(parseNodeAddress(" http://192.0.2.10:8443 "), null);
   assert.equal(parseNodeAddress("chat.example.com"), "https://chat.example.com");
   assert.equal(parseNodeAddress("https://chat.example.com/base/"), "https://chat.example.com/base");
   assert.equal(parseNodeAddress("ws://chat.example.com"), null);
@@ -319,6 +322,39 @@ test("plain addresses are normalised and unsafe schemes rejected", () => {
   assert.equal(parseNodeAddress("https://user:pass@chat.example.com"), null);
   assert.equal(parseNodeAddress(""), null);
   assert.equal(parseNodeAddress("two words"), null);
+});
+
+test("LAN hosts only for HTTP and WS", () => {
+  for (const host of ["127.255.255.255", "localhost", "[::1]", "10.0.0.0", "172.16.0.0", "172.31.255.255", "192.168.0.188", "169.254.1.1", "pc.home.local"]) {
+    assert.ok(isLocalOrPrivateHost(host), host);
+    assert.equal(socketUrl(`http://${host}`, "t"), `ws://${host}/ws?token=t`);
+  }
+  for (const host of ["172.15.0.1", "172.32.0.1", "169.255.0.1", "192.168.0.1.evil.com", "node.example.ru", "8.8.8.8", "user@localhost", "localhost@evil.com", "pc.local.test", ".local", "-pc.local", "a..local", "127.1", "0177.0.0.1", "2130706433", "10.256.0.1", "[fc00::1]", "[::ffff:127.0.0.1]"]) {
+    assert.equal(isLocalOrPrivateHost(host), false, host);
+    assert.equal(parseNodeAddress(`http://${host}`), null, host);
+    assert.throws(() => socketUrl(`http://${host}`, "t"));
+  }
+  assert.equal(parseSetupLink(SETUP_LINK.replace("192.168.2.10", "example.com")), null);
+});
+
+test("bare LAN addresses, explicit ports and HTTPS retry", () => {
+  for (const [input, expected] of [
+    [" 192.168.0.188/// ", "http://192.168.0.188:8088"], ["::1", "http://[::1]:8088"],
+    ["PC.local", "http://pc.local:8088"], ["localhost:9000", "http://localhost:9000"],
+    ["192.168.0.188:8088", "http://192.168.0.188:8088"], ["node.example.ru:8443", "https://node.example.ru:8443"],
+    ["https://10.0.0.1/", "https://10.0.0.1"], ["http://pc.local", "http://pc.local"],
+  ]) assert.equal(parseNodeAddress(input), expected);
+  assert.equal(localHttpRetry("https://pc.local"), "http://pc.local:8088");
+  assert.equal(localHttpRetry("https://10.0.0.1:9000/path"), "http://10.0.0.1:9000/path");
+  assert.equal(localHttpRetry("https://example.com"), null);
+});
+
+test("node probe refuses redirects and hides browser errors", async (t) => {
+  const mock = t.mock.method(globalThis, "fetch", async () => { throw Error("Failed to fetch"); });
+  await assert.rejects(fetchNodeInfo("http://example.com"), /HTTPS/);
+  assert.equal(mock.mock.callCount(), 0);
+  await assert.rejects(fetchNodeInfo("http://pc.local"), /Wi-Fi.*VPN.*8088/);
+  assert.equal(mock.mock.calls[0].arguments[1].redirect, "error");
 });
 
 function memoryStorage() {
