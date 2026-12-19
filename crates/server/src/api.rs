@@ -8887,6 +8887,46 @@ fn web_not_found() -> Response {
         .into_response()
 }
 
+/// Minimal, self-contained landing page for a server without a configured PWA.
+fn node_landing_page(node_name: &str) -> Response {
+    let node_name = html_escape(node_name);
+    let version = env!("CARGO_PKG_VERSION");
+    let html = format!(
+        r#"<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Узел Связь работает</title>
+  <style>
+    :root {{ color-scheme: light dark; font-family: system-ui, sans-serif; }}
+    body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f3f5f8; color: #17202b; }}
+    main {{ box-sizing: border-box; width: min(42rem, calc(100% - 2rem)); padding: 2rem; border-radius: 1.25rem; background: #fff; box-shadow: 0 1rem 3rem #17202b1a; line-height: 1.6; }}
+    h1 {{ line-height: 1.2; }}
+    strong {{ overflow-wrap: anywhere; }}
+    a {{ color: #345be5; }}
+    .muted {{ color: #596575; }}
+    @media (prefers-color-scheme: dark) {{ body {{ background: #111820; color: #e7edf5; }} main {{ background: #1b2632; box-shadow: 0 1rem 3rem #0005; }} a {{ color: #a9bbff; }} .muted {{ color: #b4c0ce; }} }}
+  </style>
+</head>
+<body><main>
+  <h1>Узел Связь работает</h1>
+  <p>Имя узла: <strong>{node_name}</strong><br><span class="muted">Версия {version}</span></p>
+  <p>Чтобы войти и начать переписку, откройте приложение «Связь» на Android или ПК и укажите адрес из строки браузера. На телефоне можно отсканировать QR-код из настроек приложения на ПК.</p>
+  <p>Локальный HTTP не обеспечивает защищённое соединение для веб-чата. Чтобы открыть чат в браузере, подключитесь по HTTPS через узел-мост.</p>
+  <p><a href="https://github.com/Thes0ff/svyaz-node/releases/latest">Скачать приложение «Связь»</a></p>
+</main></body>
+</html>"#
+    );
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response()
+}
+
 fn web_cache_control(rel: &str) -> &'static str {
     if rel.starts_with("assets/") {
         // Vite emits content-hashed names: safe to pin forever.
@@ -8937,14 +8977,16 @@ async fn serve_web_file(path: &FsPath, rel: &str, head_only: bool) -> Response {
 
 /// Static PWA (`MESSEGER_WEB_DIR`). Hashed assets are served as-is, unknown
 /// application paths fall back to `index.html`, and API/socket/invite paths are
-/// never shadowed. Without `MESSEGER_WEB_DIR` the relay behaves exactly as
-/// before (plain 404 for anything outside its routes).
+/// never shadowed. Without `MESSEGER_WEB_DIR` only GET / has a landing page.
 pub(crate) async fn serve_web(
     State(state): State<Arc<AppState>>,
     method: axum::http::Method,
     uri: axum::http::Uri,
 ) -> Response {
     let Some(dir) = state.config.web_dir.clone() else {
+        if uri.path() == "/" && method == axum::http::Method::GET {
+            return node_landing_page(&state.config.node_name);
+        }
         return web_not_found();
     };
     let head_only = method == axum::http::Method::HEAD;

@@ -398,16 +398,41 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
       - uses: actions/download-artifact@v4
         with:
           name: svyaz-release
           path: dist
-      - name: Upload assets
+      - name: Publish release notes and assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          body_path: docs/releases/${{ github.ref_name }}.md
         run: |
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-                 --title "Связь $GITHUB_REF_NAME" --generate-notes
+          notes="$RUNNER_TEMP/release.md"
+          exists=false
+          if gh release view "$GITHUB_REF_NAME" --json body --jq '.body // ""' > "$notes"; then
+            exists=true
+          fi
+          # Keep manually written notes on retries when the tag has no Markdown file.
+          if [[ -f "$body_path" ]] && grep -q '[^[:space:]]' "$body_path"; then
+            cp "$body_path" "$notes"
+          elif ! grep -q '[^[:space:]]' "$notes"; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+              -f tag_name="$GITHUB_REF_NAME" --jq '.body' > "$notes"
+            if ! grep -q '[^[:space:]]' "$notes"; then
+              echo "Связь $GITHUB_REF_NAME" > "$notes"
+            fi
+          fi
+          if ! grep -q 'Full Changelog' "$notes"; then
+            printf '\n\n**Full Changelog**: %s/%s/commits/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" >> "$notes"
+          fi
+          if [[ "$exists" == true ]]; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "Связь $GITHUB_REF_NAME" --notes-file "$notes"
+          fi
           gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber

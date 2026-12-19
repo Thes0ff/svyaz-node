@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { BridgeClient } from "./BridgeSettings";
+import { errorMessage } from "../errorText";
 import Icon from "./Icon";
 import { SupportProjectLink } from "./SupportProject";
 import {
@@ -55,7 +56,7 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
     mounted.current = true;
     void localServerStatus()
       .then(apply)
-      .catch((err) => setError(String(err)));
+      .catch((err) => setError(errorMessage(err)));
     return () => {
       mounted.current = false;
     };
@@ -145,7 +146,7 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
       apply(await run());
       if (message) setNotice(message);
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -163,7 +164,7 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
         next.running ? "Настройки узла сохранены" : "Настройки сохранены — узел остановлен",
       );
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -177,7 +178,7 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
       setDraft({ ...config, data_dir: path });
       setNotice("Каталог выбран — нажмите «Сохранить», узел перезапустится");
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     }
   }
 
@@ -266,16 +267,6 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
               </div>
             )}
 
-            {status.running && status.node_id && (isAdmin || status.setup_required) && (
-              <BridgeClient key={status.node_id} network={{...status, node_id: status.node_id}}
-                initial={status.config.bridge_upstream_url} setup={status.setup_required}
-                persist={async (url) => {
-                  const next = await localServerUpdateConfig({...status.config, bridge_upstream_url: url});
-                  setStatus(next);
-                  setDraft((old) => old && ({...old, bridge_upstream_url: url}));
-                }} />
-            )}
-
             {status.running && validLanUrl && (
               <div className="local-lan-block">
                 <div className="node-fingerprint-row local-lan-row">
@@ -290,6 +281,9 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
                 <p className="muted small">
                   Отсканируйте камерой или в приложении Связь (телефон и ПК должны быть в одном Wi-Fi)
                 </p>
+                {/Windows/i.test(navigator.userAgent) && <p className="muted small">
+                  Если телефон не подключается, разрешите TCP-порт {status.config.port} в брандмауэре Windows для частной сети.
+                </p>}
                 <button type="button" className="ghost small-btn" onClick={() => void copyLanAddress()}>
                   Скопировать адрес
                 </button>
@@ -298,6 +292,15 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
 
             <LocalServerAccessBlock
               status={status}
+              bridgeClient={status.running && status.node_id && (isAdmin || status.setup_required) && (
+                <BridgeClient key={status.node_id} network={{...status, node_id: status.node_id}}
+                  initial={status.config.bridge_upstream_url} setup={status.setup_required}
+                  persist={async (url) => {
+                    const next = await localServerUpdateConfig({...status.config, bridge_upstream_url: url});
+                    setStatus(next);
+                    setDraft((old) => old && ({...old, bridge_upstream_url: url}));
+                  }} />
+              )}
               onSaved={(next) => {
                 setStatus(next);
                 setDraft((old) => old && ({ ...old, ...next.config }));
@@ -443,7 +446,7 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
               <span className="muted small">Журнал узла</span>
               <span className="node-fingerprint local-path">{status.log_path}</span>
             </div>
-            {status.last_error && <div className="login-error">{status.last_error}</div>}
+            {status.last_error && <div className="login-error">{errorMessage(status.last_error)}</div>}
             {error && <div className="login-error">{error}</div>}
             {notice && <div className="node-note ok">{notice}</div>}
           </>

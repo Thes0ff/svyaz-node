@@ -8,6 +8,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { errorMessage } from "../src/errorText.ts";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -413,16 +414,31 @@ test("bridge URL input is normalized and only HTTPS origins are accepted", () =>
     value: "https://bridge.example.com",
     error: null,
   });
-  assert.deepEqual(bridgeUpstreamInputState("   "), {
-    ok: true,
-    value: null,
-    error: null,
-  });
+  for (const bad of ["   ", "https:", "https:bridge.example.com", "https:///bridge.example.com", "https://user@host", "https://host?", "https://host:0"]) {
+    assert.equal(bridgeUpstreamInputState(bad).ok, false, bad);
+  }
   for (const bad of ["http://bridge.example.com", "bridge.example.com", "https://bridge.example.com/path"]) {
     const state = bridgeUpstreamInputState(bad);
     assert.equal(state.ok, false, `${bad} must be rejected`);
     assert.match(state.error, /https:\/\/bridge\.example\.com/);
   }
+});
+
+test("bridge rejects loopback and this node even if the scheme changes", () => {
+  for (const host of ["localhost.", "127.0.0.1", "127.1", "[::1]", "[::ffff:127.0.0.1]", "192.168.1.3:8088", "pc.lan:8088"]) {
+    const state = bridgeUpstreamInputState(`https://${host}`, {lan_urls: ["http://pc.lan:8088"]});
+    assert.equal(state.ok, false, host);
+    assert.match(state.error, /Wi-Fi/);
+  }
+  assert.match(errorMessage(new Error("400 invalid_bridge_settings")), /HTTPS/);
+  assert.doesNotMatch(bridgeStatusInfo({bridge_status: "error", bridge_error: "invalid_bridge_settings", config: {}}).text, /invalid_bridge_settings/);
+});
+
+test("installer limits inbound access to the private TCP port and removes it", () => {
+  const hooks = readFileSync(new URL("../src-tauri/nsis/hooks.nsh", import.meta.url), "utf8");
+  assert.equal(hooks.charCodeAt(0), 0xfeff);
+  assert.match(hooks, /add rule name="Svyaz Node Server" .*protocol=TCP localport=8088 profile=private'/);
+  assert.match(hooks, /NSIS_HOOK_POSTUNINSTALL[\s\S]*delete rule name="Svyaz Node Server"/);
 });
 
 test("advanced direct-access section is collapsed unless a legacy public_url is configured", () => {
@@ -549,7 +565,10 @@ test("bridge status and public link are human-readable and include a trailing sl
 
 test("the external access block puts the bridge first and hides direct access by default", () => {
   const component = readFileSync(join(srcDir, "components/LocalServerAccessBlock.tsx"), "utf8");
-  assert.match(component, /Доступ через узел-мост \(рекомендуется\)/);
+  const bridge = readFileSync(join(srcDir, "components/BridgeSettings.tsx"), "utf8");
+  assert.match(bridge, /Доступ из интернета \(для домашнего Wi-Fi не нужно\)/);
+  assert.match(component, /<BridgeSection status=\{status.bridge_status\}>/);
+  assert.match(component, /Доступ через узел-мост \(VPS\)/);
   assert.match(component, /Работает за CGNAT и без проброса портов на роутере/);
   assert.match(component, /placeholder="https:\/\/bridge\.example\.com"/);
   assert.match(component, /Скопировать Node ID/);
@@ -561,7 +580,7 @@ test("the external access block puts the bridge first and hides direct access by
   assert.match(component, /Внешний адрес|внешний адрес/i);
   assert.match(component, /203\.0\.113\.7/);
   assert.ok(
-    component.indexOf("Доступ через узел-мост (рекомендуется)") <
+    component.indexOf("Доступ через узел-мост (VPS)") <
       component.indexOf("Для продвинутых: прямой доступ"),
     "bridge block is rendered before advanced direct access",
   );

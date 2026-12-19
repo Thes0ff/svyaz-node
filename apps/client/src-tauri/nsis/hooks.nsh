@@ -101,13 +101,13 @@ FunctionEnd
   WriteRegStr HKCU "${DEEP_LINK_PROTOCOL_KEY}" "URL Protocol" ""
   WriteRegStr HKCU "${DEEP_LINK_PROTOCOL_KEY}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
 
-  ; Windows Firewall: let the embedded node accept LAN/VPN connections on its
-  ; ports. Delete the previous rule first so upgrades stay idempotent; the
+  ; Windows Firewall: allow the default HTTP port on private networks only.
+  ; Delete the previous rule first so upgrades stay idempotent; the
   ; per-user installer usually has no elevation, and `netsh` errors are ignored
   ; on purpose so a denied firewall change never aborts the installation.
   nsExec::Exec 'netsh advfirewall firewall delete rule name="Svyaz Node Server"'
   Pop $0
-  nsExec::Exec 'netsh advfirewall firewall add rule name="Svyaz Node Server" dir=in action=allow program="$INSTDIR\svyaz-server.exe" enable=yes profile=any'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="Svyaz Node Server" dir=in action=allow program="$INSTDIR\svyaz-server.exe" enable=yes protocol=TCP localport=8088 profile=private'
   Pop $0
 
   ; Silent (/S), passive (/P, the updater) and update (/UPDATE) installs never

@@ -4,7 +4,8 @@
 // create-server wizard and the settings panel; every save goes through
 // `local_server_update_config`, which restarts the running node.
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { BridgeSection } from "./BridgeSettings";
 import { copyToClipboard } from "../logExport";
 import { errorMessage } from "../errorText";
 import {
@@ -25,10 +26,12 @@ import {
 
 export default function LocalServerAccessBlock({
   status,
+  bridgeClient,
   onSaved,
   onServerChanged,
 }: {
   status: LocalServerStatus;
+  bridgeClient?: ReactNode;
   onSaved?: (next: LocalServerStatus) => void;
   onServerChanged?: () => Promise<void> | void;
 }) {
@@ -52,7 +55,7 @@ export default function LocalServerAccessBlock({
   const access = publicAccessInfo(status);
   const vpnUrls = status.vpn_urls.filter(url => publicUrlInputState(url).ok);
   const publicState = publicUrlInputState(publicDraft);
-  const bridgeState = bridgeUpstreamInputState(bridgeDraft);
+  const bridgeState = bridgeUpstreamInputState(bridgeDraft, status);
   const savedPublic = status.config.public_url ?? "";
   const savedBridge = status.config.bridge_upstream_url ?? "";
   const publicDirty = publicState.ok && (publicState.value ?? "") !== savedPublic;
@@ -136,10 +139,10 @@ export default function LocalServerAccessBlock({
 
   return (
     <section className="local-access-block" aria-label="Доступ из других сетей и городов">
-      <div className="setting-title">Доступ из других сетей и городов</div>
-
+      <BridgeSection status={status.bridge_status}>
       <div className="local-access-solution local-access-bridge">
-        <div className="setting-title">Доступ через узел-мост (рекомендуется)</div>
+        {bridgeClient || <>
+        <div className="setting-title">Доступ через узел-мост (VPS)</div>
         <p className="muted small">
           Работает за CGNAT и без проброса портов на роутере. Сразу выдаёт HTTPS-ссылку
           для браузера и звонков.
@@ -220,6 +223,7 @@ export default function LocalServerAccessBlock({
           </p>
         )}
 
+        </>}
         {conflict && (
           <div className="node-note warn">
             <strong>Указан и узел-мост, и ручной внешний адрес.</strong>
@@ -256,6 +260,7 @@ export default function LocalServerAccessBlock({
           </div>
         )}
       </div>
+      </BridgeSection>
 
       <div className="local-access-advanced">
         <button

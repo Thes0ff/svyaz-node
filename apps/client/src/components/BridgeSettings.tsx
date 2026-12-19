@@ -1,10 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import QRCode from "qrcode";
 import { invoke } from "../bridge";
 import { errorMessage } from "../errorText";
+import { bridgeUpstreamInputState } from "../localServerModel";
 import type { InviteCodeInfo } from "../types";
 
 interface Network {
+  lan_urls?: string[];
+  local_ips?: string[];
+  vpn_urls?: string[];
   node_id: string;
   bridge_status: string;
   bridge_public_url: string | null;
@@ -32,11 +36,26 @@ function admin<T>(action: string, data?: unknown) {
   return invoke<T>("admin_bridge", { action, data: data ?? null });
 }
 
+export function BridgeSection({status, children}: {status: string; children: ReactNode}) {
+  const details = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (details.current && ["connected", "connecting", "rejected", "error"].includes(status)) {
+      details.current.open = true;
+    }
+  }, [status]);
+  return <details ref={details}>
+    <summary className="setting-title" style={{cursor: "pointer"}}>Доступ из интернета (для домашнего Wi-Fi не нужно)</summary>
+    {children}
+  </details>;
+}
+
 export function BridgeClient({network, initial, persist, setup}: {
   network: Network; initial: string | null; setup?: boolean;
   persist?: (url: string | null) => Promise<void>;
 }) {
   const [url, setUrl] = useState(initial ?? "");
+  const input = bridgeUpstreamInputState(url, network);
+  useEffect(() => { setUrl(initial ?? ""); }, [initial]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [invite, setInvite] = useState("");
@@ -79,13 +98,14 @@ export function BridgeClient({network, initial, persist, setup}: {
       <button type="button" onClick={() => void navigator.clipboard.writeText(network.node_id).catch(() => setError("Скопируйте Node ID вручную"))}>Скопировать</button>
     </div>
     <label className="field">Адрес доверенного моста
-      <input type="url" placeholder="https://…" value={url} onChange={e => setUrl(e.target.value)} />
+      <input type="url" placeholder="https://…" value={url} onChange={e => { setUrl(e.target.value); setError(""); }} />
     </label>
+    {url && !input.ok && <div className="login-error">{input.error}</div>}
     <div className="settings-row">
-      <button type="button" disabled={busy || !url.trim()} onClick={() => void run(url.trim())}>Подключить</button>
-      {network.bridge_status !== "disabled" && <button type="button" disabled={busy} onClick={() => void run(null)}>Отключить</button>}
+      <button type="button" disabled={busy || !input.ok} onClick={() => input.value && void run(input.value)}>Подключить</button>
+      {(initial || network.bridge_status !== "disabled") && <button type="button" disabled={busy} onClick={() => void run(null)}>Отключить</button>}
     </div>
-    <div role="status">{labels[network.bridge_status]}{network.bridge_status === "error" && `: ${network.bridge_error}`}</div>
+    <div role="status">{labels[network.bridge_status]}{network.bridge_status === "error" && network.bridge_error && `: ${errorMessage(network.bridge_error)}`}</div>
     {link && <>
       <code style={{overflowWrap: "anywhere"}}>{link}</code>
       {qr && <div className="local-qr"><img src={qr} alt="QR подключения через мост" width={200} height={200} /></div>}
@@ -123,11 +143,15 @@ export default function BridgeSettings() {
       await admin(action, data);
       if (action === "add") {setId(""); setLabel("");}
       refresh(n => n + 1);
-    } catch (e) {setError(String(e));}
+    } catch (e) {setError(errorMessage(e));}
     finally {setBusy(false);}
   }
   return <>
-    {settings && network && <div className="card"><BridgeClient key={network.node_id} network={network} initial={settings.bridge_upstream_url} /></div>}
+    {settings && network && <div className="card">
+      <BridgeSection status={network.bridge_status}>
+        <BridgeClient key={network.node_id} network={network} initial={settings.bridge_upstream_url} />
+      </BridgeSection>
+    </div>}
     <div className="card">
       <div className="settings-row">
         <strong>Узел-мост (помощь домашним узлам)</strong>

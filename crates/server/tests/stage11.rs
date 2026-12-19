@@ -512,7 +512,12 @@ async fn web_push_is_off_when_no_web_dir_is_configured() {
     let (base, handle, _data_dir) = start(default_test_config(dir)).await;
     let client = reqwest::Client::new();
 
-    let resp = client.get(format!("{base}/")).send().await.expect("root");
+    // The built-in status page at / is available even without PWA hosting.
+    let resp = client
+        .get(format!("{base}/index.html"))
+        .send()
+        .await
+        .expect("PWA entrypoint");
     assert_eq!(
         resp.status(),
         StatusCode::NOT_FOUND,

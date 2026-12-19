@@ -7,7 +7,8 @@
 // which re-exports this module.
 
 import { INSTALL_SCRIPT_URL } from "./projectLinks.ts";
-import { parseNodeAddress } from "./nodeSetup.ts";
+import { isLocalOrPrivateHost, parseNodeAddress } from "./nodeSetup.ts";
+import { errorMessage } from "./errorText.ts";
 
 /** Persisted configuration; mirrors `local_server::LocalServerConfig`. */
 export interface LocalServerConfig {
@@ -392,7 +393,7 @@ export interface BridgeStatusInfo {
 export function bridgeStatusInfo(
   status: Pick<LocalServerStatus, "bridge_status" | "bridge_error" | "config">,
 ): BridgeStatusInfo {
-  const error = status.bridge_error?.trim();
+  const error = status.bridge_error?.trim() && errorMessage(status.bridge_error.trim());
   const configured = Boolean(status.config.bridge_upstream_url?.trim());
   switch (status.bridge_status) {
     case "connected":
@@ -439,28 +440,35 @@ export function bridgeStatusInfo(
 }
 
 /** Normalize/validate the bridge upstream URL (`https://host`, no path or trailing /). */
-export function bridgeUpstreamInputState(raw: string): PublicUrlInputState {
-  const trimmed = raw.trim().replace(/\/+$/, "");
-  if (!trimmed) return { ok: true, value: null, error: null };
+export function bridgeUpstreamInputState(
+  raw: string,
+  network: Partial<Pick<LocalServerStatus, "lan_urls" | "local_ips" | "vpn_urls">> = {},
+): PublicUrlInputState {
+  const trimmed = raw.trim();
   try {
     const parsed = new URL(trimmed);
-    if (
-      parsed.protocol !== "https:" ||
-      !parsed.hostname ||
-      parsed.username ||
-      parsed.password ||
-      parsed.search ||
-      parsed.hash ||
-      (parsed.pathname && parsed.pathname !== "/")
-    ) {
+    const host = parsed.hostname.replace(/\.$/, "");
+    const localIps = [
+      ...(network.local_ips ?? []),
+      ...(network.lan_urls ?? []).map(hostOfUrl),
+      ...(network.vpn_urls ?? []).map(hostOfUrl),
+    ];
+    // URL canonicalizes IPv6 literals and keeps the brackets. Exclude mapped IPv4,
+    // unique-local and link-local addresses as well as the unspecified address.
+    const localV6 = host === "[::]" || host.startsWith("[::ffff:") || /^\[(fc|fd|fe[89ab])/.test(host);
+    if (isLocalOrPrivateHost(host) || isLocalServerUrl(trimmed, localIps) ||
+        host.endsWith(".localhost") || localV6) {
+      return { ok: false, value: null, error: "Укажите внешний HTTPS-адрес VPS-моста. Для подключения телефона по домашнему Wi-Fi мост не нужен." };
+    }
+    if (!/^https:\/\/[^\s\\/?#@]+\/?$/i.test(trimmed) || !host || parsed.port === "0") {
       throw new Error("invalid");
     }
-    return { ok: true, value: trimmed, error: null };
+    return { ok: true, value: parsed.origin, error: null };
   } catch {
     return {
       ok: false,
       value: null,
-      error: "Укажите HTTPS-адрес моста, например https://bridge.example.com (без пути и хвостового /)",
+      error: "Укажите HTTPS-адрес моста без пути, например https://bridge.example.com.",
     };
   }
 }
