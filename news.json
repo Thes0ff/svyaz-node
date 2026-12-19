@@ -8,9 +8,18 @@
       "revision": 1,
       "server_version": "0.6.5",
       "title": "Связь 0.6.5 — новости проекта и обновления серверов"
+    },
+    {
+      "body": "Вышла версия 0.6.6: добавили косметические значки и рамки Boosty («Искра», «Маяк», «Архитектор Связи») с активацией по офлайн-подписанному токену svyaz-perk-1, раздел «Благодарности» в настройках и поддержку списка supporters в ленте новостей.",
+      "id": "2026-12-20-v066",
+      "kind": "release",
+      "published_at": 1797717873446,
+      "revision": 1,
+      "server_version": "0.6.6",
+      "title": "Связь 0.6.6 — значки поддержки и благодарности"
     }
   ],
   "schema": 1,
-  "signature": "6oyp8eOvrSD+HVwDze103My0woZXWXyUiCdXWrZf534zV/3tVMOpTkwEj94o+S3ZPIQkv7rJmtdEO6Qsl5/zAw==",
+  "signature": "fxs+mUuxSIxvbvd3ZZJ4/Flutfdpo0Y+Vwcv9O0LZ0LJollAr+n7pLKAH1DtDKCS2y6T7mEW+eqIyBzmXX46DQ==",
   "supporters": []
 }
