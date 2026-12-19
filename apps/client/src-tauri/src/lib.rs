@@ -801,7 +801,7 @@ async fn login(
 #[derive(serde::Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum LoginResult {
-    Done { user: UserDto },
+    Done { user: Box<UserDto> },
     TwoFactor { challenge_token: String },
 }
 
@@ -1022,7 +1022,7 @@ async fn accept_legal(state: tauri::State<'_, AppState>, version: u32) -> Result
 #[derive(serde::Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 enum SetupClaimResult {
-    Ok { user: UserDto },
+    Ok { user: Box<UserDto> },
     Failed { http_status: u16, message: String },
 }
 
@@ -1039,7 +1039,9 @@ async fn setup_claim(
         .setup_claim(&setup_token, &username, &password, display_name.as_deref())
         .await;
     Ok(match outcome {
-        Ok(user) => SetupClaimResult::Ok { user },
+        Ok(user) => SetupClaimResult::Ok {
+            user: Box::new(user),
+        },
         Err(EngineError::SetupClaim { status, message }) => SetupClaimResult::Failed {
             http_status: status,
             message,
@@ -2702,6 +2704,11 @@ async fn update_chat_description(
         .update_chat_description(&chat_id, &description)
         .await
         .map_err(err)
+}
+
+#[tauri::command]
+async fn set_perk(state: tauri::State<'_, AppState>, token: String) -> Result<UserDto, String> {
+    state.engine.clone().set_perk(&token).await.map_err(err)
 }
 
 #[tauri::command]
@@ -5057,6 +5064,7 @@ pub fn run() {
             rename_chat,
             update_chat_description,
             set_profile,
+            set_perk,
             list_chat_media,
             chat_media_counts,
             add_member,

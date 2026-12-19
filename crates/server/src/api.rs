@@ -212,6 +212,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/calls/ice-config", get(ice_config))
         .route("/api/me", get(me))
         .route("/api/users/me/profile", patch(update_profile))
+        .route("/api/users/me/perk", patch(set_perk))
         .route("/api/users/search", get(search_users))
         .route("/api/users/blocked", get(list_blocked_users))
         .route(
@@ -9373,6 +9374,26 @@ async fn me(
     headers: HeaderMap,
 ) -> Result<Json<UserDto>, ApiError> {
     Ok(Json(require_user(&state, &headers)?))
+}
+
+#[derive(Deserialize)]
+struct PerkRequest {
+    /// An explicit empty string resets the badge, even without a configured key.
+    token: String,
+}
+
+async fn set_perk(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PerkRequest>,
+) -> Result<Json<UserDto>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    let perk = if req.token.is_empty() {
+        None
+    } else {
+        Some(crate::perk::activate(&req.token, &me.id).map_err(ApiError::bad_request)?)
+    };
+    Ok(Json(state.db.set_perk(&me.id, perk)?))
 }
 
 /// Update the caller's display name and/or bio (PATCH semantics: absent fields

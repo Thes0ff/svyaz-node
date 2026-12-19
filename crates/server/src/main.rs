@@ -31,6 +31,10 @@ struct Cli {
 mod release;
 
 fn main() -> Result<()> {
+    if let Some(output) = messeger_server::perk::cli(std::env::args().skip(1))? {
+        println!("{output}");
+        return Ok(());
+    }
     if release::cli(std::env::args().skip(1))? {
         return Ok(());
     }
@@ -173,6 +177,8 @@ fn print_help() {
          \x20 svyaz-server --bridge-upstream-url <URL>  HTTPS-адрес моста\n\
          \x20 svyaz-server --setup-info-file <PATH>\n\
          \x20                               писать состояние первого запуска в JSON\n\
+         \x20 svyaz-server perk-keygen --out PATH\n\
+         \x20 svyaz-server perk-issue --key PATH --tier spark|beacon|architect [--subject USER_ID] [--days N] [--id ID]\n\
          \x20 svyaz-server release-keygen --out PATH\n\
          \x20 svyaz-server release-sign (--key-env NAME | --key PATH) --file PATH --out PATH\n\
          \x20 svyaz-server release-verify --file PATH --sig PATH\n\

@@ -346,6 +346,11 @@ export class WebEngine {
   // -- auth ---------------------------------------------------------------
 
   currentUser(): UserDto | null {
+    if (this.me?.perk_expires_at != null && this.me.perk_expires_at <= Date.now()) {
+      this.me = { ...this.me };
+      delete this.me.perk_tier;
+      delete this.me.perk_expires_at;
+    }
     return this.me;
   }
 
@@ -601,7 +606,7 @@ export class WebEngine {
 
   async restoreSession(): Promise<UserDto | null> {
     await this.init();
-    if (this.me) return this.me;
+    if (this.me) return this.currentUser();
     const saved = readSession(this.store.getSetting("session_v1"), this.api.base, this.nodeKey);
     if (!saved) return null;
     try {
@@ -3588,6 +3593,13 @@ export class WebEngine {
   }
 
   // -- profile / blocked ---------------------------------------------------
+
+  async setPerk(token: string): Promise<UserDto> {
+    const user = await this.api.patch<UserDto>("/api/users/me/perk", { token });
+    this.me = user;
+    await this.store.setSetting("user", JSON.stringify(user));
+    return user;
+  }
 
   async setProfile(displayName: string | null, bio: string | null): Promise<UserDto> {
     const user = await this.api.patch<UserDto>("/api/users/me/profile", {

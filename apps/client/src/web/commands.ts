@@ -577,6 +577,9 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       ) satisfies Promise<UserSearchResult[]>;
     case "recent_contacts":
       return engine.recentContacts() satisfies Promise<UserSearchResult[]>;
+    case "set_perk":
+      if (typeof args.token !== "string") throw new Error("Укажите токен");
+      return engine.setPerk(args.token);
     case "set_profile":
       return engine.setProfile(
         optStr(args, "displayName"),

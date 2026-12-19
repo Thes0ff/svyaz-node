@@ -270,7 +270,7 @@ impl From<reqwest::Error> for EngineError {
 /// Result of `Engine::login`: a real session, or a pending second factor.
 #[derive(Debug, Clone)]
 pub enum LoginOutcome {
-    Done(UserDto),
+    Done(Box<UserDto>),
     TwoFactor { challenge_token: String },
 }
 
@@ -1593,7 +1593,11 @@ impl Engine {
     }
 
     pub fn current_user(&self) -> Option<UserDto> {
-        self.me.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.me
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .map(|user| user.without_expired_perk(now_ms()))
     }
 
     pub fn profile_info(&self) -> ProfileInfo {
@@ -2083,9 +2087,9 @@ impl Engine {
         }
         let data: LoginResponse = serde_json::from_slice(&bytes)
             .map_err(|e| EngineError::Other(format!("ответ сервера: {e}")))?;
-        Ok(LoginOutcome::Done(
+        Ok(LoginOutcome::Done(Box::new(
             self.finish_auth(data, generation).await?,
-        ))
+        )))
     }
 
     /// Second step of a two-factor login: six-digit TOTP or a backup code.
@@ -4409,6 +4413,18 @@ impl Engine {
         description: &str,
     ) -> Result<ChatView, EngineError> {
         self.update_chat(chat_id, None, Some(description)).await
+    }
+
+    /// Activate a signed cosmetic token, or reset with an empty string.
+    pub async fn set_perk(&self, token: &str) -> Result<UserDto, EngineError> {
+        let resp = self
+            .authed(self.http.patch(self.url("/api/users/me/perk")))?
+            .json(&serde_json::json!({"token":token}))
+            .send()
+            .await?;
+        let user: UserDto = parse_json(resp).await?;
+        *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(user.clone());
+        Ok(user)
     }
 
     /// Update the owner's display name and/or bio; returns the fresh profile.
@@ -10536,6 +10552,8 @@ mod tests {
             dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
             legal_accepted_version: 0,
             legal_accepted_at: None,
+            perk_tier: None,
+            perk_expires_at: None,
         };
         *engine.token.write().unwrap() = Some(token.clone());
         *engine.me.write().unwrap() = Some(user);

@@ -13,6 +13,8 @@ export interface UserDto {
   read_receipts_enabled?: boolean;
   discoverable?: boolean;
   dm_privacy?: string;
+  perk_tier?: "spark" | "beacon" | "architect";
+  perk_expires_at?: number;
   /** Node legal documents accepted by this account (`0` = never). */
   legal_accepted_version?: number;
   legal_accepted_at?: number | null;

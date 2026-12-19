@@ -799,6 +799,8 @@ impl Db {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(&conn, "users", "legal_accepted_at", "INTEGER")?;
+        ensure_column(&conn, "users", "perk_tier", "TEXT")?;
+        ensure_column(&conn, "users", "perk_expires_at", "INTEGER")?;
         ensure_column(
             &conn,
             "chat_members",
@@ -892,7 +894,7 @@ impl Db {
             .query_row(
                 "SELECT id, username, display_name, created_at, public_key, is_server_admin,
                         avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy,
-                        legal_accepted_version, legal_accepted_at
+                        legal_accepted_version, legal_accepted_at, perk_tier, perk_expires_at
                  FROM users WHERE username = ?1",
                 params![username],
                 map_user,
@@ -911,7 +913,7 @@ impl Db {
             .query_row(
                 "SELECT id, username, display_name, created_at, public_key, is_server_admin,
                         avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy,
-                        legal_accepted_version, legal_accepted_at, password_hash
+                        legal_accepted_version, legal_accepted_at, password_hash, perk_tier, perk_expires_at
                  FROM users WHERE username = ?1",
                 params![username],
                 |r| Ok((map_user(r)?, r.get(14)?)),
@@ -926,7 +928,7 @@ impl Db {
             .query_row(
                 "SELECT id, username, display_name, created_at, public_key, is_server_admin,
                         avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy,
-                        legal_accepted_version, legal_accepted_at
+                        legal_accepted_version, legal_accepted_at, perk_tier, perk_expires_at
                  FROM users WHERE id = ?1",
                 params![id],
                 map_user,
@@ -1045,6 +1047,8 @@ impl Db {
             dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
             legal_accepted_version,
             legal_accepted_at,
+            perk_tier: None,
+            perk_expires_at: None,
         };
         tx.execute(
             "INSERT INTO users
@@ -1905,6 +1909,8 @@ impl Db {
             dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
             legal_accepted_version: 0,
             legal_accepted_at: None,
+            perk_tier: None,
+            perk_expires_at: None,
         };
         tx.execute(
             "INSERT INTO users
@@ -1978,6 +1984,8 @@ impl Db {
             dm_privacy: messeger_shared::DM_PRIVACY_EVERYONE.to_string(),
             legal_accepted_version: 0,
             legal_accepted_at: None,
+            perk_tier: None,
+            perk_expires_at: None,
         };
         let conn = self.conn();
         conn.execute(
@@ -2094,7 +2102,7 @@ impl Db {
                 "SELECT u.id, u.username, u.display_name, u.created_at, u.public_key,
                         u.is_server_admin, u.avatar_id, u.avatar_hash, u.bio,
                         u.read_receipts_enabled, u.discoverable, u.dm_privacy,
-                        u.legal_accepted_version, u.legal_accepted_at
+                        u.legal_accepted_version, u.legal_accepted_at, u.perk_tier, u.perk_expires_at
                  FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.token = ?1 AND (s.expires_at IS NULL OR s.expires_at > ?2)",
                 params![token, now_ms()],
@@ -4459,6 +4467,20 @@ impl Db {
         // on the same thread deadlocks the whole relay forever (this exact
         // pattern froze production on a 1 vCPU VPS).
         drop(conn);
+        self.user_by_id(user_id)?
+            .ok_or_else(|| DbError::NotFound("user not found".into()))
+    }
+
+    pub(crate) fn set_perk(
+        &self,
+        user_id: &str,
+        perk: Option<(String, Option<i64>)>,
+    ) -> DbResult<UserDto> {
+        let (tier, expires) = perk.unzip();
+        self.conn().execute(
+            "UPDATE users SET perk_tier=?2, perk_expires_at=?3 WHERE id=?1",
+            params![user_id, tier, expires.flatten()],
+        )?;
         self.user_by_id(user_id)?
             .ok_or_else(|| DbError::NotFound("user not found".into()))
     }
@@ -6912,7 +6934,7 @@ impl Db {
             "SELECT u.id, u.username, u.display_name, u.created_at, u.public_key,
                     u.is_server_admin, u.avatar_id, u.avatar_hash, u.bio,
                     u.read_receipts_enabled, u.discoverable, u.dm_privacy,
-                    u.legal_accepted_version, u.legal_accepted_at
+                    u.legal_accepted_version, u.legal_accepted_at, u.perk_tier, u.perk_expires_at
                FROM users u
               WHERE u.remote_node_id IS NULL AND u.discoverable = 1
               ORDER BY u.username LIMIT ?1",
@@ -6978,7 +7000,7 @@ impl Db {
             "SELECT u.id, u.username, u.display_name, u.created_at, u.public_key,
                     u.is_server_admin, u.avatar_id, u.avatar_hash, u.bio,
                     u.read_receipts_enabled, u.discoverable, u.dm_privacy,
-                    u.legal_accepted_version, u.legal_accepted_at
+                    u.legal_accepted_version, u.legal_accepted_at, u.perk_tier, u.perk_expires_at
                FROM users u
               WHERE u.id <> ?1
                 AND u.remote_node_id IS NULL
@@ -7285,7 +7307,10 @@ fn map_user(r: &Row<'_>) -> rusqlite::Result<UserDto> {
             .unwrap_or_else(|| messeger_shared::DM_PRIVACY_EVERYONE.to_string()),
         legal_accepted_version: r.get::<_, Option<i64>>(12)?.unwrap_or(0).max(0) as u32,
         legal_accepted_at: r.get::<_, Option<i64>>(13)?,
-    })
+        perk_tier: r.get("perk_tier")?,
+        perk_expires_at: r.get("perk_expires_at")?,
+    }
+    .without_expired_perk(now_ms()))
 }
 
 fn map_remote_user(r: &Row<'_>) -> rusqlite::Result<RemoteUserRow> {

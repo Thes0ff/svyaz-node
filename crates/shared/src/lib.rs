@@ -672,6 +672,22 @@ pub struct UserDto {
     /// Unix time in milliseconds when the acceptance was recorded.
     #[serde(default)]
     pub legal_accepted_at: Option<i64>,
+    /// Cosmetic only. Neither the signed token nor its ID is shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perk_tier: Option<String>,
+    /// Unix milliseconds; absent for a permanent perk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perk_expires_at: Option<i64>,
+}
+
+impl UserDto {
+    pub fn without_expired_perk(mut self, now: i64) -> Self {
+        if self.perk_expires_at.is_some_and(|end| end <= now) {
+            self.perk_tier = None;
+            self.perk_expires_at = None;
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

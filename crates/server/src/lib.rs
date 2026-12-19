@@ -21,6 +21,7 @@ pub mod federation;
 pub mod media;
 pub mod network;
 pub mod node;
+pub mod perk;
 pub mod policies;
 pub mod relay;
 pub mod security;
