@@ -1,6 +1,16 @@
 {
-  "posts": [],
+  "posts": [
+    {
+      "body": "Вышла версия 0.6.5: добавили подписанную ленту новостей, команду sudo svyaz-update с бэкапом SQLite и автооткатом, опциональное ночное обновление узлов и уведомления администратору.",
+      "id": "2026-12-18-v065",
+      "kind": "release",
+      "published_at": 1797707734261,
+      "revision": 1,
+      "server_version": "0.6.5",
+      "title": "Связь 0.6.5 — новости проекта и обновления серверов"
+    }
+  ],
   "schema": 1,
-  "signature": "yjTfX78pnuajEI+1azT/44oppVLu5+3vFGYpTLMeP9YI+NVno8uDuknoKj5W5sVMXQ8JmaJr0qT943e49V2yDA==",
+  "signature": "6oyp8eOvrSD+HVwDze103My0woZXWXyUiCdXWrZf534zV/3tVMOpTkwEj94o+S3ZPIQkv7rJmtdEO6Qsl5/zAw==",
   "supporters": []
 }
