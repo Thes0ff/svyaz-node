@@ -53,7 +53,7 @@ zeroize = { workspace = true }
 # Streaming release downloads without buffering 200 MB in RAM.
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 # Blind APNs delivery: pure-Rust P-256 ECDSA + HTTP/2, no OpenSSL.
-p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+p256 = { version = "0.14", features = ["ecdh"] }
 # RFC 8291 aes128gcm body of a Web Push message.
 aes-gcm = "0.10"
 reqwest = { workspace = true, features = ["http2"] }

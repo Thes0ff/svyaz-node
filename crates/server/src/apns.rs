@@ -300,15 +300,19 @@ impl Apns {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::elliptic_curve::Generate;
+    use p256::pkcs8::{EncodePrivateKey, LineEnding};
 
     fn test_key() -> SigningKey {
-        SigningKey::random(&mut rand::rngs::OsRng)
+        SigningKey::generate()
     }
 
     #[test]
     fn jwt_has_expected_shape_and_verifies() {
         let key = test_key();
-        let jwt = sign_jwt(&key, "KEY123", "TEAM123", 1_700_000_000).unwrap();
+        let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let parsed = SigningKey::from_pkcs8_pem(&pem).unwrap();
+        let jwt = sign_jwt(&parsed, "KEY123", "TEAM123", 1_700_000_000).unwrap();
         assert_eq!(jwt.split('.').count(), 3);
         verify_jwt_with_key(&jwt, &key, "KEY123", "TEAM123").unwrap();
 

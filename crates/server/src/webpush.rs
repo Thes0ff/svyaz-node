@@ -13,7 +13,7 @@ use base64::Engine as _;
 use hkdf::Hkdf;
 use p256::ecdh::EphemeralSecret;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::{sec1::ToSec1Point, Generate};
 use p256::{PublicKey, SecretKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -140,7 +140,7 @@ impl VapidKeys {
     pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self> {
         let secret = SecretKey::from_slice(bytes).context("invalid VAPID private key")?;
         let public = secret.public_key();
-        let public_uncompressed = public.to_encoded_point(false).as_bytes().to_vec();
+        let public_uncompressed = public.to_uncompressed_point().to_vec();
         Ok(Self {
             secret,
             public_uncompressed,
@@ -249,7 +249,7 @@ impl WebPush {
             _ => match std::fs::read_to_string(&path) {
                 Ok(raw) if !raw.trim().is_empty() => decode_private_key(raw.trim())?,
                 _ => {
-                    let secret = SecretKey::random(&mut OsRng);
+                    let secret = SecretKey::generate();
                     let encoded = B64URL.encode(secret.to_bytes());
                     write_secret_file(&path, &encoded)?;
                     secret.to_bytes().to_vec()
@@ -406,7 +406,10 @@ pub fn valid_subscription_keys(p256dh: &str, auth: &str) -> bool {
     let Ok(auth_bytes) = decode(auth) else {
         return false;
     };
-    auth_bytes.len() == 16 && PublicKey::from_sec1_bytes(&point).is_ok()
+    auth_bytes.len() == 16
+        && point.len() == 65
+        && point[0] == 0x04
+        && PublicKey::from_sec1_bytes(&point).is_ok()
 }
 
 /// Deterministic, structurally valid subscription key material for tests and
@@ -416,9 +419,9 @@ pub fn sample_subscription_keys(seed: u8) -> (String, String) {
     let mut scalar = Sha256::digest([seed]).to_vec();
     scalar[0] |= 1;
     let secret = SecretKey::from_slice(&scalar).expect("sample P-256 scalar");
-    let point = secret.public_key().to_encoded_point(false);
+    let point = secret.public_key().to_uncompressed_point();
     let auth = Sha256::digest([seed.wrapping_add(77)])[..16].to_vec();
-    (B64URL.encode(point.as_bytes()), B64URL.encode(auth))
+    (B64URL.encode(point), B64URL.encode(auth))
 }
 
 fn build_client() -> reqwest::Client {
@@ -481,9 +484,8 @@ pub fn encrypt_payload(p256dh_b64: &str, auth_b64: &str, plaintext: &[u8]) -> Re
         anyhow::bail!("push auth secret must be 16 bytes");
     }
 
-    let ephemeral = EphemeralSecret::random(&mut OsRng);
-    let as_public = PublicKey::from(&ephemeral);
-    let as_public_bytes = as_public.to_encoded_point(false).as_bytes().to_vec();
+    let ephemeral = EphemeralSecret::generate();
+    let as_public_bytes = ephemeral.public_key().to_uncompressed_point();
     let shared = ephemeral.diffie_hellman(&ua_public);
     let ecdh_secret = shared.raw_secret_bytes();
 
@@ -548,8 +550,17 @@ mod tests {
     }
 
     #[test]
+    fn subscription_requires_uncompressed_sec1() {
+        let (point, auth) = sample_subscription_keys(1);
+        assert!(valid_subscription_keys(&point, &auth));
+        let public = PublicKey::from_sec1_bytes(&B64URL.decode(point).unwrap()).unwrap();
+        let compressed = B64URL.encode(public.to_compressed_point());
+        assert!(!valid_subscription_keys(&compressed, &auth));
+    }
+
+    #[test]
     fn vapid_key_roundtrip_and_jwt_signature() {
-        let secret = SecretKey::random(&mut OsRng);
+        let secret = SecretKey::generate();
         let keys = VapidKeys::from_secret_bytes(&secret.to_bytes()).unwrap();
         assert!(!keys.public_b64url().is_empty());
         let header = keys
@@ -579,16 +590,12 @@ mod tests {
     #[test]
     fn aes128gcm_body_decrypts_with_the_ua_private_key() {
         // Simulate a browser subscription.
-        let ua_secret = SecretKey::random(&mut OsRng);
-        let ua_public = ua_secret.public_key().to_encoded_point(false);
+        let ua_secret = SecretKey::generate();
+        let ua_public = ua_secret.public_key().to_uncompressed_point();
         let auth = [7u8; 16];
         let plaintext = br#"{"kind":"message","chat_id":"c1"}"#;
-        let body = encrypt_payload(
-            &B64URL.encode(ua_public.as_bytes()),
-            &B64URL.encode(auth),
-            plaintext,
-        )
-        .unwrap();
+        let body =
+            encrypt_payload(&B64URL.encode(ua_public), &B64URL.encode(auth), plaintext).unwrap();
         assert_eq!(body[20], 65);
 
         // Browser side: parse header, ECDH, HKDF, AES-GCM open.
@@ -599,8 +606,8 @@ mod tests {
         let shared =
             p256::ecdh::diffie_hellman(ua_secret.to_nonzero_scalar(), as_public.as_affine());
         let mut key_info = b"WebPush: info\0".to_vec();
-        key_info.extend_from_slice(ua_public.as_bytes());
-        key_info.extend_from_slice(as_public.to_encoded_point(false).as_bytes());
+        key_info.extend_from_slice(&ua_public);
+        key_info.extend_from_slice(&as_public.to_uncompressed_point());
         let prk_key = Hkdf::<Sha256>::new(Some(&auth), shared.raw_secret_bytes().as_slice());
         let mut ikm = [0u8; 32];
         prk_key.expand(&key_info, &mut ikm).unwrap();
@@ -622,7 +629,7 @@ mod tests {
     #[test]
     fn rejects_invalid_key_material_and_http_endpoints() {
         assert!(encrypt_payload("not-base64", "AAAA", b"x").is_err());
-        let secret = SecretKey::random(&mut OsRng);
+        let secret = SecretKey::generate();
         let keys = VapidKeys::from_secret_bytes(&secret.to_bytes()).unwrap();
         assert!(keys
             .authorization("ftp://example.com/x", "mailto:a@b.c")
