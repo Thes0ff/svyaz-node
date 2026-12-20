@@ -82,12 +82,19 @@
   `UpdateCheckResponse { current_version, latest_version, update_available,
   release_url, notes, sha256 }`.
 * **Манифест `latest.json`** — формат Tauri updater (`version`, `notes`,
-  `pub_date`, `platforms` с `signature`/`url`) плюс секции `server` и
+  `pub_date`, `platforms` с `signature`/`url`/`sha256`) плюс секции `server` и
   `android` (`version`, `url`, `sha256`, `notes`). Собирается
   `scripts/release-manifest.mjs` из артефактов workflow. Клиентский
   `apps/client/src/updateFeed.ts` чист: `parseUpdateManifest` (semver,
   HTTPS, sha256), `pickManifestAsset`, `resolveAppUpdate` (только строго
   новее), `isInstallableAsset`; тесты — `updateFeed.test.mjs`.
+* Независимая лента клиента требует рядом с `latest.json` файлы `SHA256SUMS.txt`
+  и `SHA256SUMS.txt.sig`. Клиент проверяет Ed25519-подпись байтов списка
+  встроенным ключом релиза, затем единственную запись `latest.json` и SHA-256
+  байтов манифеста. Для выпуска нужен `SVYAZ_SERVER_SIGNING_KEY`; без него
+  workflow не создаёт подпись и клиент отклоняет ленту. Пользовательская лента
+  PWA должна разрешать CORS для всех трёх файлов без редиректов. Штатный
+  Tauri Updater отдельно проверяет подпись установщика своим ключом.
 * **Desktop.** `tauri.conf.json plugins.updater` содержит публичный ключ
   оператора в `pubkey` и `endpoints` → `latest.json` релизов
   `Thes0ff/svyaz-node` (приватный ключ и пароль хранятся вне репозитория,

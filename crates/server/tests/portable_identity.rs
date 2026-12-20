@@ -40,7 +40,7 @@ use messeger_shared::{
 use reqwest::StatusCode;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -1730,14 +1730,11 @@ async fn snapshot_import_before_setup_claim_then_migrate_in_restores_dm() {
 // 7. Two-node migration of a local user with a local contact on the old node
 // ---------------------------------------------------------------------------
 
+#[path = "common/ws.rs"]
+mod ws;
+
 async fn connect_ws(base: &str, token: &str) -> Ws {
-    let url = format!(
-        "{}/ws?token={}",
-        base.replacen("http://", "ws://", 1),
-        token
-    );
-    let (socket, _) = connect_async(url).await.expect("ws connect");
-    socket
+    ws::connect(base, token, true).await
 }
 
 async fn wait_contact_migrated(socket: &mut Ws, secs: u64) -> Option<(String, String, String)> {

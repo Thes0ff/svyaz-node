@@ -475,7 +475,6 @@ impl Transport {
     pub async fn connect_ws(
         &self,
         base: &str,
-        token: &str,
     ) -> Result<WebSocketStream<QuicBiStream>, EngineError> {
         let config = self.config().ok_or_else(|| {
             EngineError::Other("UDP-транспорт: нет сохранённой конфигурации".into())
@@ -485,7 +484,7 @@ impl Transport {
             .open_bi()
             .await
             .map_err(|e| EngineError::Other(format!("UDP-транспорт stream: {e}")))?;
-        let url = format!("{}/ws?token={}", ws_base(base), token);
+        let url = format!("{}/ws", ws_base(base));
         let (socket, _response) =
             tokio_tungstenite::client_async(url, QuicBiStream::new(send, recv))
                 .await

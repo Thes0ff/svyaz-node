@@ -51,7 +51,7 @@ test("bridge URLs keep the home prefix for REST, WS, setup and invites", () => {
   for (const url of [base, `${base}/`]) {
     assert.equal(parseNodeAddress(url), base);
     assert.equal(bridgePath(new URL(url).pathname), `/bridge/${NODE_ID}`);
-    assert.equal(socketUrl(url, "a+b"), `wss://vps.example/bridge/${NODE_ID}/ws?token=a%2Bb`);
+    assert.equal(socketUrl(url), `wss://vps.example/bridge/${NODE_ID}/ws`);
     assert.equal(parseSetupLink(buildSetupLink({url, nodeId: NODE_ID, token: "0123456789"})).url, base);
     assert.equal(inviteNodeAddress(`svyaz-node://invite/ABC?url=${encodeURIComponent(url)}`), base);
   }
@@ -327,12 +327,12 @@ test("plain addresses are normalised and unsafe schemes rejected", () => {
 test("LAN hosts only for HTTP and WS", () => {
   for (const host of ["127.255.255.255", "localhost", "[::1]", "10.0.0.0", "172.16.0.0", "172.31.255.255", "192.168.0.188", "169.254.1.1", "pc.home.local"]) {
     assert.ok(isLocalOrPrivateHost(host), host);
-    assert.equal(socketUrl(`http://${host}`, "t"), `ws://${host}/ws?token=t`);
+    assert.equal(socketUrl(`http://${host}`), `ws://${host}/ws`);
   }
   for (const host of ["172.15.0.1", "172.32.0.1", "169.255.0.1", "192.168.0.1.evil.com", "node.example.ru", "8.8.8.8", "user@localhost", "localhost@evil.com", "pc.local.test", ".local", "-pc.local", "a..local", "127.1", "0177.0.0.1", "2130706433", "10.256.0.1", "[fc00::1]", "[::ffff:127.0.0.1]"]) {
     assert.equal(isLocalOrPrivateHost(host), false, host);
     assert.equal(parseNodeAddress(`http://${host}`), null, host);
-    assert.throws(() => socketUrl(`http://${host}`, "t"));
+    assert.throws(() => socketUrl(`http://${host}`));
   }
   assert.equal(parseSetupLink(SETUP_LINK.replace("192.168.2.10", "example.com")), null);
 });

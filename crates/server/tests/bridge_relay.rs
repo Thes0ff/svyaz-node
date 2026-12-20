@@ -1,6 +1,7 @@
 //! Three actual listeners; only admin bootstrap uses the private home address.
 include!("common/federated_pair.rs");
-use futures_util::StreamExt;
+#[path = "common/ws.rs"]
+mod ws;
 use serde_json::{json, Value};
 
 #[tokio::test]
@@ -125,18 +126,7 @@ async fn bridge_relay() {
         .json()
         .await
         .unwrap();
-    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
-        "{}/ws?token={}",
-        home.base.replace("http:", "ws:"),
-        login.token
-    ))
-    .await
-    .unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(5), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let _socket = ws::connect(&home.base, &login.token, true).await;
     let h_id = home.node_id();
     let base = home.base.clone();
     let controller = home.state.clone();
@@ -205,14 +195,7 @@ async fn check_live_exchange(client: &reqwest::Client, a: TestNode, b: TestNode)
 
     let remote = resolve_ok(client, &b, &bob.login.token, &format!("alice@{}/", a.base)).await;
     assert_eq!(remote.node_id, a.node_id());
-    let mut ws = tokio_tungstenite::connect_async(format!(
-        "{}/ws?token={}",
-        a.base.replace("http:", "ws:"),
-        alice.login.token
-    ))
-    .await
-    .unwrap()
-    .0;
+    let mut ws = ws::connect(&a.base, &alice.login.token, true).await;
     let chat = exchange_media(client.clone(), &a, &b, &alice, &bob).await;
     {
         use futures_util::{SinkExt, StreamExt};

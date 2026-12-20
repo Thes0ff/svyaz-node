@@ -5,6 +5,9 @@ use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+#[path = "common/ws.rs"]
+mod ws;
+
 #[path = "stage5/federation.rs"]
 mod federation;
 #[path = "stage5/limits.rs"]
@@ -180,9 +183,7 @@ async fn guest_is_scoped_to_one_live_room() {
         .await
         .unwrap();
     let room = chat["id"].as_str().unwrap();
-    let (mut host, _) = connect_async(format!("ws://{addr}/ws?token={token}"))
-        .await
-        .unwrap();
+    let mut host = ws::connect(&base, &token, true).await;
     join_sfu(&mut host, room).await;
     let links = format!("{base}/api/calls/{room}/guest-links");
     let link: Value = client

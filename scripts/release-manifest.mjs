@@ -63,11 +63,11 @@ function asset(name, notes) {
 const platforms = {};
 const windows = pick("-setup.exe");
 if (windows) {
-  platforms["windows-x86_64"] = { signature: signature(windows), url: `${base}/${windows}` };
+  platforms["windows-x86_64"] = { signature: signature(windows), url: `${base}/${windows}`, sha256: sha256(windows) };
 }
 const linux = pick(".AppImage");
 if (linux) {
-  platforms["linux-x86_64"] = { signature: signature(linux), url: `${base}/${linux}` };
+  platforms["linux-x86_64"] = { signature: signature(linux), url: `${base}/${linux}`, sha256: sha256(linux) };
 }
 
 const manifest = {

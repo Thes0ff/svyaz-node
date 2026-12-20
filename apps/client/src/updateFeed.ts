@@ -8,7 +8,7 @@
 //   "version": "0.6.3",
 //   "notes": "…",
 //   "pub_date": "2026-05-01T00:00:00Z",
-//   "platforms": { "windows-x86_64": { "signature": "…", "url": "https://…" } },
+//   "platforms": { "windows-x86_64": { "signature": "…", "url": "https://…", "sha256": "…" } },
 //   "server": { "version": "0.6.3", "url": "https://…", "sha256": "…", "notes": "…" },
 //   "android": { "version": "0.6.3", "url": "https://….apk", "sha256": "…", "notes": "…" }
 // }
@@ -41,6 +41,56 @@ export function webReleaseInfo(release: { tag_name?: unknown }, current: string)
 /** A manifest larger than this is not a release file. */
 export const MANIFEST_MAX_BYTES = 512 * 1024;
 
+// Matches messeger_shared::SERVER_RELEASE_PUBKEY_B64. Never taken from the feed.
+export const RELEASE_PUBLIC_KEY = "TSOiigh/NsJuUPAyQDGDFmUscCxJUFvG9cLwwFT2Df4=";
+
+export async function verifyReleaseManifest(
+  manifest: Uint8Array<ArrayBuffer>, sums: Uint8Array<ArrayBuffer>, signature: string, publicKey: string,
+): Promise<void> {
+  const decode = (value: string) => Uint8Array.from(atob(value.trim()), (c) => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey("raw", decode(publicKey), "Ed25519", false, ["verify"]);
+  if (!(await crypto.subtle.verify("Ed25519", key, decode(signature), sums))) {
+    throw new Error("Недействительная подпись списка контрольных сумм");
+  }
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", manifest));
+  const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const entries = new TextDecoder("utf-8", { fatal: true }).decode(sums)
+    .split(/\r?\n/).filter((line) => line.endsWith("  latest.json"));
+  if (entries.length !== 1 || entries[0].toLowerCase() !== `${hash}  latest.json`) {
+    throw new Error("Контрольная сумма latest.json отсутствует или не совпадает");
+  }
+}
+
+/** Custom PWA feeds must serve all three files over CORS. */
+export async function fetchWebManifest(url: string): Promise<string> {
+  if (!isSafeUpdateUrl(url, true)) throw new Error("Недопустимый адрес ленты обновлений");
+  async function read(file: URL, limit: number) {
+    const response = await fetch(file, { cache: "no-store", credentials: "omit", redirect: "error" });
+    if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+    const reader = response.body.getReader();
+    const bytes = new Uint8Array(limit);
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return bytes.slice(0, size);
+      if (size + value.length > limit) {
+        await reader.cancel();
+        throw new Error("Файл ленты обновлений слишком большой");
+      }
+      bytes.set(value, size);
+      size += value.length;
+    }
+  }
+  const [manifest, sums, signature] = await Promise.all([
+    read(new URL(url), MANIFEST_MAX_BYTES),
+    read(new URL("SHA256SUMS.txt", url), MANIFEST_MAX_BYTES),
+    read(new URL("SHA256SUMS.txt.sig", url), 1024),
+  ]);
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  await verifyReleaseManifest(manifest, sums, decoder.decode(signature), RELEASE_PUBLIC_KEY);
+  return decoder.decode(manifest);
+}
+
 export interface ManifestAsset {
   version: string;
   url: string;
@@ -51,6 +101,7 @@ export interface ManifestAsset {
 
 export interface ManifestPlatformAsset {
   signature: string;
+  sha256: string;
   url: string;
 }
 
@@ -155,7 +206,7 @@ function readAsset(
   const version = parseManifestVersion(record.version) || fallbackVersion;
   if (!version) return null;
   const sha = typeof record.sha256 === "string" ? record.sha256.trim() : "";
-  if (sha && !SHA256_PATTERN.test(sha)) return null;
+  if (!SHA256_PATTERN.test(sha)) return null;
   const notes = typeof record.notes === "string" ? record.notes.slice(0, 8_000) : fallbackNotes;
   const date = typeof record.pub_date === "string" ? record.pub_date : fallbackDate;
   return { version, url, sha256: sha.toLowerCase(), notes, pub_date: date };
@@ -180,8 +231,10 @@ export function parseUpdateManifest(raw: unknown, options: { allowHttp?: boolean
       if (!value || typeof value !== "object") continue;
       const entry = value as Record<string, unknown>;
       const url = typeof entry.url === "string" ? entry.url.trim() : "";
-      if (!isSafeUpdateUrl(url, allowHttp)) continue;
+      const sha256 = typeof entry.sha256 === "string" ? entry.sha256.trim().toLowerCase() : "";
+      if (!isSafeUpdateUrl(url, allowHttp) || !SHA256_PATTERN.test(sha256)) continue;
       platforms[key] = {
+        sha256,
         signature: typeof entry.signature === "string" ? entry.signature : "",
         url,
       };
@@ -220,7 +273,7 @@ export function pickManifestAsset(
       return {
         version: manifest.version,
         url: asset.url,
-        sha256: "",
+        sha256: asset.sha256,
         notes: manifest.notes,
         pub_date: manifest.pub_date,
       };

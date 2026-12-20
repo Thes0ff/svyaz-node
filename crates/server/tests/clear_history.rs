@@ -15,7 +15,7 @@ use messeger_shared::{
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -172,14 +172,11 @@ async fn chat_by_id(client: &reqwest::Client, base: &str, token: &str, chat_id: 
         .expect("chat present")
 }
 
+#[path = "common/ws.rs"]
+mod ws;
+
 async fn connect_ws(base: &str, token: &str) -> Ws {
-    let url = format!(
-        "{}/ws?token={}",
-        base.replacen("http://", "ws://", 1),
-        token
-    );
-    let (socket, _) = connect_async(url).await.expect("ws connect");
-    socket
+    ws::connect(base, token, false).await
 }
 
 async fn next_event(socket: &mut Ws) -> ServerEvent {

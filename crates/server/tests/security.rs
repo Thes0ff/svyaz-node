@@ -124,14 +124,35 @@ async fn list_sessions(client: &reqwest::Client, base: &str, token: &str) -> Vec
     resp.json().await.expect("sessions json")
 }
 
+#[path = "common/ws.rs"]
+mod ws;
+
 async fn connect_ws(base: &str, token: &str) -> Ws {
-    let url = format!(
-        "{}/ws?token={}",
-        base.replacen("http://", "ws://", 1),
-        token
+    ws::connect(base, token, false).await
+}
+
+#[tokio::test]
+async fn ws_requires_valid_first_frame_before_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, _handle) = spawn_test_server(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let base = format!("http://{addr}");
+    let login = register_ok(&reqwest::Client::new(), &base, "alice", PASSWORD).await;
+    let mut valid = connect_ws(&base, &login.token).await;
+    expect_ready(&mut valid).await;
+    let old = connect_async(format!("ws://{addr}/ws?token=legacy")).await;
+    assert!(
+        matches!(old, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 401)
     );
-    let (socket, _) = connect_async(url).await.expect("ws connect");
-    socket
+    let mut invalid = connect_ws(&base, "invalid").await;
+    let (mut idle, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    for socket in [&mut invalid, &mut idle] {
+        let frame = tokio::time::timeout(Duration::from_secs(8), socket.next())
+            .await
+            .unwrap();
+        assert!(matches!(frame, Some(Ok(Message::Close(_)))));
+    }
 }
 
 async fn expect_ready(socket: &mut Ws) {

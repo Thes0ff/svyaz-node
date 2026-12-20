@@ -51,6 +51,21 @@ function fixture() {
   return { store, engine, writes };
 }
 
+test("PWA refuses direct and group sends before posting if a recipient has no key", async () => {
+  for (const kind of ["direct", "group"]) {
+    const { engine, store, writes } = fixture();
+    store.chats.set("c", { id: "c", kind, is_channel: false, is_official: false });
+    engine.requireMe = () => ({ id: "me" });
+    engine.requireIdentity = () => ({ public_b64: "mine" });
+    engine.api.get = async () => [
+      ...(kind === "group" ? [{ user_id: "peer", public_key: "key", devices: [] }] : []),
+      { user_id: "missing", public_key: null, devices: [] },
+    ];
+    await assert.rejects(engine.sendText("c", "секрет", null), /ключом E2E/);
+    assert.deepEqual(writes, []);
+  }
+});
+
 test("wave4a_ws_delete_keeps_cursor", async () => {
   const { engine, store } = fixture();
   await engine.handleServerEvent({ type: "message_deleted", data: { chat_id: "c", message_id: "m", deleted_at: 42 } });

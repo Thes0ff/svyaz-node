@@ -30,11 +30,11 @@ export function bridgePath(pathname: string): string {
 export const pageBridge = typeof location === "undefined" ? "" : bridgePath(location.pathname);
 export const PINNED_NODE_KEY = "svyaz-node-pinned" + pageBridge;
 
-export function socketUrl(base: string, token: string): string {
+export function socketUrl(base: string): string {
   const address = parseNodeAddress(base);
   if (!address) throw new Error("Проверьте адрес узла. Для публичного узла требуется HTTPS.");
   const root = address.replace(/^http/, "ws");
-  return `${root}/ws?token=${encodeURIComponent(token)}`;
+  return `${root}/ws`;
 }
 
 export function inviteNodeAddress(raw: string): string | null {

@@ -496,6 +496,7 @@ async fn group_management_roles_and_admin_transfer() {
     })
     .await;
     assert_eq!(system.sender_id, alice_user.id, "sender = actor");
+    assert!(!system.encrypted, "server-generated events stay public");
     assert!(
         system.body.as_deref().unwrap().contains("изменил"),
         "system text explains the rename: {:?}",

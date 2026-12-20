@@ -94,6 +94,38 @@ async fn group_message_and_media_are_readable_only_by_members() {
     eve.stop_ws();
 
     // -- text -------------------------------------------------------------
+    // One keyed peer must not hide another participant with no usable key.
+    let conn = rusqlite::Connection::open(server_dir.path().join("server.db")).unwrap();
+    conn.execute(
+        "UPDATE user_devices SET public_key=NULL WHERE user_id=?1",
+        [&charlie_user.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE users SET public_key=NULL WHERE id=?1",
+        [&charlie_user.id],
+    )
+    .unwrap();
+    let err = alice
+        .send_text(chat_id, "не отправлять", None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ключом E2E"));
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM messages WHERE chat_id=?1",
+            [chat_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    let direct = alice.create_chat("charlie").await.unwrap();
+    let err = alice
+        .send_text(&direct.id, "не отправлять", None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ключом E2E"));
+    charlie.ensure_device_key_published().await.unwrap();
     let secret = "групповой секрет: только для троих";
     let sent = alice
         .send_text(chat_id, secret, None)

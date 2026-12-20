@@ -17,9 +17,26 @@ import {
   platformKeys,
   resolveAppUpdate,
   serverUpdateForAdmin,
+  verifyReleaseManifest,
+  RELEASE_PUBLIC_KEY,
 } from "../src/updateFeed.ts";
 
 const SHA = "a".repeat(64);
+
+test("custom PWA feed checks the detached signature and exact latest.json bytes", async () => {
+  const shared = readFileSync(new URL("../../../crates/shared/src/lib.rs", import.meta.url), "utf8");
+  assert.ok(shared.includes(`SERVER_RELEASE_PUBKEY_B64: &str = "${RELEASE_PUBLIC_KEY}"`));
+  const keys = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const key = Buffer.from(await crypto.subtle.exportKey("raw", keys.publicKey)).toString("base64");
+  const bytes = new TextEncoder().encode(JSON.stringify(manifest()));
+  const hash = Buffer.from(await crypto.subtle.digest("SHA-256", bytes)).toString("hex");
+  const sums = new TextEncoder().encode(`${hash}  latest.json\n`);
+  const sig = Buffer.from(await crypto.subtle.sign("Ed25519", keys.privateKey, sums)).toString("base64");
+  await verifyReleaseManifest(bytes, sums, sig, key);
+  await assert.rejects(verifyReleaseManifest(bytes, sums, sig, RELEASE_PUBLIC_KEY));
+  await assert.rejects(verifyReleaseManifest(bytes.slice(1), sums, sig, key));
+  await assert.rejects(verifyReleaseManifest(bytes, sums, "", key));
+});
 
 test("server update uses connected node version and admin role", () => {
   const feed = parseUpdateManifest(manifest({
@@ -45,7 +62,7 @@ test("Android 0.6.2 → 0.6.3: both update links reach ACTION_VIEW and report fa
   try {
     const { openExternal } = await import("../src/links.ts");
     for (const url of [manifest().android.url, "https://updates.example.org/build.apk?a=1&b=2"]) {
-      const info = resolveAppUpdate(parseUpdateManifest(manifest({ android: { url } })), "0.6.2", "android");
+      const info = resolveAppUpdate(parseUpdateManifest(manifest({ android: { url, sha256: SHA } })), "0.6.2", "android");
       assert.equal(info.available, true);
       await openExternal(info.releasePage);
       await openExternal(info.url);
@@ -75,10 +92,12 @@ function manifest(overrides = {}) {
     platforms: {
       "windows-x86_64": {
         signature: "sig",
+        sha256: SHA,
         url: "https://github.com/Thes0ff/svyaz-node/releases/download/v0.6.3/Svyaz_0.6.3_x64-setup.exe",
       },
       "linux-x86_64": {
         signature: "sig",
+        sha256: SHA,
         url: "https://github.com/Thes0ff/svyaz-node/releases/download/v0.6.3/Svyaz_0.6.3_amd64.AppImage",
       },
     },
@@ -146,6 +165,27 @@ test("parseUpdateManifest keeps valid assets and drops insecure ones", () => {
   assert.ok(mixed.android);
 });
 
+test("parseUpdateManifest rejects assets without a valid SHA-256", () => {
+  for (const sha256 of ["", "   ", "not-a-hash", "a".repeat(63), "g".repeat(64)]) {
+    const desktop = manifest();
+    desktop.platforms["windows-x86_64"].sha256 = sha256;
+    assert.equal(pickManifestAsset(parseUpdateManifest(desktop), "desktop", "windows"), null);
+    const parsed = parseUpdateManifest(manifest({
+      platforms: {},
+      server: { version: "0.6.3", url: "https://example.org/server", sha256 },
+      android: null,
+    }));
+    assert.equal(parsed, null, `server asset accepted SHA-256 ${JSON.stringify(sha256)}`);
+
+    const android = parseUpdateManifest(manifest({
+      platforms: {},
+      server: null,
+      android: { version: "0.6.3", url: "https://example.org/app.apk", sha256 },
+    }));
+    assert.equal(android, null, `Android asset accepted SHA-256 ${JSON.stringify(sha256)}`);
+  }
+});
+
 test("platformKeys picks the arch-specific Tauri key first", () => {
   assert.deepEqual(platformKeys("windows"), ["windows-x86_64"]);
   assert.equal(platformKeys("windows", "aarch64")[0], "windows-aarch64");
@@ -156,6 +196,7 @@ test("platformKeys picks the arch-specific Tauri key first", () => {
 test("pickManifestAsset returns the right section per target", () => {
   const parsed = parseUpdateManifest(manifest());
   assert.equal(pickManifestAsset(parsed, "server").sha256, SHA);
+  assert.equal(pickManifestAsset(parsed, "desktop").sha256, SHA);
   assert.equal(pickManifestAsset(parsed, "android").notes, "android");
   assert.equal(
     pickManifestAsset(parsed, "desktop", "windows").url.endsWith("setup.exe"),

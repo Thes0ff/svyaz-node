@@ -13012,30 +13012,43 @@ async fn media_delivered(
 // WebSocket
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct WsQuery {
-    token: String,
-}
-
 async fn ws_upgrade(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<WsQuery>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some((user_id, session_id, device_id)) = state.db.session_identity(&q.token).ok().flatten()
-    else {
-        return ApiError::unauthorized("invalid token").into_response();
+    if query.is_some() {
+        return ApiError::unauthorized("обновите клиент для подключения WebSocket").into_response();
+    }
+    ws.max_message_size(8 * 1024 * 1024)
+        .on_upgrade(move |mut socket| async move {
+            // No presence, subscriptions or application events before authentication.
+            let auth =
+                tokio::time::timeout(Duration::from_secs(5), ws_auth(&state, &mut socket)).await;
+            let Ok(Some((user, session_id, device_id))) = auth else {
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            };
+            ws_session(state, user, session_id, device_id, socket).await;
+        })
+}
+
+async fn ws_auth(state: &AppState, socket: &mut WebSocket) -> Option<(UserDto, String, String)> {
+    let Message::Text(frame) = socket.recv().await?.ok()? else {
+        return None;
     };
-    let Some(user) = state.db.user_by_id(&user_id).ok().flatten() else {
-        return ApiError::unauthorized("invalid token").into_response();
-    };
+    if frame.len() > 256 {
+        return None;
+    }
+    let token = frame.strip_prefix("Bearer ")?;
+    let (user_id, session_id, device_id) = state.db.session_identity(token).ok()??;
+    let user = state.db.user_by_id(&user_id).ok()??;
     let device_id = if device_id.trim().is_empty() {
         legacy_device_id(&user.id)
     } else {
         device_id
     };
-    ws.max_message_size(8 * 1024 * 1024)
-        .on_upgrade(move |socket| ws_session(state, user, session_id, device_id, socket))
+    Some((user, session_id, device_id))
 }
 
 async fn ws_session(

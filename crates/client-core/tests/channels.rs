@@ -124,6 +124,7 @@ async fn official_news_is_plaintext_and_enrolled_automatically() {
             Some("**Обновление**\nНовая версия уже доступна")
         );
         assert!(post.decrypt_error.is_none(), "official posts never decrypt");
+        assert!(!post.encrypted);
         assert!(post.thread_root_id.is_none());
     }
     assert_eq!(

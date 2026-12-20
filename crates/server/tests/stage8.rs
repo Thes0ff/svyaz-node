@@ -15,7 +15,8 @@ use reqwest::multipart::{Form, Part};
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
-use tokio_tungstenite::connect_async;
+#[path = "common/ws.rs"]
+mod ws;
 use tokio_tungstenite::tungstenite::Message;
 
 const PASSWORD: &str = "password-123";
@@ -184,12 +185,7 @@ async fn unknown_kinds_and_events_do_not_break_a_socket() {
     let client = reqwest::Client::new();
     let user = register_admin(&client, &base).await;
 
-    let ws_url = format!(
-        "{}/ws?token={}",
-        base.replacen("http://", "ws://", 1),
-        user.token
-    );
-    let (mut socket, _) = connect_async(ws_url).await.expect("ws connect");
+    let mut socket = ws::connect(&base, &user.token, true).await;
     socket
         .send(Message::Text(
             "{\"type\":\"brand_new_feature\",\"data\":{\"x\":1}}".to_string(),

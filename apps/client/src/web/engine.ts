@@ -1965,11 +1965,16 @@ export class WebEngine {
     const isSaved = this.store.chat(chatId)?.kind === "saved";
     const recipients: crypto.Recipient[] = [];
     let peerWithKey = false;
+    let missingPeerKey = false;
     for (const key of keys) {
       const isMe = key.user_id === me.id;
+      const before = recipients.length;
       if (key.devices.length === 0) {
         const publicKey = key.public_key?.trim();
-        if (!publicKey) continue;
+        if (!publicKey) {
+          if (!isMe) missingPeerKey = true;
+          continue;
+        }
         recipients.push({
           user_id: key.user_id,
           device_id: `legacy:${key.user_id}`,
@@ -1990,6 +1995,7 @@ export class WebEngine {
         });
         if (!isMe) peerWithKey = true;
       }
+      if (!isMe && recipients.length === before) missingPeerKey = true;
     }
     if (!recipients.some((r) => r.user_id === me.id && r.device_id === this.deviceId)) {
       recipients.push({
@@ -1998,9 +2004,8 @@ export class WebEngine {
         public_key: identity.public_b64,
       });
     }
-    // “Saved messages” only need the owner's devices; every other chat needs
-    // at least one recipient that can actually decrypt the message.
-    if (!isSaved && !peerWithKey) {
+    // Skip individual stale devices, never an entire recipient.
+    if (!isSaved && (!peerWithKey || missingPeerKey)) {
       throw new Error(
         "у получателя нет ни одного устройства с ключом E2E — попросите его войти в приложение",
       );
@@ -2044,7 +2049,8 @@ export class WebEngine {
     if (!text) throw new Error("пустое сообщение");
     // The built-in «Объявления узла» channel is public: posts and comments travel
     // as plaintext, every other chat stays E2EE.
-    const isOfficial = this.store.chat(chatId)?.is_official ?? false;
+    const chat = this.store.chat(chatId);
+    const isOfficial = chat?.is_channel === true && chat.is_official === true;
     let envelope: E2eEnvelope | null = null;
     let payload: MessagePayload | null = null;
     if (!isOfficial) {
@@ -3093,7 +3099,7 @@ export class WebEngine {
     const existing = this.store.message(messageId);
     if (!existing) throw new Error("сообщение не найдено");
     const chat = this.store.chat(existing.chat_id);
-    const isOfficial = Boolean(chat?.is_official);
+    const isOfficial = chat?.is_channel === true && chat.is_official === true;
     const isAdmin = chat?.role === "admin";
     if (isOfficial) {
       if (!isAdmin) throw new Error("редактировать посты канала может только администратор");

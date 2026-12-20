@@ -92,7 +92,7 @@ mod tests {
         ] {
             assert!(is_local_or_private_host(host));
             assert!(node_base(&format!("http://{host}:8088")).is_ok());
-            assert!(transport_url(&format!("ws://{host}:8088/ws?token=x"), true).is_ok());
+            assert!(transport_url(&format!("ws://{host}:8088/ws"), true).is_ok());
         }
         for host in [
             "172.15.0.1",

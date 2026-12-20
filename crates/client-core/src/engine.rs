@@ -4249,7 +4249,7 @@ impl Engine {
             .message(message_id)?
             .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
         let chat = self.db().chat(&existing.chat_id)?;
-        let is_official = chat.as_ref().map(|c| c.is_official).unwrap_or(false);
+        let is_official = chat.as_ref().is_some_and(|c| c.is_channel && c.is_official);
         let is_admin = chat.as_ref().map(|c| c.role.is_admin()).unwrap_or(false);
         if is_official {
             if !is_admin {
@@ -4662,6 +4662,7 @@ impl Engine {
     /// a 200 MB installer does not balloon the client heap. Progress is
     /// broadcast as [`EngineEvent::UpdateProgress`].
     pub async fn download_update(&self, release: &ReleaseInfo) -> Result<PathBuf, EngineError> {
+        let expected_sha256 = update_checksum(&release.sha256)?;
         let filename = release.filename.trim();
         if !Self::safe_update_filename(filename) {
             return Err(EngineError::Other(
@@ -4702,7 +4703,7 @@ impl Engine {
         file.flush().await?;
         drop(file);
         let digest = hex::encode(hasher.finalize());
-        if !release.sha256.is_empty() && !digest.eq_ignore_ascii_case(release.sha256.trim()) {
+        if !digest.eq_ignore_ascii_case(expected_sha256) {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(EngineError::Other(
                 "контрольная сумма обновления не совпадает".into(),
@@ -4728,6 +4729,7 @@ impl Engine {
         filename: &str,
         sha256: &str,
     ) -> Result<PathBuf, EngineError> {
+        let expected_sha256 = update_checksum(sha256)?;
         let name = filename.trim();
         if !Self::safe_update_filename(name) {
             return Err(EngineError::Other(
@@ -4782,7 +4784,7 @@ impl Engine {
         file.flush().await?;
         drop(file);
         let digest = hex::encode(hasher.finalize());
-        if !sha256.trim().is_empty() && !digest.eq_ignore_ascii_case(sha256.trim()) {
+        if !digest.eq_ignore_ascii_case(expected_sha256) {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(EngineError::Other(
                 "контрольная сумма обновления не совпадает".into(),
@@ -4797,7 +4799,6 @@ impl Engine {
     /// credentials, HTTPS-only redirects and a 512 KiB cap. The returned
     /// text is parsed by `updateFeed.ts`, which also compares versions.
     pub async fn fetch_update_manifest(&self, url: &str) -> Result<String, EngineError> {
-        const MAX_BYTES: usize = 512 * 1024;
         let parsed = reqwest::Url::parse(url.trim())
             .map_err(|_| EngineError::Other("недопустимый адрес ленты обновлений".into()))?;
         let loopback = matches!(
@@ -4815,45 +4816,26 @@ impl Engine {
             ));
         }
         let client = update_client(Duration::from_secs(15))?;
-        let resp = client
-            .get(parsed)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|_| {
-                EngineError::Other("не удалось проверить обновления: нет связи с лентой".into())
-            })?;
-        if !resp.status().is_success() {
-            return Err(EngineError::Other(format!(
-                "лента обновлений ответила HTTP {}",
-                resp.status()
-            )));
-        }
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_BYTES as u64)
-        {
-            return Err(EngineError::Other(
-                "манифест обновлений слишком большой".into(),
-            ));
-        }
-        let final_url = resp.url().clone();
-        let final_loopback = matches!(
-            final_url.host_str(),
-            Some("localhost") | Some("127.0.0.1") | Some("[::1]")
-        );
-        if !(final_url.scheme() == "https" || (final_url.scheme() == "http" && final_loopback)) {
-            return Err(EngineError::Other(
-                "лента обновлений перенаправила на небезопасный адрес".into(),
-            ));
-        }
-        let bytes = resp.bytes().await?;
-        if bytes.len() > MAX_BYTES {
-            return Err(EngineError::Other(
-                "манифест обновлений слишком большой".into(),
-            ));
-        }
-        let text = String::from_utf8(bytes.to_vec())
+        // Resolve siblings before redirects: each GitHub asset has its own CDN URL.
+        let sibling = |name| {
+            parsed
+                .join(name)
+                .map_err(|_| EngineError::Other("недопустимый адрес ленты обновлений".into()))
+        };
+        let sums_url = sibling("SHA256SUMS.txt")?;
+        let sig_url = sibling("SHA256SUMS.txt.sig")?;
+        let (bytes, sums, signature) = tokio::try_join!(
+            fetch_release_file(&client, parsed, 512 * 1024),
+            fetch_release_file(&client, sums_url, 512 * 1024),
+            fetch_release_file(&client, sig_url, 1024),
+        )?;
+        verify_update_manifest(
+            &bytes,
+            &sums,
+            std::str::from_utf8(&signature).unwrap_or_default(),
+            messeger_shared::SERVER_RELEASE_PUBKEY_B64,
+        )?;
+        let text = String::from_utf8(bytes)
             .map_err(|_| EngineError::Other("манифест обновлений повреждён".into()))?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|_| EngineError::Other("манифест обновлений повреждён".into()))?;
@@ -5348,8 +5330,10 @@ impl Engine {
             .unwrap_or(false);
         let mut recipients = Vec::with_capacity(keys.len() + 1);
         let mut peer_with_key = false;
+        let mut missing_peer_key = false;
         for key in keys {
             let is_me = key.user_id == me_id;
+            let before = recipients.len();
             if key.devices.is_empty() {
                 // Legacy client that only published an account-level key: keep
                 // matching the server's synthetic `legacy:<user>` recipient.
@@ -5359,6 +5343,7 @@ impl Engine {
                     .map(str::trim)
                     .filter(|key| !key.is_empty());
                 let Some(public_key) = public_key else {
+                    missing_peer_key |= !is_me;
                     continue;
                 };
                 recipients.push(RecipientKey {
@@ -5392,6 +5377,7 @@ impl Engine {
                     peer_with_key = true;
                 }
             }
+            missing_peer_key |= !is_me && recipients.len() == before;
         }
         // Always keep a copy for our own current device (the relay may lag a
         // just-registered device by one round trip).
@@ -5406,9 +5392,8 @@ impl Engine {
                 public_key: self.identity().public_key(),
             });
         }
-        // “Saved messages” only need the owner's devices. Any other chat needs
-        // at least one recipient that can actually decrypt the message.
-        if !is_saved && !peer_with_key {
+        // Skip individual stale devices, never an entire recipient.
+        if !is_saved && (!peer_with_key || missing_peer_key) {
             return Err(EngineError::Other(
                 "у получателя нет ни одного устройства с ключом E2E — попросите его войти в приложение"
                     .into(),
@@ -5639,7 +5624,7 @@ impl Engine {
         let is_official = self
             .db()
             .chat(chat_id)?
-            .map(|chat| chat.is_official)
+            .map(|chat| chat.is_channel && chat.is_official)
             .unwrap_or(false);
         let (request_body, request_envelope, local_encrypted) = if is_official {
             (body.to_string(), None, false)
@@ -5789,7 +5774,7 @@ impl Engine {
             && self
                 .db()
                 .chat(chat_id)?
-                .map(|chat| chat.is_official)
+                .map(|chat| chat.is_channel && chat.is_official)
                 .unwrap_or(false)
         {
             return Err(EngineError::Other(
@@ -7557,6 +7542,71 @@ fn endpoint(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
 }
 
+fn update_checksum(value: &str) -> Result<&str, EngineError> {
+    let value = value.trim();
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(EngineError::Other(
+            "недопустимая контрольная сумма обновления".into(),
+        ));
+    }
+    Ok(value)
+}
+
+async fn fetch_release_file(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    limit: usize,
+) -> Result<Vec<u8>, EngineError> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| EngineError::Other("нет связи с лентой обновлений".into()))?;
+    if !resp.status().is_success() {
+        return Err(EngineError::Other(format!(
+            "лента обновлений ответила HTTP {}",
+            resp.status()
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if bytes.len() + chunk.len() > limit {
+            return Err(EngineError::Other(
+                "файл ленты обновлений слишком большой".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn verify_update_manifest(
+    manifest: &[u8],
+    sums: &[u8],
+    signature: &str,
+    public_key: &str,
+) -> Result<(), EngineError> {
+    messeger_crypto::verify_identity_signature(public_key, sums, signature).map_err(|_| {
+        EngineError::Other("недействительная подпись списка контрольных сумм".into())
+    })?;
+    let list = std::str::from_utf8(sums)
+        .map_err(|_| EngineError::Other("повреждён список контрольных сумм".into()))?;
+    let mut hashes = list
+        .lines()
+        .filter_map(|line| line.strip_suffix("  latest.json"));
+    let digest = hex::encode(Sha256::digest(manifest));
+    if !hashes
+        .next()
+        .is_some_and(|hash| hash.eq_ignore_ascii_case(&digest))
+        || hashes.next().is_some()
+    {
+        return Err(EngineError::Other(
+            "контрольная сумма latest.json отсутствует или не совпадает".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn update_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .timeout(timeout)
@@ -9198,14 +9248,14 @@ impl WsWorker {
         match transport.mode() {
             TransportMode::Https => Ok(TransportWs::Https(Box::new(dial_https_ws(url).await?))),
             TransportMode::DpiQuic => {
-                let socket = transport.connect_ws(&self.base, &self.token).await?;
+                let socket = transport.connect_ws(&self.base).await?;
                 transport.note_quic_success();
                 transport.mark_active(ActiveTransport::DpiQuic);
                 Ok(TransportWs::Quic(Box::new(socket)))
             }
             TransportMode::Auto => {
                 if transport.config().is_some() && !transport.backing_off() {
-                    match transport.connect_ws(&self.base, &self.token).await {
+                    match transport.connect_ws(&self.base).await {
                         Ok(socket) => {
                             transport.note_quic_success();
                             transport.mark_active(ActiveTransport::DpiQuic);
@@ -9293,11 +9343,17 @@ impl WsWorker {
     }
 
     async fn connect_once(&mut self) -> Result<(), EngineError> {
-        let url = format!("{}/ws?token={}", ws_base(&self.base), self.token);
+        let url = format!("{}/ws", ws_base(&self.base));
         let mut socket = self.open_socket(&url).await?;
-        self.set_state(ConnectionState::Connected);
-        let _ = self.events.send(EngineEvent::Connection { online: true });
-        self.spawn_catch_up();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(format!(
+                "Bearer {}",
+                self.token
+            )))
+            .await
+            .map_err(|_| EngineError::Other("ошибка авторизации WebSocket".into()))?;
+        let mut authenticated = false;
+        let auth_deadline = tokio::time::Instant::now() + WS_CONNECT_TIMEOUT;
 
         loop {
             let text = tokio::select! {
@@ -9307,7 +9363,10 @@ impl WsWorker {
                     warn!("[ws] no frames for {WS_SILENCE_TIMEOUT:?}, reconnecting");
                     break;
                 }
-                outgoing = self.rx.recv() => {
+                _ = tokio::time::sleep_until(auth_deadline), if !authenticated => {
+                    return Err(EngineError::Other("истекло время авторизации WebSocket".into()));
+                }
+                outgoing = self.rx.recv(), if authenticated => {
                     let Some(event) = outgoing else { break };
                     let payload = serde_json::to_string(&event)
                         .map_err(|e| EngineError::Other(format!("ws encode: {e}")))?;
@@ -9331,6 +9390,15 @@ impl WsWorker {
                 }
             };
             let event = ServerEvent::from_json(&text);
+            if !authenticated {
+                if !matches!(event, ServerEvent::Ready { .. }) {
+                    return Err(EngineError::NotAuthenticated);
+                }
+                authenticated = true;
+                self.set_state(ConnectionState::Connected);
+                let _ = self.events.send(EngineEvent::Connection { online: true });
+                self.spawn_catch_up();
+            }
             match event {
                 ServerEvent::Ready { .. } => {
                     // The relay only confirms a key it actually stored. A login
@@ -10100,6 +10168,24 @@ pub fn default_server_url() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn signed_update_manifest_binds_exact_bytes_and_filename() {
+        let key = messeger_crypto::IdentityRootKey::generate();
+        let manifest = br#"{"version":"1.0.0"}"#;
+        let hash = hex::encode(super::Sha256::digest(manifest));
+        let sums = format!("{hash}  latest.json\n");
+        let verify = |data: &[u8], list: &str, signature: &str| {
+            super::verify_update_manifest(data, list.as_bytes(), signature, &key.public_b64())
+        };
+        let signature = key.sign_bytes(sums.as_bytes());
+        assert!(verify(manifest, &sums, &signature).is_ok());
+        assert!(verify(b"{}", &sums, &signature).is_err());
+        assert!(verify(manifest, &sums, "").is_err());
+        assert!(verify(manifest, &sums, &key.sign_bytes(b"other")).is_err());
+        for bad in [sums.repeat(2), format!("{hash}  other.json\n")] {
+            assert!(verify(manifest, &bad, &key.sign_bytes(bad.as_bytes())).is_err());
+        }
+    }
     #[tokio::test]
     async fn lan_ws_connects_and_public_ws_is_rejected() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -10108,10 +10194,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             tokio_tungstenite::accept_async(stream).await.unwrap()
         });
-        let url = format!(
-            "{}/ws?token=test",
-            super::ws_base(&format!("http://{address}"))
-        );
+        let url = format!("{}/ws", super::ws_base(&format!("http://{address}")));
         let _socket = super::dial_https_ws(&url).await.unwrap();
         let _peer = server.await.unwrap();
         assert!(super::dial_https_ws("ws://example.org/ws").await.is_err());

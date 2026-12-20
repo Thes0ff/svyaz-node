@@ -71,7 +71,7 @@ async fn engine_downloads_update_and_rejects_a_bad_checksum() {
     let _release: ReleaseInfo = resp.json().await.expect("release");
 
     let client_dir = tempfile::tempdir().expect("client dir");
-    let engine = engine(client_dir.path(), base);
+    let engine = engine(client_dir.path(), base.clone());
 
     let latest = engine
         .check_update("android")
@@ -96,6 +96,15 @@ async fn engine_downloads_update_and_rejects_a_bad_checksum() {
     // A tampered manifest hash must be refused before anything is installed.
     let mut broken = latest.clone();
     broken.sha256 = "0".repeat(64);
+    let url = format!("{base}/api/releases/download/{}", latest.filename);
+    let err = engine
+        .download_update_from(&url, "mismatch.apk", &broken.sha256)
+        .await
+        .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("контрольная сумма обновления не совпадает"));
+    assert!(!client_dir.path().join("updates/mismatch.apk").exists());
     let err = engine
         .download_update(&broken)
         .await
@@ -104,4 +113,26 @@ async fn engine_downloads_update_and_rejects_a_bad_checksum() {
         err.to_string().contains("контрольная сумма"),
         "unexpected error: {err}"
     );
+
+    for invalid_checksum in ["", "not-a-sha256", "gg"] {
+        let err = engine
+            .download_update_from(&url, "invalid-checksum.apk", invalid_checksum)
+            .await
+            .expect_err("empty or malformed checksum must be rejected");
+        assert!(
+            err.to_string().contains("контрольная сумма"),
+            "unexpected error for {invalid_checksum:?}: {err}"
+        );
+
+        let mut invalid_release = latest.clone();
+        invalid_release.sha256 = invalid_checksum.to_string();
+        let err = engine
+            .download_update(&invalid_release)
+            .await
+            .expect_err("empty or malformed release checksum must be rejected");
+        assert!(
+            err.to_string().contains("контрольная сумма"),
+            "unexpected release checksum error for {invalid_checksum:?}: {err}"
+        );
+    }
 }

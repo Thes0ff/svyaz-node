@@ -10,6 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Bumped whenever the wire format changes in a breaking way.
 pub const PROTOCOL_VERSION: u32 = 2;
 
+/// Ed25519 verification key for SHA256SUMS.txt (independent of Tauri signing).
+pub const SERVER_RELEASE_PUBKEY_B64: &str = "TSOiigh/NsJuUPAyQDGDFmUscCxJUFvG9cLwwFT2Df4=";
+
 /// Version of the end-to-end encryption envelope carried by a message.
 ///
 /// v2 wraps the message key for every *device* of every participant. v1

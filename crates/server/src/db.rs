@@ -11,6 +11,7 @@ use messeger_shared::{
     UserSearchResult, SESSION_TTL_MS, SYNC_BUNDLE_TTL_MS,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -300,7 +301,7 @@ impl Db {
     }
 
     fn migrate(&self) -> DbResult<()> {
-        let conn = self.conn();
+        let mut conn = self.conn();
         conn.execute_batch(include_str!("policies.sql"))?;
         conn.execute_batch(include_str!("guests.sql"))?;
         conn.execute_batch(
@@ -523,6 +524,16 @@ impl Db {
         ensure_column(&conn, "sessions", "device_name", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&conn, "sessions", "last_used_at", "INTEGER")?;
         ensure_column(&conn, "sessions", "expires_at", "INTEGER")?;
+        // Existing sessions held bearer tokens in plaintext. Keep a version
+        // marker so the one-time migration can safely hash even 64-hex tokens,
+        // which otherwise look identical to SHA-256 digests.
+        ensure_column(
+            &conn,
+            "sessions",
+            "token_hash_version",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        migrate_session_tokens_to_sha256(&mut conn)?;
         // Stage 7.1: one persistent key per installation.
         ensure_column(&conn, "sessions", "device_id", "TEXT NOT NULL DEFAULT ''")?;
         // Stage 7.3: avatars and pinned messages.
@@ -2026,10 +2037,11 @@ impl Db {
         let conn = self.conn();
         conn.execute(
             "INSERT INTO sessions
-                (token, id, user_id, created_at, device_name, device_id, last_used_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?4, ?7)",
+                (token, id, user_id, created_at, device_name, device_id, last_used_at, expires_at,
+                 token_hash_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?4, ?7, 1)",
             params![
-                token,
+                session_token_hash(&token),
                 session_id,
                 user_id,
                 now,
@@ -2052,7 +2064,7 @@ impl Db {
             .query_row(
                 "SELECT user_id, id, device_id FROM sessions
                  WHERE token = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
-                params![token, now_ms()],
+                params![session_token_hash(token), now_ms()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
@@ -2105,7 +2117,7 @@ impl Db {
                         u.legal_accepted_version, u.legal_accepted_at, u.perk_tier, u.perk_expires_at
                  FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.token = ?1 AND (s.expires_at IS NULL OR s.expires_at > ?2)",
-                params![token, now_ms()],
+                params![session_token_hash(token), now_ms()],
                 map_user,
             )
             .optional()?;
@@ -2117,7 +2129,7 @@ impl Db {
         let conn = self.conn();
         conn.execute(
             "UPDATE sessions SET last_used_at = ?1 WHERE token = ?2",
-            params![now_ms(), token],
+            params![now_ms(), session_token_hash(token)],
         )?;
         Ok(())
     }
@@ -2621,12 +2633,13 @@ impl Db {
 
     pub fn bind_key_recovery(&self, user_id: &str, attempt: &str, token: &str) -> DbResult<()> {
         let conn = self.conn();
+        let token_hash = session_token_hash(token);
         let changed = conn.execute(
             "UPDATE user_security SET recovery_session_id =
                 (SELECT id FROM sessions WHERE user_id = ?1 AND token = ?3)
              WHERE user_id = ?1 AND recovery_session_id = ?2
                AND EXISTS (SELECT 1 FROM sessions WHERE user_id = ?1 AND token = ?3)",
-            params![user_id, attempt, token],
+            params![user_id, attempt, token_hash],
         )?;
         if changed == 0 {
             return Err(DbError::Invalid("recovery changed".into()));
@@ -7246,6 +7259,30 @@ fn backfill_session_ids(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn session_token_hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// Hash every legacy plaintext session token exactly once. The marker is
+/// necessary because the opaque bearer token and its digest are both 64 hex
+/// characters; their contents alone cannot reliably distinguish the formats.
+fn migrate_session_tokens_to_sha256(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let legacy_tokens = {
+        let mut stmt = tx.prepare("SELECT token FROM sessions WHERE token_hash_version = 0")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for token in legacy_tokens {
+        tx.execute(
+            "UPDATE sessions SET token = ?1, token_hash_version = 1
+             WHERE token = ?2 AND token_hash_version = 0",
+            params![session_token_hash(&token), token],
+        )?;
+    }
+    tx.commit()
+}
+
 /// Preserve user-level acknowledgements on all known devices and legacy accounts.
 fn migrate_media_recipients_to_devices(conn: &Connection) -> rusqlite::Result<()> {
     let columns: Vec<String> = {
@@ -7735,8 +7772,70 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let u = db.get_or_create_user("carol").unwrap();
         let token = db.create_session(&u.id, "dev-test", "test").unwrap().0;
+        let stored_token: String = db
+            .conn()
+            .query_row("SELECT token FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored_token, session_token_hash(&token));
+        assert_ne!(stored_token, token);
+        assert!(db.session_identity(&stored_token).unwrap().is_none());
+        assert_eq!(stored_token.len(), 64);
         assert_eq!(db.user_by_token(&token).unwrap().unwrap().id, u.id);
+        assert_eq!(db.session_identity(&token).unwrap().unwrap().0, u.id);
         assert!(db.user_by_token("nope").unwrap().is_none());
+        db.touch_session(&token).unwrap();
+    }
+
+    #[test]
+    fn migrates_legacy_plaintext_session_tokens_without_invalidating_them() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("server.db");
+        let user_id;
+        let token;
+        {
+            let db = Db::open(&path).expect("new db");
+            user_id = db.get_or_create_user("session-migration").unwrap().id;
+            token = db
+                .create_session(&user_id, "dev-migration", "test")
+                .unwrap()
+                .0;
+            // Simulate the legacy schema and its plaintext bearer token.
+            let conn = db.conn();
+            conn.execute(
+                "UPDATE sessions SET token = ?1 WHERE user_id = ?2",
+                params![token, user_id],
+            )
+            .unwrap();
+            conn.execute_batch("ALTER TABLE sessions DROP COLUMN token_hash_version")
+                .unwrap();
+        }
+
+        let db = Db::open(&path).expect("legacy db migration");
+        let stored_token: String = db
+            .conn()
+            .query_row(
+                "SELECT token FROM sessions WHERE user_id = ?1",
+                [&user_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_token, session_token_hash(&token));
+        assert_eq!(db.user_by_token(&token).unwrap().unwrap().id, user_id);
+        assert_eq!(db.session_identity(&token).unwrap().unwrap().0, user_id);
+
+        // Reopening must not hash an already migrated token a second time.
+        drop(db);
+        let db = Db::open(&path).expect("reopen migrated db");
+        let stored_again: String = db
+            .conn()
+            .query_row(
+                "SELECT token FROM sessions WHERE user_id = ?1",
+                [&user_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_again, stored_token);
+        assert_eq!(db.user_by_token(&token).unwrap().unwrap().id, user_id);
     }
 
     /// Regression: a pre-7.1 database has `media_recipients` without

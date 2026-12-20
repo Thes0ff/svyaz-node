@@ -38,6 +38,7 @@ import {
   DEFAULT_UPDATE_FEED,
   PWA_RELEASE_API,
   webReleaseInfo,
+  fetchWebManifest,
   fileNameFromUrl,
   isInstallableAsset,
   isSafeUpdateUrl,
@@ -1435,9 +1436,7 @@ function UpdateSettings() {
       if (isTauri()) {
         text = await invoke<string>("check_app_update", { feedUrl });
       } else {
-        const response = await fetch(feedUrl, { cache: "no-store", headers: { Accept: "application/json" } });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        text = await response.text();
+        text = await fetchWebManifest(feedUrl);
       }
       const manifest = parseUpdateManifest(JSON.parse(text), { allowHttp: true });
       if (!manifest) throw new Error("манифест не содержит файлов обновления");
@@ -1451,7 +1450,7 @@ function UpdateSettings() {
     } catch (err) {
       diag.error("updates", "check_app_update failed", { error: String(err) });
       setError(
-        "Не удалось проверить обновления. Проверьте подключение к интернету и адрес ленты обновлений.",
+          "Не удалось проверить обновления. Проверьте подключение, адрес ленты и наличие подписанного списка SHA256SUMS.txt.",
       );
     } finally {
       setBusy(false);
@@ -1468,7 +1467,7 @@ function UpdateSettings() {
       const path = await invoke<string>("download_app_update", {
         url: update.url,
         filename,
-        sha256: update.sha256 || null,
+        sha256: update.sha256,
       });
       await invoke("install_update", { path });
       setNotice("Установщик загружен и запущен. Приложение закроется для обновления.");
@@ -1497,7 +1496,7 @@ function UpdateSettings() {
       </label>
       <p className="muted small">
         {autoCheck
-          ? "Один запрос к ленте релизов при старте; подпись проверяется до предложения обновления."
+          ? "При запуске приложение проверяет наличие обновлений на узле."
           : "Фоновых запросов нет — обновления проверяются только вручную."}
       </p>
       <label className="field compact">

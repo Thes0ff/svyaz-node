@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -103,13 +103,11 @@ async fn official_channel(client: &reqwest::Client, base: &str, token: &str) -> 
         .expect("official channel")
 }
 
+#[path = "common/ws.rs"]
+mod ws;
+
 async fn connect_ws(base: &str, token: &str) -> Ws {
-    let url = format!(
-        "{}/ws?token={}",
-        base.replacen("http://", "ws://", 1),
-        token
-    );
-    connect_async(url).await.expect("ws connect").0
+    ws::connect(base, token, true).await
 }
 
 /// Wait for the next `MessageEdited` frame, ignoring presence/other events.

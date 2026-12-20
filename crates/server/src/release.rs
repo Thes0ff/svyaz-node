@@ -2,10 +2,9 @@
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use messeger_shared::SERVER_RELEASE_PUBKEY_B64;
 use std::{env, fs, io::Write};
 use zeroize::Zeroizing;
-
-const SERVER_RELEASE_PUBKEY_B64: &str = "TSOiigh/NsJuUPAyQDGDFmUscCxJUFvG9cLwwFT2Df4=";
 
 fn generate(out: &str) -> Result<()> {
     let key = SigningKey::generate(&mut rand::rngs::OsRng);

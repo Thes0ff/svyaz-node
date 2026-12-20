@@ -48,7 +48,10 @@ pnpm --dir apps/client build:web
 
 - [ ] `latest.json` собран workflow `Release` и содержит `version`, `notes`,
       `pub_date`, `platforms` (Windows/Linux), `server`, `android`.
-- [ ] SHA-256 в манифесте совпадает с `SHA256SUMS.txt`.
+- [ ] Каждый артефакт, включая `platforms`, имеет `sha256` в манифесте.
+      Суммы совпадают с `SHA256SUMS.txt`, в котором есть одна строка `latest.json`.
+- [ ] Задан секрет `SVYAZ_SERVER_SIGNING_KEY`; `svyaz-server release-verify
+      --file SHA256SUMS.txt --sig SHA256SUMS.txt.sig` проходит со встроенным ключом.
 - [ ] `tauri.conf.json` → `plugins.updater.pubkey` заменён на публичный ключ
       оператора (`pnpm exec tauri signer generate`), `endpoints` указывают на
       его `latest.json`.
@@ -63,7 +66,7 @@ pnpm --dir apps/client build:web
 - [ ] `svyaz-web-dist.tar.gz` (распаковывается в корень веб-каталога).
 - [ ] Windows NSIS + `.sig`, Linux AppImage + `.sig`.
 - [ ] Android APK (arm64, `minSdk 28`, пакет `app.svyaz.node`).
-- [ ] `SHA256SUMS.txt` и `latest.json` приложены к релизу.
+- [ ] `SHA256SUMS.txt`, `SHA256SUMS.txt.sig` и `latest.json` приложены к релизу.
 
 ## 6. Узел и установка
 

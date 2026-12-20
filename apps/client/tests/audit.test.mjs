@@ -8,7 +8,7 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { DiagLog, DIAG_CAPACITY, sanitizeDetail, sanitizeText, sanitizeUrl } from "../src/diagnostics.ts";
 import { errorMessage } from "../src/errorText.ts";
-import { backoffDelay } from "../src/web/ws.ts";
+import { backoffDelay, WsClient } from "../src/web/ws.ts";
 import { uploadLabel, uploadPercent } from "../src/uploadProgress.ts";
 import { AutoHideTimer, ERROR_AUTO_HIDE_MS, isStickyError } from "../src/autoHide.ts";
 import {
@@ -17,6 +17,39 @@ import {
   shouldMirrorPreview,
   switchCameraTrack,
 } from "../src/services/cameraSwitch.ts";
+
+test("WS sends only the auth frame until Ready, then drains the queue", (t) => {
+  const original = globalThis.WebSocket;
+  const previousWindow = globalThis.window;
+  let socket;
+  const frames = [];
+  globalThis.window = globalThis;
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    constructor(url) { this.url = url; socket = this; }
+    send(frame) { frames.push(frame); }
+    close() {}
+  };
+  const client = new WsClient("https://node.example", "secret", {
+    onOpen() {}, onEvent() {}, onClose() {},
+  });
+  t.after(() => {
+    client.close();
+    globalThis.WebSocket = original;
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  });
+  client.connect();
+  assert.equal(socket.url, "wss://node.example/ws");
+  socket.onopen();
+  client.send({ type: "ping" });
+  assert.equal(client.connected, false);
+  assert.deepEqual(frames, ["Bearer secret"]);
+  socket.onmessage({ data: '{"type":"ready"}' });
+  assert.equal(client.connected, true);
+  assert.deepEqual(frames, ["Bearer secret", '{"type":"ping"}']);
+});
 
 // ---------------------------------------------------------------- diagnostics
 

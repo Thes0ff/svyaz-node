@@ -33,6 +33,7 @@ export function backoffDelay(attempt: number, random: () => number = Math.random
 
 export class WsClient {
   private socket: WebSocket | null = null;
+  private authenticated = false;
   private closed = false;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
@@ -53,7 +54,7 @@ export class WsClient {
   }
 
   get connected(): boolean {
-    return this.socket?.readyState === WebSocket.OPEN;
+    return this.authenticated && this.socket?.readyState === WebSocket.OPEN;
   }
 
   connect(): void {
@@ -62,7 +63,7 @@ export class WsClient {
   }
 
   private url(): string {
-    return socketUrl(this.base, this.token);
+    return socketUrl(this.base);
   }
 
   private open(): void {
@@ -75,10 +76,11 @@ export class WsClient {
       return;
     }
     this.socket = socket;
+    this.authenticated = false;
     this.clearConnectTimer();
     this.connectTimer = window.setTimeout(() => {
       // A handshake that never finishes (captive portal, half-open radio).
-      if (this.socket === socket && socket.readyState !== WebSocket.OPEN) {
+      if (this.socket === socket && !this.connected) {
         this.handlers.onDiag?.("ws_connect_timeout");
         this.drop(socket);
       }
@@ -86,6 +88,15 @@ export class WsClient {
 
     socket.onopen = () => {
       if (this.socket !== socket) return;
+      try {
+        socket.send(`Bearer ${this.token}`);
+      } catch {
+        this.drop(socket);
+      }
+    };
+
+    const onReady = () => {
+      this.authenticated = true;
       this.clearConnectTimer();
       this.attempt = 0;
       this.opens += 1;
@@ -107,6 +118,10 @@ export class WsClient {
         parsed = JSON.parse(message.data) as RawServerEvent;
       } catch {
         return;
+      }
+      if (!this.authenticated) {
+        if (parsed?.type !== "ready") return this.drop(socket);
+        onReady();
       }
       this.handlers.onEvent(parsed);
     };
@@ -143,6 +158,7 @@ export class WsClient {
   }
 
   private teardown(): void {
+    this.authenticated = false;
     this.stopHeartbeat();
     this.clearConnectTimer();
     this.socket = null;
@@ -176,12 +192,12 @@ export class WsClient {
       else this.open();
       return;
     }
-    if (socket.readyState === WebSocket.OPEN) this.ping(5_000);
+    if (this.connected) this.ping(5_000);
   }
 
   send(event: unknown): void {
     const frame = JSON.stringify(event);
-    if (this.socket?.readyState === WebSocket.OPEN) {
+    if (this.connected) {
       this.sendRaw(frame);
     } else {
       // Keep the last few frames so a call start issued during a blip is not lost.

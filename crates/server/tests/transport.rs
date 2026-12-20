@@ -248,11 +248,7 @@ async fn health_transport_media_and_ws_all_work_over_obfuscated_quic() {
     // WebSocket upgrade over a separate bidirectional stream.
     let (send_stream, recv_stream) = connection.open_bi().await.expect("open ws stream");
     let stream = QuicBiStream::new(send_stream, recv_stream);
-    let url = format!(
-        "ws://127.0.0.1:{}/ws?token={}",
-        info.udp_port.unwrap(),
-        alice.token
-    );
+    let url = format!("ws://127.0.0.1:{}/ws", info.udp_port.unwrap());
     let (mut socket, _response) = tokio::time::timeout(
         Duration::from_secs(5),
         tokio_tungstenite::client_async(url, stream),
@@ -260,6 +256,13 @@ async fn health_transport_media_and_ws_all_work_over_obfuscated_quic() {
     .await
     .expect("ws handshake timeout")
     .expect("ws handshake");
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(format!(
+            "Bearer {}",
+            alice.token
+        )))
+        .await
+        .unwrap();
 
     let ready = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
