@@ -1043,6 +1043,9 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "protocol": messeger_shared::PROTOCOL_VERSION,
+        "min_protocol_version": messeger_shared::MIN_PROTOCOL_VERSION,
+        "ws_auth": messeger_shared::WS_AUTH_FIRST_FRAME,
+        "min_client_version": messeger_shared::MIN_WS_CLIENT_VERSION,
         "version": SERVER_VERSION,
         "ttl_secs": gc.ttl_secs,
         "relay_dir": state.relay.tmp_dir().to_string_lossy(),
@@ -1085,6 +1088,8 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoRespo
         version: SERVER_VERSION.to_string(),
         protocol_version: messeger_shared::PROTOCOL_VERSION,
         min_protocol_version: messeger_shared::MIN_PROTOCOL_VERSION,
+        ws_auth: Some(messeger_shared::WS_AUTH_FIRST_FRAME.into()),
+        min_client_version: Some(messeger_shared::MIN_WS_CLIENT_VERSION.into()),
     })
 }
 

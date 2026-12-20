@@ -240,8 +240,14 @@ async fn server_info_exposes_protocol_and_flags_unsupported_clients() {
     assert_eq!(info.protocol_version, PROTOCOL_VERSION);
     assert_eq!(info.ws_auth.as_deref(), Some("first_frame"));
     assert_eq!(info.min_client_version.as_deref(), Some("0.6.9"));
-    let health: serde_json::Value = client.get(format!("{base}/api/health"))
-        .send().await.unwrap().json().await.unwrap();
+    let health: serde_json::Value = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(health["ws_auth"], "first_frame");
     assert_eq!(health["min_client_version"], "0.6.9");
     assert!(info.client_is_supported(PROTOCOL_VERSION));

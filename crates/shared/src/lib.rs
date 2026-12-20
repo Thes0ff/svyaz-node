@@ -1793,6 +1793,28 @@ pub struct ServerInfoResponse {
     /// version keeps working in read-only mode; the UI shows a notice.
     #[serde(default)]
     pub min_protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_auth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_client_version: Option<String>,
+}
+
+pub const WS_AUTH_FIRST_FRAME: &str = "first_frame";
+pub const MIN_WS_CLIENT_VERSION: &str = "0.6.9";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompatibilityStatus {
+    Compatible,
+    ServerOutdated,
+    ClientOutdated,
+}
+
+/// An unparseable version is insufficient evidence to request an update.
+fn semver_lt(left: &str, right: &str) -> bool {
+    match (semver::Version::parse(left), semver::Version::parse(right)) {
+        (Ok(a), Ok(b)) => a.cmp_precedence(&b).is_lt(),
+        _ => false,
+    }
 }
 
 impl ServerInfoResponse {
@@ -1800,6 +1822,29 @@ impl ServerInfoResponse {
     /// must show “function unavailable” instead of calling newer endpoints.
     pub fn client_is_supported(&self, client_protocol: u32) -> bool {
         self.min_protocol_version <= client_protocol
+    }
+
+    pub fn ws_compatibility(
+        &self,
+        client_protocol: u32,
+        client_version: &str,
+    ) -> CompatibilityStatus {
+        use CompatibilityStatus::*;
+        if !self.client_is_supported(client_protocol)
+            || self
+                .min_client_version
+                .as_deref()
+                .is_some_and(|min| semver_lt(client_version, min))
+        {
+            return ClientOutdated;
+        }
+        match self.ws_auth.as_deref() {
+            Some(WS_AUTH_FIRST_FRAME) => Compatible,
+            Some(_) => ClientOutdated,
+            // Legacy servers started accepting the first frame in 0.6.9.
+            None if semver_lt(&self.version, "0.6.9") => ServerOutdated,
+            None => Compatible,
+        }
     }
 }
 
@@ -3115,7 +3160,8 @@ mod tests {
         use CompatibilityStatus::*;
         let mut info: ServerInfoResponse = serde_json::from_value(serde_json::json!({
             "version": "0.6.4", "invite_required": true, "turn_configured": false
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(info.ws_compatibility(2, "0.7.0"), ServerOutdated);
         for version in ["0.6.9", "0.7.0"] {
             info.version = version.into();

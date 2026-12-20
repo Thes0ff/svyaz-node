@@ -3494,6 +3494,7 @@ dependencies = [
 name = "messeger-shared"
 version = "0.7.0"
 dependencies = [
+ "semver",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
