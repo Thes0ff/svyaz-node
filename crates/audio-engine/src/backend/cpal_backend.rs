@@ -234,7 +234,7 @@ fn pick_input_config(device: &cpal::Device) -> Result<(SampleFormat, StreamConfi
         };
         let config = range.with_sample_rate(rate).config();
         let score = score_config(format, &config);
-        if best.as_ref().map_or(true, |(top, _, _)| score > *top) {
+        if best.as_ref().is_none_or(|(top, _, _)| score > *top) {
             best = Some((score, format, config));
         }
     }
@@ -272,7 +272,7 @@ fn pick_output_config(device: &cpal::Device) -> Result<(SampleFormat, StreamConf
         };
         let config = range.with_sample_rate(rate).config();
         let score = score_config(format, &config);
-        if best.as_ref().map_or(true, |(top, _, _)| score > *top) {
+        if best.as_ref().is_none_or(|(top, _, _)| score > *top) {
             best = Some((score, format, config));
         }
     }

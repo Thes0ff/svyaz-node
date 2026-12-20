@@ -231,8 +231,10 @@ mod tests {
 
     fn changed_pixels(a: &RgbaIcon, b: &RgbaIcon) -> usize {
         a.rgba
-            .chunks_exact(4)
-            .zip(b.rgba.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.rgba.as_chunks::<4>().0)
             .filter(|(left, right)| left != right)
             .count()
     }

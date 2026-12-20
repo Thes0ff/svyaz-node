@@ -1801,7 +1801,7 @@ impl Engine {
         } else if let Some(key) = crate::crypto::load_identity(db)? {
             if db
                 .get_setting("device_id")?
-                .map_or(true, |id| id.trim().is_empty())
+                .is_none_or(|id| id.trim().is_empty())
             {
                 return Err(EngineError::Other(
                     "Отсутствует идентификатор устройства".into(),

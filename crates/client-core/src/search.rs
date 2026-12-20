@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OpenFlags};
 use tantivy::collector::TopDocs;
+use tantivy::directory::error::OpenReadError;
 use tantivy::query::{BooleanQuery, Occur, Query, RegexQuery, TermQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TantivyDocument, TextFieldIndexing, TextOptions, Value as _,
@@ -37,12 +38,11 @@ use tantivy::schema::{
 use tantivy::tokenizer::{
     Language, LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer, TextAnalyzer, TokenStream,
 };
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
+use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyError, Term};
 use tracing::warn;
 
-/// Bumped whenever the schema or the analysers change. A mismatch wipes the
-/// index and triggers a rebuild from SQLite instead of failing searches.
-pub const SEARCH_SCHEMA_VERSION: &str = "1";
+/// Version 2 rebuilds Tantivy 0.22 segments with 0.27 and its new stemmer.
+pub const SEARCH_SCHEMA_VERSION: &str = "2";
 
 const VERSION_FILE: &str = "svyaz-search.version";
 const BODY_ANALYZER: &str = "svyaz_body_ru";
@@ -223,36 +223,56 @@ struct SearchIndex {
     last_commit: Instant,
 }
 
+fn needs_recreation(error: &TantivyError) -> bool {
+    match error {
+        TantivyError::DataCorruption(_)
+        | TantivyError::SchemaError(_)
+        | TantivyError::IncompatibleIndex(_)
+        | TantivyError::OpenReadError(
+            OpenReadError::FileDoesNotExist(_) | OpenReadError::IncompatibleIndex(_),
+        ) => true,
+        TantivyError::IoError(io_error)
+        | TantivyError::OpenReadError(OpenReadError::IoError { io_error, .. }) => {
+            matches!(
+                io_error.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            )
+        }
+        _ => false,
+    }
+}
+
 impl SearchIndex {
     fn open_or_create(dir: &Path) -> SearchResult<Self> {
-        std::fs::create_dir_all(dir)?;
-
         let marker = dir.join(VERSION_FILE);
-        let version_matches = std::fs::read_to_string(&marker)
-            .map(|value| value.trim() == SEARCH_SCHEMA_VERSION)
-            .unwrap_or(false);
-
-        // A stale schema version (or a directory without our marker) is wiped
-        // before tantivy can trip over incompatible segment metadata.
-        if !version_matches {
-            wipe_dir(dir)?;
+        let (schema, fields) = build_schema();
+        match std::fs::read(&marker) {
+            Ok(version) if version.trim_ascii() == SEARCH_SCHEMA_VERSION.as_bytes() => {
+                // Segment files are only opened by the reader. Drop all handles
+                // before replacing a broken index, especially on Windows.
+                let opened = Index::open_in_dir(dir).and_then(|index| {
+                    if index.schema() != schema {
+                        return Err(TantivyError::SchemaError("search schema changed".into()));
+                    }
+                    Self::from_index(index, fields)
+                });
+                match opened {
+                    Ok(search) => return Ok(search),
+                    Err(error) if needs_recreation(&error) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
         }
 
-        let (schema, fields) = build_schema();
-        let index = match Index::open_in_dir(dir) {
-            Ok(index) if index.schema() == schema => index,
-            Ok(_) => {
-                wipe_dir(dir)?;
-                Index::create_in_dir(dir, schema.clone())?
-            }
-            Err(_) => {
-                wipe_dir(dir)?;
-                Index::create_in_dir(dir, schema.clone())?
-            }
-        };
+        wipe_dir(dir)?;
+        let search = Self::from_index(Index::create_in_dir(dir, schema)?, fields)?;
+        std::fs::write(marker, SEARCH_SCHEMA_VERSION)?;
+        Ok(search)
+    }
 
-        std::fs::write(&marker, SEARCH_SCHEMA_VERSION)?;
-
+    fn from_index(index: Index, fields: SearchSchema) -> tantivy::Result<Self> {
         index.tokenizers().register(BODY_ANALYZER, body_analyzer());
         index
             .tokenizers()
@@ -453,7 +473,8 @@ impl SearchIndex {
 
         let fetch = limit.saturating_mul(6).max(limit).clamp(1, MAX_FETCH);
         let searcher = self.reader.searcher();
-        let top_docs = searcher.search(inner.as_ref(), &TopDocs::with_limit(fetch))?;
+        let top_docs =
+            searcher.search(inner.as_ref(), &TopDocs::with_limit(fetch).order_by_score())?;
 
         let mut hits = Vec::with_capacity(top_docs.len());
         for (score, address) in top_docs {
@@ -990,6 +1011,33 @@ mod tests {
         assert_eq!(index.num_docs(), 1);
         assert_eq!(index.search(None, "машиной", 10).expect("search").len(), 1);
         assert_eq!(index.search(None, "отч", 10).expect("prefix").len(), 1);
+    }
+
+    #[test]
+    fn unreadable_segment_recreates_index_even_with_valid_metadata() {
+        let dir = tempfile::tempdir().expect("dir");
+        {
+            let mut index = SearchIndex::open_or_create(dir.path()).expect("open");
+            index
+                .upsert(&SearchInput {
+                    message_id: "m1",
+                    chat_id: "c1",
+                    created_at: 1,
+                    body: Some("машина"),
+                    filename: None,
+                })
+                .expect("upsert");
+            index.flush().expect("flush");
+        }
+        let store = std::fs::read_dir(dir.path())
+            .expect("index files")
+            .map(|entry| entry.expect("entry").path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "store"))
+            .expect("segment store");
+        std::fs::remove_file(store).expect("remove segment store");
+        assert!(Index::open_in_dir(dir.path()).is_ok());
+        let index = SearchIndex::open_or_create(dir.path()).expect("recover");
+        assert_eq!(index.num_docs(), 0);
     }
 
     #[test]

@@ -687,7 +687,7 @@ async fn arbitrary_files_stay_private_and_are_cache_managed() {
     let filename = "super-secret-plan.pdf";
     let marker = b"FILE-PLAINTEXT-MARKER-STAGE6A";
     let mut original = marker.to_vec();
-    original.extend(std::iter::repeat(0x42u8).take(120_000));
+    original.extend(std::iter::repeat_n(0x42u8, 120_000));
 
     let file = alice
         .send_media(

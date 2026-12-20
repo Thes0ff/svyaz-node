@@ -30,7 +30,7 @@ default-members = [
 [workspace.package]
 version = "0.6.9"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.89"
 license = "MIT"
 authors = ["Messeger Team"]
 
@@ -101,10 +101,8 @@ zeroize = { version = "1", features = ["derive"] }
 # Windows or wasm32.
 libc = "0.2"
 # On-device full-text index (Windows/Android only, never pulled into the wasm
-# crypto crate). The index store uses LZ4; `tantivy-columnar` still pulls the
-# vendored `zstd` C library through its own default features, but it is built by
-# `cc` (MSVC / Android NDK) and needs no system libraries.
-tantivy = { version = "0.22", default-features = false, features = ["mmap", "lz4-compression"] }
+# crypto crate). The index store uses LZ4.
+tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
 
 [profile.dev]
 # Faster iteration and much smaller disk footprint than the default debug profile.

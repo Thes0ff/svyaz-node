@@ -36,7 +36,7 @@ impl Policies {
             && self.max_users != Some(0)
             && self
                 .media_retention_days
-                .map_or(true, |days| (1..=3650).contains(&days))
+                .is_none_or(|days| (1..=3650).contains(&days))
     }
 }
 

@@ -162,7 +162,7 @@ async fn server_stores_no_plaintext_and_only_ciphertext_blobs() {
     // -- media: the relay only receives opaque ciphertext --------------------
     let original: Vec<u8> = {
         let mut v = vec![0xFF, 0xD8, 0xFF, 0xE0]; // JPEG SOI/APP0
-        v.extend(std::iter::repeat(0x11u8).take(4096));
+        v.extend(std::iter::repeat_n(0x11u8, 4096));
         v
     };
     let ciphertext: Vec<u8> = (0..original.len())

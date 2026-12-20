@@ -223,6 +223,40 @@ fn edit_delete_and_disappearing_messages_update_the_index() {
 }
 
 #[test]
+fn tantivy_022_marker_forces_rebuild_even_when_document_counts_match() {
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let db = open(&dir);
+        db.insert_synced_chat(&chat("c1", "Архив")).expect("chat");
+        text(&db, "m1", "c1", "старый текст", 1);
+        db.flush_search_index();
+    }
+    let marker = dir.path().join("search_index/svyaz-search.version");
+    std::fs::write(&marker, "1").expect("legacy marker");
+    // Keep the index stale without changing the number of messages.
+    rusqlite::Connection::open(dir.path().join("client.db"))
+        .expect("sqlite")
+        .execute(
+            "UPDATE messages SET body = 'купил машину' WHERE id = 'm1'",
+            [],
+        )
+        .expect("edit offline");
+
+    let db = open(&dir);
+    assert!(db.wait_search_index_ready(Duration::from_secs(60)));
+    assert_eq!(
+        std::fs::read_to_string(marker).expect("new marker"),
+        messeger_client_core::SEARCH_SCHEMA_VERSION
+    );
+    assert_eq!(
+        ids(&db
+            .search_messages(Some("c1"), "машиной", 20)
+            .expect("rebuilt")),
+        vec!["m1"]
+    );
+}
+
+#[test]
 fn corrupt_index_is_recreated_and_rebuilt_in_the_background() {
     let dir = tempfile::tempdir().expect("dir");
     {

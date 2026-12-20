@@ -376,7 +376,7 @@ async fn guest_info(
     let active = enabled
         && expires > now_ms()
         && revoked.is_none()
-        && max.map_or(true, |m| uses < m)
+        && max.is_none_or(|m| uses < m)
         && active_local_group(&state, &room_id);
     Json(GuestCallInfo {
         node_name: state.config.node_name.clone(),
