@@ -30,6 +30,8 @@ use tauri::{Emitter, Manager};
 
 #[cfg(target_os = "android")]
 mod android_files;
+#[cfg(target_os = "android")]
+mod android_native;
 pub mod autostart;
 #[cfg(windows)]
 mod instance;
@@ -1069,6 +1071,8 @@ fn take_pending_deep_link(state: tauri::State<'_, DeepLinkState>) -> Option<Stri
 async fn logout(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
     let engine = state.engine.clone();
     let result = engine.logout_remote().await.map_err(err);
+    #[cfg(target_os = "android")]
+    android_native::sync(&app, None).await;
     // A stale call flag would keep the next profile in “call” mode and pin the
     // cold tray forever. Logout is the one place that owns the reset.
     engine.stop_native_call();
@@ -2685,7 +2689,7 @@ fn open_saved_path(path: &Path, mime: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "android")]
     {
-        return android_files::open_file(path, mime);
+        android_files::open_file(path, mime)
     }
     #[cfg(target_os = "windows")]
     {
@@ -3007,15 +3011,29 @@ async fn accept_call(state: tauri::State<'_, AppState>, call_id: String) -> Resu
 }
 
 #[tauri::command]
-async fn decline_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
+async fn decline_call(
+    _app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    call_id: String,
+) -> Result<(), String> {
     let engine = state.engine.clone();
-    blocking(move || engine.decline_call(&call_id).map_err(err)).await
+    let result = blocking(move || engine.decline_call(&call_id).map_err(err)).await;
+    #[cfg(target_os = "android")]
+    android_native::sync(&_app, Some(&state.engine)).await;
+    result
 }
 
 #[tauri::command]
-async fn leave_call(state: tauri::State<'_, AppState>, call_id: String) -> Result<(), String> {
+async fn leave_call(
+    _app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    call_id: String,
+) -> Result<(), String> {
     let engine = state.engine.clone();
-    blocking(move || engine.leave_call(&call_id).map_err(err)).await
+    let result = blocking(move || engine.leave_call(&call_id).map_err(err)).await;
+    #[cfg(target_os = "android")]
+    android_native::sync(&_app, Some(&state.engine)).await;
+    result
 }
 
 #[tauri::command]
@@ -4657,6 +4675,8 @@ pub fn run() {
         .init();
 
     let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = android_native::install(builder);
     // Per-profile single-instance guard (see `instance.rs`). It runs inside
     // `setup`, before the engine opens SQLite and before any WebView2 window is
     // created, so a duplicate launch can never touch the profile on disk.
@@ -4918,7 +4938,8 @@ pub fn run() {
             // notifications and an incoming call resurrects the window with the
             // event queued for the fresh frontend.
             let handle = app.handle().clone();
-            // Only the desktop branch below needs a second handle to the engine.
+            #[cfg(target_os = "android")]
+            android_native::watch(handle.clone(), engine.clone());
             #[cfg(desktop)]
             let engine_events = engine.clone();
             let mut rx = engine.subscribe();
@@ -4970,6 +4991,14 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "android")]
+            android_native::get_permissions_status,
+            #[cfg(target_os = "android")]
+            android_native::request_permission,
+            #[cfg(target_os = "android")]
+            android_native::open_permission_settings,
+            #[cfg(target_os = "android")]
+            android_native::take_call_action,
             engine_info,
             cache_limit_options,
             auto_download_options,

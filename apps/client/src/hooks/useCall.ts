@@ -28,6 +28,7 @@ import {
   showCallNotification,
   showDesktopToast,
 } from "../native";
+import { isAndroidShell } from "../androidNative";
 import {
   WebRtcCall,
   type RtcDebugInfo,
@@ -738,8 +739,16 @@ export function useCall(
   // Ringtone follows the incoming role, honouring the notification setting.
   useEffect(() => {
     if (role === "incoming" && notifyRef.current) {
-      startRingtone();
-      return () => stopRingtone();
+      const update = () => {
+        if (isAndroidShell() && document.visibilityState !== "visible") stopRingtone();
+        else startRingtone();
+      };
+      update();
+      if (isAndroidShell()) document.addEventListener("visibilitychange", update);
+      return () => {
+        document.removeEventListener("visibilitychange", update);
+        stopRingtone();
+      };
     }
     stopRingtone();
     return undefined;
@@ -792,6 +801,30 @@ export function useCall(
     }
     handleEnded(c.call_id);
   }, [handleEnded]);
+
+  // The private Android activity wakes the WebView. Consume a pending action
+  // only for this room, after the engine has restored the call and user.
+  useEffect(() => {
+    if (!isAndroidShell() || !call || role === "none") return;
+    const id = call.call_id;
+    const consume = async () => {
+      if (document.visibilityState !== "visible") return;
+      const result = await invoke<{ action?: "open" | "answer" | "decline" }>("take_call_action", { id })
+        .catch(() => null);
+      if (!result?.action || callRef.current?.call_id !== id) return;
+      setMinimized(false);
+      if (role !== "incoming") return;
+      if (result.action === "answer") await accept();
+      if (result.action === "decline") await decline();
+    };
+    void consume();
+    window.addEventListener("focus", consume);
+    document.addEventListener("visibilitychange", consume);
+    return () => {
+      window.removeEventListener("focus", consume);
+      document.removeEventListener("visibilitychange", consume);
+    };
+  }, [call?.call_id, role, accept, decline]);
 
   const hangup = useCallback(async () => {
     const c = callRef.current;

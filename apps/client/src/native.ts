@@ -1,11 +1,12 @@
 // Native notification bridge.
 //
 // Desktop uses the Tauri notification plugin (commands exposed from Rust), while
-// Android goes through the Kotlin `MessegerNotify` JavascriptInterface added in
-// `MainActivity`. Everything here degrades to a no-op so the same React code
+// Android uses Tauri plugins. Keep MessegerNotify support for legacy shells.
+// Everything here degrades to a no-op so the same React code
 // runs on every platform.
 
 import { invoke } from "./bridge";
+import { getPermissionsStatus, isAndroidShell, openPermissionSettings, requestPermission, type PermissionsStatus } from "./androidNative";
 import { type AndroidPermissionsStatus, EMPTY_PERMISSIONS, parsePermissionsStatus } from "./androidPermissions";
 import { diag } from "./diagnostics";
 
@@ -74,10 +75,19 @@ function bridge(): MessegerNotifyBridge | null {
 
 /** True on Android, where notifications and the background service are native. */
 export function isNativeAndroid(): boolean {
-  return bridge() !== null;
+  return isAndroidShell() || bridge() !== null;
 }
 
 export async function getNotificationStatus(): Promise<NotificationStatus> {
+  if (isAndroidShell()) {
+    const status = await getPermissionsStatus();
+    return {
+      permission: status.notifications === "granted" || status.notifications === "prompt" ? status.notifications : "denied",
+      batteryUnrestricted: status.batteryOptimization === "granted",
+      fullScreenIntent: status.fullScreenIntent === "granted",
+      serviceRunning: false, foreground: document.visibilityState === "visible", fcmAvailable: false,
+    };
+  }
   const native = bridge();
   if (native) {
     try {
@@ -116,6 +126,7 @@ export function canUseFullScreenIntent(): boolean {
 }
 
 export function openFullScreenIntentSettings(): void {
+  if (isAndroidShell()) void openPermissionSettings("fullScreenIntent").catch(() => undefined);
   bridge()?.openFullScreenIntentSettings();
 }
 
@@ -177,6 +188,10 @@ export async function clearFcmToken(): Promise<void> {
 
 /** Ask the OS for notification permission and resolve with the outcome. */
 export async function requestNotificationPermission(): Promise<NotifyPermission> {
+  if (isAndroidShell()) {
+    const result = await requestPermission("notifications").catch(() => null);
+    return result?.notifications === "granted" ? "granted" : result?.notifications === "prompt" ? "prompt" : "denied";
+  }
   const native = bridge();
   if (!native) {
     const status = await invoke<string>("request_notification_permission").catch(() => "prompt");
@@ -202,14 +217,31 @@ export async function requestNotificationPermission(): Promise<NotifyPermission>
 }
 
 export function openSystemNotificationSettings(): void {
+  if (isAndroidShell()) void openPermissionSettings("notifications").catch(() => undefined);
   bridge()?.openSystemNotificationSettings();
 }
 
 export function requestBatteryUnrestricted(): void {
+  if (isAndroidShell()) void requestPermission("batteryOptimization").catch(() => undefined);
   bridge()?.requestBatteryUnrestricted();
 }
 
-/** Live status of everything the first-run wizard asks for (Android only). */
+function legacyStatus(status: PermissionsStatus): AndroidPermissionsStatus {
+  return {
+    camera: status.camera === "granted",
+    microphone: status.microphone === "granted",
+    notifications: status.notifications === "granted",
+    full_screen_intent: status.fullScreenIntent === "granted",
+    battery_unrestricted: status.batteryOptimization === "granted",
+  };
+}
+
+export async function readAndroidMediaPermissions(): Promise<AndroidPermissionsStatus | null> {
+  if (!isAndroidShell()) return getAndroidPermissionsStatus();
+  return getPermissionsStatus().then(legacyStatus).catch(() => ({ ...EMPTY_PERMISSIONS }));
+}
+
+/** Synchronous legacy wizard only. */
 export function getAndroidPermissionsStatus(): AndroidPermissionsStatus | null {
   const native = bridge();
   if (!native?.getAndroidPermissionsStatus) return null;
@@ -226,6 +258,10 @@ export function getAndroidPermissionsStatus(): AndroidPermissionsStatus | null {
  * taps «Запретить», and a timeout covers OEM builds that swallow the dialog.
  */
 export function requestAndroidRuntimePermissions(): Promise<AndroidPermissionsStatus> {
+  if (isAndroidShell()) {
+    return requestPermission("microphone").then(() => requestPermission("camera"))
+      .then(legacyStatus).catch(() => ({ ...EMPTY_PERMISSIONS }));
+  }
   const native = bridge();
   if (!native?.requestAndroidRuntimePermissions) {
     return Promise.resolve(getAndroidPermissionsStatus() ?? { ...EMPTY_PERMISSIONS });
@@ -255,12 +291,14 @@ export function requestAndroidRuntimePermissions(): Promise<AndroidPermissionsSt
 }
 
 export function requestIgnoreBatteryOptimizations(): void {
+  if (isAndroidShell()) return requestBatteryUnrestricted();
   const native = bridge();
   if (native?.requestIgnoreBatteryOptimizations) native.requestIgnoreBatteryOptimizations();
   else native?.requestBatteryUnrestricted();
 }
 
 export function openAppSettings(): void {
+  if (isAndroidShell()) void openPermissionSettings("camera").catch(() => undefined);
   bridge()?.openAppSettings?.();
 }
 export function setBackgroundServiceEnabled(enabled: boolean): void {

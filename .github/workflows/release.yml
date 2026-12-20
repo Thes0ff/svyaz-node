@@ -244,7 +244,7 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          sdkmanager "platforms;android-36" "platforms;android-37.0" "build-tools;36.0.0"
           NDK_PKG="$(sdkmanager --list | sed -n 's/^[[:space:]]*\(ndk;27\.[^ |]*\).*/\1/p' | sort -V | tail -n1)"
           test -n "$NDK_PKG"
           sdkmanager "$NDK_PKG"
@@ -274,6 +274,7 @@ jobs:
           fi
           node ../../scripts/generate-icons.mjs --android-only
           node ../../scripts/android-network-config.mjs src-tauri/gen/android
+          node ../../scripts/android-native.mjs src-tauri/gen/android
           python3 - <<'PY'
           from pathlib import Path
           import re

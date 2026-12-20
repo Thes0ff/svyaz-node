@@ -256,10 +256,28 @@ magic bytes, `<video>` — `playsInline`. Сервер хранит шифрте
 Шапка — `decorations: false`, `WindowTitleBar.tsx` 28 px; все `position:
 fixed` оверлеи сдвигают верх на `var(--titlebar-height)`.
 
-**Android.** FCM data-сообщения (`call_incoming`, `call_ended`,
-`message_new`), канал звонков с `fullScreenIntent`, foreground-сервис
-`remoteMessaging`. Мастер разрешений — `AndroidPermissionsWizard` (флаг
-`svyaz-node-android-perms-done-v1`). `build-android-release.ps1` ставит
+**Android.** После `tauri android init` обе локальные сборки и release.yml
+запускают `generate-icons.mjs --android-only`, `android-network-config.mjs`
+и `android-native.mjs`. Последний добавляет разрешения и компоненты в manifest,
+копирует Kotlin из `apps/client/src-tauri/android/` и сохраняет классы плагинов
+для JNI при минификации. Изменения в `gen/` не сохраняются.
+
+`src/androidNative.ts` → `src-tauri/src/android_native.rs` → `PermissionsPlugin`:
+`getPermissionsStatus()`, `requestPermission(kind)`, `openPermissionSettings(kind)`.
+После возврата из системных настроек повторить чтение. В старом мастере
+`AndroidPermissionsWizard` остался синхронный интерфейс `MessegerNotify`;
+новый плагин его не устанавливает. Запросы WebView проходят через тот же
+системный диалог, только для аудио/видео собственного origin.
+
+Вызов приходит по WebSocket живого `Engine`. Rust подписан на события комнаты
+отдельно от WebView. В фоне `CallsPlugin` показывает системное уведомление,
+при наличии доступа — с `fullScreenIntent` на закрытую `CallActivity`.
+Отклонение передаётся в Rust через канал Tauri; для ответа нужно вернуться
+в WebView (при необходимости разблокировать экран). После подключения работает
+foreground-сервис `phoneCall`. В ожидании вызова ОС может приостановить сеть
+или выгрузить процесс; в этой сборке нет FCM для его пробуждения.
+
+`build-android-release.ps1` ставит
 `minSdk = 28`, линкует API-28 `libaaudio.so`, проверяет `NEEDED`,
 `sdkVersion:'28'`, пакет `app.svyaz.node` и схему `svyaz-node`.
 

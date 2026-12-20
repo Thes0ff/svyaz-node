@@ -54,7 +54,7 @@ import { DEFAULT_BRANDING, DEFAULT_LEGAL, PACK_PRESETS, applyPackPreset, normali
 import { stage5 } from "../stage5";
 import type { AndroidPermissionsStatus } from "../androidPermissions";
 import {
-  getAndroidPermissionsStatus,
+  readAndroidMediaPermissions,
   getNotificationStatus,
   isNativeAndroid,
   openAppSettings,
@@ -1671,7 +1671,7 @@ export default function SettingsScreen({
 
   const refreshNotifyStatus = useCallback(async () => {
     setNotifyStatus(await getNotificationStatus().catch(() => null));
-    setMediaPerms(getAndroidPermissionsStatus());
+    setMediaPerms(await readAndroidMediaPermissions());
   }, []);
 
   useEffect(() => {

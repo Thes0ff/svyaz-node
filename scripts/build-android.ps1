@@ -78,6 +78,8 @@ if ($LASTEXITCODE -ne 0) { throw "Android icon generation failed (exit $LASTEXIT
 
 & node "$PSScriptRoot\android-network-config.mjs" $GenDir
 if ($LASTEXITCODE -ne 0) { throw "Android network configuration failed" }
+& node "$PSScriptRoot\android-native.mjs" $GenDir
+if ($LASTEXITCODE -ne 0) { throw "Android native configuration failed" }
 
 # Ensure the `svyaz-node://setup` deep link is declared in the generated
 # manifest. `tauri android init` does not add custom schemes and `gen/` is

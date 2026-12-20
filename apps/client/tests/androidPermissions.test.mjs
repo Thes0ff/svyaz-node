@@ -3,6 +3,77 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+test("Android patch survives regeneration, preserves existing entries and is idempotent", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "svyaz-android-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const main = join(root, "app/src/main");
+  const pkg = join(main, "java/app/svyaz/node");
+  mkdirSync(pkg, { recursive: true });
+  const manifest = join(main, "AndroidManifest.xml");
+  writeFileSync(manifest, `<manifest><uses-permission android:name="android.permission.CAMERA" />
+    <application><activity android:name=".MainActivity" /></application></manifest>`);
+  const script = fileURLToPath(new URL("../../../scripts/android-native.mjs", import.meta.url));
+  const patch = () => execFileSync(process.execPath, [script, root]);
+  patch();
+  const snapshot = () => [manifest, join(pkg, "Permissions.kt"), join(pkg, "Calls.kt")]
+    .map((path) => readFileSync(path, "utf8"));
+  const first = snapshot();
+  patch();
+  assert.deepEqual(snapshot(), first);
+  const [xml, permissions, calls] = first;
+  for (const name of ["CAMERA", "MODIFY_AUDIO_SETTINGS", "RECORD_AUDIO", "POST_NOTIFICATIONS",
+    "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_CAMERA", "FOREGROUND_SERVICE_PHONE_CALL",
+    "FOREGROUND_SERVICE_MICROPHONE", "USE_FULL_SCREEN_INTENT", "MANAGE_OWN_CALLS",
+    "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "VIBRATE"]) {
+    assert.equal(xml.split(`"android.permission.${name}"`).length, 2, name);
+  }
+  assert.match(xml, /android:foregroundServiceType="phoneCall"/);
+  for (const hardware of ["camera", "microphone"]) {
+    assert.ok(xml.includes(`android:name="android.hardware.${hardware}" android:required="false"`));
+  }
+  for (const path of [".github/workflows/release.yml", "scripts/build-android.ps1", "scripts/build-android-release.ps1"]) {
+    const build = readFileSync(new URL(`../../../${path}`, import.meta.url), "utf8");
+    assert.match(build, /android-network-config\.mjs[\s\S]*android-native\.mjs/);
+  }
+  assert.match(permissions, /override fun onPermissionRequest\(/);
+  assert.match(calls, /setFullScreenIntent/);
+});
+
+test("permission API forwards each kind to the Android host only", async (t) => {
+  const api = await import("../src/androidNative.ts");
+  const calls = [];
+  globalThis.window = { navigator: { userAgent: "Android" } };
+  t.after(() => { delete globalThis.window; });
+  assert.equal(api.isAndroidShell(), false);
+  window.__TAURI_INTERNALS__ = { invoke: async (name, args) => { calls.push([name, args]); } };
+  assert.equal(api.isAndroidShell(), true);
+  await api.getPermissionsStatus();
+  assert.deepEqual(calls.pop(), ["get_permissions_status", {}]);
+  for (const kind of ["microphone", "camera", "batteryOptimization", "fullScreenIntent", "notifications"]) {
+    await api.requestPermission(kind);
+    assert.deepEqual(calls.pop(), ["request_permission", { kind }]);
+    await api.openPermissionSettings(kind);
+    assert.deepEqual(calls.pop(), ["open_permission_settings", { kind }]);
+  }
+  window.navigator.userAgent = "Windows";
+  await api.requestPermission("camera");
+  assert.equal(calls.length, 0);
+});
+
+test("Android permission API is inert outside the Android shell", async () => {
+  const api = await import("../src/androidNative.ts");
+  const status = { camera: "unsupported", microphone: "unsupported", notifications: "unsupported",
+    fullScreenIntent: "unsupported", batteryOptimization: "unsupported" };
+  assert.deepEqual(await api.getPermissionsStatus(), status);
+  assert.deepEqual(await api.requestPermission("camera"), status);
+  assert.deepEqual(await api.openPermissionSettings("notifications"), status);
+});
 
 import {
   ANDROID_PERMS_DONE_KEY,
