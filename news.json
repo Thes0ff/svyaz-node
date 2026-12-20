@@ -17,9 +17,18 @@
       "revision": 1,
       "server_version": "0.6.6",
       "title": "Связь 0.6.6 — значки поддержки и благодарности"
+    },
+    {
+      "body": "Вышла версия 0.6.7: разрешили локальный HTTP/WS в Android-приложении только для частных адресов и *.local, добавили умный ввод адреса, QR-код в настройках ПК, страницу состояния на GET /, объединённый блок настроек моста и ограничение правила Windows Firewall до TCP 8088 (private).",
+      "id": "2026-12-20-v067",
+      "kind": "release",
+      "published_at": 1797725965352,
+      "revision": 1,
+      "server_version": "0.6.7",
+      "title": "Связь 0.6.7 — подключение по Wi-Fi и QR-код"
     }
   ],
   "schema": 1,
-  "signature": "fxs+mUuxSIxvbvd3ZZJ4/Flutfdpo0Y+Vwcv9O0LZ0LJollAr+n7pLKAH1DtDKCS2y6T7mEW+eqIyBzmXX46DQ==",
+  "signature": "diI2CXONnsFuAtDYK2W0oX3lv6683BMIPgPRLZYKws0nFGNnEdaX1bi8qEGEcsn+pqu4oWYT39cSvS1VkHAxDw==",
   "supporters": []
 }
