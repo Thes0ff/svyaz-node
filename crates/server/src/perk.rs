@@ -89,7 +89,7 @@ pub(crate) fn activate(token: &str, account: &str) -> Result<(String, Option<i64
 }
 
 fn generate(path: &str) -> Result<String> {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = crate::security::generate_signing_key();
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn perk_strict_wire_format_and_signed_claims() {
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = crate::security::generate_signing_key();
         let public = STANDARD.encode(key.verifying_key().as_bytes());
         let signed = |tier: &str| {
             let json = serde_json::json!({"v":1,"id":"gift","tier":tier,"issued_at":1});

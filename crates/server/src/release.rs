@@ -7,7 +7,7 @@ use std::{env, fs, io::Write};
 use zeroize::Zeroizing;
 
 fn generate(out: &str) -> Result<()> {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = messeger_server::security::generate_signing_key();
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

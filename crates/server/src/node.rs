@@ -16,7 +16,6 @@
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use messeger_shared::NodeInfoResponse;
-use rand::rngs::OsRng;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -56,8 +55,8 @@ impl NodeIdentity {
         if let Some(key) = read_key(&path)? {
             return Ok(Self { signing: key, path });
         }
-        let signing = SigningKey::generate(&mut OsRng);
-        match write_seed(&path, &signing.to_bytes()) {
+        let signing = security::generate_signing_key();
+        match write_seed(&path, signing.as_bytes()) {
             Ok(()) => Ok(Self { signing, path }),
             // A parallel process (or a `--print-setup` racing the service) won
             // the create: its key is the node's key.

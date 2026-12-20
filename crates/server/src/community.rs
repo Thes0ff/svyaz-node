@@ -113,7 +113,7 @@ fn keygen(path: &Path) -> Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = crate::security::generate_signing_key();
     let mut file = options.write(true).create_new(true).open(path)?;
     file.write_all(key.as_bytes())?;
     file.sync_all()?;
@@ -465,7 +465,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let signing = SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing = crate::security::generate_signing_key();
         let public = B64.encode(signing.verifying_key().as_bytes());
         let mut feed = Feed {
             schema: 1,
@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn feed_supporters_are_strings_and_are_signature_protected() {
-        let signing = SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing = crate::security::generate_signing_key();
         let public = B64.encode(signing.verifying_key().as_bytes());
         let mut feed = Feed {
             schema: 1,

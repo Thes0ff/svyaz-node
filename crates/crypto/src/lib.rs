@@ -27,7 +27,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 mod chunked;
 mod secret;
@@ -151,16 +151,15 @@ impl std::fmt::Debug for IdentityKeys {
     }
 }
 
+fn random_seed() -> Zeroizing<[u8; 32]> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *seed);
+    seed
+}
+
 impl IdentityKeys {
     pub fn generate() -> Self {
-        let source = StaticSecret::random_from_rng(OsRng);
-        let public = PublicKey::from(&source);
-        let mut raw = source.to_bytes();
-        let secret = SecretBytes::new(raw);
-        // `source` is zeroized by x25519-dalek when it leaves this scope; the
-        // stack copy we boxed has to be wiped by hand.
-        raw.zeroize();
-        Self { secret, public }
+        Self::from_secret_bytes(*random_seed())
     }
 
     pub fn from_secret_bytes(mut bytes: [u8; 32]) -> Self {
@@ -285,11 +284,7 @@ impl std::fmt::Debug for IdentityRootKey {
 
 impl IdentityRootKey {
     pub fn generate() -> Self {
-        let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
-        let key = Self::from_secret_bytes(seed);
-        seed.zeroize();
-        key
+        Self::from_secret_bytes(*random_seed())
     }
 
     pub fn from_secret_bytes(mut seed: [u8; 32]) -> Self {
@@ -347,10 +342,7 @@ impl IdentityRootKey {
     }
 
     fn signing_key(&self) -> SigningKey {
-        let mut raw = *self.seed.as_bytes();
-        let key = SigningKey::from_bytes(&raw);
-        raw.zeroize();
-        key
+        SigningKey::from_bytes(self.seed.as_bytes())
     }
 
     /// Standard base64 Ed25519 signature over arbitrary bytes.
@@ -1080,7 +1072,7 @@ pub fn seal_for_device(public_key_b64: &str, plaintext: &str) -> CryptoResult<St
         .try_into()
         .map_err(|_| CryptoError::BadKey("ключ устройства должен быть 32 байта".into()))?;
     let recipient = PublicKey::from(arr);
-    let ephemeral = StaticSecret::random_from_rng(OsRng);
+    let ephemeral = StaticSecret::from(*random_seed());
     let ephemeral_public = PublicKey::from(&ephemeral);
     let shared = ephemeral.diffie_hellman(&recipient);
     let key = history_key(shared.as_bytes())?;
@@ -1175,7 +1167,7 @@ pub fn encrypt_message(
         .map_err(|e| CryptoError::Decrypt(format!("payload encrypt: {e}")))?;
     plaintext.zeroize();
 
-    let ephemeral = StaticSecret::random_from_rng(OsRng);
+    let ephemeral = StaticSecret::from(*random_seed());
     let ephemeral_public = PublicKey::from(&ephemeral);
 
     let mut wrapped_keys = Vec::with_capacity(recipients.len());
@@ -1371,6 +1363,26 @@ mod tests {
         assert_eq!(
             serde_json::to_value(file).unwrap()["media_plaintext_size"],
             6
+        );
+    }
+
+    #[test]
+    fn x25519_identity_matches_rfc7748_section_6_1() {
+        let alice = hex::decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+            .unwrap();
+        let bob = hex::decode("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+            .unwrap();
+        let identity = IdentityKeys::from_secret_b64(&B64.encode(&alice)).unwrap();
+        assert_eq!(identity.secret_bytes().as_slice(), alice);
+        assert_eq!(
+            hex::encode(identity.public_key().as_bytes()),
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        );
+        let peer = PublicKey::from(<[u8; 32]>::try_from(bob).unwrap());
+        let shared = identity.static_secret().diffie_hellman(&peer);
+        assert_eq!(
+            hex::encode(shared.as_bytes()),
+            "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
         );
     }
 

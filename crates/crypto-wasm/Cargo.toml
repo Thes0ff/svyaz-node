@@ -3,7 +3,7 @@ name = "messeger-crypto-wasm"
 description = "wasm-bindgen bindings for the shared E2E primitives (PWA)"
 version = "0.6.9"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.89"
 license = "MIT"
 publish = false
 
@@ -27,7 +27,7 @@ zeroize = "1"
 wasm-bindgen = "=0.2.130"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# `rand` 0.8 (pulled by x25519-dalek/argon2) needs the JS entropy source.
+# `messeger-crypto` uses rand 0.8 with the JS entropy source.
 getrandom = { version = "0.2", features = ["js"] }
 # DTOs use `uuid::Uuid::new_v4`, so the wasm build needs a randomness backend.
 uuid = { version = "1", features = ["js"] }

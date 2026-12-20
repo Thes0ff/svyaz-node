@@ -28,6 +28,13 @@ pub const BACKUP_CODE_COUNT: usize = 8;
 
 const B32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
+/// Keep key generation on the workspace's rand 0.8 entropy source.
+pub fn generate_signing_key() -> ed25519_dalek::SigningKey {
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut *seed);
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+}
+
 /// RFC 4648 base32 without padding (uppercase). Used for TOTP secrets and the
 /// human-facing recovery key.
 pub fn base32_encode(bytes: &[u8]) -> String {
