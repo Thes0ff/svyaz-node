@@ -10168,6 +10168,36 @@ pub fn default_server_url() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn ws_probe_falls_back_to_public_health_without_credentials() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/bridge/id/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (route, status, body) in [
+                ("server-info", "404 Not Found", ""),
+                ("health", "200 OK", r#"{"version":"0.6.4","protocol":2}"#),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), format!("GET /bridge/id/api/{route} HTTP/1.1"));
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() { break; }
+                    assert!(!line.to_lowercase().starts_with("authorization:"));
+                }
+                let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let http = HttpClient::builder().build().unwrap();
+        assert_eq!(ws_failure_state(&http, &base).await, ConnectionState::ServerOutdated);
+        server.await.unwrap();
+        for state in [ConnectionState::ServerOutdated, ConnectionState::ClientOutdated] {
+            assert_eq!(ConnectionState::from_u8(state.as_u8()), state);
+            assert!(!state.is_online());
+        }
+    }
+
     #[test]
     fn signed_update_manifest_binds_exact_bytes_and_filename() {
         let key = messeger_crypto::IdentityRootKey::generate();
