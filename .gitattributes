@@ -1,0 +1,3 @@
+/install.sh text eol=lf
+/deploy/*.sh text eol=lf
+/deploy/svyaz-update*.example text eol=lf

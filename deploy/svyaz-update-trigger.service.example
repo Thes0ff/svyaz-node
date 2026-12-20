@@ -1,0 +1,8 @@
+[Unit]
+Description=Run a requested Svyaz update
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/rm -f -- /var/lib/svyaz-node/update.request
+ExecStart=/usr/local/bin/svyaz-update
+PrivateTmp=true

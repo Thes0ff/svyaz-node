@@ -511,6 +511,7 @@ set -euo pipefail
 valid_version() { [[ $1 =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; }
 newer() { [[ $1 != "$2" && $(printf '%s\n' "$1" "$2" | sort -V | tail -1) == "$1" ]]; }
 same_branch() { [[ ${1%.*} == "${2%.*}" ]]; }
+auto_update_disabled() { case ${1,,} in 0|false|no) return 0 ;; *) return 1 ;; esac; }
 die() { echo "svyaz-update: $*" >&2; exit 1; }
 
 # Never source server.env as root. Read only installer-style path/port values.
@@ -562,10 +563,10 @@ rollback() {
   if [[ -e $stage/old-server ]]; then
     mv -Tf "$stage/old-server" "$binary" || return 1
   fi
-  if [[ ! -e $stage/web ]]; then
+  if [[ ! -e $stage/web && -e $web ]]; then
     mv -T "$web" "$stage/web" || return 1
   fi
-  if [[ -d $stage/old-web ]]; then
+  if [[ -d $stage/old-web && ! -e $web ]]; then
     mv -T "$stage/old-web" "$web" || return 1
   fi
   if [[ $db_changed == 1 ]]; then
@@ -587,6 +588,7 @@ cleanup() {
   if [[ $switching == 1 ]]; then
     echo "Откат обновления…" >&2
     rollback || { echo "Ошибка отката, сохранён $stage" >&2; exit 1; }
+    if [[ $db_changed == 1 ]]; then printf '%s\n' "$latest" >"$failed_version_file"; fi
   fi
   if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
 }
@@ -606,16 +608,17 @@ switch_release() {
   mv -T "$stage/web" "$web"
   db_changed=1
   systemctl start "$unit"
-  deadline=$((SECONDS + 15))
+  deadline=$((SECONDS + 45))
   while (( SECONDS < deadline )); do
     if version=$(local_api info version 2>/dev/null) && [[ $version == "$latest" ]]; then
       switching=0
+      rm -f -- "$failed_version_file"
       echo "Узел обновлён до v$latest"
       return 0
     fi
     sleep 0.5
   done
-  die "Узел не подтвердил версию $latest за 15 секунд"
+  die "Узел не подтвердил версию $latest за 45 секунд"
 }
 
 main() {
@@ -640,6 +643,12 @@ update_locked() {
   db=${data:-/var/lib/$layout}/server.db
   web=$(setting SVYAZ_WEB_DIR)
   web=${web:-$opt/web}
+  auto_update=$(setting SVYAZ_AUTO_UPDATE)
+  failed_version_file=/etc/$layout/failed-update-version
+  if (( auto )) && auto_update_disabled "$auto_update"; then
+    echo "Автообновление отключено в server.env"
+    exit 0
+  fi
   [[ $port =~ ^[0-9]+$ && $db == /* && -f $db ]] || die "Проверьте SVYAZ_PORT и SVYAZ_DATA_DIR"
   [[ ( $web == "$opt/web" || $web == "$opt/web-dist" ) && ! -L $web ]] || die "Нестандартный SVYAZ_WEB_DIR: $web"
   current=$("$binary" --version)
@@ -669,6 +678,10 @@ PY
   if ! newer "$latest" "$current"; then echo "Узел актуален: $current"; exit 0; fi
   if (( auto )); then
     if ! same_branch "$latest" "$current"; then echo "Новая ветка $latest: sudo svyaz-update"; exit 0; fi
+    if [[ -f $failed_version_file ]] && IFS= read -r failed_version <"$failed_version_file" && [[ $failed_version == "$latest" ]]; then
+      echo "Версия $latest ранее откатилась; пропуск автообновления"
+      exit 0
+    fi
     if [[ ${meta[3]} != yes ]]; then echo "Автообновление отключено для $latest"; exit 0; fi
     check_idle
   fi
@@ -694,6 +707,7 @@ PY
   [[ $("$stage/server" --version) == "svyaz-server $latest" ]] || die "Версия бинарника не совпадает"
   install -d -m 0755 "$stage/web"
   tar --no-same-owner -xzf "$archive" -C "$stage/web"
+  chmod -R u+rwX,go+rX "$stage/web"
   [[ -s $stage/web/index.html ]] || die "Нет index.html"
   if (( auto )); then check_idle; fi
   switch_release
