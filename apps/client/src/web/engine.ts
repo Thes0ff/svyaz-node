@@ -90,6 +90,7 @@ import { WsClient, type RawServerEvent } from "./ws";
 import { emitEvent } from "./events";
 import { diag } from "../diagnostics";
 import { sliceAround } from "../messageJump";
+import { probeCompatibility } from "./compatibility";
 
 const PROTOCOL_VERSION = 2;
 const APP_VERSION = "0.7.0";
@@ -250,6 +251,8 @@ export class WebEngine {
   private ws: WsClient | null = null;
   /** Mirrors the last `connection` event so a late-mounting UI can read it. */
   private wsOnline = false;
+  private incompatibility: "server_outdated" | "client_outdated" | null = null;
+  private compatibilityCheckId = 0;
   private activeChatId: string | null = null;
   /** Latest-wins generation: a stalled catch-up may not touch the open feed. */
   private switchGeneration = 0;
@@ -675,6 +678,8 @@ export class WebEngine {
     this.ws = new WsClient(this.api.base, this.api.token, {
       onEvent: (event) => void this.handleServerEvent(event),
       onOpen: (reconnect) => {
+        this.compatibilityCheckId += 1;
+        this.incompatibility = null;
         this.wsOnline = true;
         this.emit({ type: "connection", data: { online: true } });
         // The page may have been hidden before a reconnect (background tab
@@ -683,9 +688,17 @@ export class WebEngine {
         // The relay does not replay frames sent while we were away.
         if (reconnect) this.catchUp("reconnect");
       },
-      onClose: () => {
+      onClose: async () => {
+        const checkId = ++this.compatibilityCheckId;
         this.wsOnline = false;
         this.emit({ type: "connection", data: { online: false } });
+        const issue = await probeCompatibility(this.api.base, APP_VERSION, PROTOCOL_VERSION);
+        if (checkId !== this.compatibilityCheckId) return;
+        if (issue !== this.incompatibility) {
+          this.incompatibility = issue;
+          this.emit({ type: "connection", data: { online: false } });
+        }
+        return issue ? 60_000 : undefined;
       },
       onDiag: (event, detail) => diag.info("ws", event, detail ? { detail } : undefined),
     });
@@ -694,6 +707,8 @@ export class WebEngine {
   }
 
   private stopWs(): void {
+    this.compatibilityCheckId += 1;
+    this.incompatibility = null;
     this.wsOnline = false;
     this.ws?.close();
     this.ws = null;
@@ -705,6 +720,7 @@ export class WebEngine {
    */
   connectionState(): ConnectionState {
     if (!this.ws || !this.api.token || !this.me) return "disconnected";
+    if (this.incompatibility) return this.incompatibility;
     return this.wsOnline ? "connected" : "connecting";
   }
 

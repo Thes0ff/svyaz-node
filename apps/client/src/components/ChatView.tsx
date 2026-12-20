@@ -34,6 +34,7 @@ import {
 } from "../groupCall";
 import type {
   ChatE2eInfo,
+  ConnectionState,
   E2eMemberInfo,
   ChatView as Chat,
   LoadedMedia,
@@ -239,6 +240,7 @@ export default function ChatView({
   media,
   e2eInfo,
   online,
+  connectionState = online ? "connected" : "disconnected",
   busy,
   typingLabel,
   highlightId,
@@ -299,6 +301,7 @@ export default function ChatView({
   media: Record<string, LoadedMedia>;
   e2eInfo: ChatE2eInfo | null;
   online: boolean;
+  connectionState?: ConnectionState;
   busy: boolean;
   typingLabel: string | null;
   highlightId: string | null;
@@ -916,6 +919,10 @@ export default function ChatView({
     subtitle = "Личные заметки и файлы";
   } else if (typingLabel) {
     subtitle = typingLabel;
+  } else if (connectionState === "server_outdated") {
+    subtitle = "узел устарел — попросите владельца обновить сервер";
+  } else if (connectionState === "client_outdated") {
+    subtitle = "обновите приложение";
   } else if (!online) {
     subtitle = "ожидание сервера…";
   } else if (isChannel) {

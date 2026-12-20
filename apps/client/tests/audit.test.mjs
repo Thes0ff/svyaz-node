@@ -51,6 +51,45 @@ test("WS sends only the auth frame until Ready, then drains the queue", (t) => {
   assert.deepEqual(frames, ["Bearer secret", '{"type":"ping"}']);
 });
 
+test("WS retries a mismatch after 60s and ignores a probe overtaken by wake", async (t) => {
+  const { WebSocket, window } = globalThis;
+  const timers = new Map();
+  let socket;
+  globalThis.window = {
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+    setInterval() { return 1; }, clearInterval() {},
+  };
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { socket = this; }
+    close() {}
+  };
+  const client = new WsClient("http://127.0.0.1:8088", "test", {
+    onOpen() {}, onEvent() {}, async onClose() { return 60_000; },
+  });
+  t.after(() => {
+    client.close();
+    globalThis.WebSocket = WebSocket;
+    if (window === undefined) delete globalThis.window;
+    else globalThis.window = window;
+  });
+  client.connect();
+  socket.onclose({ code: 1006 });
+  await Promise.resolve();
+  assert.deepEqual([...timers.values()], [60_000]);
+  const [retry] = timers.keys();
+  timers.delete(retry);
+  retry();
+  socket.onclose({ code: 1006 });
+  client.wake();
+  socket.onmessage({ data: '{"type":"ready"}' });
+  await Promise.resolve();
+  assert.equal(client.connected, true);
+  assert.equal(timers.size, 0);
+});
+
 // ---------------------------------------------------------------- diagnostics
 
 test("sanitizeUrl drops query strings and invite codes", () => {

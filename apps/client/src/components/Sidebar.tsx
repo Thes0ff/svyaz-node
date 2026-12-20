@@ -11,6 +11,7 @@ import { showsManualUnreadDot, type ChatMenuActionId } from "../chatMenu";
 import { formatTime, plainPreview } from "../format";
 import type {
   ChatView,
+  ConnectionState,
   DirectorySearchResult,
   GroupInviteDto,
   SearchHit,
@@ -237,6 +238,7 @@ const ChatRow = memo(
 export default function Sidebar({
   me,
   online,
+  connectionState = online ? "connected" : "disconnected",
   chats,
   activeId,
   busy,
@@ -258,6 +260,7 @@ export default function Sidebar({
 }: {
   me: UserDto;
   online: boolean;
+  connectionState?: ConnectionState;
   chats: ChatView[];
   activeId: string | null;
   busy: boolean;
@@ -411,8 +414,13 @@ export default function Sidebar({
   }, [query, onSearch]);
 
   const networkUp = useNavigatorOnline();
-  const connState = online ? "online" : networkUp ? "connecting" : "offline";
-  const connLabel = online ? "на связи" : networkUp ? "подключение…" : "нет сети";
+  const outdated = connectionState === "server_outdated" || connectionState === "client_outdated";
+  const connState = outdated ? "offline" : online ? "online" : networkUp ? "connecting" : "offline";
+  const connLabel = connectionState === "server_outdated"
+    ? "узел устарел — попросите владельца обновить сервер"
+    : connectionState === "client_outdated"
+      ? "обновите приложение"
+      : online ? "на связи" : networkUp ? "подключение…" : "нет сети";
   const savedPreview = previewOf(savedChat?.last_message ?? null);
 
   // One shared renderer: the official channel sits above “Избранное”, the rest
@@ -458,7 +466,7 @@ export default function Sidebar({
           </span>
           <div className="profile-chip-text">
             <div className="me">{me.username}</div>
-            <div className={`conn-state ${connState}`} role="status">
+            <div className={`conn-state ${connState}`} role="status" title={connLabel}>
               {connLabel}
             </div>
           </div>

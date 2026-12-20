@@ -488,6 +488,8 @@ export interface ServerInfoResponse {
   version: string;
   protocol_version?: number;
   min_protocol_version?: number;
+  ws_auth?: string;
+  min_client_version?: string;
 }
 
 /** One build in the self-hosted update channel. */
@@ -610,7 +612,12 @@ export interface MediaPayload {
 }
 
 /** Live WebSocket status reported by the engine (`connection_state` command). */
-export type ConnectionState = "disconnected" | "connecting" | "connected";
+export type ConnectionState =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "server_outdated"
+  | "client_outdated";
 
 /** Front door selected in «Сеть и транспорт». */
 export type TransportMode = "auto" | "dpi_quic" | "https";

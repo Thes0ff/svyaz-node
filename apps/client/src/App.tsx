@@ -196,7 +196,8 @@ export default function App() {
   const [stats, setStats] = useState<StorageStats | null>(null);
   const [limits, setLimits] = useState<number[]>([]);
   const [screen, setScreen] = useState<Screen>("chats");
-  const [online, setOnline] = useState(false);
+  const [connectionState, setConnectionState] = useState<ConnectionState>("disconnected");
+  const online = connectionState === "connected";
   const [error, setErrorState] = useState<string | null>(null);
   const [errorRevision, setErrorRevision] = useState(0);
   const [uploads, setUploads] = useState<Record<string, UploadState>>({});
@@ -321,6 +322,7 @@ export default function App() {
   const desktopToastRef = useRef(true);
   const screenRef = useRef<Screen>("chats");
   const callHistorySentRef = useRef<Set<string>>(new Set());
+  const connectionRequestIdRef = useRef(0);
   const endedHandlerRef = useRef<(call: CallDto, initiatedHere: boolean) => void>(() => {});
   const handleEventRef = useRef<(event: EngineEvent) => void>(() => {});
   // One frame per burst: catch-up can push hundreds of engine events, and each
@@ -817,7 +819,17 @@ export default function App() {
           setStats(event.data);
           break;
         case "connection":
-          setOnline(event.data.online);
+          connectionRequestIdRef.current += 1;
+          if (event.data.online) setConnectionState("connected");
+          else {
+            const requestId = connectionRequestIdRef.current;
+            setConnectionState("connecting");
+            void invoke<ConnectionState>("connection_state")
+              .then((state) => {
+                if (connectionRequestIdRef.current === requestId) setConnectionState(state);
+              })
+              .catch(() => undefined);
+          }
           diag.info("ws", event.data.online ? "online" : "offline");
           break;
         case "log":
@@ -1338,9 +1350,11 @@ export default function App() {
         // so read the authoritative snapshot once the session is restored.
         // Runs next to the update check: neither blocks the first paint.
         void (async () => {
+          const connectionRequestId = connectionRequestIdRef.current;
           try {
             const connection = await invoke<ConnectionState>("connection_state");
-            setOnline(connection === "connected");
+            if (connectionRequestIdRef.current !== connectionRequestId || cancelled) return;
+            setConnectionState(connection);
           } catch {
             /* older builds without the command keep the event-driven state */
           }
@@ -2102,6 +2116,7 @@ export default function App() {
   }
 
   function resetSessionUi() {
+    connectionRequestIdRef.current += 1;
     markFeedDetached(false);
     setForwardTarget(null);
     setEditTarget(null);
@@ -2109,7 +2124,7 @@ export default function App() {
     setHighlightId(null);
     setCommentsHighlightId(null);
     callHistorySentRef.current.clear();
-    setOnline(false);
+    setConnectionState("disconnected");
     setStats(null);
     setUploads({});
     setFileDownloads({});
@@ -3433,6 +3448,7 @@ export default function App() {
         <Sidebar
           me={me}
           online={online}
+          connectionState={connectionState}
           chats={chats}
           activeId={activeId}
           busy={busy}
@@ -3539,6 +3555,7 @@ export default function App() {
               media={media}
               e2eInfo={e2eInfo}
               online={online}
+              connectionState={connectionState}
               busy={busy}
               typingLabel={typingLabel}
               highlightId={highlightId}

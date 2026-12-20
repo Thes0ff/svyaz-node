@@ -13,7 +13,7 @@ interface WsHandlers {
   onEvent: (event: RawServerEvent) => void;
   /** `reconnect` is true for every open after the first one. */
   onOpen: (reconnect: boolean) => void;
-  onClose: () => void;
+  onClose: () => number | void | Promise<number | void>;
   onDiag?: (event: string, detail?: string) => void;
 }
 
@@ -40,6 +40,7 @@ export class WsClient {
   private pongTimer: number | null = null;
   private connectTimer: number | null = null;
   private attempt = 0;
+  private generation = 0;
   private opens = 0;
   private queue: string[] = [];
 
@@ -68,11 +69,12 @@ export class WsClient {
 
   private open(): void {
     if (this.closed) return;
+    this.generation += 1;
     let socket: WebSocket;
     try {
       socket = new WebSocket(this.url());
     } catch {
-      this.scheduleReconnect();
+      void this.reconnectAfterClose();
       return;
     }
     this.socket = socket;
@@ -134,9 +136,7 @@ export class WsClient {
       if (this.socket !== socket) return;
       this.handlers.onDiag?.("ws_close", `code=${event.code}`);
       this.teardown();
-      if (this.closed) return;
-      this.handlers.onClose();
-      this.scheduleReconnect();
+      void this.reconnectAfterClose();
     };
   }
 
@@ -152,9 +152,7 @@ export class WsClient {
       /* already closing */
     }
     this.teardown();
-    if (this.closed) return;
-    this.handlers.onClose();
-    this.scheduleReconnect();
+    void this.reconnectAfterClose();
   }
 
   private teardown(): void {
@@ -164,10 +162,14 @@ export class WsClient {
     this.socket = null;
   }
 
-  private scheduleReconnect(): void {
-    if (this.closed || this.reconnectTimer !== null) return;
+  private async reconnectAfterClose(): Promise<void> {
+    if (this.closed) return;
+    const generation = this.generation;
+    const delayOverride = await this.handlers.onClose();
+    // wake() may have opened a new socket during the HTTP probe.
+    if (this.closed || generation !== this.generation || this.reconnectTimer !== null) return;
     this.attempt += 1;
-    const delay = backoffDelay(this.attempt);
+    const delay = typeof delayOverride === "number" ? delayOverride : backoffDelay(this.attempt);
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.open();
