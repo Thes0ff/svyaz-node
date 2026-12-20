@@ -763,8 +763,8 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       try {
         new Notification(str(args, "title") || "Связь", {
           body: str(args, "body"),
-          icon: "/icons/icon-192.png?v=0.7.0",
-          badge: "/icons/icon-192.png?v=0.7.0",
+          icon: "/icons/icon-192.png?v=0.7.1",
+          badge: "/icons/icon-192.png?v=0.7.1",
         });
       } catch {
         /* some browsers require the service worker path */

@@ -9318,6 +9318,9 @@ impl WsWorker {
             self.set_state(ConnectionState::Connecting);
             let started = std::time::Instant::now();
             let result = self.connect_once().await;
+            if let Err(e) = &result {
+                debug!("ws error: {e}");
+            }
             self.set_state(ConnectionState::Disconnected);
             // A link that stayed up for a while starts the backoff over.
             if started.elapsed() > Duration::from_secs(30) {
