@@ -516,6 +516,8 @@ pub enum ConnectionState {
     Disconnected,
     Connecting,
     Connected,
+    ServerOutdated,
+    ClientOutdated,
 }
 
 impl ConnectionState {
@@ -524,11 +526,15 @@ impl ConnectionState {
             ConnectionState::Disconnected => 0,
             ConnectionState::Connecting => 1,
             ConnectionState::Connected => 2,
+            ConnectionState::ServerOutdated => 3,
+            ConnectionState::ClientOutdated => 4,
         }
     }
 
     fn from_u8(value: u8) -> Self {
         match value {
+            4 => ConnectionState::ClientOutdated,
+            3 => ConnectionState::ServerOutdated,
             2 => ConnectionState::Connected,
             1 => ConnectionState::Connecting,
             _ => ConnectionState::Disconnected,
@@ -9068,6 +9074,38 @@ where
     Err(last.unwrap_or_else(|| EngineError::Other("device key publication failed".into())))
 }
 
+/// Both public routes share a single deadline. Missing or invalid responses
+/// leave ordinary network failures on the normal reconnect schedule.
+async fn ws_failure_state(http: &HttpClient, base: &str) -> ConnectionState {
+    use messeger_shared::CompatibilityStatus;
+    let probe = async {
+        for path in ["/api/server-info", "/api/health"] {
+            let Ok(response) = http.get(endpoint(base, path)).send().await else {
+                continue;
+            };
+            if !response.status().is_success() {
+                continue;
+            }
+            let Ok(serde_json::Value::Object(mut fields)) = response.json().await else {
+                continue;
+            };
+            // Health omits registration and TURN settings. Supply them only
+            // here; the actual login response still requires both fields.
+            fields.entry("invite_required").or_insert(false.into());
+            fields.entry("turn_configured").or_insert(false.into());
+            if let Ok(info) = serde_json::from_value::<ServerInfoResponse>(fields.into()) {
+                return Some(info.ws_compatibility(PROTOCOL_VERSION, env!("CARGO_PKG_VERSION")));
+            }
+        }
+        None
+    };
+    match tokio::time::timeout(Duration::from_secs(5), probe).await {
+        Ok(Some(CompatibilityStatus::ServerOutdated)) => ConnectionState::ServerOutdated,
+        Ok(Some(CompatibilityStatus::ClientOutdated)) => ConnectionState::ClientOutdated,
+        _ => ConnectionState::Disconnected,
+    }
+}
+
 struct WsWorker {
     base: String,
     token: String,
@@ -9279,10 +9317,7 @@ impl WsWorker {
         while self.alive.load(Ordering::SeqCst) {
             self.set_state(ConnectionState::Connecting);
             let started = std::time::Instant::now();
-            match self.connect_once().await {
-                Ok(()) => {}
-                Err(e) => debug!("ws error: {e}"),
-            }
+            let result = self.connect_once().await;
             self.set_state(ConnectionState::Disconnected);
             // A link that stayed up for a while starts the backoff over.
             if started.elapsed() > Duration::from_secs(30) {
@@ -9307,7 +9342,17 @@ impl WsWorker {
             if !self.alive.load(Ordering::SeqCst) {
                 break;
             }
-            tokio::time::sleep(reconnect_delay(attempt)).await;
+            let mut delay = reconnect_delay(attempt);
+            if result.is_err() {
+                let state = ws_failure_state(&self.http, &self.base).await;
+                if state != ConnectionState::Disconnected {
+                    warn!("[ws] incompatible WebSocket: {state:?}; retrying in 60s");
+                    self.set_state(state);
+                    let _ = self.events.send(EngineEvent::Connection { online: false });
+                    delay = Duration::from_secs(60);
+                }
+            }
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -10042,6 +10087,9 @@ impl WsWorker {
                 ServerEvent::Unknown => {}
             }
         }
+        if !authenticated {
+            return Err(EngineError::NotAuthenticated);
+        }
         Ok(())
     }
 }
@@ -10180,19 +10228,33 @@ mod tests {
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut lines = BufReader::new(&mut stream).lines();
-                assert_eq!(lines.next_line().await.unwrap().unwrap(), format!("GET /bridge/id/api/{route} HTTP/1.1"));
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    format!("GET /bridge/id/api/{route} HTTP/1.1")
+                );
                 while let Some(line) = lines.next_line().await.unwrap() {
-                    if line.is_empty() { break; }
+                    if line.is_empty() {
+                        break;
+                    }
                     assert!(!line.to_lowercase().starts_with("authorization:"));
                 }
-                let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
         let http = HttpClient::builder().build().unwrap();
-        assert_eq!(ws_failure_state(&http, &base).await, ConnectionState::ServerOutdated);
+        assert_eq!(
+            ws_failure_state(&http, &base).await,
+            ConnectionState::ServerOutdated
+        );
         server.await.unwrap();
-        for state in [ConnectionState::ServerOutdated, ConnectionState::ClientOutdated] {
+        for state in [
+            ConnectionState::ServerOutdated,
+            ConnectionState::ClientOutdated,
+        ] {
             assert_eq!(ConnectionState::from_u8(state.as_u8()), state);
             assert!(!state.is_online());
         }
