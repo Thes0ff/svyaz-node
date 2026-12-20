@@ -1,3 +1,5 @@
+#[path = "../common/e2e.rs"]
+mod e2e;
 use messeger_server::{api::default_test_config, relay::AcceptMedia, spawn_test_server_with_state};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
@@ -266,7 +268,7 @@ async fn configured_retention_removes_aged_blob_and_keeps_fresh_blob() {
             duration_ms: None,
             bytes: b"aged ciphertext".to_vec(),
             blake3: None,
-            e2e_envelope: None,
+            e2e_envelope: Some(e2e::media_envelope(chat_id)),
             reply_to_message_id: None,
             thread_root_id: None,
             preview_media_id: None,
@@ -288,7 +290,7 @@ async fn configured_retention_removes_aged_blob_and_keeps_fresh_blob() {
             duration_ms: None,
             bytes: b"fresh ciphertext".to_vec(),
             blake3: None,
-            e2e_envelope: None,
+            e2e_envelope: Some(e2e::media_envelope(chat_id)),
             reply_to_message_id: None,
             thread_root_id: None,
             preview_media_id: None,

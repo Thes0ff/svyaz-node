@@ -18,6 +18,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "common/e2e.rs"]
+mod e2e;
 use futures_util::{SinkExt, StreamExt};
 use messeger_crypto::{encrypt_message, IdentityKeys, MessagePayload, RecipientKey};
 use messeger_server::api::default_test_config;
@@ -519,13 +521,7 @@ fn raw_dm_body(
             "message_id": uuid::Uuid::new_v4().to_string(),
             "kind": "text",
             "created_at": now_ms(),
-            "e2e": {
-                "e2e_version": 2,
-                "ephemeral_public": "AA==",
-                "ciphertext": "AA==",
-                "nonce": "AA==",
-                "wrapped_keys": [],
-            },
+            "e2e": e2e::encrypt_text_for_fixture(chat_id, "intro"),
             "pow": pow,
         },
     })

@@ -11,16 +11,13 @@
 //! * views are counted once per account;
 //! * official posts are visible to accounts registered *after* publication.
 
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine as _;
 use futures_util::StreamExt;
 use messeger_server::api::default_test_config;
 use messeger_server::{spawn_test_server, ServerConfig};
 use messeger_shared::{
     ChannelViewsResponse, ChatDto, CreateGroupChatRequest, E2eEnvelope, GroupInviteDto,
     LoginRequest, LoginResponse, MessageDto, OfficialNewsRequest, OfficialNewsResponse,
-    RegisterRequest, SendTextRequest, ServerEvent, UpdateChannelSettingsRequest, WrappedKey,
-    E2E_VERSION,
+    RegisterRequest, SendTextRequest, ServerEvent, UpdateChannelSettingsRequest,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -29,6 +26,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[path = "common/e2e.rs"]
+mod e2e;
 
 const PASSWORD: &str = "password-123";
 
@@ -39,36 +39,13 @@ fn official_config(dir: PathBuf) -> ServerConfig {
     config
 }
 
-fn key_b64(seed: u8) -> String {
-    B64.encode([seed; 32])
-}
-
-/// Opaque E2E container; the relay must never see the plaintext.
-fn envelope(recipients: &[String]) -> E2eEnvelope {
-    E2eEnvelope {
-        e2e_version: E2E_VERSION,
-        ephemeral_public: key_b64(7),
-        ciphertext: B64.encode(vec![0x9e; 256]),
-        nonce: B64.encode([3u8; 24]),
-        wrapped_keys: recipients
-            .iter()
-            .map(|id| WrappedKey {
-                user_id: id.clone(),
-                device_id: None,
-                wrapped_key: B64.encode(vec![0x42; 48]),
-                key_nonce: B64.encode([4u8; 24]),
-            })
-            .collect(),
-    }
-}
-
 async fn register(
     client: &reqwest::Client,
     base: &str,
     username: &str,
     seed: Option<u8>,
 ) -> LoginResponse {
-    let key = seed.map(key_b64);
+    let key = seed.map(|seed| e2e::identity(seed).public_b64());
     let resp = client
         .post(format!("{base}/api/auth/register"))
         .json(&RegisterRequest {
@@ -197,8 +174,10 @@ async fn send_text(
         .json(&SendTextRequest {
             client_id: None,
             chat_id: chat_id.to_string(),
-            body: body.to_string(),
-            envelope,
+            body: String::new(),
+            envelope: Some(
+                envelope.unwrap_or_else(|| e2e::encrypt_text_for_fixture(chat_id, body)),
+            ),
             reply_to_message_id: None,
             kind: None,
             thread_root_id: thread_root_id.map(str::to_string),
@@ -405,6 +384,12 @@ async fn official_news_requires_a_server_admin_and_reaches_later_accounts() {
     assert!(post.e2e.is_none(), "official posts are public");
     assert!(post.thread_root_id.is_none());
 
+    let mixed = client.patch(format!("{base}/api/messages/{}", news.message_id))
+        .bearer_auth(&alice.token)
+        .json(&serde_json::json!({"body":"changed", "envelope":e2e::encrypt_text_for_fixture(&channel_id, "hidden")}))
+        .send().await.unwrap();
+    assert_eq!(mixed.status(), reqwest::StatusCode::BAD_REQUEST);
+
     // Pinning is reflected in the chat card.
     let channel = fetch_chat(&client, &base, &bob.token, &channel_id)
         .await
@@ -459,7 +444,14 @@ async fn official_news_requires_a_server_admin_and_reaches_later_accounts() {
         &channel_id,
         "",
         None,
-        Some(envelope(&[alice.user.id.clone(), bob.user.id.clone()])),
+        Some(e2e::encrypt_text(
+            &channel_id,
+            "test encrypted official post",
+            &[
+                (&alice.user.id, "alice-device", &e2e::identity(1)),
+                (&bob.user.id, "bob-device", &e2e::identity(2)),
+            ],
+        )),
     )
     .await;
     assert_eq!(encrypted.status(), reqwest::StatusCode::BAD_REQUEST);
@@ -709,6 +701,7 @@ async fn feed_and_comments_are_isolated_and_preview_uses_posts_only() {
         .filter(|m| !matches!(m.kind, messeger_shared::MessageKind::System))
         .collect();
     assert_eq!(posts.len(), 2, "the comment never appears in the feed");
+    assert!(posts.iter().any(|message| message.id == second.id));
     let first_view = posts.iter().find(|m| m.id == first.id).expect("first post");
     assert_eq!(first_view.comments_count, 1);
 
@@ -722,10 +715,8 @@ async fn feed_and_comments_are_isolated_and_preview_uses_posts_only() {
     let card = fetch_chat(&client, &base, &bob.token, &channel.id)
         .await
         .expect("channel card");
-    assert_eq!(
-        card.last_message.as_deref(),
-        Some(second.body.as_deref().unwrap_or(""))
-    );
+    assert_eq!(card.last_message.as_deref(), Some("🔒 сообщение"));
+    assert_eq!(card.last_message_at, second.created_at);
 
     // Deleting a comment drops the counter back to zero with another event.
     let deleted = client
@@ -871,7 +862,14 @@ async fn user_channel_keeps_e2e_for_posts_and_comments() {
         &channel.id,
         "",
         None,
-        Some(envelope(&[alice.user.id.clone(), bob.user.id.clone()])),
+        Some(e2e::encrypt_text(
+            &channel.id,
+            secret,
+            &[
+                (&alice.user.id, "alice-device", &e2e::identity(1)),
+                (&bob.user.id, "bob-device", &e2e::identity(2)),
+            ],
+        )),
     )
     .await;
     assert!(post.status().is_success(), "e2e post: {}", post.status());
@@ -886,7 +884,14 @@ async fn user_channel_keeps_e2e_for_posts_and_comments() {
         &channel.id,
         "",
         Some(&post.id),
-        Some(envelope(&[alice.user.id.clone(), bob.user.id.clone()])),
+        Some(e2e::encrypt_text(
+            &channel.id,
+            "Комментарий канала",
+            &[
+                (&alice.user.id, "alice-device", &e2e::identity(1)),
+                (&bob.user.id, "bob-device", &e2e::identity(2)),
+            ],
+        )),
     )
     .await;
     assert!(comment.status().is_success());
@@ -920,4 +925,132 @@ async fn user_channel_keeps_e2e_for_posts_and_comments() {
         .expect("channel card");
     assert_eq!(card.last_message.as_deref(), Some("🔒 сообщение"));
     assert_ne!(card.last_message_at, 0);
+}
+
+#[tokio::test]
+async fn local_chats_require_encryption_except_for_system_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, _handle) = spawn_test_server(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let alice = register(&client, &base, "alice", Some(1)).await;
+    let bob = register(&client, &base, "bob", Some(2)).await;
+    let post = |path: &str| {
+        client
+            .post(format!("{base}/api/{path}"))
+            .bearer_auth(&alice.token)
+    };
+    let direct = post("chats")
+        .json(&serde_json::json!({"peer_username":"bob"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<ChatDto>()
+        .await
+        .unwrap();
+    let saved = post("chats/saved")
+        .send()
+        .await
+        .unwrap()
+        .json::<ChatDto>()
+        .await
+        .unwrap();
+    let group = create_group(
+        &client,
+        &base,
+        &alice.token,
+        "Group",
+        false,
+        false,
+        vec![bob.user.id.clone()],
+    )
+    .await;
+    accept_first_invite(&client, &base, &bob.token).await;
+    assert!(messages(&client, &base, &alice.token, &group.id)
+        .await
+        .iter()
+        .any(|m| m.kind == messeger_shared::MessageKind::System
+            && m.body.as_deref().is_some_and(|s| !s.is_empty())
+            && m.e2e.is_none()));
+    let channel = create_group(
+        &client,
+        &base,
+        &alice.token,
+        "Channel",
+        true,
+        true,
+        vec![bob.user.id.clone()],
+    )
+    .await;
+    let root = send_text(
+        &client,
+        &base,
+        &alice.token,
+        &channel.id,
+        "root",
+        None,
+        None,
+    )
+    .await
+    .json::<MessageDto>()
+    .await
+    .unwrap();
+    let edit = client
+        .patch(format!("{base}/api/messages/{}", root.id))
+        .bearer_auth(&alice.token)
+        .json(&serde_json::json!({"body": "plaintext"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit.status(), reqwest::StatusCode::BAD_REQUEST);
+    for (chat, thread) in [
+        (&direct, None),
+        (&group, None),
+        (&saved, None),
+        (&channel, None),
+        (&channel, Some(&root.id)),
+    ] {
+        let response = post("messages")
+            .json(
+                &serde_json::json!({"chat_id":chat.id,"body":"plaintext","thread_root_id":thread}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{:?} channel={} thread={thread:?}",
+            chat.kind,
+            chat.is_channel
+        );
+    }
+    let form = reqwest::multipart::Form::new()
+        .text("chat_id", direct.id.clone())
+        .text("kind", "file")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"plaintext".to_vec()),
+        );
+    assert_eq!(
+        post("media/upload")
+            .multipart(form)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    let init = serde_json::json!({"chat_id":direct.id, "message_id":"plain-file", "kind":"file", "mime":"text/plain", "size_bytes":9, "chunk_count":1});
+    assert_eq!(
+        post("media/uploads/init")
+            .json(&init)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
 }

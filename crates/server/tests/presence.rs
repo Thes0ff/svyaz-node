@@ -17,6 +17,9 @@ use messeger_shared::{
     now_ms, ChatDto, ClientEvent, CreateChatRequest, LoginRequest, LoginResponse, PresenceStatus,
     RegisterRequest, SendTextRequest, ServerEvent,
 };
+
+#[path = "common/e2e.rs"]
+mod e2e;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -335,8 +338,8 @@ async fn activity_refreshes_last_seen_without_a_live_socket() {
         .json(&SendTextRequest {
             client_id: Some("presence-activity-1".into()),
             chat_id: chat.id.clone(),
-            body: "hello".into(),
-            envelope: None,
+            body: String::new(),
+            envelope: Some(e2e::encrypt_text_for_fixture(&chat.id, "hello")),
             reply_to_message_id: None,
             kind: None,
             thread_root_id: None,
@@ -493,8 +496,8 @@ async fn a_delivered_message_keeps_the_sender_online() {
         .json(&SendTextRequest {
             client_id: Some("presence-bug-1".into()),
             chat_id: chat.id.clone(),
-            body: "привет".into(),
-            envelope: None,
+            body: String::new(),
+            envelope: Some(e2e::encrypt_text_for_fixture(&chat.id, "привет")),
             reply_to_message_id: None,
             kind: None,
             thread_root_id: None,

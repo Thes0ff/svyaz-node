@@ -20,6 +20,9 @@ use messeger_shared::{
     SecurityStatus, SendTextRequest, SetRecoveryKeyRequest, TotpEnableResponse, TotpSetupResponse,
     UserDto,
 };
+
+#[path = "common/e2e.rs"]
+mod e2e;
 use reqwest::multipart::Form;
 use reqwest::StatusCode;
 use std::net::SocketAddr;
@@ -992,8 +995,11 @@ async fn strangers_cannot_read_or_mutate_foreign_chats() {
         .json(&SendTextRequest {
             client_id: None,
             chat_id: chat.id.clone(),
-            body: "приватное сообщение".to_string(),
-            envelope: None,
+            body: String::new(),
+            envelope: Some(e2e::encrypt_text_for_fixture(
+                &chat.id,
+                "приватное сообщение",
+            )),
             reply_to_message_id: None,
             kind: None,
             thread_root_id: None,

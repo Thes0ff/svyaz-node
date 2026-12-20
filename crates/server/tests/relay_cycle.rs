@@ -6,6 +6,8 @@
 //! lifetime follows the node retention policy.
 //! offline path where media is only discovered when the recipient reconnects.
 
+#[path = "common/e2e.rs"]
+mod e2e;
 use futures_util::StreamExt;
 use messeger_server::api::default_test_config;
 use messeger_server::spawn_test_server;
@@ -142,6 +144,7 @@ async fn upload_media(
         .expect("mime");
     let form = Form::new()
         .text("chat_id", chat_id.to_string())
+        .text("e2e", e2e::media_envelope(chat_id))
         .text("message_id", message_id.to_string())
         .text("kind", "photo")
         .text("mime", "image/jpeg")

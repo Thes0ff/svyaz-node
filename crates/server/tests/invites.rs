@@ -12,6 +12,9 @@ use messeger_shared::{
     GroupInviteDto, GroupInviteInfo, GroupInviteStatus, LoginRequest, LoginResponse,
     RegisterRequest, SendTextRequest, ServerEvent, UserSearchResult,
 };
+
+#[path = "common/e2e.rs"]
+mod e2e;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -375,11 +378,11 @@ async fn group_invite_full_cycle() {
         .bearer_auth(&alice.token)
         .json(&SendTextRequest {
             chat_id: group.id.clone(),
-            body: "после accept".to_string(),
+            body: String::new(),
             kind: None,
             client_id: None,
             reply_to_message_id: None,
-            envelope: None,
+            envelope: Some(e2e::encrypt_text_for_fixture(&group.id, "после accept")),
             thread_root_id: None,
         })
         .send()
@@ -399,10 +402,8 @@ async fn group_invite_full_cycle() {
         .await
         .expect("history json");
     assert!(
-        history
-            .iter()
-            .any(|m| m.body.as_deref() == Some("после accept")),
-        "an accepted member sees new messages"
+        history.iter().any(|m| m.body.is_none() && m.e2e.is_some()),
+        "an accepted member sees the opaque E2E message"
     );
 
     // -- charlie: decline, re-invite, cancel, re-invite, accept ------------

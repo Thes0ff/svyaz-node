@@ -5,7 +5,7 @@
 
 use messeger_shared::{
     now_ms, AdminUserDto, BlockedUserDto, ChatDto, ChatKind, ChatMemberDevice, ChatMemberKey,
-    ChatMemberRole, FeedbackKind, FeedbackReportDto, FeedbackRequest, GroupInviteDto,
+    ChatMemberRole, E2eEnvelope, FeedbackKind, FeedbackReportDto, FeedbackRequest, GroupInviteDto,
     GroupInviteInfo, GroupInviteStatus, InviteCodeInfo, MediaInfo, MediaKind, MessageDeletionDto,
     MessageDto, MessageKind, PendingMediaItem, ReactionDto, SessionInfo, SyncBundleDto, UserDto,
     UserSearchResult, SESSION_TTL_MS, SYNC_BUNDLE_TTL_MS,
@@ -28,6 +28,28 @@ pub enum DbError {
 }
 
 pub type DbResult<T> = Result<T, DbError>;
+
+pub(crate) fn check_message_encryption(
+    is_official: bool,
+    encrypted: bool,
+) -> Result<(), &'static str> {
+    match (is_official, encrypted) {
+        (false, false) => Err("нужен e2e-конверт"),
+        (true, true) => Err("официальный канал публикует открытые сообщения"),
+        _ => Ok(()),
+    }
+}
+
+/// Check the opaque envelope's structure without decrypting its contents.
+pub(crate) fn validate_e2e_envelope(env: &E2eEnvelope) -> Result<(), &'static str> {
+    if env.e2e_version != messeger_shared::E2E_VERSION {
+        return Err("unsupported e2e version");
+    }
+    if env.wrapped_keys.is_empty() {
+        return Err("e2e envelope has no wrapped keys");
+    }
+    Ok(())
+}
 
 /// One opaque push token registered by an installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4882,32 +4904,29 @@ impl Db {
         Ok(next_seq)
     }
 
-    pub(crate) fn require_media_e2e(&self, chat_id: &str, encrypted: bool) -> DbResult<()> {
-        if encrypted {
-            return Ok(());
-        }
-        Self::check_plain_media(&self.conn(), chat_id)
+    /// Only official channels can store media without an envelope.
+    pub(crate) fn require_media_e2e(
+        &self,
+        chat_id: &str,
+        raw: Option<&str>,
+    ) -> DbResult<Option<E2eEnvelope>> {
+        Self::check_media_encryption(&self.conn(), chat_id, raw.is_some())?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let env = serde_json::from_str(raw)
+            .map_err(|_| DbError::Invalid("invalid e2e envelope".into()))?;
+        validate_e2e_envelope(&env).map_err(|msg| DbError::Invalid(msg.into()))?;
+        Ok(Some(env))
     }
 
-    fn check_plain_media(conn: &Connection, chat_id: &str) -> DbResult<()> {
-        let (remote, group): (bool, bool) = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chat_members cm JOIN users u ON u.id = cm.user_id
-                           WHERE cm.chat_id = ?1 AND u.remote_node_id IS NOT NULL),
-                    owner_node_id IS NOT NULL FROM chats WHERE id = ?1",
+    fn check_media_encryption(conn: &Connection, chat_id: &str, encrypted: bool) -> DbResult<()> {
+        let official: bool = conn.query_row(
+            "SELECT is_official FROM chats WHERE id = ?1",
             [chat_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )?;
-        if remote {
-            return Err(DbError::Invalid(
-                "переписка с другим узлом требует сквозного шифрования".into(),
-            ));
-        }
-        if group {
-            return Err(DbError::Invalid(
-                "группа между узлами требует сквозного шифрования".into(),
-            ));
-        }
-        Ok(())
+        check_message_encryption(official, encrypted).map_err(|msg| DbError::Invalid(msg.into()))
     }
 
     pub(crate) fn commit_media_message(
@@ -4919,9 +4938,7 @@ impl Db {
     ) -> DbResult<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        if req.e2e_envelope.is_none() {
-            Self::check_plain_media(&tx, &req.chat_id)?;
-        }
+        Self::check_media_encryption(&tx, &req.chat_id, req.e2e_envelope.is_some())?;
         Self::insert_media_blob_tx(
             &tx,
             media,
@@ -7426,6 +7443,18 @@ fn map_message(r: &Row<'_>) -> rusqlite::Result<MessageDto> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_envelope(chat: &str, sender: &str, body: &str) -> String {
+    use messeger_crypto::{encrypt_message, IdentityKeys, MessagePayload, RecipientKey};
+    let recipient = RecipientKey {
+        user_id: sender.into(),
+        device_id: format!("legacy:{sender}"),
+        public_key: IdentityKeys::generate().public_key(),
+    };
+    let env = encrypt_message(&MessagePayload::text(body), chat, &[recipient]).unwrap();
+    serde_json::to_string(&env).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -7466,7 +7495,8 @@ mod tests {
         }
         let payload = serde_json::from_value(serde_json::json!({
             "chat_id": chat, "owner_node_id": "owner", "seq": 0, "message_id": "m",
-            "sender_node_id": "b", "sender_username": "alice", "kind": "text", "created_at": 1
+            "sender_node_id": "b", "sender_username": "alice", "kind": "text", "created_at": 1,
+            "e2e": serde_json::from_str::<E2eEnvelope>(&test_envelope(&chat, &sender, "text")).unwrap()
         }))
         .unwrap();
         db.conn().execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON federation_outbox
@@ -7492,15 +7522,16 @@ mod tests {
         let chat = db.create_group_chat("test").unwrap();
         let user = db.get_or_create_user("alice").unwrap();
         db.add_chat_member(&chat, &user.id).unwrap();
+        let env = test_envelope(&chat, &user.id, "text");
         let insert = |id| {
             db.insert_message(
                 id,
                 &chat,
                 &user.id,
                 MessageKind::Text,
-                Some("text"),
                 None,
                 None,
+                Some(&env),
                 1,
                 None,
             )
@@ -7514,9 +7545,9 @@ mod tests {
                 &chat,
                 &user.id,
                 MessageKind::Text,
-                Some("text"),
                 None,
                 None,
+                Some(&env),
                 1,
                 None,
                 None,
@@ -7656,7 +7687,9 @@ mod tests {
             None,
         )
         .unwrap();
-        db.edit_message("m", "sealed", 2).unwrap();
+        // A pre-upgrade row may still have an old plaintext body.
+        db.edit_message("m", &test_envelope(&chat, &alice.id, "sealed"), 2)
+            .unwrap();
         let messages = db.messages_after(&chat, 0, 10).unwrap();
         assert_eq!(messages[0].edited_at, Some(2));
         assert!(messages[0].body.is_none());
@@ -7680,9 +7713,9 @@ mod tests {
                 &chat_id,
                 &alice.id,
                 MessageKind::Text,
-                Some("hi"),
                 None,
                 None,
+                Some(&test_envelope(&chat_id, &alice.id, "hi")),
                 1,
                 None,
             )
@@ -7693,9 +7726,9 @@ mod tests {
                 &chat_id,
                 &bob.id,
                 MessageKind::Text,
-                Some("yo"),
                 None,
                 None,
+                Some(&test_envelope(&chat_id, &bob.id, "yo")),
                 2,
                 None,
             )
@@ -7709,7 +7742,7 @@ mod tests {
         let chats = db.chats_for_user(&alice.id).unwrap();
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].peer_id.as_deref(), Some(bob.id.as_str()));
-        assert_eq!(chats[0].last_message.as_deref(), Some("yo"));
+        assert_eq!(chats[0].last_message.as_deref(), Some("🔒 сообщение"));
     }
 
     /// Fetching a media message over HTTP used to self-deadlock: the query held
@@ -7729,7 +7762,7 @@ mod tests {
             MessageKind::Media,
             None,
             Some(media_id),
-            None,
+            Some(&test_envelope(&chat_id, &alice.id, "photo")),
             1,
             None,
         )

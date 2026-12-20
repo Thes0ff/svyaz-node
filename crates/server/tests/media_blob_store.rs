@@ -12,6 +12,8 @@
 //! * the admin storage endpoints report usage and can prune on demand, while a
 //!   non-admin account is denied.
 
+#[path = "common/e2e.rs"]
+mod e2e;
 use messeger_server::api::default_test_config;
 use messeger_server::db::Db;
 use messeger_server::relay::{
@@ -72,7 +74,7 @@ fn upload(relay: &RelayStore, sender: &str, chat: &str, bytes: &[u8]) -> MediaIn
             duration_ms: None,
             bytes: bytes.to_vec(),
             blake3: None,
-            e2e_envelope: None,
+            e2e_envelope: Some(e2e::media_envelope(chat)),
             reply_to_message_id: None,
             thread_root_id: None,
             preview_media_id: None,
@@ -348,7 +350,7 @@ fn preview_blob_is_linked_and_shares_the_message_lifetime() {
         duration_ms: None,
         bytes: b"original".to_vec(),
         blake3: None,
-        e2e_envelope: None,
+        e2e_envelope: Some(e2e::media_envelope(&chat)),
         reply_to_message_id: None,
         thread_root_id: None,
         preview_media_id: Some(preview.media_id.clone()),

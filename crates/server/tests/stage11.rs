@@ -19,6 +19,9 @@ use messeger_shared::{
     CreateChatRequest, CreateInviteRequest, InviteCodeInfo, LoginResponse, RegisterRequest,
     SendTextRequest, VapidPublicKeyResponse, WebPushSubscribeRequest, WebPushSubscribeResponse,
 };
+
+#[path = "common/e2e.rs"]
+mod e2e;
 use reqwest::StatusCode;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -296,8 +299,8 @@ async fn dead_subscription_is_deleted_after_a_blind_push() {
         .json(&SendTextRequest {
             client_id: Some("msg-1".to_string()),
             chat_id: chat.id.clone(),
-            body: "привет".to_string(),
-            envelope: None,
+            body: String::new(),
+            envelope: Some(e2e::encrypt_text_for_fixture(&chat.id, "привет")),
             reply_to_message_id: None,
             kind: None,
             thread_root_id: None,

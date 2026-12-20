@@ -7,6 +7,8 @@
 //! (another account cannot touch the session) and the exact byte slices of
 //! `Range` responses.
 
+#[path = "common/e2e.rs"]
+mod e2e;
 use messeger_server::api::default_test_config;
 use messeger_server::db::{Db, MediaUploadRow};
 use messeger_server::spawn_test_server;
@@ -98,7 +100,7 @@ async fn init_upload(
             chunk_count,
             sha256: Some(sha256_hex(container)),
             blake3: Some(blake3_hex(container)),
-            e2e: None,
+            e2e: Some(e2e::media_envelope(chat_id)),
             reply_to_message_id: None,
             thread_root_id: None,
             preview_media_id: None,
@@ -184,6 +186,20 @@ async fn interrupted_upload_resumes_and_serves_exact_ranges() {
     let status = upload_status(&http, &base, &alice.token, &upload_id).await;
     assert_eq!(status.chunks, vec![0]);
     assert_eq!(status.received_bytes, chunks[0].len() as i64);
+
+    // A matching session must not bypass envelope validation on retry.
+    let invalid = http
+        .post(format!("{base}/api/media/uploads/init"))
+        .bearer_auth(&alice.token)
+        .json(&serde_json::json!({
+            "message_id": message_id, "chat_id": chat.id, "kind": "file",
+            "mime": "application/octet-stream", "size_bytes": payload.len(),
+            "chunk_count": chunks.len(), "e2e": "{}"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 
     // A retry of `init` for the same message returns the same session.
     let again = init_upload(

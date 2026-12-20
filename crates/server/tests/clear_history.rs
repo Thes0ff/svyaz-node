@@ -12,6 +12,9 @@ use messeger_shared::{
     ChatDto, ClearChatHistoryRequest, ClientEvent, CreateChatRequest, LoginRequest, LoginResponse,
     MessageDto, RegisterRequest, SendTextRequest, ServerEvent,
 };
+
+#[path = "common/e2e.rs"]
+mod e2e;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -103,8 +106,8 @@ async fn send_text(
         .json(&SendTextRequest {
             client_id: None,
             chat_id: chat_id.to_string(),
-            body: body.to_string(),
-            envelope: None,
+            body: String::new(),
+            envelope: Some(e2e::encrypt_text_for_fixture(chat_id, body)),
             reply_to_message_id: None,
             kind: None,
             thread_root_id: None,

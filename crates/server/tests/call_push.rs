@@ -11,6 +11,9 @@ use messeger_shared::{
     CallKind, ChatDto, ClientEvent, CreateChatRequest, LoginResponse, PushTokenRequest,
     RegisterRequest, SendTextRequest, ServerEvent, WebPushSubscribeRequest,
 };
+
+#[path = "common/e2e.rs"]
+mod e2e;
 use reqwest::StatusCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -308,8 +311,8 @@ async fn call_and_message_reach_android_through_fcm_data_messages() {
         .json(&SendTextRequest {
             client_id: Some("m1".to_string()),
             chat_id: chat.id.clone(),
-            body: "секретный текст".to_string(),
-            envelope: None,
+            body: String::new(),
+            envelope: Some(e2e::encrypt_text_for_fixture(&chat.id, "секретный текст")),
             reply_to_message_id: None,
             kind: None,
             thread_root_id: None,
@@ -400,9 +403,9 @@ async fn unregistered_fcm_token_is_dropped_from_the_database() {
         .bearer_auth(&alice.token)
         .json(&SendTextRequest {
             client_id: Some("m1".to_string()),
-            chat_id: chat.id,
-            body: "hi".to_string(),
-            envelope: None,
+            chat_id: chat.id.clone(),
+            body: String::new(),
+            envelope: Some(e2e::encrypt_text_for_fixture(&chat.id, "hi")),
             reply_to_message_id: None,
             kind: None,
             thread_root_id: None,

@@ -57,8 +57,8 @@ use messeger_shared::{
     UpdateChannelSettingsRequest, UpdateChatRequest, UpdateNodeSettingsRequest,
     UpdatePrivacyRequest, UpdateProfileRequest, UserDto, UserSearchResult, VapidPublicKeyResponse,
     WebPushSubscribeRequest, WebPushSubscribeResponse, DM_PRIVACY_CONTACTS_ONLY,
-    DM_PRIVACY_TRUSTED_NODES, E2E_VERSION, FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS,
-    FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS,
+    DM_PRIVACY_TRUSTED_NODES, FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META,
+    FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS,
     REQUEST_STATE_INCOMING, REQUEST_STATE_NONE, REQUEST_STATE_OUTGOING, SERVER_VERSION,
     TURN_TTL_SECS,
 };
@@ -899,6 +899,8 @@ enum SendTarget {
 
 /// Enforce the channel permission matrix for text and media alike.
 ///
+/// * every non-official chat requires E2E, including Saved, posts and comments;
+/// * community news is read-only regardless of encryption;
 /// * non-channel: a `thread_root_id` is rejected (old clients never send one);
 /// * channel post: only the owner/admin may publish;
 /// * channel comment: comments must be enabled, the root must be a live
@@ -915,14 +917,6 @@ fn resolve_send_target(
     else {
         return Err(ApiError::not_found("chat not found"));
     };
-    if !is_channel {
-        if thread_root_id.is_some() {
-            return Err(ApiError::bad_request(
-                "комментарии доступны только в каналах",
-            ));
-        }
-        return Ok(SendTarget::Normal);
-    }
     if chat_id == crate::community::CHAT {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -930,10 +924,14 @@ fn resolve_send_target(
             "Новости Связи доступны только для чтения",
         ));
     }
-    if is_official && encrypted {
-        return Err(ApiError::bad_request(
-            "официальный канал публикует открытые сообщения",
-        ));
+    crate::db::check_message_encryption(is_official, encrypted).map_err(ApiError::bad_request)?;
+    if !is_channel {
+        if thread_root_id.is_some() {
+            return Err(ApiError::bad_request(
+                "комментарии доступны только в каналах",
+            ));
+        }
+        return Ok(SendTarget::Normal);
     }
     let is_admin = state
         .db
@@ -1414,6 +1412,7 @@ async fn federation_events(
             // Privacy, proof of work and the one-message rule are checked
             // *before* the event enters the inbox: a rejected request must give
             // the sender a real 403 code, not an accepted-but-dropped event.
+            validate_federated_envelope(&envelope, &payload.e2e)?;
             validate_incoming_dm(&state, &sender, &payload, &recipient)?;
             let inserted = handle_incoming_dm(&state, &sender, &envelope, &payload, &recipient)?;
             Ok(Json(serde_json::json!({
@@ -1566,6 +1565,7 @@ async fn federation_events(
             // Membership and ownership are checked *before* the inbox so a
             // forged or stale submit gets a real 403 instead of a silent drop,
             // and so the owner's canonical `seq` is assigned exactly once.
+            validate_federated_envelope(&envelope, &payload.e2e)?;
             handle_group_submit(&state, &sender, &payload)?;
             let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
                 .map_err(federation_api_error)?;
@@ -4729,6 +4729,19 @@ fn handle_group_submit(
     )
 }
 
+/// The inbox persists the original JSON, including fields ignored by typed DTOs.
+fn validate_federated_envelope(
+    event: &FederationEventEnvelope,
+    env: &E2eEnvelope,
+) -> Result<(), ApiError> {
+    if !event.payload["body"].is_null() {
+        return Err(ApiError::bad_request(
+            "unexpected plaintext in federated message",
+        ));
+    }
+    crate::db::validate_e2e_envelope(env).map_err(ApiError::bad_request)
+}
+
 /// Member-side handling of the owner's fanout. `seq` is stored verbatim.
 fn handle_group_fanout(
     state: &Arc<AppState>,
@@ -4746,6 +4759,25 @@ fn handle_group_fanout(
     {
         return Err(ApiError::not_found("группа не найдена"));
     }
+    let kind = MessageKind::from_str_opt(&payload.kind)
+        .ok_or_else(|| ApiError::bad_request("unsupported message kind"))?;
+    if kind == MessageKind::System {
+        if payload.media.is_some() || payload.e2e.is_some() {
+            return Err(ApiError::bad_request("invalid system event"));
+        }
+    } else {
+        let env = payload
+            .e2e
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("нужен e2e-конверт"))?;
+        validate_federated_envelope(envelope, env)?;
+    }
+    let e2e = payload
+        .e2e
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?;
     let shadow = if payload.sender_node_id == state.node.node_id() {
         state
             .db
@@ -4778,17 +4810,16 @@ fn handle_group_fanout(
             &payload.message_id,
             &payload.chat_id,
             &shadow.id,
-            MessageKind::from_str_opt(&payload.kind).unwrap_or(MessageKind::Text),
+            kind,
             payload.body.as_deref(),
             None,
-            None,
+            e2e.as_deref(),
             payload.created_at,
             payload.reply_to_message_id.as_deref(),
             payload.thread_root_id.as_deref(),
             Some(payload.seq),
         )?);
     }
-    let kind = MessageKind::from_str_opt(&payload.kind).unwrap_or(MessageKind::Text);
     let local_media_id = match (&payload.media, &payload.media_origin_id) {
         (Some(media), Some(origin_id)) => {
             let origin_node = match payload.media_origin_node_id.as_deref() {
@@ -4829,13 +4860,6 @@ fn handle_group_fanout(
             }
         }
         _ => None,
-    };
-    let e2e = match &payload.e2e {
-        Some(envelope) => Some(
-            serde_json::to_string(envelope)
-                .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?,
-        ),
-        None => None,
     };
     if !state.db.insert_incoming_message(
         &sender.node_id,
@@ -4964,6 +4988,7 @@ fn apply_group_action(
             let Some(envelope) = payload.e2e.as_ref() else {
                 return Ok(());
             };
+            crate::db::validate_e2e_envelope(envelope).map_err(ApiError::bad_request)?;
             let json = serde_json::to_string(envelope)
                 .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?;
             state
@@ -11541,6 +11566,11 @@ async fn edit_message(
                 "редактировать посты канала может только администратор",
             ));
         }
+        if req.envelope.is_some() {
+            return Err(ApiError::bad_request(
+                "официальный канал публикует открытые сообщения",
+            ));
+        }
         let body = req
             .body
             .as_deref()
@@ -11562,12 +11592,7 @@ async fn edit_message(
             .envelope
             .as_ref()
             .ok_or_else(|| ApiError::bad_request("нужен e2e-конверт"))?;
-        if envelope.e2e_version != E2E_VERSION {
-            return Err(ApiError::bad_request("unsupported e2e version"));
-        }
-        if envelope.wrapped_keys.is_empty() {
-            return Err(ApiError::bad_request("e2e envelope has no wrapped keys"));
-        }
+        crate::db::validate_e2e_envelope(envelope).map_err(ApiError::bad_request)?;
         let envelope_json = serde_json::to_string(envelope)
             .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?;
         state
@@ -11972,6 +11997,11 @@ async fn send_text(
                 if existing.chat_id != req.chat_id || existing.sender_id != me.id {
                     return Err(request_pending_error());
                 }
+                let env = req
+                    .envelope
+                    .as_ref()
+                    .ok_or_else(|| ApiError::bad_request("нужен e2e-конверт"))?;
+                crate::db::validate_e2e_envelope(env).map_err(ApiError::bad_request)?;
                 state.db.retry_intro(&req.chat_id, id, now_ms())?;
                 return Ok(Json(existing));
             }
@@ -11985,35 +12015,17 @@ async fn send_text(
         req.thread_root_id.as_deref(),
         req.envelope.is_some(),
     )?;
-    // A message that crosses nodes never leaves the sender's device in
-    // plaintext: the remote relay would otherwise see the body.
     let remote_member = state.db.chat_remote_member(&req.chat_id)?;
-    if remote_member.is_some() && req.envelope.is_none() {
-        return Err(ApiError::bad_request(
-            "переписка с другим узлом требует сквозного шифрования",
-        ));
-    }
     let federated_group = state.db.chat_owner_node(&req.chat_id)?.is_some();
-    if federated_group && req.envelope.is_none() {
-        return Err(ApiError::bad_request(
-            "группа между узлами требует сквозного шифрования",
-        ));
-    }
     let thread_root_id = match &target {
         SendTarget::Comment { root_id } => Some(root_id.as_str()),
         _ => None,
     };
 
-    // With an E2E envelope the server is blind: it validates the shape but
-    // never sees the plaintext body.
+    // Discard any body sent alongside an envelope, even on mixed requests.
     let envelope_json = match &req.envelope {
         Some(env) => {
-            if env.e2e_version != E2E_VERSION {
-                return Err(ApiError::bad_request("unsupported e2e version"));
-            }
-            if env.wrapped_keys.is_empty() {
-                return Err(ApiError::bad_request("e2e envelope has no wrapped keys"));
-            }
+            crate::db::validate_e2e_envelope(env).map_err(ApiError::bad_request)?;
             Some(
                 serde_json::to_string(env)
                     .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?,
@@ -12022,15 +12034,18 @@ async fn send_text(
         None => None,
     };
 
-    let body = req.body.trim();
-    if envelope_json.is_none() {
+    let stored_body = if envelope_json.is_some() {
+        None
+    } else {
+        let body = req.body.trim();
         if body.is_empty() {
             return Err(ApiError::bad_request("пустое сообщение"));
         }
         if body.chars().count() > 4000 {
             return Err(ApiError::bad_request("сообщение длиннее 4000 символов"));
         }
-    }
+        Some(body)
+    };
     let kind = req.kind.unwrap_or(MessageKind::Text);
     match kind {
         MessageKind::Text => {}
@@ -12050,7 +12065,6 @@ async fn send_text(
     }
 
     let encrypted = envelope_json.is_some();
-    let stored_body = if encrypted { None } else { Some(body) };
     if let Some(reply_id) = req.reply_to_message_id.as_deref() {
         match state.db.message_by_id(reply_id)? {
             Some(target) if target.chat_id == req.chat_id => {}
@@ -12249,9 +12263,12 @@ async fn upload_media(
 
     // Parse and validate the envelope, but keep the blob opaque. The server must
     // never know the original MIME type or filename.
-    let e2e_envelope = validate_e2e_envelope(e2e_raw)?;
+    state
+        .db
+        .require_media_e2e(&chat_id, e2e_raw.as_deref())
+        .map_err(media_envelope_error)?;
+    let e2e_envelope = e2e_raw;
     let encrypted = e2e_envelope.is_some();
-    state.db.require_media_e2e(&chat_id, encrypted)?;
     let mime = if encrypted {
         "application/octet-stream".to_string()
     } else {
@@ -12450,12 +12467,18 @@ async fn media_upload_init(
         _ => None,
     };
 
+    let e2e_envelope = req.e2e;
+    state
+        .db
+        .require_media_e2e(&req.chat_id, e2e_envelope.as_deref())
+        .map_err(media_envelope_error)?;
     // A crashed client retries the same message id: keep its staging directory
     // so already-uploaded chunks are not sent twice.
     if let Some(existing) = state.db.media_upload_for_message(&me.id, &message_id)? {
         if existing.chat_id == req.chat_id
             && existing.size_bytes == req.size_bytes
             && existing.chunk_count == req.chunk_count
+            && existing.e2e_envelope.is_some() == e2e_envelope.is_some()
             && existing.thread_root_id.as_deref() == thread_root_id.as_deref()
         {
             return Ok(Json(MediaUploadInitResponse {
@@ -12467,7 +12490,6 @@ async fn media_upload_init(
         state.relay.cleanup_upload(&existing.upload_id);
     }
 
-    let e2e_envelope = validate_e2e_envelope(req.e2e.clone())?;
     let mime = if e2e_envelope.is_some() {
         "application/octet-stream".to_string()
     } else if req.mime.trim().is_empty() {
@@ -12642,7 +12664,8 @@ async fn media_upload_complete(
     }
     state
         .db
-        .require_media_e2e(&row.chat_id, row.e2e_envelope.is_some())?;
+        .require_media_e2e(&row.chat_id, row.e2e_envelope.as_deref())
+        .map_err(media_envelope_error)?;
     if row.completed_media_id.is_some() {
         return state
             .db
@@ -12755,21 +12778,10 @@ fn parse_byte_range(value: &str) -> Option<ByteRange> {
     }
 }
 
-/// Validate an opaque E2E envelope. Returns `None` for plaintext (legacy) media.
-fn validate_e2e_envelope(e2e_raw: Option<String>) -> Result<Option<String>, ApiError> {
-    match e2e_raw {
-        Some(raw) => {
-            let env: E2eEnvelope = serde_json::from_str(&raw)
-                .map_err(|e| ApiError::bad_request(format!("e2e envelope: {e}")))?;
-            if env.e2e_version != E2E_VERSION {
-                return Err(ApiError::bad_request("unsupported e2e version"));
-            }
-            if env.wrapped_keys.is_empty() {
-                return Err(ApiError::bad_request("e2e envelope has no wrapped keys"));
-            }
-            Ok(Some(raw))
-        }
-        None => Ok(None),
+fn media_envelope_error(error: DbError) -> ApiError {
+    match error {
+        DbError::Invalid(message) => ApiError::bad_request(message),
+        other => other.into(),
     }
 }
 

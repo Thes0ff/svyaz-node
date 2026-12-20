@@ -795,6 +795,33 @@ async fn a_foreign_node_cannot_fan_out_or_submit_as_someone_else() {
         "a spoofed fanout must not insert anything"
     );
 
+    // Even the authenticated owner cannot supply plaintext for a user message.
+    for (body, e2e) in [(true, true), (true, false), (false, false)] {
+        let mut invalid = payload.clone();
+        invalid["body"] = serde_json::json!(body.then_some("plaintext"));
+        if !e2e {
+            invalid["e2e"] = serde_json::Value::Null;
+        }
+        assert_eq!(
+            signed_group_event(
+                &client,
+                &group.a,
+                &group.b,
+                federation::EVENT_GROUP_FANOUT,
+                &invalid
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(group
+            .b
+            .state
+            .db
+            .message_by_id(&message_id)
+            .unwrap()
+            .is_none());
+    }
+
     // C submits a message that claims to come from B's user. The authenticated
     // sender node is compared with `sender_node_id`, so it is refused before
     // the owner assigns a seq.

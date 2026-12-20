@@ -16,9 +16,7 @@
 
 use crate::blob_store::{BlobError, LocalFsBlobStore};
 use crate::db::{Db, DbError, DbResult};
-use messeger_shared::{
-    now_ms, E2eEnvelope, MediaInfo, MediaKind, MessageDto, MessageKind, PendingMediaItem,
-};
+use messeger_shared::{now_ms, MediaInfo, MediaKind, MessageDto, MessageKind, PendingMediaItem};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -320,6 +318,9 @@ impl RelayStore {
         if !self.db.is_member(&req.chat_id, &req.sender_id)? {
             return Err(DbError::NotFound(format!("chat {}", req.chat_id)));
         }
+        let e2e = self
+            .db
+            .require_media_e2e(&req.chat_id, req.e2e_envelope.as_deref())?;
         let created_at = now_ms();
         let media_id = uuid::Uuid::new_v4().to_string();
 
@@ -453,10 +454,7 @@ impl RelayStore {
             body: None,
             created_at,
             media: Some(media.clone()),
-            e2e: req
-                .e2e_envelope
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<E2eEnvelope>(s).ok()),
+            e2e,
             reply_to_message_id: req.reply_to_message_id,
             edited_at: None,
             deleted: false,
@@ -1168,7 +1166,7 @@ mod tests {
                 duration_ms: None,
                 bytes: bytes.to_vec(),
                 blake3: None,
-                e2e_envelope: None,
+                e2e_envelope: Some(crate::db::test_envelope(chat, sender, "photo")),
                 reply_to_message_id: None,
                 thread_root_id: None,
                 preview_media_id: None,
@@ -1205,15 +1203,11 @@ mod tests {
         assert!(relay.pending_for_device("device").unwrap().is_empty());
     }
 
-    #[test]
-    fn wave2b_plaintext_media_rejected() {
-        let (_dir, db, relay, alice, _, chat) = fixture(90);
-        db.set_chat_owner_node(&chat, Some("peer")).unwrap();
-        assert!(db.require_media_e2e(&chat, false).is_err());
-        let result = relay.accept(AcceptMedia {
+    fn plain_media(chat: &str, alice: &str) -> AcceptMedia {
+        AcceptMedia {
             message_id: "plain".into(),
-            chat_id: chat.clone(),
-            sender_id: alice.clone(),
+            chat_id: chat.into(),
+            sender_id: alice.into(),
             sender_device_id: format!("legacy:{alice}"),
             kind: MediaKind::Photo,
             mime: "image/jpeg".into(),
@@ -1226,11 +1220,53 @@ mod tests {
             reply_to_message_id: None,
             thread_root_id: None,
             preview_media_id: None,
-        });
-        assert!(matches!(result, Err(DbError::Invalid(_))));
+        }
+    }
+
+    #[test]
+    fn wave2b_plaintext_media_rejected() {
+        let (_dir, db, relay, alice, _, chat) = fixture(90);
+        for owner in [None, Some("peer")] {
+            db.set_chat_owner_node(&chat, owner).unwrap();
+            assert!(db.require_media_e2e(&chat, None).is_err());
+            let result = relay.accept(plain_media(&chat, &alice));
+            assert!(matches!(result, Err(DbError::Invalid(_))));
+        }
         assert!(db.message_by_id("plain").unwrap().is_none());
         assert!(db.all_live_media_paths().unwrap().is_empty());
         assert!(relay.blobs.live_files().is_empty());
+    }
+
+    #[test]
+    fn invalid_e2e_envelope_is_rejected_without_storing_blob() {
+        let (_dir, db, relay, alice, _, chat) = fixture(90);
+        let mut env: messeger_shared::E2eEnvelope =
+            serde_json::from_str(&crate::db::test_envelope(&chat, &alice, "photo")).unwrap();
+        env.wrapped_keys.clear();
+        for raw in ["not json".into(), serde_json::to_string(&env).unwrap()] {
+            assert!(db.require_media_e2e(&chat, Some(&raw)).is_err());
+            let result = relay.accept(AcceptMedia {
+                e2e_envelope: Some(raw),
+                ..plain_media(&chat, &alice)
+            });
+            assert!(matches!(result, Err(DbError::Invalid(_))));
+        }
+        assert!(db.message_by_id("plain").unwrap().is_none());
+        assert!(relay.blobs.live_files().is_empty());
+    }
+
+    #[test]
+    fn official_channel_keeps_plaintext_media_compatibility() {
+        let (_dir, db, relay, alice, _, _) = fixture(90);
+        let chat = db.ensure_official_channel().unwrap();
+        let encrypted = relay.accept(AcceptMedia {
+            e2e_envelope: Some(crate::db::test_envelope(&chat, &alice, "photo")),
+            ..plain_media(&chat, &alice)
+        });
+        assert!(matches!(encrypted, Err(DbError::Invalid(_))));
+        let accepted = relay.accept(plain_media(&chat, &alice)).unwrap();
+        assert!(accepted.message.e2e.is_none());
+        assert_eq!(accepted.media.mime, "image/jpeg");
     }
 
     #[test]
@@ -1501,7 +1537,7 @@ mod tests {
             duration_ms: None,
             bytes: b"original".to_vec(),
             blake3: None,
-            e2e_envelope: None,
+            e2e_envelope: Some(crate::db::test_envelope(&chat, &alice, "original")),
             reply_to_message_id: None,
             thread_root_id: None,
             preview_media_id: Some(preview.media_id.clone()),

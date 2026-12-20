@@ -6,6 +6,8 @@
 //! `GET /api/health`, a chunked media upload with a `Range` read and the `/ws`
 //! upgrade. A peer with the wrong transport key gets no handshake at all.
 
+#[path = "common/e2e.rs"]
+mod e2e;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -178,7 +180,7 @@ async fn health_transport_media_and_ws_all_work_over_obfuscated_quic() {
         chunk_count: 1,
         sha256: Some(sha256_hex(&container)),
         blake3: Some(blake3_hex(&container)),
-        e2e: None,
+        e2e: Some(e2e::media_envelope(&chat.id)),
         reply_to_message_id: None,
         thread_root_id: None,
         preview_media_id: None,

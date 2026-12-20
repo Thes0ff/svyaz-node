@@ -3,42 +3,24 @@
 //! * `blobs` only ever holds opaque ciphertext (no JPEG/WebM signatures);
 //! * the relay cannot learn the real MIME type.
 
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine as _;
 use messeger_server::api::default_test_config;
 use messeger_server::spawn_test_server;
 use messeger_shared::{
-    ChatDto, ChatKind, ChatMemberKey, CreateGroupChatRequest, E2eEnvelope, GroupInviteDto,
-    LoginRequest, LoginResponse, MessageDto, RegisterRequest, SendTextRequest, WrappedKey,
-    E2E_VERSION,
+    ChatDto, ChatKind, ChatMemberKey, CreateGroupChatRequest, GroupInviteDto, LoginRequest,
+    LoginResponse, MessageDto, RegisterRequest, SendTextRequest,
 };
 use reqwest::multipart::{Form, Part};
 use sha2::Digest;
 
-fn key_b64(seed: u8) -> String {
-    B64.encode([seed; 32])
-}
+#[path = "common/e2e.rs"]
+mod e2e;
 
-fn envelope(recipients: &[String]) -> E2eEnvelope {
-    E2eEnvelope {
-        e2e_version: E2E_VERSION,
-        ephemeral_public: key_b64(7),
-        // Random-looking opaque bytes, definitely not a JPEG/WebM header.
-        ciphertext: B64.encode(vec![0x9e; 512]),
-        nonce: B64.encode([3u8; 24]),
-        wrapped_keys: recipients
-            .iter()
-            .map(|id| WrappedKey {
-                user_id: id.clone(),
-                device_id: None,
-                wrapped_key: B64.encode(vec![0x42; 48]),
-                key_nonce: B64.encode([4u8; 24]),
-            })
-            .collect(),
-    }
-}
-
-async fn login(client: &reqwest::Client, base: &str, username: &str, seed: u8) -> LoginResponse {
+async fn login(
+    client: &reqwest::Client,
+    base: &str,
+    username: &str,
+    identity: &messeger_crypto::IdentityKeys,
+) -> LoginResponse {
     const PASSWORD: &str = "password-123";
     let reg = client
         .post(format!("{base}/api/auth/register"))
@@ -50,10 +32,10 @@ async fn login(client: &reqwest::Client, base: &str, username: &str, seed: u8) -
             username: username.to_string(),
             password: PASSWORD.to_string(),
             display_name: None,
-            public_key: Some(key_b64(seed)),
+            public_key: Some(identity.public_b64()),
             invite_code: None,
             device_name: Some("test".to_string()),
-            device_id: None,
+            device_id: Some(format!("{username}-device")),
         })
         .send()
         .await
@@ -67,9 +49,9 @@ async fn login(client: &reqwest::Client, base: &str, username: &str, seed: u8) -
                 identity_bind_signature: None,
                 username: username.to_string(),
                 password: PASSWORD.to_string(),
-                public_key: Some(key_b64(seed)),
+                public_key: Some(identity.public_b64()),
                 device_name: Some("test".to_string()),
-                device_id: None,
+                device_id: Some(format!("{username}-device")),
                 no_device: false,
             })
             .send()
@@ -106,15 +88,24 @@ async fn server_stores_no_plaintext_and_only_ciphertext_blobs() {
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
 
-    let alice = login(&client, &base, "alice", 1).await;
-    let bob = login(&client, &base, "bob", 2).await;
+    let alice_keys = messeger_crypto::IdentityKeys::generate();
+    let bob_keys = messeger_crypto::IdentityKeys::generate();
+    let alice = login(&client, &base, "alice", &alice_keys).await;
+    let bob = login(&client, &base, "bob", &bob_keys).await;
     let chat = create_chat(&client, &base, &alice.token, "bob").await;
     assert!(alice.user.public_key.is_some(), "alice key stored");
 
     // -- text message: plaintext must never reach the server -----------------
     let secret = "TOP-SECRET-PLAINTEXT-42";
     let msg_id = "e2e-text-1";
-    let env = envelope(&[alice.user.id.clone(), bob.user.id.clone()]);
+    let env = e2e::encrypt_text(
+        &chat.id,
+        secret,
+        &[
+            (&alice.user.id, "alice-device", &alice_keys),
+            (&bob.user.id, "bob-device", &bob_keys),
+        ],
+    );
     let resp = client
         .post(format!("{base}/api/messages"))
         .bearer_auth(&alice.token)
@@ -171,7 +162,14 @@ async fn server_stores_no_plaintext_and_only_ciphertext_blobs() {
     assert_ne!(ciphertext, original);
 
     let media_msg_id = "e2e-media-1";
-    let env = envelope(&[alice.user.id.clone(), bob.user.id.clone()]);
+    let env = e2e::encrypt_text(
+        &chat.id,
+        "media message",
+        &[
+            (&alice.user.id, "alice-device", &alice_keys),
+            (&bob.user.id, "bob-device", &bob_keys),
+        ],
+    );
     let form = Form::new()
         .text("chat_id", chat.id.clone())
         .text("message_id", media_msg_id.to_string())
@@ -242,9 +240,9 @@ async fn group_chat_creation_notifies_members_and_exposes_keys() {
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
 
-    let alice = login(&client, &base, "alice", 1).await;
-    let bob = login(&client, &base, "bob", 2).await;
-    let charlie = login(&client, &base, "charlie", 3).await;
+    let alice = login(&client, &base, "alice", &e2e::identity(1)).await;
+    let bob = login(&client, &base, "bob", &e2e::identity(2)).await;
+    let charlie = login(&client, &base, "charlie", &e2e::identity(3)).await;
 
     let resp = client
         .post(format!("{base}/api/chats/group"))
