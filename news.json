@@ -26,9 +26,18 @@
       "revision": 1,
       "server_version": "0.6.7",
       "title": "Связь 0.6.7 — подключение по Wi-Fi и QR-код"
+    },
+    {
+      "body": "Вышла версия 0.6.8: добавили нативный мост разрешений Android, проверку origin в WebView, уведомления о входящих звонках при свёрнутом приложении (Notification.CallStyle и CallService), мастер настройки при первом входе, раздел «Разрешения» и контекстные подсказки при отказе в доступе.",
+      "id": "2026-12-20-v068",
+      "kind": "release",
+      "published_at": 1797770033940,
+      "revision": 1,
+      "server_version": "0.6.8",
+      "title": "Связь 0.6.8 — разрешения и звонки на Android"
     }
   ],
   "schema": 1,
-  "signature": "diI2CXONnsFuAtDYK2W0oX3lv6683BMIPgPRLZYKws0nFGNnEdaX1bi8qEGEcsn+pqu4oWYT39cSvS1VkHAxDw==",
+  "signature": "HxpHFN3M7zzaPrFBZ3EJs82K2bMkhaGqth+Rj3PIVdmLpj5yOFcPuzDx/rHTozLO+PKSxTe5vCJX4lnrWUpRDg==",
   "supporters": []
 }
