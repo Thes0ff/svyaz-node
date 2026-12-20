@@ -110,7 +110,7 @@ async fn download_page_without_releases_shows_stubs_and_iphone_steps() {
     assert!(html.contains("На экран «Домой»"));
     assert!(html.contains("Поделиться"));
     assert!(html.contains("og:image"));
-    assert!(html.contains("/icons/icon-512.png?v=0.6.8"));
+    assert!(html.contains("/icons/icon-512.png?v=0.6.9"));
     assert!(html.contains("Открыть веб-версию в браузере"));
     assert!(html.contains("Наш Boosty"));
     assert!(html.contains("https://boosty.to/svyaznode"));
