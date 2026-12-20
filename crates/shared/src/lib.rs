@@ -3102,6 +3102,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn semver_lt_compares_versions_numerically() {
+        assert!(semver_lt("0.6.9", "0.6.10"));
+        assert!(semver_lt("0.7.0-rc.1", "0.7.0"));
+        assert!(!semver_lt("0.7.0+build", "0.7.0"));
+        assert!(!semver_lt("1.0.0", "0.10.0"));
+        assert!(!semver_lt("unknown", "0.6.9"));
+    }
+
+    #[test]
+    fn ws_compatibility_respects_legacy_and_explicit_auth() {
+        use CompatibilityStatus::*;
+        let mut info: ServerInfoResponse = serde_json::from_value(serde_json::json!({
+            "version": "0.6.4", "invite_required": true, "turn_configured": false
+        })).unwrap();
+        assert_eq!(info.ws_compatibility(2, "0.7.0"), ServerOutdated);
+        for version in ["0.6.9", "0.7.0"] {
+            info.version = version.into();
+            assert_eq!(info.ws_compatibility(2, "0.7.0"), Compatible);
+        }
+        info.version = "0.7.1".into();
+        info.ws_auth = Some("first_frame".into());
+        info.min_client_version = Some("0.6.9".into());
+        assert_eq!(info.ws_compatibility(2, "0.7.0"), Compatible);
+        assert_eq!(info.ws_compatibility(2, "0.6.8"), ClientOutdated);
+        info.min_protocol_version = 3;
+        assert_eq!(info.ws_compatibility(2, "0.7.0"), ClientOutdated);
+        info.ws_auth = Some("future".into());
+        assert_eq!(info.ws_compatibility(3, "0.7.0"), ClientOutdated);
+    }
+
+    #[test]
     fn media_kind_roundtrip() {
         for kind in MediaKind::ALL {
             assert_eq!(kind.as_str().parse::<MediaKind>().unwrap(), kind);
