@@ -5,6 +5,7 @@
 // screen had to be rewritten. Desktop-only commands (toasts, autostart, native
 // updates) resolve to harmless no-ops / defaults.
 
+import { notificationAccess } from "../permissions";
 import type {
   AccountSnapshotData,
   AdminUserDto,
@@ -128,11 +129,6 @@ function openExternal(url: string): void {
     throw new Error("разрешены только ссылки http(s)");
   }
   window.open(parsed.toString(), "_blank", "noopener,noreferrer");
-}
-
-function notificationPermission(): string {
-  if (typeof Notification === "undefined") return "denied";
-  return Notification.permission === "default" ? "prompt" : Notification.permission;
 }
 
 /** Answer one `invoke(name, args)` call. */
@@ -757,12 +753,9 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
 
     // -- notifications / links ----------------------------------------------
     case "notification_permission":
-      return notificationPermission();
-    case "request_notification_permission": {
-      if (typeof Notification === "undefined") return "denied";
-      const result = await Notification.requestPermission();
-      return result === "default" ? "prompt" : result;
-    }
+      return notificationAccess();
+    case "request_notification_permission":
+      return notificationAccess(true);
     case "notify": {
       if (typeof Notification === "undefined" || Notification.permission !== "granted") {
         return undefined;

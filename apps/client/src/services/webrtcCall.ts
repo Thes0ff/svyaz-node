@@ -18,6 +18,7 @@ import {
 import type { CallKind, CallPeerView, CallSignal } from "../types";
 import { diag } from "../diagnostics";
 import { switchCameraTrack, type Facing } from "./cameraSwitch";
+import { captureMedia, isAccessError } from "../permissions.ts";
 
 export interface RtcSnapshot {
   peers: CallPeerView[];
@@ -65,6 +66,7 @@ interface Handlers {
 }
 
 interface Options {
+  initialCapture?: Promise<MediaStream>;
   callId: string;
   myId: string;
   kind: CallKind;
@@ -114,6 +116,39 @@ function videoConstraints(facingMode?: "user" | "environment"): MediaTrackConstr
   return base;
 }
 
+function callConstraints(kind: CallKind, mic?: string, camera?: string): MediaStreamConstraints {
+  return {
+    audio: mic ? { deviceId: { exact: mic } } : true,
+    video: kind !== "video" ? false : camera
+      ? { ...videoConstraints(), deviceId: { exact: camera } }
+      : videoConstraints(),
+  };
+}
+
+// WebKit needs the user gesture before ICE and room setup. Hand ownership to
+// exactly one matching call, or release late tracks if setup fails or stalls.
+export function beginCallCapture(chatId: string, kind: CallKind, mic?: string, camera?: string) {
+  const capture = captureMedia(callConstraints(kind, mic, camera));
+  void capture.catch(() => undefined);
+  let pending = true;
+  const timer = window.setTimeout(dispose, 15000);
+  function dispose() {
+    if (!pending) return;
+    pending = false;
+    window.clearTimeout(timer);
+    void capture.then(stream => stream.getTracks().forEach(t => t.stop()), () => undefined);
+  }
+  return {
+    dispose,
+    take(chat: string, requested: CallKind) {
+      if (!pending || chat !== chatId || requested !== kind) return undefined;
+      pending = false;
+      window.clearTimeout(timer);
+      return capture;
+    },
+  };
+}
+
 function screenConstraints(): MediaStreamConstraints {
   return {
     video: { frameRate: { ideal: 20, max: 30 } },
@@ -144,6 +179,7 @@ export class WebRtcCall {
   private cameraAvailable = true;
   private facingMode: Facing = "user";
   private switchingCamera = false;
+  private switchingMicrophone = false;
   private stopped = false;
   private readonly mediaReady: Promise<void>;
 
@@ -173,7 +209,7 @@ export class WebRtcCall {
     this.audioDeviceId = options.audioDeviceId;
     this.videoDeviceId = options.videoDeviceId;
     this.videoEnabled = options.kind === "video";
-    this.mediaReady = this.acquireMedia();
+    this.mediaReady = this.acquireMedia(options.initialCapture);
   }
 
   /** Resolves once getUserMedia has settled (successfully or with a fallback). */
@@ -291,6 +327,10 @@ export class WebRtcCall {
   }
 
   setAudioEnabled(enabled: boolean): void {
+    if (enabled && !this.localStream?.getAudioTracks().some(t => t.readyState === "live")) {
+      void this.setAudioDevice(this.audioDeviceId, true);
+      return;
+    }
     this.audioEnabled = enabled;
     for (const track of this.localStream?.getAudioTracks() ?? []) {
       track.enabled = enabled;
@@ -301,7 +341,11 @@ export class WebRtcCall {
   }
 
   setVideoEnabled(enabled: boolean): void {
-    if (!this.cameraAvailable || this.screenTrack) return;
+    if (this.screenTrack) return;
+    if (enabled && !this.localStream?.getVideoTracks().some(t => t.readyState === "live")) {
+      void this.setVideoDevice(this.videoDeviceId, true);
+      return;
+    }
     this.videoEnabled = enabled;
     for (const track of this.localStream?.getVideoTracks() ?? []) {
       track.enabled = enabled;
@@ -311,41 +355,50 @@ export class WebRtcCall {
   }
 
   /** Switch microphone without restarting the call. */
-  async setAudioDevice(deviceId?: string): Promise<void> {
+  async setAudioDevice(deviceId?: string, enable = false): Promise<void> {
+    if (this.switchingMicrophone) return;
+    this.switchingMicrophone = true;
     this.audioDeviceId = deviceId;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await captureMedia({
         audio: deviceId ? { deviceId: { exact: deviceId } } : true,
         video: false,
       });
       const track = stream.getAudioTracks()[0];
       if (!track) return;
+      if (this.stopped) { track.stop(); return; }
+      this.localStream ??= new MediaStream();
+      const old = this.localStream.getAudioTracks()[0];
+      if (enable) this.audioEnabled = true;
       track.enabled = this.audioEnabled;
-      for (const pc of this.pcs.values()) {
-        for (const sender of pc.getSenders()) {
-          if (sender.track?.kind === "audio") {
-            await sender.replaceTrack(track).catch(() => undefined);
-          }
+      if (old) this.localStream.removeTrack(old);
+      this.localStream.addTrack(track);
+      old?.stop();
+      for (const [peerId, pc] of this.pcs) {
+        const sender = pc.getSenders().find(s => s.track?.kind === "audio");
+        if (sender) await sender.replaceTrack(track);
+        else {
+          pc.addTrack(track, this.localStream);
+          await this.negotiate(peerId);
         }
       }
-      const old = this.localStream?.getAudioTracks()[0];
-      if (this.localStream) {
-        if (old) this.localStream.removeTrack(old);
-        this.localStream.addTrack(track);
-      }
-      old?.stop();
+      this.broadcastPeerMediaState();
+      this.emitMediaState();
       this.emit();
     } catch (err) {
-      this.handlers.onError(`Микрофон: ${String(err)}`);
+      if (!isAccessError(err)) this.handlers.onError(`Микрофон: ${String(err)}`);
+    } finally {
+      this.switchingMicrophone = false;
     }
   }
 
   /** Switch camera device by id (desktop device picker). */
-  async setVideoDevice(deviceId?: string): Promise<void> {
+  async setVideoDevice(deviceId?: string, enable = false): Promise<void> {
     this.videoDeviceId = deviceId;
-    if (this.screenTrack) return;
+    if (this.screenTrack || this.switchingCamera) return;
+    this.switchingCamera = true;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await captureMedia({
         audio: false,
         video: deviceId
           ? { ...videoConstraints(this.facingMode), deviceId: { exact: deviceId } }
@@ -353,21 +406,22 @@ export class WebRtcCall {
       });
       const track = stream.getVideoTracks()[0];
       if (!track) return;
+      if (this.stopped || this.screenTrack) { track.stop(); return; }
+      this.localStream ??= new MediaStream();
+      const old = this.localStream.getVideoTracks()[0];
+      if (enable) this.videoEnabled = true;
       track.enabled = this.videoEnabled;
-      for (const pc of this.pcs.values()) {
-        const sender = this.videoSender(pc);
-        if (sender) await sender.replaceTrack(track).catch(() => undefined);
-      }
-      const old = this.localStream?.getVideoTracks()[0];
-      if (this.localStream) {
-        if (old) this.localStream.removeTrack(old);
-        this.localStream.addTrack(track);
-      }
+      if (old) this.localStream.removeTrack(old);
+      this.localStream.addTrack(track);
       old?.stop();
       this.cameraAvailable = true;
+      await this.setOutgoingVideoTrack(track, this.localStream);
+      this.emitMediaState();
       this.emit();
     } catch (err) {
-      this.handlers.onError(`Камера: ${String(err)}`);
+      if (!isAccessError(err)) this.handlers.onError(`Камера: ${String(err)}`);
+    } finally {
+      this.switchingCamera = false;
     }
   }
 
@@ -422,7 +476,7 @@ export class WebRtcCall {
     this.switchingCamera = true;
     try {
       const result = await switchCameraTrack(current, this.facingMode, {
-        getUserMedia: (c) => navigator.mediaDevices.getUserMedia(c),
+        getUserMedia: captureMedia,
         enumerateDevices: () => navigator.mediaDevices.enumerateDevices(),
         senders: () =>
           [...this.pcs.values()]
@@ -621,16 +675,9 @@ export class WebRtcCall {
     };
   }
 
-  private acquireMedia(): Promise<void> {
+  private acquireMedia(initialCapture?: Promise<MediaStream>): Promise<void> {
     const run = async () => {
-      const audio: boolean | MediaTrackConstraints = this.audioDeviceId
-        ? { deviceId: { exact: this.audioDeviceId } }
-        : true;
-      const video: boolean | MediaTrackConstraints = this.videoDeviceId
-        ? { ...videoConstraints(), deviceId: { exact: this.videoDeviceId } }
-        : videoConstraints();
-      const constraints: MediaStreamConstraints =
-        this.kind === "video" ? { audio, video } : { audio, video: false };
+      const constraints = callConstraints(this.kind, this.audioDeviceId, this.videoDeviceId);
       // A late capture (call already ended) must not keep the camera/mic open.
       const take = (stream: MediaStream): MediaStream | null => {
         if (!this.stopped) return stream;
@@ -639,32 +686,35 @@ export class WebRtcCall {
       };
       if (this.stopped) return;
       try {
-        const stream = take(await this.getUserMediaWithTimeout(constraints));
+        const stream = take(await this.getUserMediaWithTimeout(initialCapture ?? captureMedia(constraints)));
         if (!stream) return;
         this.localStream = stream;
       } catch (err) {
+        if (this.stopped) return;
+        const permissionReported = isAccessError(err);
         if (this.kind === "video") {
           // No usable webcam (desktop without a camera, camera busy, stalled
           // frame source): keep the call alive as audio + receive-only video.
           try {
             const stream = take(
-              await this.getUserMediaWithTimeout({ audio, video: false }),
+              await this.getUserMediaWithTimeout(captureMedia({ audio: constraints.audio, video: false })),
             );
             if (!stream) return;
             this.localStream = stream;
           } catch {
             this.localStream = null;
           }
-          this.handlers.onError(
+          if (!permissionReported) this.handlers.onError(
             `Камера недоступна (${String(err)}). Звонок продолжится без вашего видео.`,
           );
         } else {
           this.localStream = null;
-          this.handlers.onError(
+          if (!permissionReported) this.handlers.onError(
             `Микрофон недоступен (${String(err)}). Вы будете только слушать.`,
           );
         }
       }
+      this.audioEnabled = Boolean(this.localStream?.getAudioTracks().length);
       this.cameraAvailable = Boolean(this.localStream?.getVideoTracks().length);
       this.videoEnabled = this.cameraAvailable;
     };
@@ -672,7 +722,7 @@ export class WebRtcCall {
   }
 
   /** `getUserMedia` bounded by `MEDIA_TIMEOUT_MS`; late results are released. */
-  private getUserMediaWithTimeout(constraints: MediaStreamConstraints): Promise<MediaStream> {
+  private getUserMediaWithTimeout(capture: Promise<MediaStream>): Promise<MediaStream> {
     return new Promise<MediaStream>((resolve, reject) => {
       let settled = false;
       const timer = window.setTimeout(() => {
@@ -680,7 +730,7 @@ export class WebRtcCall {
         settled = true;
         reject(new Error("устройство не ответило"));
       }, MEDIA_TIMEOUT_MS);
-      navigator.mediaDevices.getUserMedia(constraints).then(
+      capture.then(
         (stream) => {
           if (settled) {
             // The call already moved on: never leak a late camera/mic capture.

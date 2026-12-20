@@ -92,21 +92,18 @@ test("qa063_lightbox", () => {
   assert.ok(box.includes("двойной тап") && box.includes("двойной клик"));
 });
 
-test("qa063_later", () => {
-  const code = app.match(/function notificationSnoozed[\s\S]*?\n}/)?.[0];
-  assert.ok(code);
+test("qa063_later: both exits persist the current wizard version before reload", async () => {
+  const { wizardDue, finishWizard } = await import('../src/permissions.ts');
   const storage = new Map();
-  let time = 1000000000;
-  const run = compile(code + "\nconst run = notificationSnoozed;", {
-    localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
-    Date: { now: () => time },
-  });
-  assert.equal(run(), false);
-  run(true);
-  assert.equal(run(), true);
-  time += 86400001;
-  assert.equal(run(), false);
-  assert.ok(app.includes("notificationSnoozed(true)") && app.includes("|| notificationSnoozed()"));
+  const store = { getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v) };
+  for (const result of ['later','done']) {
+    storage.clear();
+    assert.equal(wizardDue(store), true);
+    finishWizard(result, store);
+    assert.equal(wizardDue(store), false);
+    assert.equal(wizardDue(store, 2), true);
+  }
+  assert.doesNotThrow(() => finishWizard('later', {setItem(){throw Error()}}));
 });
 
 test("qa063_mobile_notice", () => {

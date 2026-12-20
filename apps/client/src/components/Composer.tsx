@@ -3,7 +3,7 @@ import { attachSurface, mediaKindForFile, readAttachEnv } from "../attach";
 import { isTauri } from "../bridge";
 import { extensionForMime, pickAudioMime, WavVoiceRecorder } from "../media";
 import { mediaErrorMessage } from "../mediaErrors";
-import { ensureAndroidMediaPermission } from "../mediaPermission";
+import { captureMedia, isAccessError } from "../permissions.ts";
 import {
   HOLD_DELAY_MS,
   MIN_SEND_MS,
@@ -364,21 +364,18 @@ export default function Composer({
       return;
     }
     setVoiceStarting(true);
-    await ensureAndroidMediaPermission();
-    // The hold had to keep the finger down while the system asked for the
-    // permission; a release in the meantime is a cancel, not a recording.
     if (!pressRef.current?.armed) {
       setVoiceStarting(false);
       return;
     }
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      stream = await captureMedia({
         audio: { echoCancellation: true, noiseSuppression: true },
       });
     } catch (error) {
       setVoiceStarting(false);
-      onError(`Микрофон недоступен: ${mediaErrorMessage(error)}`);
+      if (!isAccessError(error)) onError(`Микрофон недоступен: ${mediaErrorMessage(error)}`);
       return;
     }
     // The permission dialog or a slow device can outlive the hold: a stream that

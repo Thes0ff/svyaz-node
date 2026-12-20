@@ -25,12 +25,13 @@ import {
   cancelCallNotification,
   isDesktopWindowActive,
   isNativeAndroid,
-  showCallNotification,
   showDesktopToast,
 } from "../native";
 import { isAndroidShell } from "../androidNative";
+import { reportPermissionError, requestAccess } from "../permissions";
 import {
   WebRtcCall,
+  beginCallCapture,
   type RtcDebugInfo,
   type RtcPeerStats,
   type RtcSnapshot,
@@ -181,7 +182,16 @@ export function useCall(
     return "none";
   })();
 
+  const pendingCapture = useRef<ReturnType<typeof beginCallCapture>>();
+  const prepareCapture = useCallback((chatId: string, kind: CallKind) => {
+    if (isTauri()) return;
+    pendingCapture.current?.dispose();
+    pendingCapture.current = beginCallCapture(chatId, kind, audioDeviceRef.current ?? undefined, videoDeviceRef.current ?? undefined);
+    return pendingCapture.current;
+  }, []);
+
   const teardown = useCallback(() => {
+    pendingCapture.current?.dispose();
     if (nativeIceTimerRef.current !== null) {
       window.clearTimeout(nativeIceTimerRef.current);
       nativeIceTimerRef.current = null;
@@ -396,6 +406,7 @@ export function useCall(
       if (nativeFallbackRef.current) return;
       if (nativeCallIdRef.current !== callId) return;
       nativeFallbackRef.current = true;
+      reportPermissionError("microphone", reason);
       clearNativeIceTimer();
       const native = nativeRef.current;
       nativeRef.current = null;
@@ -426,6 +437,11 @@ export function useCall(
       nativeMicOnRef.current = true;
       setNativeMicOn(true);
       try {
+        if (isAndroidShell()) {
+          const access = await requestAccess("microphone");
+          if (nativeCallIdRef.current !== callId || nativePeerRef.current !== peerId) return;
+          if (access !== "granted") throw new Error("Microphone permission denied");
+        }
         const handle = await startNativeCall({
           mode: myId < peerId ? "peer_offerer" : "peer_answerer",
           iceServers: toNativeIceServers(effectiveIceServers()),
@@ -496,14 +512,8 @@ export function useCall(
             );
             const callerName = caller?.username ?? "Входящий звонок";
             const isVideo = e.data.call.kind === "video";
-            if (isNativeAndroid()) {
-              const hidden =
-                typeof document !== "undefined" &&
-                (document.visibilityState !== "visible" || !document.hasFocus());
-              if (hidden) {
-                showCallNotification(e.data.call.call_id, e.data.call.chat_id, callerName, isVideo);
-              }
-            } else {
+            // Android's CallsPlugin receives the event directly from Rust.
+            if (!isNativeAndroid()) {
               // A hidden-to-tray window keeps reporting focus in WebView2, so the
               // OS-level check from Rust decides whether a corner card is needed.
               const callId = e.data.call.call_id;
@@ -678,6 +688,7 @@ export function useCall(
     if (!rtcRef.current || rtcRef.current.callId !== c.call_id) {
       rtcRef.current?.stop();
       const rtc = new WebRtcCall({
+        initialCapture: pendingCapture.current?.take(c.chat_id, c.kind),
         callId: c.call_id,
         myId,
         kind: c.kind,
@@ -757,6 +768,7 @@ export function useCall(
   const start = useCallback(
     async (chatId: string, kind: CallKind, inviteeIds: string[]) => {
       setError(null);
+      const capture = prepareCapture(chatId, kind);
       try {
         if (!iceFresh()) await loadIceServers();
         nativeFallbackRef.current = false;
@@ -767,11 +779,12 @@ export function useCall(
         pendingStartRef.current = true;
         await invoke("start_call", { chatId, kind, inviteeIds });
       } catch (err) {
+        capture?.dispose();
         pendingStartRef.current = false;
         setError(String(err));
       }
     },
-    [loadIceServers],
+    [loadIceServers, prepareCapture],
   );
 
   const accept = useCallback(async () => {
@@ -779,6 +792,7 @@ export function useCall(
     if (!c) return;
     stopRingtone();
     cancelCallNotification(c.call_id);
+    const capture = prepareCapture(c.chat_id, c.kind);
     try {
       if (!iceFresh()) await loadIceServers();
       nativeFallbackRef.current = false;
@@ -786,9 +800,10 @@ export function useCall(
       nativeReadyRef.current = true;
       await invoke("accept_call", { callId: c.call_id });
     } catch (err) {
+      capture?.dispose();
       setError(String(err));
     }
-  }, [loadIceServers]);
+  }, [loadIceServers, prepareCapture]);
 
   const decline = useCallback(async () => {
     const c = callRef.current;
@@ -887,6 +902,7 @@ export function useCall(
   const setAudioDevice = useCallback(async (deviceId: string | null) => {
     setAudioDeviceIdState(deviceId);
     audioDeviceRef.current = deviceId;
+    const change = rtcRef.current?.setAudioDevice(deviceId ?? undefined);
     try {
       await invoke("set_setting", {
         key: "call_audio_device",
@@ -895,12 +911,13 @@ export function useCall(
     } catch {
       /* settings are best-effort */
     }
-    await rtcRef.current?.setAudioDevice(deviceId ?? undefined);
+    await change;
   }, []);
 
   const setVideoDevice = useCallback(async (deviceId: string | null) => {
     setVideoDeviceIdState(deviceId);
     videoDeviceRef.current = deviceId;
+    const change = rtcRef.current?.setVideoDevice(deviceId ?? undefined);
     try {
       await invoke("set_setting", {
         key: "call_video_device",
@@ -909,7 +926,7 @@ export function useCall(
     } catch {
       /* settings are best-effort */
     }
-    await rtcRef.current?.setVideoDevice(deviceId ?? undefined);
+    await change;
   }, []);
 
   const setSpeakerDevice = useCallback((deviceId: string | null) => {

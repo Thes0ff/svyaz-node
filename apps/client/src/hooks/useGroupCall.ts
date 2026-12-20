@@ -15,6 +15,8 @@
 // back to the participant snapshot rendered in the overlay.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { captureMedia, isAccessError, requestAccess, reportPermissionError } from "../permissions.ts";
+import { isAndroidShell } from "../androidNative";
 import { invoke, isTauri, listen } from "../bridge";
 import {
   createGroupCallRegistry,
@@ -391,7 +393,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       pcRef.current = null;
       joinedRef.current = false;
 
-      const local = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const local = localStreamRef.current ?? await captureMedia({ audio: true });
       if (attempt !== generation.current) {
         for (const track of local.getTracks()) track.stop();
         return;
@@ -625,6 +627,15 @@ export function useGroupCall(meId: string | null): GroupCallController {
       setOwnDeviceId(null);
       setOwnerNodeName(null);
       try {
+        // Ask in the join gesture on WebKit, before fetching ICE configuration.
+        if (!isTauri()) {
+          const local = await captureMedia({ audio: true });
+          if (attempt !== generation.current) {
+            local.getTracks().forEach(track => track.stop());
+            return;
+          }
+          localStreamRef.current = local;
+        }
         let fromServer = [] as IceConfigResponse["ice_servers"];
         try {
           const config = await invoke<IceConfigResponse>("ice_config");
@@ -686,6 +697,14 @@ export function useGroupCall(meId: string | null): GroupCallController {
         });
 
         if (choice === "native") {
+          if (isAndroidShell()) {
+            const permission = await requestAccess("microphone");
+            if (attempt !== generation.current) return;
+            if (permission !== "granted") {
+              reportPermissionError("microphone", permission);
+              throw new Error("Permission denied");
+            }
+          }
           await joinNative(target, iceServers);
         } else {
           await joinWebRtc(target, iceServers, false);
@@ -696,6 +715,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
         chatRef.current = null;
         setChatId(null);
         setState("idle");
+        if (isAccessError(reason)) return;
         const message =
           reason instanceof Error ? reason.message : "Не удалось начать групповой звонок";
         setError(
@@ -779,7 +799,11 @@ export function useGroupCall(meId: string | null): GroupCallController {
         }).catch(() => undefined);
         return;
       }
-      const media = await navigator.mediaDevices.getUserMedia({ video: true });
+      const media = await captureMedia({ video: true });
+      if (pcRef.current !== pc) {
+        media.getTracks().forEach(track => track.stop());
+        return;
+      }
       const track = media.getVideoTracks()[0];
       if (!track) throw new Error("Камера недоступна");
       cameraTrackRef.current = track;
@@ -800,12 +824,12 @@ export function useGroupCall(meId: string | null): GroupCallController {
         screen: null,
         audioLevel: null,
       }).catch(() => undefined);
-    } catch {
+    } catch (error) {
       cameraTrackRef.current?.stop();
       cameraTrackRef.current = null;
       publishLocalStream(null);
       setCameraOn(false);
-      setError("Не удалось включить камеру");
+      if (!isAccessError(error)) setError("Не удалось включить камеру");
     } finally {
       cameraBusyRef.current = false;
     }

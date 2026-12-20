@@ -13,7 +13,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { mediaErrorInfo, mediaErrorMessage, type MediaErrorInfo } from "../mediaErrors";
-import { ensureAndroidMediaPermission } from "../mediaPermission";
+import { captureMedia } from "../permissions";
 import Icon from "./Icon";
 
 type Facing = "user" | "environment";
@@ -108,7 +108,7 @@ export default function PhotoCameraModal({ onCaptured, onClose, onError }: Photo
     let lastError: unknown = null;
     for (const video of candidates) {
       try {
-        return await navigator.mediaDevices.getUserMedia({ audio: false, video });
+        return await captureMedia({ audio: false, video });
       } catch (candidateError) {
         lastError = candidateError;
         const name = (candidateError as { name?: string } | null)?.name ?? "";
@@ -132,9 +132,6 @@ export default function PhotoCameraModal({ onCaptured, onClose, onError }: Photo
           throw new Error("insecure-context");
         }
         if (!navigator.mediaDevices?.getUserMedia) throw new Error("media-devices-missing");
-        // Ask for CAMERA before the WebView is queried; a no-op off Android.
-        await ensureAndroidMediaPermission();
-        if (cancelled) return;
         const stream = await openCamera();
         if (cancelled) {
           stream.getTracks().forEach((track) => track.stop());
@@ -210,7 +207,7 @@ export default function PhotoCameraModal({ onCaptured, onClose, onError }: Photo
     flippingRef.current = true;
     const target: Facing = facingRef.current === "user" ? "environment" : "user";
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await captureMedia({
         audio: false,
         video: {
           facingMode: { exact: target },

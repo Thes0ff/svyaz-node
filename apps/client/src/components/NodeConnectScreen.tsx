@@ -9,6 +9,7 @@ import LocalServerQuickBar from "./LocalServerQuickBar";
 import { invoke, isTauri } from "../bridge";
 import { isNetworkConnectionError, LOCAL_SERVER_RECHECK_EVENT } from "../localServer";
 import type { ProfileInfo } from "../types";
+import { captureMedia, isAccessError } from "../permissions.ts";
 import {
   NodeSetupError,
   buildSetupLink,
@@ -203,13 +204,13 @@ export default function NodeConnectScreen({
       return;
     }
     try {
-      streamRef.current = await navigator.mediaDevices.getUserMedia({
+      streamRef.current = await captureMedia({
         video: { facingMode: "environment" },
         audio: false,
       });
       setScanning(true);
-    } catch {
-      setScanError(
+    } catch (error) {
+      if (!isAccessError(error)) setScanError(
         "Нет доступа к камере. Разрешите камеру в настройках или вставьте ссылку вручную.",
       );
     }

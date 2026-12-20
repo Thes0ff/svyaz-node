@@ -38,14 +38,7 @@ import {
   type StartPath,
 } from "./localServer";
 import SetupWizard, { type SetupAdminValues } from "./components/SetupWizard";
-import AndroidPermissionsWizard from "./components/AndroidPermissionsWizard";
-import NotificationOnboardingModal from "./components/NotificationOnboardingModal";
-import {
-  readPermsDone,
-  shouldShowPermissionsWizard,
-  writePermsDone,
-  type AndroidPermissionsStatus,
-} from "./androidPermissions";
+import { FirstRunPermissions } from "./components/PermissionPanel";
 
 import PinLockOverlay from "./components/PinLockOverlay";
 import Sidebar from "./components/Sidebar";
@@ -83,16 +76,8 @@ import { chatSupportsGroupCall, useGroupCall } from "./hooks/useGroupCall";
 import { useCall } from "./hooks/useCall";
 import {
   dismissDesktopToastsForChat,
-  getAndroidPermissionsStatus,
-  getNotificationStatus,
   isDesktopWindowActive,
-  clearFcmToken,
   isNativeAndroid,
-  syncFcmToken,
-  openSystemNotificationSettings,
-  requestBatteryUnrestricted,
-  requestNotificationPermission,
-  setBackgroundServiceEnabled,
   showDesktopToast,
   showMessageNotification,
 } from "./native";
@@ -201,17 +186,6 @@ function upsert(list: MessageView[], message: MessageView): MessageView[] {
   return next;
 }
 
-// Persist synchronously so an immediate reload after «Позже» keeps the pause.
-function notificationSnoozed(start = false): boolean {
-  const key = "svyaz-node-notifications-snooze-until";
-  try {
-    if (start) localStorage.setItem(key, String(Date.now() + 24 * 60 * 60 * 1000));
-    return Number(localStorage.getItem(key)) > Date.now();
-  } catch {
-    return false;
-  }
-}
-
 export default function App() {
   const [info, setInfo] = useState<ProfileInfo | null>(null);
   const [me, setMe] = useState<UserDto | null>(null);
@@ -303,9 +277,6 @@ export default function App() {
   const [blockedIds, setBlockedIds] = useState<string[]>([]);
   const [pinLocked, setPinLocked] = useState(false);
   const [updateRelease, setUpdateRelease] = useState<ReleaseInfo | null>(null);
-  const [permsWizard, setPermsWizard] = useState<AndroidPermissionsStatus | null>(null);
-  const [notifyOnboarding, setNotifyOnboarding] = useState(false);
-  const [notifyOnboardingDone, setNotifyOnboardingDone] = useState(true);
   const inviteRequired = !serverInfo?.bootstrap_open && (pinnedNode?.policies
     ? pinnedNode.policies.registration_mode !== "open"
     : Boolean(serverInfo?.invite_required));
@@ -1334,7 +1305,6 @@ export default function App() {
           savedPreview,
           legacyPreview,
           savedToast,
-          onboardingDone,
         ] = await Promise.all([
           nativeShell && !savedNode ? null : invoke<ServerInfoResponse>("server_info").catch(() => null),
           invoke<number[]>("cache_limit_options").catch(() => [] as number[]),
@@ -1344,7 +1314,6 @@ export default function App() {
           invoke<string | null>("get_setting", { key: "notify_show_preview" }),
           invoke<string | null>("get_setting", { key: "notify_show_text" }),
           invoke<string | null>("get_setting", { key: "desktop_toast_enabled" }),
-          invoke<string | null>("get_setting", { key: "notification_onboarding_done" }),
         ]);
         setServerInfo(server);
         setLimits(limitOptions);
@@ -1357,18 +1326,6 @@ export default function App() {
           setNotifyShowText(legacyPreview === "1");
         }
         if (savedToast === "0") setDesktopToastEnabled(false);
-        setNotifyOnboardingDone(onboardingDone === "1" || notificationSnoozed());
-        // Keep the silent Android service alive on every start once the
-        // permission exists, not only right after the onboarding tap.
-        if (isNativeAndroid()) {
-          const status = await getNotificationStatus();
-          if (status.permission === "granted") {
-            const background = await invoke<string | null>("get_setting", {
-              key: "background_service_enabled",
-            });
-            if (background !== "0") setBackgroundServiceEnabled(true);
-          }
-        }
         if (cancelled) return;
         const user = verified ? await invoke<UserDto | null>("restore_session") : null;
         if (user) {
@@ -1433,101 +1390,6 @@ export default function App() {
     if (me) return;
     setServerInfo((current) => current ?? null);
   }, [me]);
-
-  // Android first run: one wizard for every permission, straight at startup
-  // (before login). It replaces the older notification-only prompt below.
-  useEffect(() => {
-    if (!isNativeAndroid() || pinLocked || updateRelease || permsWizard) return;
-    const status = getAndroidPermissionsStatus();
-    if (
-      status &&
-      shouldShowPermissionsWizard({
-        isAndroid: true,
-        doneFlag: readPermsDone(window.localStorage),
-        status,
-      })
-    ) {
-      setPermsWizard(status);
-    }
-  }, [pinLocked, updateRelease, permsWizard]);
-
-  const closePermsWizard = useCallback((completed: boolean) => {
-    writePermsDone(window.localStorage);
-    setPermsWizard(null);
-    setNotifyOnboardingDone(true);
-    void invoke("set_setting", { key: "notification_onboarding_done", value: "1" }).catch(
-      () => undefined,
-    );
-    const status = getAndroidPermissionsStatus();
-    diag.info("push", "android permissions wizard closed", {
-      completed,
-      notifications: status?.notifications ?? false,
-    });
-    if (status?.notifications) {
-      void invoke<string | null>("get_setting", { key: "background_service_enabled" })
-        .then((value) => {
-          if (value !== "0") setBackgroundServiceEnabled(true);
-        })
-        .catch(() => undefined);
-    }
-  }, []);
-
-  // First-login notification prompt: only once, once the PIN is unlocked and no
-  // update window is on top of it. Android uses the permissions wizard instead.
-  useEffect(() => {
-    if (isNativeAndroid()) return;
-    if (!me || pinLocked || updateRelease || notifyOnboardingDone) return;
-    let cancelled = false;
-    void (async () => {
-      const status = await getNotificationStatus();
-      if (cancelled) return;
-      // Desktop always has permission, but the explainer is still useful once;
-      // Android only asks when the system permission is genuinely missing.
-      if (!isNativeAndroid() || status.permission !== "granted") {
-        setNotifyOnboarding(true);
-      } else {
-        setNotifyOnboardingDone(true);
-        void invoke("set_setting", {
-          key: "notification_onboarding_done",
-          value: "1",
-        }).catch(() => undefined);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [me, pinLocked, updateRelease, notifyOnboardingDone]);
-
-  const finishNotificationOnboarding = useCallback(
-    async (request: boolean) => {
-      const later = !request && !nativeShell && notificationSnoozed(true);
-      setNotifyOnboarding(false);
-      setNotifyOnboardingDone(true);
-      if (later) return;
-      void invoke("set_setting", {
-        key: "notification_onboarding_done",
-        value: "1",
-      }).catch(() => undefined);
-      if (!request) return;
-      const status = await requestNotificationPermission();
-      if (!isNativeAndroid() && status === "granted") {
-        // Web/PWA: permission alone delivers nothing; the push subscription must
-        // also be created and registered with the relay.
-        void invoke("enable_web_push").catch((e) =>
-          diag.warn("push", "enable web push failed", { error: String(e) }),
-        );
-      }
-      if (isNativeAndroid()) {
-        if (status === "granted") {
-          setBackgroundServiceEnabled(true);
-          requestBatteryUnrestricted();
-        } else if (status === "denied") {
-          openSystemNotificationSettings();
-        }
-      }
-    },
-    [],
-  );
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -1674,7 +1536,6 @@ export default function App() {
       if (typeof action !== "string" || typeof callId !== "string") return;
       const key = `${action}:${callId}`;
       if (bridge.__messegerCallActionApplied === key) return;
-      // The FCM path knows the chat even before the call room is restored.
       const extraChat =
         extra && typeof extra === "object" ? (extra as { chat_id?: unknown }).chat_id : undefined;
       if (typeof extraChat === "string" && extraChat && meRef.current) {
@@ -1753,13 +1614,6 @@ export default function App() {
       void openChat(pending);
     }
   }, [me, openChat]);
-
-  // Android: register this installation's Firebase token once signed in.
-  const signedInUserId = me?.id ?? null;
-  useEffect(() => {
-    if (!signedInUserId) return;
-    void syncFcmToken();
-  }, [signedInUserId]);
 
   // Flush an «accept»/«decline» pressed before the call room was restored.
   useEffect(() => {
@@ -2243,7 +2097,6 @@ export default function App() {
   }
 
   async function doLogout() {
-    await clearFcmToken().catch(() => undefined);
     await invoke("logout").catch(() => undefined);
     resetSessionUi();
   }
@@ -3487,11 +3340,6 @@ export default function App() {
       <div className="app-frame">
         <WindowTitleBar />
         <StartScreen desktop={desktopServer} onPick={pick} />
-        {/* Android asks for notifications, microphone and camera once, on the
-            very first screen — the cards must not hide that wizard. */}
-        {permsWizard && (
-          <AndroidPermissionsWizard initial={permsWizard} onClose={closePermsWizard} />
-        )}
       </div>
     );
   }
@@ -3559,9 +3407,6 @@ export default function App() {
         </Suspense>
         {updateRelease && (
           <UpdateModal release={updateRelease} onSkip={() => void skipUpdateVersion()} />
-        )}
-        {permsWizard && !updateRelease && (
-          <AndroidPermissionsWizard initial={permsWizard} onClose={closePermsWizard} />
         )}
       </div>
     );
@@ -3998,15 +3843,7 @@ export default function App() {
         <UpdateModal release={updateRelease} onSkip={() => void skipUpdateVersion()} />
       )}
 
-      {permsWizard && !updateRelease && !pinLocked && (
-        <AndroidPermissionsWizard initial={permsWizard} onClose={closePermsWizard} />
-      )}
-      {notifyOnboarding && !permsWizard && !updateRelease && !pinLocked && (
-        <NotificationOnboardingModal
-          onEnable={() => void finishNotificationOnboarding(true)}
-          onLater={() => void finishNotificationOnboarding(false)}
-        />
-      )}
+      {me && !updateRelease && !pinLocked && !callCtl.call && groupCallCtl.state === "idle" && <FirstRunPermissions />}
 
       {pinLocked && <PinLockOverlay onUnlock={() => setPinLocked(false)} />}
     </div>

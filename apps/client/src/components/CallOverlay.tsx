@@ -525,7 +525,7 @@ export default function CallOverlay({
           <button
             className={`call-ctrl ${videoEnabled && cameraAvailable ? "" : "off"}`}
             onClick={onToggleCamera}
-            disabled={!cameraAvailable}
+            disabled={!snapshot || screenSharing}
             title={videoEnabled ? "Выключить камеру" : "Включить камеру"}
             aria-label={videoEnabled ? "Выключить камеру" : "Включить камеру"}
           >

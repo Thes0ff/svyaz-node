@@ -264,9 +264,9 @@ fixed` оверлеи сдвигают верх на `var(--titlebar-height)`.
 
 `src/androidNative.ts` → `src-tauri/src/android_native.rs` → `PermissionsPlugin`:
 `getPermissionsStatus()`, `requestPermission(kind)`, `openPermissionSettings(kind)`.
-После возврата из системных настроек повторить чтение. В старом мастере
-`AndroidPermissionsWizard` остался синхронный интерфейс `MessegerNotify`;
-новый плагин его не устанавливает. Запросы WebView проходят через тот же
+После возврата из системных настроек `permissions.ts` обновляет статусы по
+`focus` и `visibilitychange`. `PermissionPanel` используется после первого входа
+и в настройках. Запросы WebView проходят через тот же
 системный диалог, только для аудио/видео собственного origin.
 
 Вызов приходит по WebSocket живого `Engine`. Rust подписан на события комнаты

@@ -64,6 +64,7 @@ test("wave4b_late_microphone", async () => {
   let grant, stops = 0;
   const navigator = { mediaDevices: { getUserMedia: () => new Promise(resolve => { grant = resolve; }) } };
   const mock = {
+    captureMedia: navigator.mediaDevices.getUserMedia,
     ...hooks(), createSdpQueue: () => ({}), createGroupCallRegistry: () => new Map(),
     unlockAudioPlayback() {}, isTauri: () => false, selectCallTransport: () => "webrtc",
     invoke: async cmd => { calls.push(cmd); return {}; },
@@ -81,4 +82,27 @@ test("wave4b_late_microphone", async () => {
   await joining;
   assert.equal(stops, 1);
   assert.ok(!calls.includes("group_call_join"));
+});
+
+test("call click starts capture synchronously, with one owner even after cancellation", async () => {
+  let stops = 0;
+  const requests = [];
+  const stream = { getTracks: () => [{ stop() { stops++; } }] };
+  const { beginCallCapture } = load("services/webrtcCall", {
+    captureMedia(constraints) { requests.push(constraints); return Promise.resolve(stream); },
+  }, { window: { setTimeout, clearTimeout } });
+  const first = beginCallCapture("room", "video");
+  assert.ok(requests[0].audio && requests[0].video);
+  assert.equal(first.take("other", "video"), undefined);
+  assert.equal(first.take("room", "audio"), undefined);
+  assert.equal(await first.take("room", "video"), stream);
+  first.dispose();
+  assert.equal(stops, 0);
+  const cancelled = beginCallCapture("room", "audio");
+  assert.equal(requests[1].video, false);
+  cancelled.dispose();
+  cancelled.dispose();
+  await Promise.resolve();
+  assert.equal(stops, 1);
+  assert.equal(cancelled.take("room", "audio"), undefined);
 });

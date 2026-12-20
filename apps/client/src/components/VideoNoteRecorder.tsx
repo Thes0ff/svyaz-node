@@ -28,7 +28,7 @@ import {
 import { createPortal } from "react-dom";
 import { extensionForMime, pickVideoMime } from "../media";
 import { mediaErrorInfo, type MediaErrorInfo } from "../mediaErrors";
-import { ensureAndroidMediaPermission } from "../mediaPermission";
+import { captureMedia } from "../permissions";
 import {
   FILMSTRIP_INTERVAL_MS,
   FILMSTRIP_MAX_FRAMES,
@@ -585,7 +585,7 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
           }));
         },
         requestStream: (constraints) =>
-          navigator.mediaDevices.getUserMedia({ audio: false, video: constraints }),
+          captureMedia({ audio: false, video: constraints }),
         applyStream: async (stream, nextFacing) => {
           const media = stream as unknown as MediaStream;
           const video = videoRef.current;
@@ -654,10 +654,6 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
           throw new Error("insecure-context");
         }
         if (!navigator.mediaDevices?.getUserMedia) throw new Error("media-devices-missing");
-        // Android: the native RECORD_AUDIO / CAMERA grant has to land before the
-        // WebView answers `getUserMedia`, otherwise the first take fails.
-        await ensureAndroidMediaPermission();
-        if (cancelled) return;
         const stream = await requestCamera(facingRef.current);
         if (cancelled) {
           stream.getTracks().forEach((track) => track.stop());
@@ -1075,7 +1071,7 @@ async function requestCamera(facing: Facing): Promise<MediaStream> {
   let lastError: unknown = null;
   for (const video of candidates) {
     try {
-      return await navigator.mediaDevices.getUserMedia({ audio, video });
+      return await captureMedia({ audio, video });
     } catch (error) {
       lastError = error;
       const name = (error as { name?: string } | null)?.name ?? "";
@@ -1084,7 +1080,7 @@ async function requestCamera(facing: Facing): Promise<MediaStream> {
       }
       if (name === "NotFoundError") {
         try {
-          return await navigator.mediaDevices.getUserMedia({ audio: false, video });
+          return await captureMedia({ audio: false, video });
         } catch (videoError) {
           lastError = videoError;
           const videoName = (videoError as { name?: string } | null)?.name ?? "";

@@ -15,6 +15,8 @@ import {
   speechLabel,
 } from "../audioSettings";
 import { invoke, isTauri, listen } from "../bridge";
+import { isAndroidShell } from "../androidNative";
+import { reportPermissionError, requestAccess } from "../permissions";
 import type { AudioDevices, AudioLevel, AudioSettings } from "../types";
 import Icon from "./Icon";
 
@@ -124,6 +126,15 @@ export default function AudioSettingsCard() {
     setLevel(null);
     setTesting(true);
     try {
+      if (isAndroidShell()) {
+        const status = await requestAccess("microphone");
+        if (request !== testRequest.current) return;
+        if (status !== "granted") {
+          setTesting(false);
+          reportPermissionError("microphone", status);
+          return;
+        }
+      }
       await invoke("audio_start_mic_test", { loopback: nextLoopback });
       if (request !== testRequest.current) {
         // The user stopped the test while the device was opening.
@@ -134,7 +145,7 @@ export default function AudioSettingsCard() {
     } catch (reason) {
       if (request === testRequest.current) {
         setTesting(false);
-        setError(String(reason));
+        if (!nativeHost || !reportPermissionError("microphone", reason)) setError(String(reason));
       }
     }
   }

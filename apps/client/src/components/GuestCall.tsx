@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createSdpQueue, normalizeIceServers, parseOfferSlots, slotTransceiverIndex } from "../groupCall";
 import type { IceServerConfig } from "../types";
 import { parseNodeAddress } from "../nodeSetup.ts";
+import { captureMedia, isAccessError } from "../permissions.ts";
 
 type Participant = {
   peer_id: number;
@@ -137,14 +138,15 @@ export default function GuestCall({ base, token }: { base: string; token: string
   const startPreview = async (video: boolean) => {
     try {
       setError("");
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video });
+      const stream = await captureMedia({ audio: true, video });
       for (const track of localRef.current?.getTracks() ?? []) track.stop();
       localRef.current = stream;
       setLocalStream(stream);
       setMicOn(stream.getAudioTracks()[0]?.enabled ?? true);
       setCameraOn(stream.getVideoTracks().length > 0);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Не удалось получить доступ к микрофону или камере");
+      const reported = isAccessError(reason);
+      if (!reported) setError(reason instanceof Error ? reason.message : "Не удалось получить доступ к микрофону или камере");
     }
   };
 
@@ -153,7 +155,7 @@ export default function GuestCall({ base, token }: { base: string; token: string
     if (!room || busy || joined || wsRef.current) return;
     setBusy(true); setError("");
     try {
-      const media = localRef.current ?? await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const media = localRef.current ?? await captureMedia({ audio: true, video: false });
       localRef.current = media;
       setLocalStream(media);
       const result = await request<{ token: string; guest_id: string; room_id: string; exp: number }>(
@@ -241,7 +243,7 @@ export default function GuestCall({ base, token }: { base: string; token: string
       ws.onclose = () => { if (wsRef.current === ws) { cleanup(false); setError("Соединение с узлом закрыто"); } };
     } catch (reason) {
       cleanup(false);
-      setError(reason instanceof Error ? reason.message : "Не удалось подключиться к звонку");
+      if (!isAccessError(reason)) setError(reason instanceof Error ? reason.message : "Не удалось подключиться к звонку");
     }
   };
 
@@ -263,14 +265,14 @@ export default function GuestCall({ base, token }: { base: string; token: string
       setCameraOn(false); setLocalStream(new MediaStream(localRef.current.getTracks()));
     } else {
       try {
-        const video = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        const video = await captureMedia({ video: true, audio: false });
         const track = video.getVideoTracks()[0];
         if (!track) return;
         localRef.current.addTrack(track);
         const cameraSlot = pcRef.current?.getTransceivers()[cameraIndex.current];
         if (cameraSlot) await cameraSlot.sender.replaceTrack(track);
         setCameraOn(true); setLocalStream(new MediaStream(localRef.current.getTracks()));
-      } catch { setError("Не удалось включить камеру"); return; }
+      } catch (error) { if (!isAccessError(error)) setError("Не удалось включить камеру"); return; }
     }
     wsRef.current?.send(JSON.stringify({ type: "group_call_state", data: { chat_id: activeRoom.current, muted: null, camera_on: !cameraOn, screen_sharing: null, audio_level: null } }));
   };

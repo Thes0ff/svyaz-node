@@ -7305,19 +7305,20 @@ button.icon:hover:not(:disabled) {
 .login-form a.login-download-link:hover {
   color: var(--accent);
 }
-/* Android permissions wizard (0.1.5) */
-.perms-backdrop { z-index: 1300; align-items: center; }
+/* First run, settings and contextual permission help */
+dialog.perms-wizard::backdrop { background: var(--overlay); }
 .modal.perms-wizard {
-  width: min(440px, calc(100vw - 24px));
+  width: min(490px, calc(100vw - 24px));
+  color: inherit;
+  margin: auto;
   max-width: 100%;
-  max-height: calc(100dvh - 24px);
+  max-height: calc(100dvh - 32px - var(--safe-top, 0px) - var(--safe-bottom, 0px));
   overflow-y: auto;
   box-sizing: border-box;
   padding: 20px 18px 16px;
 }
-.perms-head { text-align: center; margin-bottom: 12px; }
-.perms-head h3 { margin: 10px 0 4px; font-size: 20px; }
-.perms-head p { margin: 0; }
+.perms-wizard > * { flex-shrink: 0; margin: 0; }
+.perms-wizard h3 { font-size: 20px; }
 .perms-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .perm-row {
   display: flex;
@@ -7328,23 +7329,16 @@ button.icon:hover:not(:disabled) {
   border-radius: 14px;
   background: var(--bg-elev-2);
 }
-.perm-icon { flex: 0 0 auto; color: var(--accent); display: inline-flex; }
 .perm-text { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
 .perm-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; }
-.perm-row .small-btn { flex: 0 0 auto; max-width: 42%; white-space: normal; }
-.perm-tick {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  border: 1.5px solid var(--icon-dim);
-  color: #fff;
-  box-sizing: border-box;
-  vertical-align: middle;
+.perm-buttons { display: grid; gap: 6px; max-width: 40%; }
+.perm-buttons:empty { display: none; }
+.perm-row .small-btn, .perms-wizard button { white-space: normal; height: auto; min-height: 36px; }
+@media (max-width: 440px) {
+  .perm-row { flex-direction: column; align-items: stretch; gap: 6px; }
+  .perm-text { flex: auto; }
+  .perm-buttons { max-width: none; }
 }
-.perm-tick.ok { background: var(--ok); border-color: var(--ok); }
 .perms-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
 .perms-actions button { width: 100%; }
 /* ---------- Support the project (0.1.6) ---------- */

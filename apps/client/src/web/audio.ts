@@ -18,6 +18,7 @@ import type {
   AudioSettings,
 } from "../types";
 import { emitEvent } from "./events";
+import { captureMedia } from "../permissions";
 
 const SETTINGS_KEY = "svyaz-node-web-audio-v1";
 const LEVEL_INTERVAL_MS = 55;
@@ -152,12 +153,12 @@ export async function startWebMicTest(loopback: boolean): Promise<void> {
 
   let stream: MediaStream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio });
+    stream = await captureMedia({ audio });
   } catch (error) {
     // An unplugged/stale id must not disable the whole test.
     if (audio.deviceId) {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
+        stream = await captureMedia({
           audio: { echoCancellation: true, noiseSuppression: current.noise_suppression },
         });
       } catch (retry) {

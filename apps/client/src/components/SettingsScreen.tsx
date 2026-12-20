@@ -52,21 +52,8 @@ import { isWindowsDesktop } from "../windowsDesktop"
 import type { PinnedNode } from "../nodeSetup";;
 import { DEFAULT_BRANDING, DEFAULT_LEGAL, PACK_PRESETS, applyPackPreset, normalizePack, presetRequiresLegal, type LegalDocs, type Pack, type FederationRule } from "../pack";
 import { stage5 } from "../stage5";
-import type { AndroidPermissionsStatus } from "../androidPermissions";
-import {
-  readAndroidMediaPermissions,
-  getNotificationStatus,
-  isNativeAndroid,
-  openAppSettings,
-  openFullScreenIntentSettings,
-  openSystemNotificationSettings,
-  requestAndroidRuntimePermissions,
-  requestIgnoreBatteryOptimizations,
-  requestNotificationPermission,
-  setBackgroundServiceEnabled,
-  showNativeTestNotification,
-  type NotificationStatus,
-} from "../native";
+import { PermissionPanel, IncomingWarning } from "./PermissionPanel";
+import { hintIncoming, reportPermissionError, requestAccess, watchForeground } from "../permissions.ts";
 
 function formatDate(ms: number | null | undefined): string {
   if (!ms) return "—";
@@ -1631,14 +1618,12 @@ export default function SettingsScreen({
   const [bioDraft, setBioDraft] = useState(me?.bio ?? "");
   const [profileBusy, setProfileBusy] = useState(false);
   const [platform, setPlatform] = useState<string>("");
-  const [notifyStatus, setNotifyStatus] = useState<NotificationStatus | null>(null);
-  const [mediaPerms, setMediaPerms] = useState<AndroidPermissionsStatus | null>(null);
-  const [backgroundEnabled, setBackgroundEnabled] = useState(true);
   const [closeToTray, setCloseToTray] = useState(true);
   const [coldTray, setColdTray] = useState(true);
   const [autostart, setAutostart] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
-  const [notifyError, setNotifyError] = useState<string | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [testInfo, setTestInfo] = useState("");
   const [webPush, setWebPush] = useState<WebPushState | null>(null);
   const [webPushBusy, setWebPushBusy] = useState(false);
   const [webPushError, setWebPushError] = useState<string | null>(null);
@@ -1649,7 +1634,6 @@ export default function SettingsScreen({
     subscribed: boolean;
     serverEnabled: boolean | null;
   } | null>(null);
-  const [testInfo, setTestInfo] = useState<string | null>(null);
   // The cache limit is persisted asynchronously (`set_cache_limit` → stats), so
   // a controlled slider bound straight to `stats.limit_bytes` snaps back to the
   // previous option between the drag event and the round trip. Keep the option
@@ -1669,26 +1653,9 @@ export default function SettingsScreen({
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
   }, []);
 
-  const refreshNotifyStatus = useCallback(async () => {
-    setNotifyStatus(await getNotificationStatus().catch(() => null));
-    setMediaPerms(await readAndroidMediaPermissions());
-  }, []);
-
   useEffect(() => {
     void invoke<string>("current_platform")
-      .then((value) => {
-        setPlatform(value);
-        if (value === "web") {
-          void invoke<WebPushState>("web_push_state")
-            .then(setWebPush)
-            .catch(() => undefined);
-          void refreshWebPushDiag();
-        }
-      })
-      .catch(() => undefined);
-    void refreshNotifyStatus();
-    void invoke<string | null>("get_setting", { key: "background_service_enabled" })
-      .then((value) => setBackgroundEnabled(value !== "0"))
+      .then(setPlatform)
       .catch(() => undefined);
     void invoke<string | null>("get_setting", { key: "close_to_tray" })
       .then((value) => setCloseToTray(value !== "0"))
@@ -1701,26 +1668,42 @@ export default function SettingsScreen({
     void invoke<boolean>("get_autostart_enabled")
       .then(setAutostart)
       .catch(() => undefined);
-    const onFocus = () => void refreshNotifyStatus();
-    window.addEventListener("focus", onFocus);
-    window.addEventListener("svyaz-node-android-resume", onFocus);
-    document.addEventListener("visibilitychange", onFocus);
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      window.removeEventListener("svyaz-node-android-resume", onFocus);
-      document.removeEventListener("visibilitychange", onFocus);
-    };
-  }, [refreshNotifyStatus]);
+  }, []);
 
-  async function enableNotifications() {
-    setNotifyError(null);
+  useEffect(() => {
+    if (platform !== "web") return;
+    const refresh = () => {
+      void invoke<WebPushState>("web_push_state").then(setWebPush).catch(() => undefined);
+      void refreshWebPushDiag();
+    };
+    refresh();
+    const stop = watchForeground(refresh);
+    window.addEventListener("svyaz-node-push-changed", refresh);
+    return () => {
+      stop();
+      window.removeEventListener("svyaz-node-push-changed", refresh);
+    };
+  }, [platform]);
+
+  async function sendTestNotification() {
+    setSettingsError(null);
+    setTestInfo("");
     try {
-      const status = await requestNotificationPermission();
-      if (status === "denied") openSystemNotificationSettings();
-      await refreshNotifyStatus();
-      if (status === "granted" && isNativeAndroid()) setBackgroundServiceEnabled(true);
-    } catch (err) {
-      setNotifyError(errorMessage(err));
+      if (await requestAccess("notifications") !== "granted") {
+        reportPermissionError("notifications", "denied");
+        return;
+      }
+      if (platform === "web") {
+        await invoke("web_push_resync");
+        await invoke("web_push_test");
+        await refreshWebPushDiag();
+      } else {
+        hintIncoming();
+        await invoke("notify", { title: "Связь", body: "Тестовое уведомление" });
+      }
+      setTestInfo("Тестовое уведомление отправлено. Если вы его не видите, проверьте настройки системы.");
+    } catch (error) {
+      setSettingsError(errorMessage(error));
     }
   }
 
@@ -1728,27 +1711,17 @@ export default function SettingsScreen({
     setWebPushDiag(await invoke<NonNullable<typeof webPushDiag>>("web_push_diagnostics").catch(() => null));
   }
 
-  async function sendTestNotification() {
-    setTestInfo(null);
-    setNotifyError(null);
-    try {
-      if (platform === "web") {
-        await invoke("web_push_resync").catch(() => undefined);
-        await invoke("web_push_test");
-        await refreshWebPushDiag();
-      } else if (!showNativeTestNotification()) {
-        await invoke("notify", { title: "Связь", body: "Тестовое уведомление: всё работает" });
-      }
-      setTestInfo("Тестовое уведомление отправлено. Если вы его не видите — проверьте настройки системы.");
-    } catch (err) {
-      setNotifyError(errorMessage(err));
-    }
-  }
-
   async function toggleWebPush() {
     setWebPushBusy(true);
     setWebPushError(null);
     try {
+      if (webPush?.status !== "subscribed") {
+        const status = await requestAccess("notifications");
+        if (status !== "granted") {
+          reportPermissionError("notifications", "denied");
+          return;
+        }
+      }
       const next = await invoke<WebPushState>(
         webPush?.status === "subscribed" ? "disable_web_push" : "enable_web_push",
       );
@@ -1762,7 +1735,7 @@ export default function SettingsScreen({
   }
 
   async function toggleAutostart(next: boolean) {
-    setNotifyError(null);
+    setSettingsError(null);
     setAutostartBusy(true);
     try {
       // The command returns the state the registry actually holds, not the
@@ -1770,7 +1743,7 @@ export default function SettingsScreen({
       const effective = await invoke<boolean>("set_autostart_enabled", { enabled: next });
       setAutostart(effective);
     } catch (err) {
-      setNotifyError(`Не удалось изменить автозапуск: ${errorMessage(err)}`);
+      setSettingsError(`Не удалось изменить автозапуск: ${errorMessage(err)}`);
     } finally {
       setAutostartBusy(false);
     }
@@ -1977,7 +1950,10 @@ export default function SettingsScreen({
             role="switch"
             aria-checked={notifySound}
             className={`switch ${notifySound ? "on" : ""}`}
-            onClick={() => onNotify(!notifySound)}
+            onClick={() => {
+              if (!notifySound) hintIncoming();
+              onNotify(!notifySound);
+            }}
           >
             <span className="switch-knob" />
           </button>
@@ -2025,38 +2001,9 @@ export default function SettingsScreen({
       <h3 className="section-title">Приватность</h3>
       <DirectoryPrivacyCard />
 
+      <PermissionPanel />
       <h3 className="section-title">Уведомления</h3>
       <div className="card">
-        <div className="settings-row">
-          <div>
-            <div className="setting-title">Системные уведомления</div>
-            <div className="muted small">
-              {notifyStatus?.permission === "granted"
-                ? "Уведомления включены"
-                : notifyStatus
-                  ? "Уведомления отключены в системе"
-                  : "Проверяем…"}
-            </div>
-          </div>
-          {notifyStatus?.permission === "prompt" ? (
-            <button
-              type="button"
-              className="primary small-btn"
-              onClick={() => void enableNotifications()}
-            >
-              Включить
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="ghost small-btn"
-              onClick={openSystemNotificationSettings}
-            >
-              Открыть настройки системы
-            </button>
-          )}
-        </div>
-
         {platform === "web" && (
           <div className="settings-row">
             <div>
@@ -2113,114 +2060,11 @@ export default function SettingsScreen({
 
         {(platform === "web" || platform === "android") && (
           <div className="settings-row">
-            <div>
-              <div className="setting-title">Проверка уведомлений</div>
-              <div className="muted small">
-                {testInfo ?? "Покажет тестовое уведомление на этом устройстве."}
-              </div>
-            </div>
-            <button
-              type="button"
-              className="ghost small-btn"
-              onClick={() => void sendTestNotification()}
-            >
+            <div className="muted small">{testInfo || "Проверка уведомлений на этом устройстве"}</div>
+            <button type="button" className="ghost small-btn" onClick={() => void sendTestNotification()}>
               Отправить тестовое уведомление
             </button>
           </div>
-        )}
-
-        {platform === "android" && (
-          <>
-            <div className="settings-row">
-              <div>
-                <div className="setting-title">Звонки на весь экран поверх блокировки</div>
-                <div className="muted small">
-                  {notifyStatus?.fullScreenIntent !== false
-                    ? "Разрешено: входящий звонок откроется на весь экран."
-                    : "Не разрешено: звонок придёт только уведомлением в шторке."}
-                </div>
-              </div>
-              {notifyStatus?.fullScreenIntent === false && (
-                <button
-                  type="button"
-                  className="primary small-btn"
-                  onClick={openFullScreenIntentSettings}
-                >
-                  Разрешить
-                </button>
-              )}
-            </div>
-            <div className="settings-row">
-              <div>
-                <div className="setting-title">Работа в фоне (батарея)</div>
-                <div className="muted small">
-                  {notifyStatus?.batteryUnrestricted
-                    ? "Система не ограничивает работу приложения."
-                    : "Система может останавливать приложение, чтобы экономить заряд."}
-                </div>
-              </div>
-              {!notifyStatus?.batteryUnrestricted && (
-                <button
-                  type="button"
-                  className="primary small-btn"
-                  onClick={requestIgnoreBatteryOptimizations}
-                >
-                  Разрешить в фоне
-                </button>
-              )}
-            </div>
-            <div className="settings-row">
-              <div>
-                <div className="setting-title">Микрофон и камера</div>
-                <div className="muted small">
-                  {mediaPerms === null || (mediaPerms.microphone && mediaPerms.camera)
-                    ? "Разрешено: голосовые, кружки и звонки работают."
-                    : "Не разрешено: звонки и запись голосовых не заработают."}
-                </div>
-              </div>
-              {mediaPerms && !(mediaPerms.microphone && mediaPerms.camera) && (
-                <button
-                  type="button"
-                  className="primary small-btn"
-                  onClick={() =>
-                    void requestAndroidRuntimePermissions().then((next) => {
-                      setMediaPerms(next);
-                      if (!(next.microphone && next.camera)) openAppSettings();
-                      void refreshNotifyStatus();
-                    })
-                  }
-                >
-                  Разрешить
-                </button>
-              )}
-            </div>
-            <div className="settings-row">
-              <div>
-                <div className="setting-title">Держать связь в фоне</div>
-                <div className="muted small">
-                  Тихая строка в шторке: сообщения и звонки приходят, пока приложение
-                  свёрнуто.
-                </div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={backgroundEnabled}
-                className={`switch ${backgroundEnabled ? "on" : ""}`}
-                onClick={() => {
-                  const next = !backgroundEnabled;
-                  setBackgroundEnabled(next);
-                  setBackgroundServiceEnabled(next);
-                  void invoke("set_setting", {
-                    key: "background_service_enabled",
-                    value: next ? "1" : "0",
-                  }).catch(() => undefined);
-                }}
-              >
-                <span className="switch-knob" />
-              </button>
-            </div>
-          </>
         )}
 
         {isWindowsDesktop(platform) && (
@@ -2314,7 +2158,7 @@ export default function SettingsScreen({
           </>
         )}
 
-        {notifyError && <div className="login-error">{notifyError}</div>}
+        {settingsError && <div className="login-error">{settingsError}</div>}
       </div>
 
       <h3 className="section-title">Хранилище и кэш</h3>
@@ -2369,6 +2213,7 @@ export default function SettingsScreen({
       </div>
 
       <h3 className="section-title">Звонки</h3>
+      <IncomingWarning />
       <div className="card">
         <div className="setting-title call-card-title">
           <span className="icon-badge kind-call">

@@ -6,6 +6,8 @@
 
 import { diag } from "../diagnostics";
 import { engine } from "./commands";
+import { isIos, isStandalone, notificationAccess } from "../permissions";
+export { isIos, isStandalone };
 
 const SUBSCRIPTION_KEY = "svyaz-node-push-subscription";
 
@@ -17,16 +19,6 @@ export interface PushState {
   iosNeedsInstall: boolean;
   /** True when the page is running as an installed app. */
   standalone: boolean;
-}
-
-export function isIos(): boolean {
-  const ua = navigator.userAgent;
-  return /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
-}
-
-export function isStandalone(): boolean {
-  const iosStandalone = (navigator as unknown as { standalone?: boolean }).standalone === true;
-  return iosStandalone || window.matchMedia("(display-mode: standalone)").matches;
 }
 
 function urlBase64ToBytes(value: string): Uint8Array {
@@ -105,7 +97,7 @@ async function enableWebPushInner(): Promise<PushState> {
       "На iPhone уведомления работают только в установленном приложении: «Поделиться» → «На экран «Домой»»",
     );
   }
-  const permission = await Notification.requestPermission();
+  const permission = await notificationAccess(true);
   diag.info("push", "notification permission result", { permission });
   if (permission !== "granted") {
     return webPushState();
