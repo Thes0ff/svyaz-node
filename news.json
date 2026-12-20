@@ -35,9 +35,18 @@
       "revision": 1,
       "server_version": "0.6.8",
       "title": "Связь 0.6.8 — разрешения и звонки на Android"
+    },
+    {
+      "body": "Вышла версия 0.6.9: сервер хранит сессионные токены как SHA-256 (существующие сессии мигрируют автоматически), WebSocket (включая QUIC и PWA) переведён на первый кадр Bearer <token>, а старый /ws?token=... возвращает 401 — обновляйте сервер и клиенты вместе. Независимая лента обновлений проверяет подпись SHA256SUMS.txt.sig и SHA-256, групповые чаты блокируют отправку без доступного E2E-ключа хотя бы у одного участника; обновлены vite, serde и serde_json.",
+      "id": "2026-12-20-v069",
+      "kind": "release",
+      "published_at": 1797794274838,
+      "revision": 1,
+      "server_version": "0.6.9",
+      "title": "Связь 0.6.9 — защита сессий, обновлений и групповых чатов"
     }
   ],
   "schema": 1,
-  "signature": "HxpHFN3M7zzaPrFBZ3EJs82K2bMkhaGqth+Rj3PIVdmLpj5yOFcPuzDx/rHTozLO+PKSxTe5vCJX4lnrWUpRDg==",
+  "signature": "qzMu5TBfKvzCIbh44PBCRHsyramaYpypiNpxO1vx0lMTMwVySVIu71l6LWrXIkUOS1hsFO6QtQ5X8RmnuPtpBQ==",
   "supporters": []
 }
