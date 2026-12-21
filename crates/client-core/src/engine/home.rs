@@ -2,7 +2,7 @@
 use super::*;
 use crate::lan::{verify_trusted_node, LanDiscovery, Multicast, SavedAddress, TrustedNode};
 use messeger_crypto::valid_node_frame;
-use messeger_shared::CompatibilityStatus;
+use messeger_shared::{CompatibilityStatus, LanSession};
 use tokio_tungstenite::tungstenite::Message;
 
 pub(super) fn eligible(state: ConnectionState, attempt: u32) -> bool {
@@ -108,8 +108,7 @@ impl Engine {
 
 struct Session {
     ws: HttpsWs,
-    nonce: String,
-    challenge: String,
+    scope: LanSession,
     node: TrustedNode,
 }
 
@@ -134,39 +133,29 @@ impl Session {
         let nonce = uuid::Uuid::new_v4().to_string();
         ws.send(Message::Text(nonce.clone())).await.ok()?;
         let (challenge, sig) = pair(&mut ws).await?;
-        if uuid::Uuid::parse_str(&challenge).is_err()
+        if uuid::Uuid::parse_str(&challenge).ok()?.get_version_num() != 4
             || !valid_node_frame(
                 &node.public_key,
-                &format!("svyaz-lan-hello-v1|{nonce}|{challenge}"),
+                &LanSession::hello(&node.node_id, &nonce, &challenge),
                 &sig,
             )
         {
             return None;
         }
-        let proof = root.sign_bytes(
-            format!(
-                "svyaz-lan-login-v1|{}|{nonce}|{challenge}|{user}",
-                node.node_id
-            )
-            .as_bytes(),
-        );
+        let scope = LanSession::new(&node.node_id, &nonce, &challenge, user);
+        let proof = root.sign_bytes(scope.login().as_bytes());
         ws.send(Message::Text(serde_json::to_string(&(user, proof)).ok()?))
             .await
             .ok()?;
         let (ready, sig) = pair(&mut ws).await?;
         if ready != "ready"
-            || !valid_node_frame(
-                &node.public_key,
-                &format!("svyaz-lan-frame-v1|{nonce}|ready"),
-                &sig,
-            )
+            || !valid_node_frame(&node.public_key, &scope.from_node(0, "ready"), &sig)
         {
             return None;
         }
         Some(Self {
             ws,
-            nonce,
-            challenge,
+            scope,
             node: node.clone(),
         })
     }
@@ -247,6 +236,7 @@ impl WsWorker {
         let mut sent = HashSet::new();
         let mut replay = tokio::time::Instant::now();
         let mut last = tokio::time::Instant::now();
+        let (mut outgoing, mut incoming) = (0u64, 0u64);
         loop {
             tokio::select! {
                 socket = &mut primary => return Some(socket),
@@ -260,7 +250,9 @@ impl WsWorker {
                     }
                     for (id, raw) in self.db.lan_queue(&session.node.root).ok()? {
                         if sent.contains(&id) { continue; }
-                        let input = format!("svyaz-lan-send-v1|{}|{}|{}|{raw}", session.node.node_id, session.nonce, session.challenge);
+                        if SendTextRequest::lan_text(&raw).is_none() { continue; }
+                        outgoing = outgoing.checked_add(1)?;
+                        let input = session.scope.from_client(outgoing, &raw);
                         let sig = self.root.sign_bytes(input.as_bytes());
                         let frame = Message::Text(serde_json::to_string(&(raw, sig)).ok()?);
                         tokio::time::timeout(Duration::from_secs(4), session.ws.send(frame)).await.ok()?.ok()?;
@@ -272,7 +264,8 @@ impl WsWorker {
                     match frame?.ok()? {
                         Message::Text(raw) => {
                             let (payload, sig): (String, String) = serde_json::from_str(&raw).ok()?;
-                            let input = format!("svyaz-lan-frame-v1|{}|{payload}", session.nonce);
+                            incoming = incoming.checked_add(1)?;
+                            let input = session.scope.from_node(incoming, &payload);
                             if !valid_node_frame(&session.node.public_key, &input, &sig) { return None; }
                             let _ = self.receive_home(&payload);
                         }
@@ -286,7 +279,7 @@ impl WsWorker {
 
     fn receive_home(&self, payload: &str) -> Option<()> {
         let (sender, raw): (String, String) = serde_json::from_str(payload).ok()?;
-        let req: SendTextRequest = serde_json::from_str(&raw).ok()?;
+        let req = SendTextRequest::lan_text(&raw)?;
         let chat = self.db.chat(&req.chat_id).ok()??;
         if chat.kind != "direct"
             || chat.peer_node_id.is_some()
@@ -340,7 +333,7 @@ impl WsWorker {
                     break;
                 }
                 for (id, raw) in queue {
-                    let Ok(req) = serde_json::from_str::<SendTextRequest>(&raw) else {
+                    let Some(req) = SendTextRequest::lan_text(&raw) else {
                         continue;
                     };
                     let Ok(resp) = http

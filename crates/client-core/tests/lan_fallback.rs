@@ -1,3 +1,4 @@
+use futures_util::{SinkExt, StreamExt};
 use messeger_client_core::{lan::verify_trusted_node, Engine, EngineConfig};
 use messeger_server::{api::default_test_config, spawn_test_server};
 use std::{
@@ -10,6 +11,80 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn challenge(
+    url: &str,
+    nonce: &str,
+    info: &messeger_shared::NodeInfoResponse,
+) -> (Socket, String) {
+    let (mut ws, _) = connect_async(url).await.unwrap();
+    ws.send(Message::Text(nonce.into())).await.unwrap();
+    let hello = ws.next().await.unwrap().unwrap();
+    let (challenge, sig): (String, String) =
+        serde_json::from_str(hello.to_text().unwrap()).unwrap();
+    assert!(messeger_crypto::valid_node_frame(
+        &info.public_key,
+        &format!("svyaz-lan-hello-v2|{}|{nonce}|{challenge}", info.node_id),
+        &sig
+    ));
+    (ws, challenge)
+}
+
+async fn rejected(ws: &mut Socket) {
+    let frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .unwrap();
+    assert!(matches!(
+        frame,
+        None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+    ));
+}
+
+async fn observer_login(
+    e: &Engine,
+    addr: SocketAddr,
+    info: &messeger_shared::NodeInfoResponse,
+) -> (Socket, String) {
+    let url = format!("ws://{addr}/api/lan/ws");
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let user = e.current_user().unwrap().id;
+    let proof = |scope: &str| {
+        Message::Text(
+            serde_json::to_string(&(
+                &user,
+                e.identity_root()
+                    .sign_bytes(format!("svyaz-lan-login-v2|{scope}").as_bytes()),
+            ))
+            .unwrap(),
+        )
+    };
+    let (mut ws, first) = challenge(&url, &nonce, info).await;
+    let scope = format!("{}|{nonce}|{first}|{user}", info.node_id);
+    let login = proof(&scope);
+    ws.send(login.clone()).await.unwrap();
+    let ready = ws.next().await.unwrap().unwrap();
+    let (payload, sig): (String, String) = serde_json::from_str(ready.to_text().unwrap()).unwrap();
+    assert_eq!(payload, "ready");
+    assert!(messeger_crypto::valid_node_frame(
+        &info.public_key,
+        &format!("svyaz-lan-frame-v2|{scope}|0|ready"),
+        &sig
+    ));
+    let (mut replay, second) = challenge(&url, &nonce, info).await;
+    assert_ne!(first, second);
+    replay.send(login).await.unwrap();
+    rejected(&mut replay).await;
+    let (mut wrong, third) = challenge(&url, &nonce, info).await;
+    wrong
+        .send(proof(&format!("other-node|{nonce}|{third}|{user}")))
+        .await
+        .unwrap();
+    rejected(&mut wrong).await;
+    (ws, scope)
+}
 
 async fn headers(client: &mut TcpStream) -> String {
     let mut bytes = Vec::new();
@@ -182,6 +257,7 @@ async fn lan_round_trip() {
     let (home, _) = spawn_test_server(default_test_config(dir.path().join("home")))
         .await
         .unwrap();
+    let address = home;
     let (home, observed) = observe(home).await;
     let info = verify_trusted_node(&home, None).await.unwrap();
     for e in [&a, &b] {
@@ -193,6 +269,7 @@ async fn lan_round_trip() {
     online.send(false).unwrap();
     until("LAN", || both("lan_fallback")).await;
     assert_eq!(observed.load(Ordering::SeqCst), 2);
+    let (mut observer, scope) = observer_login(&a, address, &info).await;
     let sent = a.send_text(&chat.id, "local only", None).await.unwrap();
     until("incoming", || b.message(&sent.id).unwrap().is_some()).await;
     assert_eq!(
@@ -206,6 +283,40 @@ async fn lan_round_trip() {
             .len(),
         1
     );
+    let frame = tokio::time::timeout(Duration::from_secs(3), observer.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = frame.to_text().unwrap();
+    assert!(!text.contains("local only") && !text.contains("Bearer "));
+    let (payload, _): (String, String) = serde_json::from_str(text).unwrap();
+    let (_, raw): (String, String) = serde_json::from_str(&payload).unwrap();
+    let req: messeger_shared::SendTextRequest = serde_json::from_str(&raw).unwrap();
+    assert!(req.body.is_empty() && req.envelope.is_some());
+    let mut unsafe_request = req.clone();
+    unsafe_request.body = "must never leave the device".into();
+    assert!(messeger_shared::SendTextRequest::lan_text(
+        &serde_json::to_string(&unsafe_request).unwrap()
+    )
+    .is_none());
+    unsafe_request.body.clear();
+    unsafe_request.envelope = None;
+    assert!(messeger_shared::SendTextRequest::lan_text(
+        &serde_json::to_string(&unsafe_request).unwrap()
+    )
+    .is_none());
+    let mut extra = serde_json::to_value(&req).unwrap();
+    extra["unexpected"] = "not allowed".into();
+    assert!(messeger_shared::SendTextRequest::lan_text(&extra.to_string()).is_none());
+    let signature = a
+        .identity_root()
+        .sign_bytes(format!("svyaz-lan-send-v2|{scope}|1|{raw}").as_bytes());
+    let duplicate = Message::Text(serde_json::to_string(&(raw, signature)).unwrap());
+    observer.send(duplicate.clone()).await.unwrap();
+    assert!(observer.next().await.unwrap().unwrap().is_text());
+    observer.send(duplicate).await.unwrap();
+    rejected(&mut observer).await;
     online.send(true).unwrap();
     until("return", || {
         both("primary")

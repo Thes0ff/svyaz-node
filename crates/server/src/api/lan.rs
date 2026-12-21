@@ -9,7 +9,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
-use messeger_shared::SendTextRequest;
+use messeger_shared::{LanSession, SendTextRequest};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
@@ -45,7 +45,12 @@ fn allowlist(raw: &str) -> Option<HashMap<String, AllowUser>> {
     let mut keys = HashSet::new();
     for entry in raw.split(',') {
         let (id, encoded) = entry.split_once(':')?;
-        if id.is_empty() || id.len() > 128 || id.trim() != id || encoded.is_empty() {
+        if id.is_empty()
+            || id.len() > 128
+            || id.contains('|')
+            || id.trim() != id
+            || encoded.is_empty()
+        {
             return None;
         }
         let bytes = STANDARD.decode(encoded).ok()?;
@@ -125,7 +130,8 @@ async fn session(
         return;
     }
     let challenge = Uuid::new_v4().to_string();
-    let hello = format!("svyaz-lan-hello-v1|{nonce}|{challenge}");
+    let node_id = state.node.node_id();
+    let hello = LanSession::hello(&node_id, &nonce, &challenge);
     let Ok(hello_frame) = serde_json::to_string(&(challenge.clone(), state.node.sign(&hello)))
     else {
         return;
@@ -150,16 +156,13 @@ async fn session(
     let Some(user) = users.get(&user_id) else {
         return;
     };
-    let login_payload = format!(
-        "svyaz-lan-login-v1|{}|{nonce}|{challenge}|{user_id}",
-        state.node.node_id()
-    );
-    if !verify(&user.key, &login_payload, &signature) {
+    let scope = LanSession::new(&node_id, &nonce, &challenge, &user_id);
+    if !verify(&user.key, &scope.login(), &signature) {
         return;
     }
 
     let (tx, mut rx) = broadcast::channel(QUEUE_SIZE);
-    let node_id = state.node.node_id();
+    let (mut incoming, mut outgoing) = (0u64, 0u64);
     let subscription_id = Uuid::new_v4();
     if let Ok(mut map) = clients().lock() {
         map.entry((node_id.clone(), user_id.clone()))
@@ -168,8 +171,7 @@ async fn session(
     } else {
         return;
     }
-    let ready_payload = "ready".to_owned();
-    if send_signed(&mut socket, &state, &nonce, &ready_payload)
+    if send_signed(&mut socket, &state, &scope, 0, "ready")
         .await
         .is_err()
     {
@@ -180,8 +182,8 @@ async fn session(
     ping.tick().await;
     loop {
         tokio::select! {
-            incoming = socket.recv() => {
-                let Some(Ok(message)) = incoming else { break };
+            frame = socket.recv() => {
+                let Some(Ok(message)) = frame else { break };
                 let text = match message {
                     Message::Text(text) => text,
                     Message::Pong(_) => continue,
@@ -189,7 +191,9 @@ async fn session(
                     _ => break,
                 };
                 if text.len() > MAX_FRAME { break; }
-                let Some((req, request)) = process_send(text.as_str(), user, &state, &nonce, &challenge) else { break };
+                let Some(next) = incoming.checked_add(1) else { break };
+                let Some((req, request)) = process_send(text.as_str(), user, &scope, next) else { break };
+                incoming = next;
                 let Ok(payload) = serde_json::to_string(&(&user.id, request)) else { break };
                 fanout(&req, &node_id, payload);
             }
@@ -199,7 +203,9 @@ async fn session(
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
-                if send_signed(&mut socket, &state, &nonce, &payload).await.is_err() { break; }
+                let Some(next) = outgoing.checked_add(1) else { break };
+                if send_signed(&mut socket, &state, &scope, next, &payload).await.is_err() { break; }
+                outgoing = next;
             }
             _ = ping.tick() => {
                 if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
@@ -212,34 +218,35 @@ async fn session(
 fn process_send(
     frame: &str,
     user: &AllowUser,
-    state: &crate::AppState,
-    nonce: &str,
-    challenge: &str,
+    scope: &LanSession,
+    sequence: u64,
 ) -> Option<(SendTextRequest, String)> {
     let (request, signature): (String, String) = serde_json::from_str(frame).ok()?;
     if request.len() > MAX_FRAME {
         return None;
     }
-    let signed = format!(
-        "svyaz-lan-send-v1|{}|{nonce}|{challenge}|{request}",
-        state.node.node_id()
-    );
+    let signed = scope.from_client(sequence, &request);
     if !verify(&user.key, &signed, &signature) {
         return None;
     }
-    let req: SendTextRequest = serde_json::from_str(&request).ok()?;
-    if !req.body.is_empty() || !req.client_id.as_deref().is_some_and(uuid_v4) {
+    let req = SendTextRequest::lan_text(&request)?;
+    if !req.client_id.as_deref().is_some_and(uuid_v4) {
         return None;
     }
     let envelope = req.envelope.as_ref()?;
-    if envelope.wrapped_keys.is_empty() || envelope.wrapped_keys.len() > 256 {
+    let sized = |s: &str, n: usize| STANDARD.decode(s).is_ok_and(|bytes| bytes.len() == n);
+    if !sized(&envelope.ephemeral_public, 32)
+        || !sized(&envelope.nonce, 24)
+        || STANDARD.decode(&envelope.ciphertext).ok()?.len() <= 16
+    {
         return None;
     }
-    if envelope
-        .wrapped_keys
-        .iter()
-        .any(|key| key.user_id.is_empty() || key.user_id.len() > 128)
-    {
+    if envelope.wrapped_keys.iter().any(|key| {
+        key.user_id.is_empty()
+            || key.user_id.len() > 128
+            || !sized(&key.wrapped_key, 48)
+            || !sized(&key.key_nonce, 24)
+    }) {
         return None;
     }
     Some((req, request))
@@ -267,12 +274,11 @@ fn fanout(req: &SendTextRequest, node_id: &str, payload: String) {
 async fn send_signed(
     socket: &mut WebSocket,
     state: &crate::AppState,
-    nonce: &str,
+    scope: &LanSession,
+    sequence: u64,
     payload: &str,
 ) -> Result<(), ()> {
-    let signature = state
-        .node
-        .sign(&format!("svyaz-lan-frame-v1|{nonce}|{payload}"));
+    let signature = state.node.sign(&scope.from_node(sequence, payload));
     let frame = serde_json::to_string(&(payload, signature)).map_err(|_| ())?;
     socket
         .send(Message::Text(frame.into()))
@@ -317,7 +323,7 @@ mod tests {
     #[test]
     fn root_signature_verification_rejects_tampering() {
         let key = SigningKey::from_bytes(&[3; 32]);
-        let message = "svyaz-lan-login-v1|node|nonce|challenge|user";
+        let message = "svyaz-lan-login-v2|node|nonce|challenge|user";
         let signature = STANDARD.encode(key.sign(message.as_bytes()).to_bytes());
         assert!(verify(&key.verifying_key(), message, &signature));
         assert!(!verify(&key.verifying_key(), "changed", &signature));

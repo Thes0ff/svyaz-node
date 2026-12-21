@@ -1800,6 +1800,32 @@ pub struct ServerInfoResponse {
 }
 
 pub const WS_AUTH_FIRST_FRAME: &str = "first_frame";
+
+/// Signed context for the separate LAN socket. Both peers generate a fresh
+/// UUID v4 per connection. Ordered WS delivery makes counters implicit.
+pub struct LanSession(String);
+
+impl LanSession {
+    pub fn hello(node_id: &str, nonce: &str, challenge: &str) -> String {
+        format!("svyaz-lan-hello-v2|{node_id}|{nonce}|{challenge}")
+    }
+
+    pub fn new(node_id: &str, nonce: &str, challenge: &str, user: &str) -> Self {
+        Self(format!("{node_id}|{nonce}|{challenge}|{user}"))
+    }
+
+    pub fn login(&self) -> String {
+        format!("svyaz-lan-login-v2|{}", self.0)
+    }
+
+    pub fn from_client(&self, sequence: u64, request: &str) -> String {
+        format!("svyaz-lan-send-v2|{}|{sequence}|{request}", self.0)
+    }
+
+    pub fn from_node(&self, sequence: u64, payload: &str) -> String {
+        format!("svyaz-lan-frame-v2|{}|{sequence}|{payload}", self.0)
+    }
+}
 pub const MIN_WS_CLIENT_VERSION: &str = "0.6.9";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2531,6 +2557,27 @@ pub struct SendTextRequest {
     /// Comment of a channel feed post. `None` posts top-level into the chat.
     #[serde(default)]
     pub thread_root_id: Option<String>,
+}
+
+impl SendTextRequest {
+    /// Only canonical, encrypted text may leave the LAN outbox or be relayed.
+    /// Reject extra fields instead of passing opaque user-supplied JSON on.
+    pub fn lan_text(raw: &str) -> Option<Self> {
+        let req: Self = serde_json::from_str(raw).ok()?;
+        let env = req.envelope.as_ref()?;
+        if !req.body.is_empty()
+            || req.kind != Some(MessageKind::Text)
+            || req.thread_root_id.is_some()
+            || env.e2e_version != E2E_VERSION
+            || env.ciphertext.is_empty()
+            || env.wrapped_keys.is_empty()
+            || env.wrapped_keys.len() > 256
+            || serde_json::to_string(&req).ok()? != raw
+        {
+            return None;
+        }
+        Some(req)
+    }
 }
 
 /// `PATCH /api/chats/:id/channel` — toggle the news-channel flags. Only the
