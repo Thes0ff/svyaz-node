@@ -142,6 +142,9 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return engine.restoreSession();
     case "connection_state":
       return engine.connectionState();
+    case "ble_status":
+    case "ble_set_enabled":
+      return { state: "unsupported", peers: 0 };
     case "connection_route":
       return engine.connectionState() === "connected" ? "primary" : "offline";
     case "lan_settings":

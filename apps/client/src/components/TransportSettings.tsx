@@ -3,7 +3,10 @@ import { invoke, isTauri, listen } from "../bridge";
 import type { EngineEvent, ProfileInfo, TransportMode, TransportSettings } from "../types";
 import Icon from "./Icon";
 import LanDevicePairing from "./LanDevicePairing";
+import { isAndroidShell } from "../androidNative";
 import {
+  bleLabel,
+  type BleStatus,
   TRANSPORT_MODE_OPTIONS,
   connectionDot,
   transportHint,
@@ -84,6 +87,7 @@ export default function TransportSettingsCard() {
   return (
     <>
       <h3 className="section-title">Сеть и транспорт</h3>
+      <BluetoothSettings />
       {native && <HomeNodeSettings />}
       <div className="card transport-card">
         {body === "web-note" ? (
@@ -150,6 +154,46 @@ type HomeSettings = {
   nodes: { node_id: string; name: string; base_url: string; enabled: boolean }[];
 };
 type HomeProof = { node_name: string; fingerprint: string; public_key: string };
+
+function BluetoothSettings() {
+  const android = isAndroidShell();
+  const [status, setStatus] = useState<BleStatus>({ state: "disabled", peers: 0 });
+  const [busy, setBusy] = useState(false);
+  const active = status.state === "scanning" || status.state === "connected";
+  useEffect(() => {
+    if (!android || busy) return;
+    let disposed = false;
+    const refresh = () => void invoke<BleStatus>("ble_status")
+      .then(value => { if (!disposed) setStatus(value); })
+      .catch(() => { if (!disposed) setStatus({ state: "error", peers: 0 }); });
+    refresh();
+    const timer = active ? window.setInterval(refresh, 2000) : undefined;
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, [android, active, busy]);
+
+  async function toggle() {
+    setBusy(true);
+    try { setStatus(await invoke<BleStatus>("ble_set_enabled", { enabled: !active })); }
+    catch { setStatus({ state: "error", peers: 0 }); }
+    finally { setBusy(false); }
+  }
+
+  return <div className="card transport-card">
+    <label className="settings-row">
+      <span className="setting-title">Офлайн-режим по Bluetooth (экспериментально)</span>
+      {android && <input type="checkbox" role="switch" checked={active}
+        disabled={busy || status.state === "unsupported"} onChange={toggle} />}
+    </label>
+    <div className="muted small" role="status">
+      {android ? bleLabel(status) : "Доступен только на Android"}
+    </div>
+    {android && <div className="muted small">
+      Только зашифрованный текст. Телефон также пересылает зашифрованные сообщения других людей рядом.
+      До полёта включите режим на обоих телефонах и откройте личный чат при наличии сети.
+      В режиме полёта снова включите Bluetooth, если авиакомпания разрешает.
+    </div>}
+  </div>;
+}
 
 function HomeNodeSettings() {
   const [settings, setSettings] = useState<HomeSettings>();

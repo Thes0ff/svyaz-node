@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import {
   TRANSPORT_MODE_OPTIONS,
   activeTransportLabel,
+  bleLabel,
   connectionDot,
   formatRtt,
   transportHint,
@@ -23,6 +24,15 @@ import {
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const settings = readFileSync(join(root, "src/components/SettingsScreen.tsx"), "utf8");
 const commands = readFileSync(join(root, "src/web/commands.ts"), "utf8");
+
+test("BLE: nearby count, recovery states and inert web commands", () => {
+  assert.equal(bleLabel({state: "connected", peers: 3}), "На связи по Bluetooth (3 рядом)");
+  for (const [state, expected] of Object.entries({ disabled: /выключен/i, bluetooth_off: /включите Bluetooth/i,
+    permission_required: /разрешения/, unsupported: /не поддерживается/i, scanning: /поиск/i, error: /ошибка/i })) {
+    assert.match(bleLabel({state, peers: 0}), expected);
+  }
+  assert.match(commands, /case "ble_status":\s+case "ble_set_enabled":\s+return \{ state: "unsupported", peers: 0 \}/);
+});
 
 test("mode options are the auto cascade first, then the pinned modes", () => {
   assert.deepEqual(

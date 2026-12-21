@@ -3,6 +3,20 @@
 
 import type { ActiveTransport, TransportMode, TransportSettings } from "./types";
 
+export type BleStatus = { state: string; peers: number };
+
+export function bleLabel({ state, peers }: BleStatus): string {
+  switch (state) {
+    case "disabled": return "Выключен";
+    case "permission_required": return "Нужны разрешения для поиска устройств рядом";
+    case "bluetooth_off": return "Включите Bluetooth";
+    case "scanning": return "Поиск устройств рядом…";
+    case "connected": return `На связи по Bluetooth (${peers} рядом)`;
+    case "unsupported": return "Не поддерживается на этом устройстве";
+    default: return "Ошибка Bluetooth. Попробуйте включить режим снова.";
+  }
+}
+
 export interface TransportModeOption {
   value: TransportMode;
   label: string;

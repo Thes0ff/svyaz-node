@@ -141,7 +141,7 @@ pub mod android {
             })
             .await;
             let Ok(Some(packets)) = batch else {
-                radio.call("stop", json!({})).await;
+                stop_radio(&app, &radio).await;
                 session.1 = Status::new("disabled");
                 return;
             };
@@ -155,18 +155,22 @@ pub mod android {
             let snapshot = radio.call("exchange", args).await;
             session.1 = snapshot.status;
             if !session.1.active() {
-                radio.call("stop", json!({})).await;
-                let engine = app.state::<AppState>().engine.clone();
-                let _ = blocking(move || {
-                    engine.ble_stop();
-                    Ok(())
-                })
-                .await;
+                stop_radio(&app, &radio).await;
                 return;
             }
             frames = snapshot.frames;
             drop(session);
             tokio::time::sleep(std::time::Duration::from_millis(750)).await;
         }
+    }
+
+    async fn stop_radio(app: &AppHandle, radio: &Radio) {
+        radio.call("stop", json!({})).await;
+        let engine = app.state::<AppState>().engine.clone();
+        let _ = blocking(move || {
+            engine.ble_stop();
+            Ok(())
+        })
+        .await;
     }
 }

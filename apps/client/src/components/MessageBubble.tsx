@@ -167,7 +167,10 @@ function MessageBubble({
       )}
       {m.edited_at && <span className="edited-mark" title="Изменено">изм.</span>}
       <span>{formatTime(m.created_at)}</span>
-      {mine && !channel && (
+      {m.status === "ble_pending" && (
+        <span title="Ожидает синхронизации с узлом">Bluetooth · ждёт синхронизации</span>
+      )}
+      {mine && !channel && m.status !== "ble_pending" && (
         <span
           className={`status ${peerReadSeq && m.seq > 0 && peerReadSeq >= m.seq ? "read" : ""}`}
           title={peerReadSeq && m.seq > 0 && peerReadSeq >= m.seq ? "Прочитано" : "Отправлено"}
