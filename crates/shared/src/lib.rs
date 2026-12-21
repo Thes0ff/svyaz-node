@@ -2538,6 +2538,14 @@ pub struct CreateGroupChatRequest {
     pub comments_enabled: bool,
 }
 
+/// Shared text-send payload for `/api/messages`, `/ws` and the stage-1 LAN relay.
+///
+/// LAN wire contract: `lan_text` accepts only the exact canonical JSON emitted
+/// by `Serialize` for this struct (same field names, order and defaults, no
+/// unknown fields) with an empty `body`, `kind = text`, and an E2EE v2 envelope
+/// carrying `wrapped_keys`. If a field is added, removed, renamed or reordered
+/// here, update the client LAN outbox and `crates/server/src/api/lan.rs` together
+/// and extend the `lan_text_*` tests; otherwise the peer will reject LAN frames.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendTextRequest {
     #[serde(default)]
@@ -2561,7 +2569,10 @@ pub struct SendTextRequest {
 
 impl SendTextRequest {
     /// Only canonical, encrypted text may leave the LAN outbox or be relayed.
-    /// Reject extra fields instead of passing opaque user-supplied JSON on.
+    /// Reject extra fields instead of passing opaque user-supplied JSON on: an
+    /// unknown field survives parsing but not the exact `Serialize` round-trip.
+    /// Keep this contract in sync with `SendTextRequest` fields on both client
+    /// and server (see the struct docs).
     pub fn lan_text(raw: &str) -> Option<Self> {
         let req: Self = serde_json::from_str(raw).ok()?;
         let env = req.envelope.as_ref()?;
@@ -3351,5 +3362,53 @@ mod tests {
             back,
             ClientEvent::HistoryRequest { after_seq: 7, .. }
         ));
+    }
+
+    fn canonical_lan_text_request() -> SendTextRequest {
+        SendTextRequest {
+            client_id: Some("550e8400-e29b-41d4-a716-446655440000".into()),
+            chat_id: "chat".into(),
+            body: String::new(),
+            envelope: Some(E2eEnvelope {
+                e2e_version: E2E_VERSION,
+                ephemeral_public: "AA==".into(),
+                ciphertext: "ciphertext".into(),
+                nonce: "nonce".into(),
+                wrapped_keys: vec![WrappedKey {
+                    user_id: "user".into(),
+                    device_id: None,
+                    wrapped_key: "wrapped".into(),
+                    key_nonce: "key-nonce".into(),
+                }],
+            }),
+            reply_to_message_id: None,
+            kind: Some(MessageKind::Text),
+            thread_root_id: None,
+        }
+    }
+
+    #[test]
+    fn lan_text_is_strict_canonical_encrypted_text() {
+        let req = canonical_lan_text_request();
+        let raw = serde_json::to_string(&req).unwrap();
+        assert!(SendTextRequest::lan_text(&raw).is_some());
+
+        // An added field (for example a new SendTextRequest field) must be
+        // rejected until the LAN contract is updated on both sides.
+        let mut extra = serde_json::to_value(&req).unwrap();
+        extra["unexpected_field"] = serde_json::json!("hidden");
+        assert!(SendTextRequest::lan_text(&extra.to_string()).is_none());
+
+        let mut with_body = req.clone();
+        with_body.body = "plaintext".into();
+        assert!(SendTextRequest::lan_text(&serde_json::to_string(&with_body).unwrap()).is_none());
+
+        let mut wrong_kind = req.clone();
+        wrong_kind.kind = Some(MessageKind::Call);
+        assert!(SendTextRequest::lan_text(&serde_json::to_string(&wrong_kind).unwrap()).is_none());
+
+        let mut no_envelope = req;
+        no_envelope.envelope = None;
+        assert!(SendTextRequest::lan_text(&serde_json::to_string(&no_envelope).unwrap()).is_none());
     }
 }

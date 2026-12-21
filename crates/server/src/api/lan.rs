@@ -16,10 +16,13 @@ use std::{
     time::Duration,
 };
 use tokio::sync::broadcast;
+use tracing::warn;
 use uuid::Uuid;
 
 const MAX_FRAME: usize = 256 * 1024;
-const QUEUE_SIZE: usize = 64;
+// In-memory per-subscriber broadcast buffer; bounded worst case is
+// `QUEUE_SIZE * MAX_FRAME` (~32 MiB), so slow clients are warned instead of growing memory.
+const QUEUE_SIZE: usize = 128;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(8);
 const PING_EVERY: Duration = Duration::from_secs(25);
 
@@ -92,6 +95,11 @@ fn uuid_v4(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|id| id.get_version() == Some(uuid::Version::Random))
 }
 
+/// Validate the client nonce before creating the challenge or signing `hello`.
+fn validated_challenge(nonce: &str) -> Option<String> {
+    uuid_v4(nonce).then(|| Uuid::new_v4().to_string())
+}
+
 pub(super) async fn ws_upgrade(
     State(state): State<std::sync::Arc<crate::AppState>>,
     ws: WebSocketUpgrade,
@@ -126,10 +134,9 @@ async fn session(
     else {
         return;
     };
-    if !uuid_v4(&nonce) {
+    let Some(challenge) = validated_challenge(&nonce) else {
         return;
-    }
-    let challenge = Uuid::new_v4().to_string();
+    };
     let node_id = state.node.node_id();
     let hello = LanSession::hello(&node_id, &nonce, &challenge);
     let Ok(hello_frame) = serde_json::to_string(&(challenge.clone(), state.node.sign(&hello)))
@@ -200,7 +207,10 @@ async fn session(
             delivered = rx.recv() => {
                 let payload = match delivered {
                     Ok(payload) => payload,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!("LAN relay subscriber lagged; skipped {skipped} frame(s)");
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
                 let Some(next) = outgoing.checked_add(1) else { break };
@@ -335,6 +345,15 @@ mod tests {
         assert!(uuid_v4("550e8400-e29b-41d4-a716-446655440000"));
         assert!(!uuid_v4("550e8400-e29b-11d4-a716-446655440000"));
         assert!(!uuid_v4("not-a-uuid"));
+    }
+
+    #[test]
+    fn malformed_nonce_is_rejected_before_challenge_and_signing() {
+        assert!(validated_challenge("not-a-uuid").is_none());
+        assert!(validated_challenge("550e8400-e29b-41d4-a716-446655440000|injected").is_none());
+        assert!(validated_challenge("550e8400-e29b-11d4-a716-446655440000").is_none());
+        let challenge = validated_challenge("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        assert!(uuid_v4(&challenge));
     }
 
     #[test]
