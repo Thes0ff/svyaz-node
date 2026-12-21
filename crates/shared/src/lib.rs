@@ -125,6 +125,8 @@ fn default_true() -> bool {
     true
 }
 
+pub mod pairing;
+
 /// Current Unix time in milliseconds.
 pub fn now_ms() -> i64 {
     SystemTime::now()
