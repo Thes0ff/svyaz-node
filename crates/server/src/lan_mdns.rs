@@ -10,9 +10,10 @@ const SERVICE_TYPE: &str = "_svyaz._tcp.local.";
 
 fn enabled_for_bind(enabled: bool, bind: &str) -> bool {
     enabled
-        && !bind
+        && bind
+            .trim_matches(['[', ']'])
             .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+            .is_ok_and(|address| !address.to_canonical().is_loopback())
 }
 
 pub(super) struct LanMdns {
@@ -126,6 +127,8 @@ mod tests {
         assert!(!enabled_for_bind(false, "0.0.0.0"));
         assert!(!enabled_for_bind(true, "127.0.0.1"));
         assert!(!enabled_for_bind(true, "::1"));
+        assert!(!enabled_for_bind(true, "[::1]"));
+        assert!(!enabled_for_bind(true, "[::ffff:127.0.0.1]"));
         assert!(enabled_for_bind(true, "0.0.0.0"));
         assert!(enabled_for_bind(true, "192.168.1.20"));
     }

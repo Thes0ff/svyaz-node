@@ -10,6 +10,14 @@ pub(super) fn eligible(state: ConnectionState, attempt: u32) -> bool {
         || (state == ConnectionState::Disconnected && attempt >= 2)
 }
 
+#[test]
+fn lan_grace_and_version_gate() {
+    assert!(!eligible(ConnectionState::Disconnected, 1));
+    assert!(eligible(ConnectionState::Disconnected, 2));
+    assert!(eligible(ConnectionState::ServerOutdated, 1));
+    assert!(!eligible(ConnectionState::ClientOutdated, 100));
+}
+
 pub(super) fn unavailable() -> EngineError {
     EngineError::Other(
         "Дома доступен текст личных чатов. Обновите ключи чата на основном узле.".into(),
