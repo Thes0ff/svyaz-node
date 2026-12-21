@@ -767,6 +767,34 @@ const RECOVERY_AUTH_INFO: &[u8] = b"svyaz-recovery-auth";
 const RECOVERY_WRAP_INFO: &[u8] = b"svyaz-recovery-wrap";
 const RECOVERY_MIN_CHARS: usize = 26;
 
+/// Verify the same commitment and strict Ed25519 signature as the node's
+/// federation verifier. Policy (clock skew, allowed pins) belongs to the caller.
+pub fn valid_node_info(info: &messeger_shared::NodeInfoResponse) -> bool {
+    let Ok(key) = decode_identity_pubkey(&info.public_key) else {
+        return false;
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"svyaz-node-id-v1");
+    hash.update(key.as_bytes());
+    let digest = hash.finalize();
+    let id = base32_encode(&digest.as_bytes()[..16]).to_ascii_lowercase();
+    let hex = hex::encode_upper(&digest.as_bytes()[..4]);
+    info.node_id == format!("svyaz1{id}")
+        && info.fingerprint == format!("{}-{}", &hex[..4], &hex[4..])
+        && valid_node_frame(&info.public_key, &info.signing_payload(), &info.signature)
+}
+
+pub fn valid_node_frame(public: &str, payload: &str, signature: &str) -> bool {
+    let Ok(key) = decode_identity_pubkey(public) else {
+        return false;
+    };
+    let Ok(bytes) = B64.decode(signature) else {
+        return false;
+    };
+    Signature::from_slice(&bytes)
+        .is_ok_and(|sig| key.verify_strict(payload.as_bytes(), &sig).is_ok())
+}
+
 fn base32_encode(raw: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let mut out = String::new();

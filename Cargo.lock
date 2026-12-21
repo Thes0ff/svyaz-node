@@ -3377,6 +3377,7 @@ dependencies = [
  "hkdf 0.12.4",
  "hyper",
  "image",
+ "mdns-sd",
  "messeger-audio-engine",
  "messeger-crypto",
  "messeger-media-sanitize",

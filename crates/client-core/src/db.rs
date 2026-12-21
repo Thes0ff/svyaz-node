@@ -511,7 +511,7 @@ impl ClientDb {
         Ok(())
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -519,6 +519,16 @@ impl ClientDb {
         let conn = self.conn();
         conn.execute_batch(
             r#"
+            CREATE TABLE IF NOT EXISTS trusted_fallback_nodes (
+                node_id TEXT PRIMARY KEY, public_key TEXT NOT NULL, name TEXT NOT NULL,
+                base_url TEXT NOT NULL, enabled INTEGER NOT NULL, root TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS lan_members (
+                chat_id TEXT PRIMARY KEY, fetched INTEGER NOT NULL, members TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS lan_outbox (
+                message_id TEXT PRIMARY KEY, root TEXT NOT NULL, request TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS chats (
                 id              TEXT PRIMARY KEY,
                 peer_id         TEXT,
@@ -1548,6 +1558,53 @@ impl ClientDb {
         drop(conn);
         self.sync_search_row(id);
         Ok(())
+    }
+
+    /// LAN rows have no primary sequence yet. The provisional status excludes
+    /// them from last_seq and lets primary upsert replace their sequence.
+    pub fn stage_lan_text(
+        &self,
+        req: &messeger_shared::SendTextRequest,
+        sender: &str,
+        body: &str,
+        outgoing_root: Option<&str>,
+    ) -> ClientDbResult<bool> {
+        let invalid = || ClientDbError::Invalid("Некорректный конверт LAN".into());
+        let id = req.client_id.as_deref().ok_or_else(invalid)?;
+        if uuid::Uuid::parse_str(id).is_err()
+            || !req.body.is_empty()
+            || req.envelope.is_none()
+            || req.kind != Some(messeger_shared::MessageKind::Text)
+            || req.thread_root_id.is_some()
+        {
+            return Err(invalid());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if Self::deleted_for_me(&tx, id)? || tx.execute(
+            "INSERT OR IGNORE INTO messages
+             (id,chat_id,sender_id,kind,body,created_at,seq,status,media_state,encrypted,reply_to_message_id)
+             VALUES(?1,?2,?3,'text',?4,?5,(SELECT COALESCE(MAX(seq),0)+1 FROM messages WHERE chat_id=?2),
+                    'sending','none',1,?6)",
+            params![id, req.chat_id, sender, body, messeger_shared::now_ms(), req.reply_to_message_id],
+        )? == 0 {
+            return Ok(false);
+        }
+        if let Some(root) = outgoing_root {
+            let raw = serde_json::to_string(req).map_err(|_| invalid())?;
+            tx.execute(
+                "INSERT INTO lan_outbox(message_id,root,request) VALUES(?,?,?)",
+                params![id, root, raw],
+            )?;
+        }
+        tx.execute(
+            "UPDATE chats SET last_message_at=MAX(last_message_at,?) WHERE id=?",
+            params![messeger_shared::now_ms(), req.chat_id],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.sync_search_row(id);
+        Ok(true)
     }
 
     pub fn set_message_forwarded_from(
