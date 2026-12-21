@@ -241,6 +241,7 @@ export default function ChatView({
   e2eInfo,
   online,
   connectionState = online ? "connected" : "disconnected",
+  home = false,
   busy,
   typingLabel,
   highlightId,
@@ -302,6 +303,7 @@ export default function ChatView({
   e2eInfo: ChatE2eInfo | null;
   online: boolean;
   connectionState?: ConnectionState;
+  home?: boolean;
   busy: boolean;
   typingLabel: string | null;
   highlightId: string | null;
@@ -913,7 +915,9 @@ export default function ChatView({
 
   let subtitle: string;
   const peerStatus = isSaved || isGroup || isChannel ? null : chatPresenceStatus(chat);
-  if (isSaved) {
+  if (home) {
+    subtitle = isSaved || isGroup || isChannel ? "нужен основной узел" : "локальный узел · только текст";
+  } else if (isSaved) {
     // «Избранное» has exactly one member — the owner. A presence line would be
     // meaningless, so the subtitle explains what the chat is for instead.
     subtitle = "Личные заметки и файлы";

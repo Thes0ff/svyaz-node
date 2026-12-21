@@ -3,6 +3,7 @@
 //! The UI never talks to the network or SQLite directly — it calls these methods
 //! and listens to `EngineEvent`s.
 
+mod home;
 use crate::cache::{MediaCache, StoreOutcome};
 use crate::compress::{prepare_media, PreparedMedia};
 use crate::crypto::{
@@ -650,6 +651,7 @@ pub struct Engine {
     ws_session: Mutex<Option<WsSessionKey>>,
     /// Live status shared with the worker, readable by the UI at any time.
     ws_state: Arc<AtomicU8>,
+    lan_active: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     /// Chat currently visible in the UI. Live messages for it do not raise the
     /// unread badge.
@@ -827,6 +829,7 @@ impl Engine {
             ws_task: Mutex::new(None),
             ws_session: Mutex::new(None),
             ws_state: Arc::new(AtomicU8::new(ConnectionState::Disconnected.as_u8())),
+            lan_active: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(false)),
             active_chat: Arc::new(RwLock::new(None)),
             window_focused: Arc::new(AtomicBool::new(true)),
@@ -4214,6 +4217,9 @@ impl Engine {
     }
 
     fn send_client_event(&self, event: ClientEvent) -> Result<(), EngineError> {
+        if self.lan_active.load(Ordering::SeqCst) {
+            return Err(EngineError::Other("Нужен основной узел".into()));
+        }
         let guard = self.ws_tx.lock().unwrap_or_else(|p| p.into_inner());
         match guard.as_ref() {
             Some(tx) => tx.send(event).map_err(|_| {
@@ -5321,6 +5327,7 @@ impl Engine {
         chat_id: &str,
         me_id: &str,
     ) -> Result<Vec<RecipientKey>, EngineError> {
+        let db = self.db();
         let resp = self
             .authed(
                 self.http
@@ -5329,6 +5336,16 @@ impl Engine {
             .send()
             .await?;
         let keys: Vec<ChatMemberKey> = parse_json(resp).await?;
+        home::cache_keys(&db, chat_id, &keys);
+        self.recipient_keys(chat_id, me_id, keys)
+    }
+
+    fn recipient_keys(
+        &self,
+        chat_id: &str,
+        me_id: &str,
+        keys: Vec<ChatMemberKey>,
+    ) -> Result<Vec<RecipientKey>, EngineError> {
         let is_saved = self
             .db()
             .chat(chat_id)?
@@ -5415,6 +5432,7 @@ impl Engine {
 
     /// Own + peer fingerprints for the `🔒 E2E` header panel.
     pub async fn chat_e2e_info(&self, chat_id: &str) -> Result<ChatE2eInfo, EngineError> {
+        let db = self.db();
         let me = self.require_me()?;
         let resp = self
             .authed(
@@ -5424,6 +5442,7 @@ impl Engine {
             .send()
             .await?;
         let keys: Vec<ChatMemberKey> = parse_json(resp).await?;
+        home::cache_keys(&db, chat_id, &keys);
         let my_device = self.device_id();
         let members = keys
             .into_iter()
@@ -5624,6 +5643,12 @@ impl Engine {
         let body = body.trim();
         if body.is_empty() {
             return Err(EngineError::Other("пустое сообщение".into()));
+        }
+        if self.lan_active.load(Ordering::SeqCst) {
+            if kind != MessageKind::Text || thread_root_id.is_some() || forwarded_from.is_some() {
+                return Err(home::unavailable());
+            }
+            return self.send_home(chat_id, body, reply_to, client_id, generation);
         }
         // The built-in «Объявления узла» channel is public by design: posts and
         // comments travel as plaintext, every other chat stays E2EE.
@@ -7420,6 +7445,9 @@ impl Engine {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         *self.ws_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
         let worker = WsWorker {
+            root: self.identity_root(),
+            lan_active: self.lan_active.clone(),
+            prepared: None,
             base: self.server_url(),
             token,
             db: self.db(),
@@ -7447,6 +7475,7 @@ impl Engine {
     }
 
     pub fn stop_ws(&self) {
+        self.lan_active.store(false, Ordering::SeqCst);
         self.alive.store(false, Ordering::SeqCst);
         *self.ws_session.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *self.ws_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -9107,6 +9136,9 @@ async fn ws_failure_state(http: &HttpClient, base: &str) -> ConnectionState {
 }
 
 struct WsWorker {
+    root: crate::crypto::IdentityRootKey,
+    lan_active: Arc<AtomicBool>,
+    prepared: Option<TransportWs>,
     base: String,
     token: String,
     db: Arc<ClientDb>,
@@ -9318,6 +9350,7 @@ impl WsWorker {
             self.set_state(ConnectionState::Connecting);
             let started = std::time::Instant::now();
             let result = self.connect_once().await;
+            self.catch_up.abort_all();
             if let Err(e) = &result {
                 debug!("ws error: {e}");
             }
@@ -9346,13 +9379,17 @@ impl WsWorker {
                 break;
             }
             let mut delay = reconnect_delay(attempt);
-            if result.is_err() {
+            if result.is_err() || attempt >= 2 {
                 let state = ws_failure_state(&self.http, &self.base).await;
                 if state != ConnectionState::Disconnected {
                     warn!("[ws] incompatible WebSocket: {state:?}; retrying in 60s");
                     self.set_state(state);
                     let _ = self.events.send(EngineEvent::Connection { online: false });
                     delay = Duration::from_secs(60);
+                }
+                if home::eligible(state, attempt) && self.try_home().await {
+                    attempt = 0;
+                    continue;
                 }
             }
             tokio::time::sleep(delay).await;
@@ -9373,6 +9410,7 @@ impl WsWorker {
         let me_id = self.me_id.clone();
         let device_id = self.device_id.clone();
         self.catch_up = tokio::task::JoinSet::new();
+        self.resume_home_queue();
         self.catch_up.spawn(async move {
             match catch_up_all(
                 &http, &base, &token, &db, &cache, &events, &identity, &me_id, &device_id,
@@ -9392,7 +9430,10 @@ impl WsWorker {
 
     async fn connect_once(&mut self) -> Result<(), EngineError> {
         let url = format!("{}/ws", ws_base(&self.base));
-        let mut socket = self.open_socket(&url).await?;
+        let mut socket = match self.prepared.take() {
+            Some(socket) => socket,
+            None => self.open_socket(&url).await?,
+        };
         socket
             .send(tokio_tungstenite::tungstenite::Message::Text(format!(
                 "Bearer {}",

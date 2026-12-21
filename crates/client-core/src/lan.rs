@@ -24,7 +24,14 @@ impl ClientDb {
              VALUES(?,?,?,?,?,?) ON CONFLICT(node_id) DO UPDATE SET name=excluded.name,
              base_url=excluded.base_url,enabled=excluded.enabled,root=excluded.root
              WHERE public_key=excluded.public_key",
-            params![n.node_id,n.public_key,n.name,n.base_url,n.enabled,n.root],
+            params![
+                n.node_id,
+                n.public_key,
+                n.name,
+                n.base_url,
+                n.enabled,
+                n.root
+            ],
         )?;
         Ok(())
     }

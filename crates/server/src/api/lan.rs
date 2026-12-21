@@ -1,0 +1,382 @@
+//! Operator-configured, memory-only LAN ciphertext relay (stage 1.3).
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    response::{IntoResponse, Response},
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use ed25519_dalek::{Signature, VerifyingKey};
+use messeger_shared::SendTextRequest;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+const MAX_FRAME: usize = 256 * 1024;
+const QUEUE_SIZE: usize = 64;
+const AUTH_TIMEOUT: Duration = Duration::from_secs(8);
+const PING_EVERY: Duration = Duration::from_secs(25);
+
+type Subscription = (Uuid, broadcast::Sender<String>);
+type Clients = Mutex<HashMap<(String, String), Vec<Subscription>>>;
+static CLIENTS: OnceLock<Clients> = OnceLock::new();
+
+#[derive(Clone)]
+struct AllowUser {
+    id: String,
+    key: VerifyingKey,
+}
+
+fn clients() -> &'static Clients {
+    CLIENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn allowlist(raw: &str) -> Option<HashMap<String, AllowUser>> {
+    if raw.is_empty() || raw.len() > 64 * 1024 {
+        return None;
+    }
+    let mut users = HashMap::new();
+    let mut keys = HashSet::new();
+    for entry in raw.split(',') {
+        let (id, encoded) = entry.split_once(':')?;
+        if id.is_empty() || id.len() > 128 || id.trim() != id || encoded.is_empty() {
+            return None;
+        }
+        let bytes = STANDARD.decode(encoded).ok()?;
+        let bytes: [u8; 32] = bytes.try_into().ok()?;
+        if !keys.insert(bytes) {
+            return None;
+        }
+        let key = VerifyingKey::from_bytes(&bytes).ok()?;
+        if key.is_weak() {
+            return None;
+        }
+        if users
+            .insert(
+                id.to_owned(),
+                AllowUser {
+                    id: id.to_owned(),
+                    key,
+                },
+            )
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(users)
+}
+
+fn verify(key: &VerifyingKey, payload: &str, encoded: &str) -> bool {
+    let Ok(bytes) = STANDARD.decode(encoded) else {
+        return false;
+    };
+    let Ok(sig) = Signature::from_slice(&bytes) else {
+        return false;
+    };
+    key.verify_strict(payload.as_bytes(), &sig).is_ok()
+}
+
+fn uuid_v4(value: &str) -> bool {
+    Uuid::parse_str(value).is_ok_and(|id| id.get_version() == Some(uuid::Version::Random))
+}
+
+pub(super) async fn ws_upgrade(
+    State(state): State<std::sync::Arc<crate::AppState>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(users) = std::env::var("SVYAZ_LAN_USERS")
+        .ok()
+        .and_then(|v| allowlist(&v))
+    else {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    };
+    ws.max_message_size(MAX_FRAME)
+        .max_frame_size(MAX_FRAME)
+        .on_upgrade(move |socket| session(socket, state, users))
+}
+
+async fn recv_text(socket: &mut WebSocket) -> Option<String> {
+    match socket.recv().await? {
+        Ok(Message::Text(text)) if text.len() <= MAX_FRAME => Some(text.to_string()),
+        _ => None,
+    }
+}
+
+async fn session(
+    mut socket: WebSocket,
+    state: std::sync::Arc<crate::AppState>,
+    users: HashMap<String, AllowUser>,
+) {
+    let Some(nonce) = tokio::time::timeout(AUTH_TIMEOUT, recv_text(&mut socket))
+        .await
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    if !uuid_v4(&nonce) {
+        return;
+    }
+    let challenge = Uuid::new_v4().to_string();
+    let hello = format!("svyaz-lan-hello-v1|{nonce}|{challenge}");
+    let Ok(hello_frame) = serde_json::to_string(&(challenge.clone(), state.node.sign(&hello)))
+    else {
+        return;
+    };
+    if socket
+        .send(Message::Text(hello_frame.into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let Some(login) = tokio::time::timeout(AUTH_TIMEOUT, recv_text(&mut socket))
+        .await
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let Ok((user_id, signature)): Result<(String, String), _> = serde_json::from_str(&login) else {
+        return;
+    };
+    let Some(user) = users.get(&user_id) else {
+        return;
+    };
+    let login_payload = format!(
+        "svyaz-lan-login-v1|{}|{nonce}|{challenge}|{user_id}",
+        state.node.node_id()
+    );
+    if !verify(&user.key, &login_payload, &signature) {
+        return;
+    }
+
+    let (tx, mut rx) = broadcast::channel(QUEUE_SIZE);
+    let node_id = state.node.node_id();
+    let subscription_id = Uuid::new_v4();
+    if let Ok(mut map) = clients().lock() {
+        map.entry((node_id.clone(), user_id.clone()))
+            .or_default()
+            .push((subscription_id, tx));
+    } else {
+        return;
+    }
+    let ready_payload = "ready".to_owned();
+    if send_signed(&mut socket, &state, &nonce, &ready_payload)
+        .await
+        .is_err()
+    {
+        unregister(&node_id, &user_id, subscription_id);
+        return;
+    }
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.tick().await;
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                let Some(Ok(message)) = incoming else { break };
+                let text = match message {
+                    Message::Text(text) => text,
+                    Message::Pong(_) => continue,
+                    Message::Ping(data) => { if socket.send(Message::Pong(data)).await.is_err() { break; } continue; },
+                    _ => break,
+                };
+                if text.len() > MAX_FRAME { break; }
+                let Some((req, request)) = process_send(text.as_str(), user, &state, &nonce, &challenge) else { break };
+                let Ok(payload) = serde_json::to_string(&(&user.id, request)) else { break };
+                fanout(&req, &node_id, payload);
+            }
+            delivered = rx.recv() => {
+                let payload = match delivered {
+                    Ok(payload) => payload,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if send_signed(&mut socket, &state, &nonce, &payload).await.is_err() { break; }
+            }
+            _ = ping.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+            }
+        }
+    }
+    unregister(&node_id, &user_id, subscription_id);
+}
+
+fn process_send(
+    frame: &str,
+    user: &AllowUser,
+    state: &crate::AppState,
+    nonce: &str,
+    challenge: &str,
+) -> Option<(SendTextRequest, String)> {
+    let (request, signature): (String, String) = serde_json::from_str(frame).ok()?;
+    if request.len() > MAX_FRAME {
+        return None;
+    }
+    let signed = format!(
+        "svyaz-lan-send-v1|{}|{nonce}|{challenge}|{request}",
+        state.node.node_id()
+    );
+    if !verify(&user.key, &signed, &signature) {
+        return None;
+    }
+    let req: SendTextRequest = serde_json::from_str(&request).ok()?;
+    if !req.body.is_empty() || !req.client_id.as_deref().is_some_and(uuid_v4) {
+        return None;
+    }
+    let envelope = req.envelope.as_ref()?;
+    if envelope.wrapped_keys.is_empty() || envelope.wrapped_keys.len() > 256 {
+        return None;
+    }
+    if envelope
+        .wrapped_keys
+        .iter()
+        .any(|key| key.user_id.is_empty() || key.user_id.len() > 128)
+    {
+        return None;
+    }
+    Some((req, request))
+}
+
+fn fanout(req: &SendTextRequest, node_id: &str, payload: String) {
+    let Some(envelope) = &req.envelope else {
+        return;
+    };
+    let Ok(map) = clients().lock() else { return };
+    let recipients: HashSet<&str> = envelope
+        .wrapped_keys
+        .iter()
+        .map(|key| key.user_id.as_str())
+        .collect();
+    for recipient in recipients {
+        if let Some(subscribers) = map.get(&(node_id.to_owned(), recipient.to_owned())) {
+            for (_, tx) in subscribers {
+                let _ = tx.send(payload.clone());
+            }
+        }
+    }
+}
+
+async fn send_signed(
+    socket: &mut WebSocket,
+    state: &crate::AppState,
+    nonce: &str,
+    payload: &str,
+) -> Result<(), ()> {
+    let signature = state
+        .node
+        .sign(&format!("svyaz-lan-frame-v1|{nonce}|{payload}"));
+    let frame = serde_json::to_string(&(payload, signature)).map_err(|_| ())?;
+    socket
+        .send(Message::Text(frame.into()))
+        .await
+        .map_err(|_| ())
+}
+
+fn unregister(node_id: &str, user_id: &str, subscription_id: Uuid) {
+    if let Ok(mut map) = clients().lock() {
+        let key = (node_id.to_owned(), user_id.to_owned());
+        if let Some(subscribers) = map.get_mut(&key) {
+            subscribers.retain(|(id, _)| *id != subscription_id);
+            if subscribers.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn allowlist_requires_unique_ids_and_keys_and_valid_base64() {
+        let a = SigningKey::from_bytes(&[1; 32]);
+        let b = SigningKey::from_bytes(&[2; 32]);
+        let enc = |key: &SigningKey| STANDARD.encode(key.verifying_key().to_bytes());
+        assert_eq!(
+            allowlist(&format!("one:{},two:{}", enc(&a), enc(&b)))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(allowlist(&format!("one:{},one:{}", enc(&a), enc(&b))).is_none());
+        assert!(allowlist(&format!("one:{},two:{}", enc(&a), enc(&a))).is_none());
+        assert!(allowlist("one:not-base64").is_none());
+        assert!(allowlist(&format!("weak:{}", STANDARD.encode([0u8; 32]))).is_none());
+    }
+
+    #[test]
+    fn root_signature_verification_rejects_tampering() {
+        let key = SigningKey::from_bytes(&[3; 32]);
+        let message = "svyaz-lan-login-v1|node|nonce|challenge|user";
+        let signature = STANDARD.encode(key.sign(message.as_bytes()).to_bytes());
+        assert!(verify(&key.verifying_key(), message, &signature));
+        assert!(!verify(&key.verifying_key(), "changed", &signature));
+        assert!(!verify(&key.verifying_key(), message, "bad"));
+    }
+
+    #[test]
+    fn only_uuid_v4_nonce_and_client_ids_are_accepted() {
+        assert!(uuid_v4("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!uuid_v4("550e8400-e29b-11d4-a716-446655440000"));
+        assert!(!uuid_v4("not-a-uuid"));
+    }
+
+    #[test]
+    fn fanout_reaches_all_devices_but_not_another_node() {
+        use messeger_shared::{E2eEnvelope, WrappedKey};
+        let node = format!("test-node-{}", Uuid::new_v4());
+        let other_node = format!("test-node-{}", Uuid::new_v4());
+        let user = format!("test-user-{}", Uuid::new_v4());
+        let (first_tx, mut first_rx) = broadcast::channel(2);
+        let (second_tx, mut second_rx) = broadcast::channel(2);
+        let (foreign_tx, mut foreign_rx) = broadcast::channel(2);
+        {
+            let mut map = clients().lock().unwrap();
+            map.insert(
+                (node.clone(), user.clone()),
+                vec![(Uuid::new_v4(), first_tx), (Uuid::new_v4(), second_tx)],
+            );
+            map.insert(
+                (other_node.clone(), user.clone()),
+                vec![(Uuid::new_v4(), foreign_tx)],
+            );
+        }
+        let req = SendTextRequest {
+            client_id: Some(Uuid::new_v4().to_string()),
+            chat_id: "chat".into(),
+            body: String::new(),
+            envelope: Some(E2eEnvelope {
+                e2e_version: messeger_shared::E2E_VERSION,
+                ephemeral_public: String::new(),
+                ciphertext: String::new(),
+                nonce: String::new(),
+                wrapped_keys: vec![WrappedKey {
+                    user_id: user.clone(),
+                    device_id: None,
+                    wrapped_key: String::new(),
+                    key_nonce: String::new(),
+                }],
+            }),
+            reply_to_message_id: None,
+            kind: None,
+            thread_root_id: None,
+        };
+        fanout(&req, &node, "payload".into());
+        assert_eq!(first_rx.try_recv().unwrap(), "payload");
+        assert_eq!(second_rx.try_recv().unwrap(), "payload");
+        assert!(foreign_rx.try_recv().is_err());
+        let mut map = clients().lock().unwrap();
+        map.remove(&(node, user.clone()));
+        map.remove(&(other_node, user));
+    }
+}

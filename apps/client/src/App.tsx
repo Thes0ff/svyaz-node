@@ -198,6 +198,15 @@ export default function App() {
   const [screen, setScreen] = useState<Screen>("chats");
   const [connectionState, setConnectionState] = useState<ConnectionState>("disconnected");
   const online = connectionState === "connected";
+  const [home, setHome] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    setHome(false);
+    if (online) void invoke<string>("connection_route").then(route => {
+      if (!cancelled) setHome(route === "lan_fallback");
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [online]);
   const [error, setErrorState] = useState<string | null>(null);
   const [errorRevision, setErrorRevision] = useState(0);
   const [uploads, setUploads] = useState<Record<string, UploadState>>({});
@@ -3449,6 +3458,7 @@ export default function App() {
           me={me}
           online={online}
           connectionState={connectionState}
+          home={home && online}
           chats={chats}
           activeId={activeId}
           busy={busy}
@@ -3556,6 +3566,7 @@ export default function App() {
               e2eInfo={e2eInfo}
               online={online}
               connectionState={connectionState}
+              home={home && online}
               busy={busy}
               typingLabel={typingLabel}
               highlightId={highlightId}

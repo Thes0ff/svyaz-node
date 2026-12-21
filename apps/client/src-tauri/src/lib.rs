@@ -546,6 +546,49 @@ fn connection_state(state: tauri::State<'_, AppState>) -> ConnectionState {
     state.engine.connection_state()
 }
 
+#[tauri::command]
+fn connection_route(state: tauri::State<'_, AppState>) -> &'static str {
+    state.engine.connection_route()
+}
+
+#[tauri::command]
+async fn lan_settings(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        let user=engine.current_user().ok_or("Войдите в аккаунт")?;
+        let nodes=engine.db().lan_nodes().map_err(err)?;
+        Ok(serde_json::json!({"nodes":nodes,"binding":format!("{}:{}",user.id,engine.identity_root_public_key())}))
+    }).await
+}
+
+#[tauri::command]
+async fn lan_probe(url: String) -> Result<messeger_shared::NodeInfoResponse, String> {
+    messeger_client_core::lan::verify_trusted_node(&url, None)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn lan_add(
+    state: tauri::State<'_, AppState>,
+    url: String,
+    public_key: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || tauri::async_runtime::block_on(engine.add_lan(&url, &public_key)).map_err(err))
+        .await
+}
+
+#[tauri::command]
+async fn lan_update(
+    state: tauri::State<'_, AppState>,
+    node_id: String,
+    enabled: Option<bool>,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || engine.db().update_lan(&node_id, enabled).map_err(err)).await
+}
+
 /// Transport selector state for «Сеть и транспорт».
 #[tauri::command]
 async fn get_transport_settings(
@@ -5004,6 +5047,11 @@ pub fn run() {
             auto_download_options,
             restore_session,
             connection_state,
+            connection_route,
+            lan_settings,
+            lan_probe,
+            lan_add,
+            lan_update,
             get_transport_settings,
             set_transport_mode,
             audio_list_devices,

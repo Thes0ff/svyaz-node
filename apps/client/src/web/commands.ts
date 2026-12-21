@@ -142,6 +142,14 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return engine.restoreSession();
     case "connection_state":
       return engine.connectionState();
+    case "connection_route":
+      return engine.connectionState() === "connected" ? "primary" : "offline";
+    case "lan_settings":
+      return { nodes: [], binding: "" };
+    case "lan_probe":
+    case "lan_add":
+    case "lan_update":
+      throw new Error("Домашний резерв доступен в приложении");
     case "get_transport_settings":
       return webTransportSettings();
     case "set_transport_mode":

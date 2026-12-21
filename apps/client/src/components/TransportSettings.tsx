@@ -83,6 +83,7 @@ export default function TransportSettingsCard() {
   return (
     <>
       <h3 className="section-title">Сеть и транспорт</h3>
+      {native && <HomeNodeSettings />}
       <div className="card transport-card">
         {body === "web-note" ? (
           <div className="settings-row">
@@ -140,5 +141,69 @@ export default function TransportSettingsCard() {
         )}
       </div>
     </>
+  );
+}
+
+type HomeSettings = {
+  binding: string;
+  nodes: { node_id: string; name: string; base_url: string; enabled: boolean }[];
+};
+type HomeProof = { node_name: string; fingerprint: string; public_key: string };
+
+function HomeNodeSettings() {
+  const [settings, setSettings] = useState<HomeSettings>();
+  const [url, setUrl] = useState("");
+  const [proof, setProof] = useState<HomeProof>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function run(action?: () => Promise<unknown>) {
+    setBusy(true);
+    setError("");
+    try {
+      await action?.();
+      setSettings(await invoke<HomeSettings>("lan_settings"));
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => { void run(); }, []);
+  const update = (nodeId: string, enabled: boolean | null) =>
+    run(() => invoke("lan_update", { nodeId, enabled }));
+
+  return (
+    <details className="card transport-card">
+      <summary className="setting-title">Домашний резерв по Wi-Fi</summary>
+      <p className="muted small">Если основной узел недоступен, дома можно отправлять текст в личных чатах. Заранее откройте сведения E2E каждого чата. Ключи устройств действуют сутки, отзыв устройства может стать известен позже.</p>
+      <p className="muted small">Передайте владельцу дома эту публичную привязку для SVYAZ_LAN_USERS:</p>
+      <code style={{ overflowWrap: "anywhere", userSelect: "all" }}>{settings?.binding}</code>
+      {settings?.nodes.map(node => (
+        <div className="settings-row" key={node.node_id}>
+          <label><input type="checkbox" checked={node.enabled} disabled={busy}
+            onChange={() => void update(node.node_id, !node.enabled)} /> {node.name}<br />{node.base_url}</label>
+          <button type="button" className="btn" disabled={busy} onClick={() => void update(node.node_id, null)}>Удалить</button>
+        </div>
+      ))}
+      <div className="settings-row">
+        <input aria-label="Адрес домашнего узла" placeholder="http://192.168.1.10:8443" disabled={busy}
+          value={url} onChange={e => { setUrl(e.target.value); setProof(undefined); }} />
+        <button type="button" className="btn" disabled={busy || !url.trim()} onClick={() => void run(async () => {
+          setProof(undefined);
+          setProof(await invoke<HomeProof>("lan_probe", { url: url.trim() }));
+        })}>Проверить</button>
+      </div>
+      {proof && <div>
+        <p>{proof.node_name} · подпись верна. Сверьте отпечаток с домашним ПК: <strong>{proof.fingerprint}</strong></p>
+        <button type="button" className="btn" disabled={busy} onClick={() => void run(async () => {
+          await invoke("lan_add", { url: url.trim(), publicKey: proof.public_key });
+          setUrl("");
+          setProof(undefined);
+        })}>Отпечаток совпадает, доверять</button>
+      </div>}
+      {error && <p role="alert">{error}</p>}
+    </details>
   );
 }

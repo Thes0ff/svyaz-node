@@ -239,6 +239,7 @@ export default function Sidebar({
   me,
   online,
   connectionState = online ? "connected" : "disconnected",
+  home = false,
   chats,
   activeId,
   busy,
@@ -261,6 +262,7 @@ export default function Sidebar({
   me: UserDto;
   online: boolean;
   connectionState?: ConnectionState;
+  home?: boolean;
   chats: ChatView[];
   activeId: string | null;
   busy: boolean;
@@ -420,7 +422,7 @@ export default function Sidebar({
     ? "узел устарел — попросите владельца обновить сервер"
     : connectionState === "client_outdated"
       ? "обновите приложение"
-      : online ? "на связи" : networkUp ? "подключение…" : "нет сети";
+      : home ? "на связи · дома по Wi-Fi" : online ? "на связи" : networkUp ? "подключение…" : "нет сети";
   const savedPreview = previewOf(savedChat?.last_message ?? null);
 
   // One shared renderer: the official channel sits above “Избранное”, the rest

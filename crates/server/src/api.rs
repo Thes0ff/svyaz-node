@@ -76,6 +76,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::info;
 
 pub(crate) mod guests;
+mod lan;
 mod pack;
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -340,6 +341,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/media/{media_id}", get(download_media))
         .route("/api/media/{media_id}/delivered", post(media_delivered))
         .route("/ws", get(ws_upgrade).connect(ws_upgrade))
+        .route("/api/lan/ws", get(lan::ws_upgrade))
         .merge(crate::bridge::routes())
         .merge(pack::routes())
         .merge(guests::routes())
