@@ -34,6 +34,7 @@ static CLIENTS: OnceLock<Clients> = OnceLock::new();
 struct AllowUser {
     id: String,
     key: VerifyingKey,
+    grant: Option<String>,
 }
 
 fn clients() -> &'static Clients {
@@ -71,6 +72,7 @@ fn allowlist(raw: &str) -> Option<HashMap<String, AllowUser>> {
                 AllowUser {
                     id: id.to_owned(),
                     key,
+                    grant: None,
                 },
             )
             .is_some()
@@ -102,15 +104,19 @@ fn active(state: &crate::AppState) -> Option<HashMap<String, AllowUser>> {
     let mut keys: HashSet<_> = users.values().map(|u| u.key.to_bytes()).collect();
     let db = state.db.conn();
     let mut stmt = db
-        .prepare("SELECT user_id,pubkey FROM lan_pairs WHERE node=? AND status='approved'")
+        .prepare("SELECT user_id,pubkey,id FROM lan_pairs WHERE node=? AND status='approved'")
         .ok()?;
     let rows = stmt
         .query_map([state.node.node_id()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })
         .ok()?;
     for row in rows {
-        let (id, encoded) = row.ok()?;
+        let (id, encoded, grant) = row.ok()?;
         let Some(key) = public_key(&encoded) else {
             continue;
         };
@@ -118,7 +124,14 @@ fn active(state: &crate::AppState) -> Option<HashMap<String, AllowUser>> {
             && !users.contains_key(&id)
             && keys.insert(key.to_bytes())
         {
-            users.insert(id.clone(), AllowUser { id, key });
+            users.insert(
+                id.clone(),
+                AllowUser {
+                    id,
+                    key,
+                    grant: Some(grant),
+                },
+            );
         }
     }
     (!users.is_empty()).then_some(users)
@@ -209,10 +222,20 @@ async fn session(
         return;
     };
     let scope = LanSession::new(&node_id, &nonce, &challenge, &user_id);
+    // Static grants last for the process lifetime. Recheck only the exact
+    // dynamic grant: re-pairing the same key cannot revive an old socket.
     let authorized = || {
-        active(&state)
-            .and_then(|u| u.get(&user_id).cloned())
-            .is_some_and(|u| u.key == user.key)
+        user.grant.as_ref().is_none_or(|id| {
+            state
+                .db
+                .conn()
+                .query_row(
+                    "SELECT 1 FROM lan_pairs WHERE id=? AND status='approved'",
+                    [id],
+                    |_| Ok(()),
+                )
+                .is_ok()
+        })
     };
     if !verify(&user.key, &scope.login(), &signature) || !authorized() {
         return;

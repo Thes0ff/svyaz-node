@@ -60,12 +60,30 @@ pub fn operate(
             json!(qr)
         }
         "list" => {
-            let mut stmt=tx.prepare("SELECT id,user_id,pubkey,sas,status,expires FROM lan_pairs WHERE node=? AND (status='approved' OR (status='pending' AND expires>?)) ORDER BY expires DESC")?;
-            let rows=stmt.query_map(params![n,now],|r|Ok(json!({"id":r.get::<_,String>(0)?,"user_id":r.get::<_,String>(1)?,"client_public_key":r.get::<_,String>(2)?,"sas":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"expires_at":r.get::<_,i64>(5)?})))?;
+            let mut stmt = tx.prepare(
+                "SELECT id,user_id,pubkey,sas,status,expires FROM lan_pairs
+                 WHERE node=? AND (status='approved' OR (status='pending' AND expires>?))
+                 ORDER BY expires DESC",
+            )?;
+            let rows = stmt.query_map(params![n, now], |r| {
+                Ok(json!({
+                    "id":r.get::<_,String>(0)?,
+                    "user_id":r.get::<_,String>(1)?,
+                    "client_public_key":r.get::<_,String>(2)?,
+                    "sas":r.get::<_,String>(3)?,
+                    "status":r.get::<_,String>(4)?,
+                    "expires_at":r.get::<_,i64>(5)?
+                }))
+            })?;
             Value::Array(rows.collect::<rusqlite::Result<_>>()?)
         }
         "approve" | "reject" => {
-            let (user,key):(String,String)=tx.query_row("SELECT user_id,pubkey FROM lan_pairs WHERE node=? AND id=? AND status='pending' AND expires>?",params![n,value,now],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (user, key): (String, String) = tx.query_row(
+                "SELECT user_id,pubkey FROM lan_pairs
+                 WHERE node=? AND id=? AND status='pending' AND expires>?",
+                params![n, value, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let status = if action == "approve" {
                 ensure!(
                     lan::available(&user, &key),
@@ -114,7 +132,20 @@ pub(super) async fn hello(
         return Err(Code::TOO_MANY_REQUESTS);
     }
     let n = s.node.node_id();
-    if !random_id(&c.offer_id)||!random_id(&c.client_nonce)||s.db.conn().execute("UPDATE lan_pairs SET nonce=? WHERE node=? AND digest=? AND status='open' AND nonce IS NULL AND expires>?",params![c.client_nonce,n,digest(&c.offer_id),now]).map_err(|_|ERROR)?!=1{return Err(DENY)}
+    if !random_id(&c.offer_id) || !random_id(&c.client_nonce) {
+        return Err(DENY);
+    }
+    let changed =
+        s.db.conn()
+            .execute(
+                "UPDATE lan_pairs SET nonce=? WHERE node=? AND digest=?
+         AND status='open' AND nonce IS NULL AND expires>?",
+                params![c.client_nonce, n, digest(&c.offer_id), now_ms()],
+            )
+            .map_err(|_| ERROR)?;
+    if changed != 1 {
+        return Err(DENY);
+    }
     Ok(Json(s.node.sign(&c.payload(&n))))
 }
 
@@ -140,7 +171,22 @@ pub(super) async fn claim(
     {
         return Err(DENY);
     }
-    let changed=s.db.conn().execute("UPDATE lan_pairs SET status='pending',user_id=?,pubkey=?,sas=? WHERE node=? AND digest=? AND nonce=? AND status='open' AND expires>?",params![c.user_id,c.client_public_key,c.sas(&n,&k),n,digest(&c.offer_id),c.client_nonce,now_ms()]).map_err(|_|ERROR)?;
+    let changed =
+        s.db.conn()
+            .execute(
+                "UPDATE lan_pairs SET status='pending',user_id=?,pubkey=?,sas=?
+         WHERE node=? AND digest=? AND nonce=? AND status='open' AND expires>?",
+                params![
+                    c.user_id,
+                    c.client_public_key,
+                    c.sas(&n, &k),
+                    n,
+                    digest(&c.offer_id),
+                    c.client_nonce,
+                    now_ms()
+                ],
+            )
+            .map_err(|_| ERROR)?;
     if changed != 1 {
         return Err(DENY);
     }
@@ -153,7 +199,23 @@ pub(super) async fn status(State(s): State<Arc<AppState>>, Json(c): Json<Claim>)
         return Err(DENY);
     }
     let now = now_ms();
-    let result:String=s.db.conn().query_row("UPDATE lan_pairs SET last_poll=? WHERE node=? AND digest=? AND nonce=? AND user_id=? AND pubkey=? AND last_poll<=? RETURNING CASE WHEN expires<=? THEN 'expired' ELSE status END",params![now,s.node.node_id(),digest(&c.offer_id),c.client_nonce,c.user_id,c.client_public_key,now-1000,now],|r|r.get(0)).map_err(|_|DENY)?;
+    let result: String =
+        s.db.conn()
+            .query_row(
+                "UPDATE lan_pairs SET last_poll=?1 WHERE node=?2 AND digest=?3 AND nonce=?4
+         AND user_id=?5 AND pubkey=?6 AND last_poll<=?1-1000 AND expires>?1-10000
+         RETURNING CASE WHEN expires<=?1 THEN 'expired' ELSE status END",
+                params![
+                    now,
+                    s.node.node_id(),
+                    digest(&c.offer_id),
+                    c.client_nonce,
+                    c.user_id,
+                    c.client_public_key
+                ],
+                |r| r.get(0),
+            )
+            .map_err(|_| DENY)?;
     let status = match result.as_str() {
         "pending" => Status::Pending,
         "approved" => Status::Approved,

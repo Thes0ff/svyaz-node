@@ -1,6 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use messeger_client_core::{lan::verify_trusted_node, Engine, EngineConfig};
 use messeger_server::{api::default_test_config, spawn_test_server};
+use messeger_shared::pairing::{Challenge, Claim, Offer, Reply, Request, Status};
 use std::{
     net::SocketAddr,
     sync::{
@@ -105,15 +106,60 @@ async fn observe(home: SocketAddr) -> (String, Arc<AtomicUsize>) {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let count = Arc::new(AtomicUsize::new(0));
     let seen = count.clone();
+    let forged = Arc::new(std::sync::atomic::AtomicBool::new(false));
     tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
             let seen = seen.clone();
+            let forged = forged.clone();
             tokio::spawn(async move {
                 let mut raw = headers(&mut client).await;
                 let ws = raw.starts_with("GET /api/lan/ws HTTP/");
+                let mut body = Vec::new();
+                let pair = raw.starts_with("POST /api/lan/pair/");
+                if pair {
+                    let size: usize = raw
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    assert!(size < 2048);
+                    body.resize(size, 0);
+                    client.read_exact(&mut body).await.unwrap();
+                    let text = std::str::from_utf8(&body).unwrap();
+                    for forbidden in ["password-123", "Bearer", "private", "token", "secret"] {
+                        assert!(!text.contains(forbidden));
+                    }
+                    // Closed DTOs reject any additional (e.g. credential) fields.
+                    if raw.starts_with("POST /api/lan/pair/hello ") {
+                        serde_json::from_slice::<Challenge>(&body).unwrap();
+                    } else if raw.starts_with("POST /api/lan/pair/claim ") {
+                        assert!(serde_json::from_slice::<Request>(&body)
+                            .unwrap()
+                            .claim
+                            .valid());
+                    } else {
+                        let claim: Claim = serde_json::from_slice(&body).unwrap();
+                        assert!(claim.valid());
+                        if !forged.swap(true, Ordering::SeqCst) {
+                            let info = verify_trusted_node(&format!("http://{home}"), None)
+                                .await
+                                .unwrap();
+                            let fake = serde_json::to_string(&Reply {
+                                status: Status::Approved,
+                                sas: claim.sas(&info.node_id, &info.public_key),
+                                signature: info.signature,
+                            })
+                            .unwrap();
+                            client.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{fake}",fake.len()).as_bytes()).await.unwrap();
+                            return;
+                        }
+                    }
+                }
                 if !ws {
                     assert!(
-                        raw.starts_with("GET /api/node/info HTTP/")
+                        pair || raw.starts_with("GET /api/node/info HTTP/")
                             || raw.starts_with("GET /api/server-info HTTP/")
                     );
                     raw.truncate(raw.len() - 2);
@@ -121,6 +167,7 @@ async fn observe(home: SocketAddr) -> (String, Arc<AtomicUsize>) {
                 }
                 let mut upstream = TcpStream::connect(home).await.unwrap();
                 upstream.write_all(raw.as_bytes()).await.unwrap();
+                upstream.write_all(&body).await.unwrap();
                 if ws {
                     let response = headers(&mut upstream).await;
                     client.write_all(response.as_bytes()).await.unwrap();
@@ -255,15 +302,56 @@ async fn lan_round_trip() {
             e.identity_root_public_key()
         )
     };
-    std::env::set_var("SVYAZ_LAN_USERS", format!("{},{}", pair(&a), pair(&b)));
-    let (home, _) = spawn_test_server(default_test_config(dir.path().join("home")))
-        .await
-        .unwrap();
+    std::env::set_var("SVYAZ_LAN_USERS", pair(&b));
+    let data = dir.path().join("home");
+    let (home, server) = spawn_test_server(default_test_config(&data)).await.unwrap();
     let address = home;
     let (home, observed) = observe(home).await;
     let info = verify_trusted_node(&home, None).await.unwrap();
+    let operator = |action: &str, value: &str| {
+        let mut db = rusqlite::Connection::open(data.join("server.db")).unwrap();
+        let node = messeger_server::node::NodeIdentity::load_or_create(&data).unwrap();
+        messeger_server::api::pairing::operate(&mut db, &node, action, value).unwrap()
+    };
+    let abandoned = a
+        .lan_pair_start(&operator("create", &home).to_string())
+        .await
+        .unwrap();
+    a.lan_pair_cancel(&abandoned.id);
+    assert!(a.lan_pair_poll(&abandoned.id).await.is_err());
+    operator("reject", operator("list", "")[0]["id"].as_str().unwrap());
+    let qr = operator("create", &home);
+    let code = qr.to_string();
+    assert!(Offer::parse(&code, messeger_shared::now_ms()).is_some());
+    for forbidden in ["password-123", "Bearer", "private", "token", "secret"] {
+        assert!(!code.contains(forbidden));
+    }
+    let mut bad = qr.clone();
+    bad["node_public_key"] = a.identity_root_public_key().into();
+    assert!(a.lan_pair_start(&bad.to_string()).await.is_err());
+    let pending = a.lan_pair_start(&code).await.unwrap();
+    assert_eq!(pending.status, Status::Pending);
+    assert!(a.lan_pair_start(&code).await.is_err());
+    let list = operator("list", "");
+    assert_eq!(list[0]["sas"], pending.sas);
+    assert_eq!(list[0]["user_id"], pending.user_id);
+    let id = list[0]["id"].as_str().unwrap();
+    assert!(a
+        .lan_pair_poll(&pending.id)
+        .await
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("Подпись"));
+    assert!(a.db().lan_nodes().unwrap().is_empty());
+    operator("approve", id);
+    assert_eq!(
+        a.lan_pair_poll(&pending.id).await.unwrap().status,
+        Status::Approved
+    );
+    assert!(a.db().lan_nodes().unwrap()[0].enabled);
+    b.add_lan(&home, &info.public_key).await.unwrap();
     for e in [&a, &b] {
-        e.add_lan(&home, &info.public_key).await.unwrap();
         e.chat_e2e_info(&chat.id).await.unwrap();
     }
     let both = |mode: &str| a.connection_route() == mode && b.connection_route() == mode;
@@ -341,4 +429,25 @@ async fn lan_round_trip() {
         assert_eq!(e.message(&sent.id).unwrap().unwrap().status, "sent");
         e.stop_ws();
     }
+    server.abort();
+    let _ = server.await;
+    let (addr, _) = spawn_test_server(default_test_config(&data)).await.unwrap();
+    let (mut live, _) = observer_login(&a, addr, &info).await;
+    operator("revoke", id);
+    rejected(&mut live).await;
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let (mut blocked, challenge) =
+        challenge(&format!("ws://{addr}/api/lan/ws"), &nonce, &info).await;
+    let scope =
+        messeger_shared::LanSession::new(&info.node_id, &nonce, &challenge, &pending.user_id);
+    let signature = a.identity_root().sign_bytes(scope.login().as_bytes());
+    blocked
+        .send(Message::Text(
+            serde_json::to_string(&(pending.user_id, signature)).unwrap(),
+        ))
+        .await
+        .unwrap();
+    rejected(&mut blocked).await;
+    observer_login(&b, addr, &info).await;
+    std::env::remove_var("SVYAZ_LAN_USERS");
 }
