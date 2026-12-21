@@ -70,6 +70,8 @@ qrcode = { version = "0.14", default-features = false }
 # Pure Rust (hyper already in the tree); only the HTTP port and the TURN/SFU
 # UDP ports are mapped, in a background task with a short timeout.
 igd-next = { version = "0.17", features = ["aio_tokio"] }
+# Optional LAN discovery, implemented in pure Rust and enabled only by operator opt-in.
+mdns-sd = "0.13"
 
 http-body-util = { workspace = true }
 tokio-tungstenite = { workspace = true }

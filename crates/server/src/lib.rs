@@ -19,6 +19,7 @@ pub mod fcm;
 pub mod fed_calls;
 pub mod federation;
 pub mod media;
+mod lan_mdns;
 pub mod network;
 pub mod node;
 pub mod perk;
@@ -824,6 +825,7 @@ pub async fn run(config: ServerConfig) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind {addr}"))?;
+    let mdns = lan_mdns::start(&config, &state.node.node_id());
 
     info!("Svyaz node listening on http://{addr}");
     if is_wildcard_bind(&config.bind) {
@@ -908,6 +910,9 @@ pub async fn run(config: ServerConfig) -> Result<()> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
+    if let Some(mdns) = mdns {
+        mdns.shutdown();
+    }
     info!("Svyaz node stopped (SQLite and sockets closed)");
     Ok(())
 }
