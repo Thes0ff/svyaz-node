@@ -239,6 +239,8 @@ async fn lan_round_trip() {
         .unwrap()
     };
     let a = make("alice");
+    assert!(a.lan_pair_start("{}").await.is_err());
+    assert!(a.lan_pair_poll("unknown").await.is_err());
     let b = make("bob");
     a.register("alice", "password-123", None, None)
         .await

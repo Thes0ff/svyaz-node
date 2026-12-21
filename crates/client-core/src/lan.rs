@@ -172,9 +172,20 @@ async fn get<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
     url: String,
 ) -> Result<T, EngineError> {
-    let mut response = http.get(url).send().await.map_err(|_| invalid())?;
+    response_json(http.get(url)).await
+}
+
+pub(crate) async fn response_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<T, EngineError> {
+    let mut response = request
+        .send()
+        .await
+        .map_err(|_| EngineError::Other("Домашний узел недоступен".into()))?;
     if !response.status().is_success() {
-        return Err(invalid());
+        return Err(EngineError::Other(
+            "Домашний узел отклонил запрос. Проверьте срок и повторное использование кода".into(),
+        ));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
@@ -186,16 +197,20 @@ async fn get<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
+pub(crate) fn isolated_http() -> Result<reqwest::Client, EngineError> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()?)
+}
+
 pub async fn verify_trusted_node(
     candidate: &str,
     pin: Option<&TrustedNode>,
 ) -> Result<NodeInfoResponse, EngineError> {
     let base = origin(candidate)?;
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(3))
-        .build()?;
+    let http = isolated_http()?;
     let info: NodeInfoResponse = get(&http, format!("{base}/api/node/info")).await?;
     if pin
         .is_some_and(|p| !p.enabled || p.node_id != info.node_id || p.public_key != info.public_key)

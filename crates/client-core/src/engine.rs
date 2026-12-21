@@ -4,6 +4,7 @@
 //! and listens to `EngineEvent`s.
 
 mod home;
+mod pairing;
 use crate::cache::{MediaCache, StoreOutcome};
 use crate::compress::{prepare_media, PreparedMedia};
 use crate::crypto::{
@@ -54,6 +55,7 @@ use messeger_shared::{
     UserDto, UserSearchResult, DEFAULT_AUTO_DOWNLOAD_MAX_BYTES, DEFAULT_CACHE_LIMIT_BYTES,
     E2E_VERSION, MEDIA_CHUNKED_THRESHOLD_BYTES, PROTOCOL_VERSION,
 };
+pub use pairing::PairView;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -652,6 +654,7 @@ pub struct Engine {
     /// Live status shared with the worker, readable by the UI at any time.
     ws_state: Arc<AtomicU8>,
     lan_active: Arc<AtomicBool>,
+    pairing: Mutex<Option<pairing::Pending>>,
     alive: Arc<AtomicBool>,
     /// Chat currently visible in the UI. Live messages for it do not raise the
     /// unread badge.
@@ -830,6 +833,7 @@ impl Engine {
             ws_session: Mutex::new(None),
             ws_state: Arc::new(AtomicU8::new(ConnectionState::Disconnected.as_u8())),
             lan_active: Arc::new(AtomicBool::new(false)),
+            pairing: Mutex::new(None),
             alive: Arc::new(AtomicBool::new(false)),
             active_chat: Arc::new(RwLock::new(None)),
             window_focused: Arc::new(AtomicBool::new(true)),

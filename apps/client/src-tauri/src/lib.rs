@@ -70,6 +70,11 @@ mod local_server {
     }
 
     #[tauri::command]
+    pub async fn local_server_pair() -> Result<Value, String> {
+        unavailable()
+    }
+
+    #[tauri::command]
     pub async fn local_server_status() -> Result<Value, String> {
         unavailable()
     }
@@ -549,6 +554,35 @@ fn connection_state(state: tauri::State<'_, AppState>) -> ConnectionState {
 #[tauri::command]
 fn connection_route(state: tauri::State<'_, AppState>) -> &'static str {
     state.engine.connection_route()
+}
+
+#[tauri::command]
+async fn lan_pair_start(
+    state: tauri::State<'_, AppState>,
+    code: String,
+) -> Result<messeger_client_core::engine::PairView, String> {
+    let engine = state.engine.clone();
+    blocking(move || tauri::async_runtime::block_on(engine.lan_pair_start(&code)).map_err(err))
+        .await
+}
+
+#[tauri::command]
+async fn lan_pair_poll(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<messeger_client_core::engine::PairView, String> {
+    let engine = state.engine.clone();
+    blocking(move || tauri::async_runtime::block_on(engine.lan_pair_poll(&id)).map_err(err)).await
+}
+
+#[tauri::command]
+async fn lan_pair_cancel(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine.lan_pair_cancel(&id);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -5049,6 +5083,9 @@ pub fn run() {
             connection_state,
             connection_route,
             lan_settings,
+            lan_pair_start,
+            lan_pair_poll,
+            lan_pair_cancel,
             lan_probe,
             lan_add,
             lan_update,
@@ -5197,6 +5234,7 @@ pub fn run() {
             get_autostart_enabled,
             set_autostart_enabled,
             local_server::local_server_status,
+            local_server::local_server_pair,
             local_server::local_server_start,
             local_server::local_server_stop,
             local_server::local_server_restart,

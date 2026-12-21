@@ -1290,6 +1290,55 @@ pub fn spawn_tray_restart(app: tauri::AppHandle) {
 // -- Tauri commands ----------------------------------------------------------
 
 #[tauri::command]
+pub async fn local_server_pair(
+    state: tauri::State<'_, LocalServerState>,
+    action: String,
+    value: String,
+) -> Result<serde_json::Value, String> {
+    use messeger_shared::pairing::{local_url, random_id};
+    let profile = state.profile_dir.clone();
+    crate::blocking(move || {
+        let valid = match action.as_str() {
+            "list" => value.is_empty(),
+            "create" => local_url(&value),
+            "approve" | "reject" | "revoke" => random_id(&value),
+            _ => false,
+        };
+        if !valid {
+            return Err("Проверьте действие и локальный адрес узла".into());
+        }
+        let config = load_config(&profile);
+        config.validate()?;
+        let binary = discover_binary().path.ok_or("Не найден svyaz-server")?;
+        let mut cmd = Command::new(binary);
+        cmd.arg("--data-dir")
+            .arg(config.data_dir_path(&profile))
+            .arg("--lan-pair-json")
+            .arg(&action);
+        if action != "list" {
+            cmd.arg(value);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        // Never send the invitation to the sidecar log.
+        let output = cmd
+            .output()
+            .map_err(|_| "Не удалось запустить управление узлом")?;
+        if !output.status.success() {
+            return Err(
+                "Операция недоступна. Проверьте версию узла, срок и существующие привязки".into(),
+            );
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|_| "Некорректный ответ локального узла".into())
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn local_server_status(
     state: tauri::State<'_, LocalServerState>,
 ) -> Result<LocalServerStatus, String> {
