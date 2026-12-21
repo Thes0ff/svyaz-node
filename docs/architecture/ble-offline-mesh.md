@@ -97,6 +97,28 @@ Advertiser без сервиса ожидаются `missing service` и рас�
 После входящего отключения проверьте видимость UUID отдельным сканером:
 Android не сообщает плагину о фактической видимости legacy-рекламы в эфире.
 
+## План реализации под iOS (CoreBluetooth)
+
+Переиспользуем протокол v1, формат фрагментов и GATT UUID:
+
+- Сервис — `8D6F3A10-9C2B-4A51-8E7D-5347595A0001`.
+- RX — `8D6F3A10-9C2B-4A51-8E7D-5347595A0002`, запись с ответом.
+- TX — `8D6F3A10-9C2B-4A51-8E7D-5347595A0003`, чтение.
+
+`CBPeripheralManager` не передаёт Service Data в рекламе. Для обнаружения
+достаточно UUID сервиса; 8-байтный тег Android необязателен. Для записи RX
+берём `max_frame = min(512, peripheral.maximumWriteValueLength(for: .withResponse))`.
+Лимит уже учитывает накладные расходы ATT. Кадр занимает `13..512` байт
+вместе с 12-байтным заголовком; при `max_frame < 13` запись невозможна.
+
+Ошибки ATT: `0x0D` — неверная длина записи, `0x07` — ненулевое смещение,
+`0x03` — запись запрещена, `0x02` — чтение запрещено, `0x06` — запрос
+не поддерживается (Prepare Write), `0x11` — недостаточно места в очереди.
+
+В `Info.plist` нужны `NSBluetoothAlwaysUsageDescription` с объяснением
+доступа и `UIBackgroundModes` со значениями `bluetooth-central` и
+`bluetooth-peripheral`. В PWA на iOS BLE недоступен: нужен нативный клиент (`.ipa`).
+
 ## Сборка и проверка
 
 Windows, JDK 21, Android SDK/NDK, minSdk 28, Rust `aarch64-linux-android`.

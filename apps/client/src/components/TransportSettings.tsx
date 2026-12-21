@@ -185,7 +185,7 @@ function BluetoothSettings() {
         disabled={busy || status.state === "unsupported"} onChange={toggle} />}
     </label>
     <div className="muted small" role="status">
-      {android ? bleLabel(status) : "Доступен только на Android"}
+      {android ? bleLabel(status) : "Пока доступен только в нативном приложении для Android. На iOS появится вместе с нативным приложением."}
     </div>
     {android && <div className="muted small">
       Только зашифрованный текст. Телефон также пересылает зашифрованные сообщения других людей рядом.
