@@ -1,4 +1,5 @@
 use futures_util::{SinkExt, StreamExt};
+use messeger_client_core::engine::ble::BleTransport;
 use messeger_client_core::{lan::verify_trusted_node, Engine, EngineConfig};
 use messeger_server::{api::default_test_config, spawn_test_server};
 use messeger_shared::pairing::{Challenge, Claim, Offer, Reply, Request, Status};
@@ -15,6 +16,104 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ble_mesh_round_trip() {
+    use messeger_shared::ble::{fragment_capsule, BleCapsule};
+    let dir = tempfile::tempdir().unwrap();
+    let (primary, _) = spawn_test_server(default_test_config(dir.path().join("primary")))
+        .await
+        .unwrap();
+    let make = |name: &str| {
+        Engine::new(EngineConfig {
+            profile: name.into(),
+            profile_dir: dir.path().join(name),
+            server_url: format!("http://{primary}"),
+        })
+        .unwrap()
+    };
+    let (a, b, c) = (make("alice"), make("bob"), make("carol"));
+    for (e, name) in [(&a, "alice"), (&b, "bob"), (&c, "carol")] {
+        e.register(name, "password-123", None, None).await.unwrap();
+        assert!(e.ble_exchange(vec![]).is_none());
+        e.ble_start().unwrap();
+    }
+    let chat = a.create_chat("carol").await.unwrap().id;
+    c.sync_all().await.unwrap();
+    for e in [&a, &c] {
+        e.chat_e2e_info(&chat).await.unwrap();
+    }
+    for e in [&a, &b, &c] {
+        e.stop_ws();
+    }
+    let text = "секрет в самолёте";
+    assert!(a.send_text(&chat, "no reply", Some("other")).await.is_err());
+    assert!(a.send_text(&chat, &"x".repeat(3801), None).await.is_err());
+    assert!(b.send_text(&chat, text, None).await.is_err());
+    let sent = a.send_text(&chat, text, None).await.unwrap();
+    assert_eq!(sent.status, "ble_pending");
+    let packet = a.ble_exchange(vec![]).unwrap().pop().unwrap();
+    assert!(!packet.windows(text.len()).any(|s| s == text.as_bytes()));
+    struct MockBleNetwork;
+    impl MockBleNetwork {
+        fn transfer(packet: &[u8], to: &Engine, chunk: usize) -> Vec<Vec<u8>> {
+            let mut frames = fragment_capsule(packet, chunk).unwrap();
+            frames.reverse();
+            let last = frames.pop().unwrap();
+            frames.push(frames[0].clone());
+            to.ble_exchange(frames).unwrap();
+            to.ble_exchange(vec![last]).unwrap()
+        }
+    }
+    let mut frames = fragment_capsule(&packet, 8).unwrap();
+    frames.pop();
+    assert!(b.ble_exchange(frames).unwrap().is_empty());
+    let relay = MockBleNetwork::transfer(&packet, &b, 8);
+    assert_eq!(relay.len(), 1);
+    assert_eq!(BleCapsule::decode(&relay[0]).unwrap().hop_limit, 1);
+    assert!(b.message(&sent.id).unwrap().is_none());
+    assert!(c.message(&sent.id).unwrap().is_none());
+    for _ in 0..2 {
+        MockBleNetwork::transfer(&relay[0], &c, 80);
+    }
+    let received = c.message(&sent.id).unwrap().unwrap();
+    assert_eq!(received.body.as_deref(), Some(text));
+    assert_eq!(received.status, "ble_pending");
+    assert_eq!(c.db().last_seq(&chat).unwrap(), 0);
+    assert!(c
+        .db()
+        .lan_queue(&c.identity_root_public_key())
+        .unwrap()
+        .is_empty());
+    let queued = a.db().lan_queue(&a.identity_root_public_key()).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(!queued[0].1.contains(text));
+    assert!(messeger_shared::SendTextRequest::lan_text(&queued[0].1).is_some());
+    for e in [&a, &c] {
+        e.ble_stop();
+        e.start_ws();
+    }
+    until("BLE primary sync", || {
+        a.db()
+            .lan_queue(&a.identity_root_public_key())
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    c.sync_all().await.unwrap();
+    for e in [&a, &c] {
+        assert_eq!(
+            e.open_chat(&chat)
+                .unwrap()
+                .iter()
+                .filter(|m| m.id == sent.id)
+                .count(),
+            1
+        );
+        assert_eq!(e.message(&sent.id).unwrap().unwrap().status, "sent");
+        e.stop_ws();
+    }
+}
 
 async fn challenge(
     url: &str,

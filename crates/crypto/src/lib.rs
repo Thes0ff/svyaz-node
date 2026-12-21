@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
+pub mod ble;
 mod chunked;
 mod secret;
 pub use chunked::{

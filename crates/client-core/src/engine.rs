@@ -3,6 +3,7 @@
 //! The UI never talks to the network or SQLite directly — it calls these methods
 //! and listens to `EngineEvent`s.
 
+pub mod ble;
 mod home;
 mod pairing;
 use crate::cache::{MediaCache, StoreOutcome};
@@ -638,6 +639,7 @@ pub struct Engine {
     node_key: RwLock<Option<String>>,
     transition: Mutex<()>,
     generation: AtomicU64,
+    ble: Mutex<Option<ble::BleMeshEngine>>,
     identity: RwLock<Arc<crate::crypto::IdentityKeys>>,
     /// Stage 4A: permanent portable Ed25519 identity root key. Independent of
     /// the device's X25519 key and of any node.
@@ -822,6 +824,7 @@ impl Engine {
             node_key: RwLock::new(None),
             transition: Mutex::new(()),
             generation: AtomicU64::new(0),
+            ble: Mutex::new(None),
             identity: RwLock::new(identity),
             identity_root: RwLock::new(identity_root),
             http,
@@ -2343,6 +2346,7 @@ impl Engine {
             *self.identity.write().unwrap_or_else(|p| p.into_inner()) =
                 Arc::new(crate::crypto::IdentityKeys::generate());
         }
+        self.ble_stop();
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.switch_gen.fetch_add(1, Ordering::SeqCst);
         if let Some(task) = self
@@ -5447,6 +5451,7 @@ impl Engine {
             .await?;
         let keys: Vec<ChatMemberKey> = parse_json(resp).await?;
         home::cache_keys(&db, chat_id, &keys);
+        self.prepare_ble(&db, chat_id, &keys).await;
         let my_device = self.device_id();
         let members = keys
             .into_iter()
@@ -5653,6 +5658,19 @@ impl Engine {
                 return Err(home::unavailable());
             }
             return self.send_home(chat_id, body, reply_to, client_id, generation);
+        }
+        if self.connection_route() == "offline" && self.ble_enabled() {
+            if kind != MessageKind::Text
+                || reply_to.is_some()
+                || forwarded_from.is_some()
+                || thread_root_id.is_some()
+                || client_id.is_some()
+            {
+                return Err(EngineError::Other(
+                    "Bluetooth поддерживает только простой текст личного чата".into(),
+                ));
+            }
+            return self.send_ble(chat_id, body, generation);
         }
         // The built-in «Объявления узла» channel is public by design: posts and
         // comments travel as plaintext, every other chat stays E2EE.

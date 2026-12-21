@@ -125,6 +125,7 @@ fn default_true() -> bool {
     true
 }
 
+pub mod ble;
 pub mod pairing;
 
 /// Current Unix time in milliseconds.

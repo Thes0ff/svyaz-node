@@ -523,6 +523,10 @@ impl ClientDb {
                 node_id TEXT PRIMARY KEY, public_key TEXT NOT NULL, name TEXT NOT NULL,
                 base_url TEXT NOT NULL, enabled INTEGER NOT NULL, root TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ble_pins (
+                chat_id TEXT PRIMARY KEY, peer TEXT NOT NULL, signer TEXT NOT NULL,
+                devices TEXT NOT NULL, fetched INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS lan_members (
                 chat_id TEXT PRIMARY KEY, fetched INTEGER NOT NULL, members TEXT NOT NULL
             );
@@ -1314,9 +1318,9 @@ impl ClientDb {
                     WHEN excluded.thread_root_id IS NULL THEN excluded.comments_count
                     ELSE messages.comments_count END,
                 views_count = MAX(messages.views_count, excluded.views_count),
-                seq = CASE WHEN messages.status IN ('sending', 'failed') THEN excluded.seq
+                seq = CASE WHEN messages.status IN ('sending', 'failed', 'ble_pending') THEN excluded.seq
                            ELSE MAX(messages.seq, excluded.seq) END,
-                status = CASE WHEN messages.status IN ('sending', 'failed') THEN 'sent'
+                status = CASE WHEN messages.status IN ('sending', 'failed', 'ble_pending') THEN 'sent'
                               ELSE messages.status END",
             params![
                 msg.id,
@@ -1579,19 +1583,42 @@ impl ClientDb {
         {
             return Err(invalid());
         }
+        self.stage_offline(
+            id,
+            &req.chat_id,
+            sender,
+            body,
+            req.reply_to_message_id.as_deref(),
+            outgoing_root.map(|r| (r, req)),
+            "sending",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_offline(
+        &self,
+        id: &str,
+        chat: &str,
+        sender: &str,
+        body: &str,
+        reply: Option<&str>,
+        outgoing: Option<(&str, &messeger_shared::SendTextRequest)>,
+        status: &str,
+    ) -> ClientDbResult<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         if Self::deleted_for_me(&tx, id)? || tx.execute(
             "INSERT OR IGNORE INTO messages
              (id,chat_id,sender_id,kind,body,created_at,seq,status,media_state,encrypted,reply_to_message_id)
              VALUES(?1,?2,?3,'text',?4,?5,(SELECT COALESCE(MAX(seq),0)+1 FROM messages WHERE chat_id=?2),
-                    'sending','none',1,?6)",
-            params![id, req.chat_id, sender, body, messeger_shared::now_ms(), req.reply_to_message_id],
+                    ?7,'none',1,?6)",
+            params![id, chat, sender, body, messeger_shared::now_ms(), reply,status],
         )? == 0 {
             return Ok(false);
         }
-        if let Some(root) = outgoing_root {
-            let raw = serde_json::to_string(req).map_err(|_| invalid())?;
+        if let Some((root, req)) = outgoing {
+            let raw =
+                serde_json::to_string(req).map_err(|_| ClientDbError::Invalid("E2EE".into()))?;
             tx.execute(
                 "INSERT INTO lan_outbox(message_id,root,request) VALUES(?,?,?)",
                 params![id, root, raw],
@@ -1599,7 +1626,7 @@ impl ClientDb {
         }
         tx.execute(
             "UPDATE chats SET last_message_at=MAX(last_message_at,?) WHERE id=?",
-            params![messeger_shared::now_ms(), req.chat_id],
+            params![messeger_shared::now_ms(), chat],
         )?;
         tx.commit()?;
         drop(conn);
@@ -1741,7 +1768,7 @@ impl ClientDb {
         let conn = self.conn();
         let newest: i64 = conn.query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM messages
-             WHERE chat_id = ?1 AND status NOT IN ('sending', 'failed')",
+             WHERE chat_id = ?1 AND status NOT IN ('sending', 'failed', 'ble_pending')",
             params![chat_id],
             |r| r.get(0),
         )?;
@@ -2384,7 +2411,7 @@ impl ClientDb {
         Ok(conn.query_row(
             "SELECT MAX(
                  COALESCE((SELECT MAX(seq) FROM messages
-                            WHERE chat_id = ?1 AND status NOT IN ('sending', 'failed')), 0),
+                            WHERE chat_id = ?1 AND status NOT IN ('sending', 'failed', 'ble_pending')), 0),
                  COALESCE((SELECT cleared_before_seq FROM chats WHERE id = ?1), 0))
              ",
             params![chat_id],
@@ -2408,13 +2435,13 @@ impl ClientDb {
                  cleared_before_seq,
                  (SELECT COALESCE(MAX(seq), 0) FROM messages
                    WHERE messages.chat_id = chats.id
-                     AND status NOT IN ('sending', 'failed'))
+                     AND status NOT IN ('sending', 'failed', 'ble_pending'))
              )
              WHERE last_seq <> MAX(
                  cleared_before_seq,
                  (SELECT COALESCE(MAX(seq), 0) FROM messages
                    WHERE messages.chat_id = chats.id
-                     AND status NOT IN ('sending', 'failed'))
+                     AND status NOT IN ('sending', 'failed', 'ble_pending'))
              )",
             [],
         )?;
