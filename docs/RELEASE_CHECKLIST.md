@@ -7,8 +7,10 @@
 - [ ] `Cargo.toml` + `Cargo.lock` (`messeger-*`)
 - [ ] `crates/crypto-wasm/Cargo.toml` + его `Cargo.lock`
 - [ ] `apps/client/package.json`, `apps/client/src-tauri/tauri.conf.json`
-- [ ] `apps/client/src-tauri/gen/android/app/tauri.properties` (`versionCode`
-      = `major * 10000 + minor * 100 + patch`, например `6002`)
+- [ ] Проверить в выводе `aapt2 dump badging` версию APK. Tauri берёт
+      `versionName` из `tauri.conf.json` и вычисляет `versionCode` по формуле
+      `major * 1000000 + minor * 1000 + patch` (для `0.8.0` это `8000`).
+      Сгенерированный `tauri.properties` в Git не добавлять.
 - [ ] `apps/client/public/sw.js` (`svyaz-node-<version>`), `index.html`,
       `manifest.webmanifest`, `apps/client/src/web/push.ts`,
       `apps/client/src/web/commands.ts` — иконки `?v=<version>`

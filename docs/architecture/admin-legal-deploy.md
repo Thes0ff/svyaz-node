@@ -237,12 +237,13 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
 
 ## 11. Версии и релизы
 
-Текущая версия — **0.6.2** (`versionCode 6002`). Бампать синхронно:
+Текущая версия — **0.8.0** (`versionCode 8000`). Бампать синхронно:
 `Cargo.toml` + `Cargo.lock` (записи `messeger-*`); `crates/crypto-wasm/Cargo.toml`
 + его `Cargo.lock`; `package.json`, `src-tauri/tauri.conf.json`;
-`gen/android/app/tauri.properties`; `public/sw.js` (`svyaz-node-<v>`),
+`public/sw.js` (`svyaz-node-<v>`),
 `index.html`, `manifest`, `src/web/push.ts`, `src/web/commands.ts` — иконки
 `?v=<v>`; `src/web/engine.ts` (`APP_VERSION`); тесты `crates/server/tests/*`.
+Tauri вычисляет Android `versionCode` из версии приложения при сборке.
 
 Релизы:
 
