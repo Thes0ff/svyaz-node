@@ -31,18 +31,30 @@ for (const name of [
   "USE_FULL_SCREEN_INTENT", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_PHONE_CALL",
   "FOREGROUND_SERVICE_MICROPHONE", "FOREGROUND_SERVICE_CAMERA", "MANAGE_OWN_CALLS",
   "VIBRATE", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+  "BLUETOOTH_CONNECT", "BLUETOOTH_ADVERTISE", "FOREGROUND_SERVICE_CONNECTED_DEVICE",
 ]) ensure("uses-permission", `android.permission.${name}`);
+for (const name of ["BLUETOOTH", "BLUETOOTH_ADMIN", "ACCESS_FINE_LOCATION", "BLUETOOTH_SCAN"]) {
+  const permission = `android.permission.${name}`;
+  const attributes = name === "BLUETOOTH_SCAN"
+    ? 'android:usesPermissionFlags="neverForLocation"' : 'android:maxSdkVersion="30"';
+  xml = xml.replace(`<uses-permission android:name="${permission}" />`,
+    `<uses-permission android:name="${permission}" ${attributes} />`);
+  ensure("uses-permission", permission, attributes);
+}
+ensure("uses-feature", "android.hardware.bluetooth_le", 'android:required="false"');
 for (const feature of ["camera", "camera.autofocus", "microphone"]) {
   ensure("uses-feature", `android.hardware.${feature}`, 'android:required="false"');
 }
 ensure("service", ".CallService", 'android:exported="false" android:foregroundServiceType="phoneCall" android:stopWithTask="true"', true);
 ensure("activity", ".CallActivity", 'android:exported="false" android:excludeFromRecents="true" android:taskAffinity=""', true);
+ensure("service", ".BleForegroundService", 'android:exported="false" android:foregroundServiceType="connectedDevice" android:stopWithTask="true"', true);
+ensure("receiver", ".BleStopReceiver", 'android:exported="false"', true);
 writeFileSync(manifest, xml);
 
 mkdirSync(pkg, { recursive: true });
-for (const file of ["Permissions.kt", "Calls.kt"]) {
+for (const file of ["Permissions.kt", "Calls.kt", "Ble.kt"]) {
   copyFileSync(new URL(`../apps/client/src-tauri/android/${file}`, import.meta.url), join(pkg, file));
 }
 // The plugin classes are resolved by name via JNI, including in minified APKs.
 writeFileSync(join(app, "svyaz-native.pro"),
-  "-keep class app.svyaz.node.PermissionsPlugin { *; }\n-keep class app.svyaz.node.CallsPlugin { *; }\n");
+  "-keep class app.svyaz.node.PermissionsPlugin { *; }\n-keep class app.svyaz.node.CallsPlugin { *; }\n-keep class app.svyaz.node.BlePlugin { *; }\n");

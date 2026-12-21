@@ -33,6 +33,7 @@ mod android_files;
 #[cfg(target_os = "android")]
 mod android_native;
 pub mod autostart;
+mod ble;
 #[cfg(windows)]
 mod instance;
 #[cfg(desktop)]
@@ -4753,7 +4754,7 @@ pub fn run() {
 
     let builder = tauri::Builder::default();
     #[cfg(target_os = "android")]
-    let builder = android_native::install(builder);
+    let builder = ble::android::install(android_native::install(builder));
     // Per-profile single-instance guard (see `instance.rs`). It runs inside
     // `setup`, before the engine opens SQLite and before any WebView2 window is
     // created, so a duplicate launch can never touch the profile on disk.
@@ -5084,6 +5085,8 @@ pub fn run() {
             connection_route,
             lan_settings,
             lan_pair_start,
+            ble::ble_status,
+            ble::ble_set_enabled,
             lan_pair_poll,
             lan_pair_cancel,
             lan_probe,

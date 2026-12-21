@@ -22,13 +22,13 @@ test("Android patch survives regeneration, preserves existing entries and is ide
   const patch = () => execFileSync(process.execPath, [script, root]);
   patch();
   const snapshot = () =>
-    [manifest, join(pkg, "Permissions.kt"), join(pkg, "Calls.kt")].map((path) =>
+    [manifest, join(pkg, "Permissions.kt"), join(pkg, "Calls.kt"), join(pkg, "Ble.kt")].map((path) =>
       readFileSync(path, "utf8"),
     );
   const first = snapshot();
   patch();
   assert.deepEqual(snapshot(), first);
-  const [xml, permissions, calls] = first;
+  const [xml, permissions, calls, ble] = first;
   for (const name of [
     "CAMERA",
     "MODIFY_AUDIO_SETTINGS",
@@ -42,6 +42,10 @@ test("Android patch survives regeneration, preserves existing entries and is ide
     "MANAGE_OWN_CALLS",
     "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
     "VIBRATE",
+    "BLUETOOTH_SCAN",
+    "BLUETOOTH_CONNECT",
+    "BLUETOOTH_ADVERTISE",
+    "FOREGROUND_SERVICE_CONNECTED_DEVICE",
   ]) {
     assert.equal(xml.split(`"android.permission.${name}"`).length, 2, name);
   }
@@ -59,6 +63,18 @@ test("Android patch survives regeneration, preserves existing entries and is ide
   }
   assert.match(permissions, /override fun onPermissionRequest\(/);
   assert.match(calls, /setFullScreenIntent/);
+  assert.match(xml, /android:name="\.BleForegroundService"/);
+  assert.match(xml, /android:name="\.BleStopReceiver"/);
+  assert.match(xml, /BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation"/);
+  for (const name of ["BLUETOOTH", "BLUETOOTH_ADMIN", "ACCESS_FINE_LOCATION"])
+    assert.ok(xml.includes(`android.permission.${name}" android:maxSdkVersion="30"`));
+  assert.match(ble, /isMultipleAdvertisementSupported/);
+  assert.match(ble, /SCAN_MODE_BALANCED/);
+  assert.match(ble, /SecureRandom/);
+  for (const command of ["fun start(", "fun stop(", "fun exchange("])
+    assert.ok(ble.includes(command), `BLE plugin command ${command}`);
+  for (const feature of ["startScan", "connectGatt", "requestMtu", "discoverServices", "writeCharacteristic", "readCharacteristic", "MessageDigest", "Base64"])
+    assert.ok(ble.includes(feature), `BLE transport uses ${feature}`);
 });
 
 test("permission API forwards each kind to the Android host only", async (t) => {
