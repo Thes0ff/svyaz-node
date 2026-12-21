@@ -25,6 +25,10 @@ pub struct BleMeshEngine {
 }
 
 impl BleMeshEngine {
+    fn purge_expired(&mut self, now: u64) {
+        self.packets.retain(|(expiry, _)| *expiry > now);
+    }
+
     fn enqueue(&mut self, p: BleCapsule) {
         if let Some(raw) = p.encode() {
             if self.packets.len() >= MAX_PACKETS {
@@ -272,7 +276,7 @@ impl BleTransport for Engine {
         let identity = self.identity();
         self.check_generation(mesh.generation).ok()?;
         let now = now_ms() as u64 / 1000;
-        mesh.packets.retain(|(expiry, _)| *expiry > now);
+        mesh.purge_expired(now);
         let mut contacts = None;
         let mut budget = 16;
         for frame in frames.into_iter().take(512) {
@@ -323,6 +327,56 @@ impl BleTransport for Engine {
         }
         self.check_generation(mesh.generation).ok()?;
         Some(mesh.packets.iter().map(|(_, raw)| raw.clone()).collect())
+    }
+}
+
+#[test]
+fn ble_three_links_store_forward_and_expire() {
+    use messeger_crypto::{IdentityKeys, IdentityRootKey};
+    use messeger_shared::ble::fragment_capsule;
+    let a = IdentityKeys::generate();
+    let d = IdentityKeys::generate();
+    let signer = IdentityRootKey::generate();
+    let tx = BlePair::new(&a, &d.public_b64(), "test", true).unwrap();
+    let rx = BlePair::new(&d, &a.public_b64(), "test", false).unwrap();
+    let id = *Uuid::new_v4().as_bytes();
+    let body = "mesh".repeat(120);
+    let mut packet = BleCapsule {
+        packet_id: *Uuid::new_v4().as_bytes(),
+        hop_limit: 2,
+        expires_at_unix: 100,
+        routing_hint: [0; 8],
+        payload: vec![],
+    };
+    tx.seal(&mut packet, &signer, id, &body).unwrap();
+    // A -> B -> C -> D, with delayed reads from each relay's queue.
+    for (time, remaining) in [(10, 2), (40, 1), (80, 0)] {
+        let mut node = BleMeshEngine::default();
+        let raw = packet.encode().unwrap();
+        let frames = fragment_capsule(&raw, 80).unwrap();
+        let mut delivered = 0;
+        for frame in frames.iter().rev().cycle().take(frames.len() * 2) {
+            if let Some(bytes) = node.buffer.push(frame, time).unwrap() {
+                node.receive(&bytes, time, |p| {
+                    assert_eq!(p, &packet);
+                    assert_eq!(p.hop_limit, remaining);
+                    delivered += 1;
+                    false
+                });
+            }
+        }
+        assert_eq!(delivered, 1);
+        node.purge_expired(time + 10);
+        if remaining == 0 {
+            assert!(node.packets.is_empty());
+            assert!(rx.open(&packet, &signer.public_b64()) == Some((id, body.clone())));
+        } else {
+            assert_eq!(node.packets.len(), 1);
+            packet.hop_limit -= 1;
+            assert_eq!(node.packets[0].1, packet.encode().unwrap());
+            node.purge_expired(100);
+            assert!(node.packets.is_empty());
+        }
     }
 }
 
