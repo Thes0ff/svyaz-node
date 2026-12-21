@@ -557,9 +557,11 @@ dependencies = [
 name = "messeger-shared"
 version = "0.7.1"
 dependencies = [
+ "base64",
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "uuid",
 ]

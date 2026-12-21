@@ -10,6 +10,7 @@ import { invoke, isTauri } from "../bridge";
 import { isNetworkConnectionError, LOCAL_SERVER_RECHECK_EVENT } from "../localServer";
 import type { ProfileInfo } from "../types";
 import { captureMedia, isAccessError } from "../permissions.ts";
+import { getBarcodeDetector } from "../qrScanner";
 import {
   NodeSetupError,
   buildSetupLink,
@@ -31,21 +32,6 @@ interface VerifiedNode {
   info: NodeInfo;
   setup: SetupLink | null;
   relation: PinRelation;
-}
-
-interface BarcodeDetectorLike {
-  detect(source: CanvasImageSource): Promise<Array<{ rawValue: string }>>;
-}
-
-interface BarcodeDetectorCtor {
-  new (options?: { formats?: string[] }): BarcodeDetectorLike;
-}
-
-/** `BarcodeDetector` is not in every browser and is not in lib.dom yet. */
-function barcodeDetector(): BarcodeDetectorCtor | null {
-  if (typeof window === "undefined") return null;
-  const ctor = (window as unknown as { BarcodeDetector?: BarcodeDetectorCtor }).BarcodeDetector;
-  return typeof ctor === "function" ? ctor : null;
 }
 
 function errorText(error: unknown): string {
@@ -192,7 +178,7 @@ export default function NodeConnectScreen({
 
   async function startScan() {
     setScanError(null);
-    const ctor = barcodeDetector();
+    const ctor = getBarcodeDetector();
     if (!navigator.mediaDevices?.getUserMedia) {
       setScanError("Камера недоступна. Вставьте ссылку настройки вручную.");
       return;
@@ -220,7 +206,7 @@ export default function NodeConnectScreen({
     if (!scanning) return;
     const video = videoRef.current;
     const stream = streamRef.current;
-    const ctor = barcodeDetector();
+    const ctor = getBarcodeDetector();
     if (!video || !stream || !ctor) return;
     video.srcObject = stream;
     void video.play().catch(() => undefined);

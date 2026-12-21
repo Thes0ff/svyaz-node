@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke, isTauri, listen } from "../bridge";
 import type { EngineEvent, ProfileInfo, TransportMode, TransportSettings } from "../types";
 import Icon from "./Icon";
+import LanDevicePairing from "./LanDevicePairing";
 import {
   TRANSPORT_MODE_OPTIONS,
   connectionDot,
@@ -178,8 +179,6 @@ function HomeNodeSettings() {
     <details className="card transport-card">
       <summary className="setting-title">Домашний резерв по Wi-Fi</summary>
       <p className="muted small">Если основной узел недоступен, дома можно отправлять текст в личных чатах. Заранее откройте сведения E2E каждого чата. Ключи устройств действуют сутки, отзыв устройства может стать известен позже.</p>
-      <p className="muted small">Передайте владельцу дома эту публичную привязку для SVYAZ_LAN_USERS:</p>
-      <code style={{ overflowWrap: "anywhere", userSelect: "all" }}>{settings?.binding}</code>
       {settings?.nodes.map(node => (
         <div className="settings-row" key={node.node_id}>
           <label><input type="checkbox" checked={node.enabled} disabled={busy}
@@ -187,6 +186,11 @@ function HomeNodeSettings() {
           <button type="button" className="btn" disabled={busy} onClick={() => void update(node.node_id, null)}>Удалить</button>
         </div>
       ))}
+      <LanDevicePairing onApproved={() => run()} />
+      <details>
+      <summary>Привязать вручную</summary>
+      <p className="muted small">Передайте владельцу дома эту публичную привязку для SVYAZ_LAN_USERS:</p>
+      <code style={{ overflowWrap: "anywhere", userSelect: "all" }}>{settings?.binding}</code>
       <div className="settings-row">
         <input aria-label="Адрес домашнего узла" placeholder="http://192.168.1.10:8443" disabled={busy}
           value={url} onChange={e => { setUrl(e.target.value); setProof(undefined); }} />
@@ -203,6 +207,7 @@ function HomeNodeSettings() {
           setProof(undefined);
         })}>Отпечаток совпадает, доверять</button>
       </div>}
+      </details>
       {error && <p role="alert">{error}</p>}
     </details>
   );

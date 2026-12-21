@@ -150,6 +150,11 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
     case "lan_add":
     case "lan_update":
       throw new Error("Домашний резерв доступен в приложении");
+    case "lan_pair_start":
+    case "lan_pair_poll":
+    case "lan_pair_cancel":
+    case "local_server_pair":
+      throw new Error("Привязка устройств по локальной сети доступна в приложении на компьютере и в его сети");
     case "get_transport_settings":
       return webTransportSettings();
     case "set_transport_mode":

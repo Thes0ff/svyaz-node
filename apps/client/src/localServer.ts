@@ -56,6 +56,40 @@ export function localServerUpdateConfig(
   return invoke<LocalServerStatus>("local_server_update_config", { config });
 }
 
+export type LanPairStatus = "pending" | "approved" | "rejected" | "expired";
+export interface LanPairSession {
+  id: string;
+  sas: string;
+  status: LanPairStatus;
+  expires_at: number;
+  user_id: string;
+}
+export interface LocalServerPairRequest {
+  id: string;
+  user_id: string;
+  sas: string;
+  status: "pending" | "approved";
+  expires_at: number;
+  client_public_key: string;
+}
+export interface LocalServerPairQr {
+  [key: string]: unknown;
+  expires_at: number;
+}
+
+export function lanPairStart(code: string): Promise<LanPairSession> {
+  return invoke<LanPairSession>("lan_pair_start", { code });
+}
+export function lanPairPoll(id: string): Promise<LanPairSession> {
+  return invoke<LanPairSession>("lan_pair_poll", { id });
+}
+export function lanPairCancel(id: string): Promise<void> {
+  return invoke<void>("lan_pair_cancel", { id });
+}
+export function localServerPair(action: string, value: string): Promise<unknown> {
+  return invoke("local_server_pair", { action, value });
+}
+
 /** Native folder picker; `null` when the user cancelled. */
 export function localServerPickDataDir(): Promise<string | null> {
   return invoke<string | null>("local_server_pick_data_dir");

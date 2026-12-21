@@ -15,6 +15,9 @@ import {
   canRunLocalServer,
   formatUptime,
   localServerPickDataDir,
+  localServerPair,
+  type LocalServerPairRequest,
+  type LocalServerPairQr,
   localServerRestart,
   localServerStart,
   localServerStatus,
@@ -44,6 +47,14 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [qr, setQr] = useState<string | null>(null);
   const [lanQr, setLanQr] = useState<string | null>(null);
+  const [pairQr, setPairQr] = useState<string | null>(null);
+  const [pairOpen, setPairOpen] = useState(false);
+  const [pairAddress, setPairAddress] = useState("");
+  const [pairCode, setPairCode] = useState("");
+  const [pairExpiresAt, setPairExpiresAt] = useState<number | null>(null);
+  const [pairNow, setPairNow] = useState(Date.now());
+  const [pairRequests, setPairRequests] = useState<LocalServerPairRequest[]>([]);
+  const [pairError, setPairError] = useState("");
   const mounted = useRef(true);
 
   const apply = useCallback((next: LocalServerStatus) => {
@@ -99,6 +110,58 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
   }, [status?.setup_link]);
 
   const validLanUrl = status?.lan_urls.map(parseNodeAddress).find(url => url?.startsWith("http://")) ?? null;
+  const addresses = status?.lan_urls.filter(url => /^http:\/\/[\d.]+:\d+$/.test(url) && parseNodeAddress(url)) ?? [];
+  const pairUrl = addresses.includes(pairAddress) ? pairAddress : addresses[0];
+  useEffect(() => {
+    if (!status?.running || !pairOpen) return;
+    let active = true;
+    let timer = 0;
+    const refresh = async () => {
+      try {
+        const value = await localServerPair("list", "");
+        if (active && Array.isArray(value)) {
+          setPairRequests(value as LocalServerPairRequest[]);
+        }
+      } catch (err) { if (active) setPairError(errorMessage(err)); }
+      if (active) timer = window.setTimeout(refresh, 2_000);
+    };
+    void refresh();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [status?.running, pairOpen]);
+
+  useEffect(() => {
+    if (!pairExpiresAt) return;
+    const timer = window.setInterval(() => setPairNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [pairExpiresAt]);
+
+  async function createPairQr() {
+    if (!pairUrl) return;
+    setPairError("");
+    setPairQr(null);
+    setPairCode("");
+    setPairExpiresAt(null);
+    try {
+      const payload = await localServerPair("create", pairUrl) as LocalServerPairQr;
+      const code = JSON.stringify(payload);
+      const data = await QRCode.toDataURL(code, { margin: 4, width: 320, errorCorrectionLevel: "M" });
+      setPairCode(code);
+      setPairQr(data);
+      setPairExpiresAt(payload.expires_at);
+      setPairNow(Date.now());
+    } catch (err) { setPairError(errorMessage(err)); }
+  }
+
+  async function pairAction(action: "approve" | "reject" | "revoke", id: string) {
+    setPairError("");
+    try {
+      await localServerPair(action, id);
+      setPairRequests(current => action === "approve"
+        ? current.map(request => request.id === id ? { ...request, status: "approved" } : request)
+        : current.filter(request => request.id !== id));
+    }
+    catch (err) { setPairError(errorMessage(err)); }
+  }
   useEffect(() => {
     if (!validLanUrl) {
       setLanQr(null);
@@ -289,6 +352,25 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
                 </button>
               </div>
             )}
+
+            {status.running && <details className="local-lan-block" onToggle={event => setPairOpen(event.currentTarget.open)}>
+              <summary className="setting-title">Привязка устройств по локальной сети</summary>
+              <p className="muted small">Покажите QR-код устройству в той же сети. Перед подтверждением сверьте код безопасности с пользователем.</p>
+              {pairUrl ? <select aria-label="Адрес домашнего узла для QR" value={pairUrl} onChange={event => { setPairAddress(event.target.value); setPairQr(null); setPairExpiresAt(null); }}>
+                {addresses.map(url => <option key={url}>{url}</option>)}
+              </select> : <p>Локальный IPv4-адрес не найден.</p>}
+              <button type="button" disabled={!pairUrl} className="ghost small-btn" onClick={() => void createPairQr()}>Создать QR для привязки</button>
+              {pairExpiresAt && pairExpiresAt <= pairNow ? <p role="status">Срок QR-кода истёк. Создайте новый.</p> : pairQr && <>
+                <div className="local-qr"><img src={pairQr} alt="QR-код привязки устройства" style={{width: 320, maxWidth: "100%"}} /></div>
+                <p className="muted small">Код действует ещё {Math.max(0, Math.ceil((pairExpiresAt! - pairNow) / 1000))} с.</p>
+                <div className="address-copy-row"><input aria-label="Код привязки" readOnly value={pairCode} onFocus={e => e.target.select()} /><button type="button" className="ghost small-btn" onClick={() => void navigator.clipboard.writeText(pairCode).then(() => setPairError("")).catch(() => setPairError("Не удалось скопировать код"))}>Скопировать код</button></div>
+              </>}
+              {pairRequests.map(request => <div className="settings-row" key={request.id}>
+                <div><div className="setting-title">Запрос {request.user_id}</div><div className="muted small">Код безопасности: <strong>{request.sas}</strong> · {request.status === "pending" ? "ожидает" : "подключено"}</div></div>
+                {request.status === "pending" ? <div className="node-connect-actions"><button type="button" className="primary small-btn" onClick={() => void pairAction("approve", request.id)}>Подтвердить</button><button type="button" className="ghost small-btn" onClick={() => void pairAction("reject", request.id)}>Отклонить</button></div> : <button type="button" className="ghost small-btn" onClick={() => void pairAction("revoke", request.id)}>Отозвать</button>}
+              </div>)}
+              {pairError && <div className="login-error" role="alert">{pairError}</div>}
+            </details>}
 
             <LocalServerAccessBlock
               status={status}
