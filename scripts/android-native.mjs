@@ -52,7 +52,7 @@ ensure("receiver", ".BleStopReceiver", 'android:exported="false"', true);
 writeFileSync(manifest, xml);
 
 mkdirSync(pkg, { recursive: true });
-for (const file of ["Permissions.kt", "Calls.kt", "Ble.kt"]) {
+for (const file of ["Permissions.kt", "Calls.kt", "Ble.kt", "BlePolicy.kt"]) {
   copyFileSync(new URL(`../apps/client/src-tauri/android/${file}`, import.meta.url), join(pkg, file));
 }
 // The plugin classes are resolved by name via JNI, including in minified APKs.

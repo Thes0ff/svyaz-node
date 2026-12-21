@@ -43,6 +43,23 @@ pub async fn ble_set_enabled(app: tauri::AppHandle, enabled: bool) -> Result<Sta
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+fn exchange_ms(peers: usize, incoming: bool, queued: bool) -> u64 {
+    if peers == 0 && !incoming && !queued {
+        2_000
+    } else {
+        750
+    }
+}
+
+#[test]
+fn exchange_slows_only_when_idle() {
+    assert_eq!(exchange_ms(0, false, false), 2_000);
+    assert_eq!(exchange_ms(1, false, false), 750);
+    assert_eq!(exchange_ms(0, true, false), 750);
+    assert_eq!(exchange_ms(0, false, true), 750);
+}
+
 #[cfg(target_os = "android")]
 pub mod android {
     use super::*;
@@ -159,8 +176,9 @@ pub mod android {
                 return;
             }
             frames = snapshot.frames;
+            let delay = exchange_ms(session.1.peers, !frames.is_empty(), !previous.is_empty());
             drop(session);
-            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
     }
 

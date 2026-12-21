@@ -7,6 +7,7 @@ import android.bluetooth.le.*
 import android.content.*
 import android.content.pm.PackageManager
 import android.os.*
+import android.util.Log
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
@@ -23,6 +24,7 @@ private val SERVICE = UUID.fromString("8d6f3a10-9c2b-4a51-8e7d-5347595a0001")
 private val RX = UUID.fromString("8d6f3a10-9c2b-4a51-8e7d-5347595a0002")
 private val TX = UUID.fromString("8d6f3a10-9c2b-4a51-8e7d-5347595a0003")
 private const val CHANNEL = "svyaz_ble_v1"
+private const val TAG = "SvyazBle"
 private var running: BlePlugin? = null
 
 class BleForegroundService : Service() {
@@ -87,6 +89,8 @@ class BlePlugin(private val host: Activity) : Plugin(host) {
     private val inbound = ArrayDeque<String>()
     private val neighbours = mutableMapOf<BluetoothDevice, Cursor>()
     private val waiting = linkedSetOf<BluetoothDevice>()
+    private val backoff = PeerBackoff()
+    private var nextRejectLog = 0L
     private var packets = emptyList<ByteArray>()
     private var state = "disabled"
     private var server: BluetoothGattServer? = null
@@ -132,20 +136,37 @@ class BlePlugin(private val host: Activity) : Plugin(host) {
                 if (status == BluetoothGatt.GATT_SUCCESS) advertise() else shutdown("error")
             }
             override fun onConnectionStateChange(d: BluetoothDevice, status: Int, newState: Int) = dispatch {
-                if (newState != BluetoothProfile.STATE_CONNECTED || status != 0) neighbours.remove(d)
-                else if (neighbours.size < 8) neighbours[d] = Cursor() else it.cancelConnection(d)
+                val connected = newState == BluetoothProfile.STATE_CONNECTED && status == 0
+                Log.d(TAG, "server ${if (connected) "connect" else "disconnect"} status=$status state=$newState")
+                if (!connected) {
+                    neighbours.remove(d)
+                    // Legacy advertising has no per-link stop or liveness callback. Android
+                    // manages it across disconnects; avoid racing its automatic re-enable.
+                    // The scheduled tag rotation also refreshes a silently lost advert.
+                } else if (neighbours.size < 8) {
+                    waiting.remove(d)
+                    neighbours[d] = Cursor()
+                } else it.cancelConnection(d)
             }
-            override fun onMtuChanged(d: BluetoothDevice, mtu: Int) = dispatch { neighbours[d]?.mtu = mtu }
+            override fun onMtuChanged(d: BluetoothDevice, mtu: Int) = dispatch {
+                Log.d(TAG, "server mtu=$mtu")
+                neighbours[d]?.mtu = mtu
+            }
             override fun onCharacteristicWriteRequest(d: BluetoothDevice, id: Int, c: BluetoothGattCharacteristic,
                 prepared: Boolean, response: Boolean, offset: Int, value: ByteArray) = dispatch {
-                val valid = d in neighbours && c.uuid == RX && !prepared && offset == 0 && value.size in 13..512 && inbound.size < 512
-                if (valid) record(value)
-                if (response) it.sendResponse(d, id, if (valid) 0 else BluetoothGatt.GATT_FAILURE, 0, null)
+                val status = writeStatus(offset, value.size, d in neighbours && c.uuid == RX, prepared, inbound.size < 512)
+                if (status == BluetoothGatt.GATT_SUCCESS) record(value)
+                else if (SystemClock.elapsedRealtime() >= nextRejectLog) {
+                    nextRejectLog = SystemClock.elapsedRealtime() + 5_000
+                    Log.w(TAG, "write rejected len=${value.size} att=$status")
+                }
+                if (response) it.sendResponse(d, id, status, 0, null)
             }
             override fun onCharacteristicReadRequest(d: BluetoothDevice, id: Int, offset: Int, c: BluetoothGattCharacteristic) = dispatch {
                 val cursor = neighbours[d]
-                if (c.uuid == TX && offset == 0 && cursor != null) it.sendResponse(d, id, 0, 0, cursor.next(packets))
-                else it.sendResponse(d, id, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                val status = readStatus(offset, c.uuid == TX && cursor != null)
+                val value = if (status == BluetoothGatt.GATT_SUCCESS) cursor?.next(packets) else null
+                it.sendResponse(d, id, status, offset, value)
             }
         }
         serverCallback = callback
@@ -158,11 +179,22 @@ class BlePlugin(private val host: Activity) : Plugin(host) {
     }
     private var serverCallback: BluetoothGattServerCallback? = null
 
-    private fun advertise() {
+    private fun advertise(attempt: Int = 0) {
         val radio = checkNotNull(manager.adapter.bluetoothLeAdvertiser)
         advert?.let { radio.stopAdvertising(it) }
         val callback = object : AdvertiseCallback() {
-            override fun onStartFailure(code: Int) { if (advert === this) shutdown("error") }
+            override fun onStartSuccess(settings: AdvertiseSettings) {
+                if (advert !== this) return
+                Log.d(TAG, "advert started attempt=$attempt")
+                handler.postDelayed({ guarded { if (advert === this) advertise() } }, 300_000)
+            }
+            override fun onStartFailure(code: Int) {
+                if (advert !== this) return
+                val delay = advertRetryMs(code, attempt)
+                Log.w(TAG, "advert error=$code attempt=$attempt retryMs=$delay")
+                if (delay == null) shutdown("error")
+                else handler.postDelayed({ guarded { if (advert === this) advertise(attempt + 1) } }, delay)
+            }
         }
         advert = callback
         val uuid = ParcelUuid(SERVICE)
@@ -171,14 +203,14 @@ class BlePlugin(private val host: Activity) : Plugin(host) {
         radio.startAdvertising(AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED).setConnectable(true).build(),
             AdvertiseData.Builder().addServiceUuid(uuid).build(),
             AdvertiseData.Builder().addServiceData(uuid, tag).build(), callback)
-        handler.postDelayed({ guarded { advertise() } }, 300_000)
     }
 
     private fun scanNearby() {
         val callback = object : ScanCallback() {
             override fun onScanResult(type: Int, result: ScanResult) {
                 if (scan !== this || waiting.size >= 16) return
-                if (result.device !in neighbours && result.device != client?.device) waiting.add(result.device)
+                val d = result.device
+                if (d !in neighbours && d != client?.device && backoff.allowed(d.address, SystemClock.elapsedRealtime())) waiting.add(d)
             }
             override fun onScanFailed(code: Int) { if (scan === this) shutdown("error") }
         }
@@ -190,20 +222,32 @@ class BlePlugin(private val host: Activity) : Plugin(host) {
         connectOne()
     }
 
-    private val timeout = Runnable { closeClient() }
-    private fun closeClient() {
+    private var phase = "connect"
+    private val timeout = Runnable { closeClient("timeout") }
+    private fun defer(device: BluetoothDevice) {
+        val delay = backoff.fail(device.address, SystemClock.elapsedRealtime())
+        Log.d(TAG, "client backoffMs=$delay")
+    }
+    private fun closeClient(reason: String, status: Int? = null, retry: Boolean = true) {
         handler.removeCallbacks(timeout)
         ready = false
-        runCatching { client?.close() }
+        val g = client ?: return
         client = null
+        Log.d(TAG, "client disconnect phase=$phase reason=$reason status=$status")
+        if (retry) defer(g.device)
+        runCatching { g.close() }
     }
     private fun connectOne() {
+        val now = SystemClock.elapsedRealtime()
+        backoff.prune(now)
         if (client == null && waiting.isNotEmpty()) {
             val device = waiting.first()
             waiting.remove(device)
-            if (device !in neighbours) {
+            if (device !in neighbours && backoff.allowed(device.address, now)) {
+                phase = "connect"
+                Log.d(TAG, "client connect")
                 client = device.connectGatt(host, false, Link(), BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, handler)
-                handler.postDelayed(timeout, 12_000)
+                if (client == null) defer(device) else handler.postDelayed(timeout, 12_000)
             }
         }
         handler.postDelayed({ guarded { connectOne() } }, 1000)
@@ -212,7 +256,6 @@ class BlePlugin(private val host: Activity) : Plugin(host) {
     // One outstanding operation. Each callback advances exactly one step.
     private inner class Link : BluetoothGattCallback() {
         private val cursor = Cursor()
-        private var phase = "connect"
         private var started = SystemClock.elapsedRealtime()
         private lateinit var rx: BluetoothGattCharacteristic
         private lateinit var tx: BluetoothGattCharacteristic
@@ -226,44 +269,50 @@ class BlePlugin(private val host: Activity) : Plugin(host) {
         }
         override fun onConnectionStateChange(g: BluetoothGatt, s: Int, newState: Int) {
             if (client !== g) return
-            if (s != 0 || newState != BluetoothProfile.STATE_CONNECTED) return closeClient()
+            if (s != 0 || newState != BluetoothProfile.STATE_CONNECTED) return closeClient("state=$newState", s)
+            Log.d(TAG, "client connected status=$s phase=$phase")
             step(g, "connect") { phase = "mtu"; if (!g.requestMtu(517)) discover(g) }
         }
         private fun discover(g: BluetoothGatt) {
             phase = "discover"
-            if (!g.discoverServices()) closeClient()
+            if (!g.discoverServices()) closeClient("discovery rejected")
         }
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, s: Int) = step(g, "mtu") {
+            Log.d(TAG, "client mtu=$mtu status=$s")
             if (s == 0) cursor.mtu = mtu
             discover(g)
         }
         override fun onServicesDiscovered(g: BluetoothGatt, s: Int) = step(g, "discover") {
             val service = g.getService(SERVICE)
-            if (s != 0 || service == null) return@step closeClient()
-            rx = service.getCharacteristic(RX) ?: return@step closeClient()
-            tx = service.getCharacteristic(TX) ?: return@step closeClient()
+            if (s != 0) return@step closeClient("discovery failed", s)
+            if (service == null) return@step closeClient("missing service", s)
+            rx = service.getCharacteristic(RX) ?: return@step closeClient("missing RX", s)
+            tx = service.getCharacteristic(TX) ?: return@step closeClient("missing TX", s)
+            Log.d(TAG, "client discovery ok")
             ready = true
             send(g)
         }
         private fun send(g: BluetoothGatt) {
-            if (waiting.isNotEmpty() && SystemClock.elapsedRealtime() - started > 60_000) return closeClient()
+            if (waiting.isNotEmpty() && SystemClock.elapsedRealtime() - started > 60_000) return closeClient("rotate", retry = false)
             if (packets.isEmpty()) return read(g)
             phase = "write"
             rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             rx.value = cursor.next(packets)
-            if (!g.writeCharacteristic(rx)) closeClient()
+            if (!g.writeCharacteristic(rx)) closeClient("write rejected")
         }
         private fun read(g: BluetoothGatt) {
             phase = "read"
-            if (!g.readCharacteristic(tx)) closeClient()
+            if (!g.readCharacteristic(tx)) closeClient("read rejected")
         }
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, s: Int) = step(g, "write") {
-            if (s == 0) read(g) else closeClient()
+            if (s == 0) read(g) else closeClient("write failed", s)
         }
         override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, s: Int) =
             onCharacteristicRead(g, c, c.value ?: byteArrayOf(), s)
         override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, s: Int) = step(g, "read") {
-            if (s != 0 || value.size > 512) return@step closeClient()
+            if (s != 0) return@step closeClient("read failed", s)
+            if (value.isNotEmpty() && value.size !in 13..512) return@step closeClient("invalid frame length", s)
+            backoff.reset(g.device.address)
             record(value)
             phase = "next"
             handler.postDelayed({ step(g, "next") { send(g) } }, if (value.isEmpty() && packets.isEmpty()) 850L else 10L)
@@ -278,7 +327,8 @@ class BlePlugin(private val host: Activity) : Plugin(host) {
         runCatching { scan?.let { manager.adapter.bluetoothLeScanner?.stopScan(it) } }
         runCatching { advert?.let { manager.adapter.bluetoothLeAdvertiser?.stopAdvertising(it) } }
         scan = null; advert = null; serverCallback = null
-        closeClient()
+        closeClient("shutdown", retry = false)
+        backoff.clear()
         runCatching { server?.close() }
         server = null
         neighbours.clear(); inbound.clear(); waiting.clear(); packets = emptyList()
