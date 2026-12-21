@@ -26,6 +26,7 @@ struct Cli {
     port: Option<u16>,
     setup_info_file: Option<PathBuf>,
     print_setup: bool,
+    pair: Option<(String, String, bool)>,
 }
 
 mod release;
@@ -67,6 +68,29 @@ fn main() -> Result<()> {
     if let Some(path) = cli.setup_info_file {
         config.setup_info_file = Some(path);
     }
+    if let Some((action, value, machine)) = cli.pair {
+        let mut db = rusqlite::Connection::open_with_flags(
+            config.data_dir.join("server.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        anyhow::ensure!(
+            config.data_dir.join("node_identity.key").is_file(),
+            "Нет ключа узла"
+        );
+        let node = NodeIdentity::load_or_create(&config.data_dir)?;
+        let output = messeger_server::api::pairing::operate(&mut db, &node, &action, &value)?;
+        if !machine && action == "create" {
+            if let Some(qr) = messeger_server::node::render_qr_terminal(&output.to_string()) {
+                println!("{qr}")
+            }
+        }
+        if !machine && action == "list" {
+            println!("{}", serde_json::to_string_pretty(&output)?)
+        } else {
+            println!("{output}")
+        }
+        return Ok(());
+    }
     if cli.print_setup {
         // Reprint (and rotate) the first-run link, then exit: a running service
         // already owns the ports, and the rotated token in SQLite is the one the
@@ -83,6 +107,15 @@ fn parse_args() -> Result<Option<Cli>> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>().into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--lan-pair" | "--lan-pair-json" => {
+                let action = args.next().context("Укажите действие")?;
+                let value = if action == "list" {
+                    String::new()
+                } else {
+                    args.next().context("Укажите URL или ID")?
+                };
+                cli.pair = Some((action, value, arg == "--lan-pair-json"));
+            }
             "--data-dir" => {
                 let value = args
                     .next()
@@ -168,6 +201,7 @@ fn print_help() {
         "svyaz-server {SERVER_VERSION} — узел «Связь»\n\
          \n\
          Использование:\n\
+         \x20 svyaz-server --lan-pair create http://IP:порт | list | approve ID | reject ID | revoke ID\n\
          \x20 svyaz-server                     запустить узел\n\
          \x20 svyaz-server --print-setup       вывести (или перегенерировать) ссылку\n\
          \x20                               настройки и QR-код\n\

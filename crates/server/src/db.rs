@@ -326,6 +326,7 @@ impl Db {
         let mut conn = self.conn();
         conn.execute_batch(include_str!("policies.sql"))?;
         conn.execute_batch(include_str!("guests.sql"))?;
+        conn.execute_batch(include_str!("lan_pair.sql"))?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS users (

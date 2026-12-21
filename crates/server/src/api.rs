@@ -78,6 +78,7 @@ use tracing::info;
 pub(crate) mod guests;
 mod lan;
 mod pack;
+pub mod pairing;
 
 pub fn router(state: Arc<AppState>) -> Router {
     let json_limit = state.config.json_body_limit_bytes.max(64 * 1024);
@@ -342,6 +343,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/media/{media_id}/delivered", post(media_delivered))
         .route("/ws", get(ws_upgrade).connect(ws_upgrade))
         .route("/api/lan/ws", get(lan::ws_upgrade))
+        .route(
+            "/api/lan/pair/hello",
+            post(pairing::hello).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/lan/pair/claim",
+            post(pairing::claim).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/lan/pair/status",
+            post(pairing::status).layer(DefaultBodyLimit::max(2048)),
+        )
         .merge(crate::bridge::routes())
         .merge(pack::routes())
         .merge(guests::routes())

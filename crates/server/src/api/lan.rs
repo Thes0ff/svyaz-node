@@ -81,7 +81,55 @@ fn allowlist(raw: &str) -> Option<HashMap<String, AllowUser>> {
     Some(users)
 }
 
-fn verify(key: &VerifyingKey, payload: &str, encoded: &str) -> bool {
+pub(super) fn available(id: &str, key: &str) -> bool {
+    let raw = std::env::var("SVYAZ_LAN_USERS").unwrap_or_default();
+    raw.is_empty()
+        || allowlist(&raw).is_some_and(|users| {
+            !users.contains_key(id)
+                && users
+                    .values()
+                    .all(|u| STANDARD.encode(u.key.as_bytes()) != key)
+        })
+}
+
+fn active(state: &crate::AppState) -> Option<HashMap<String, AllowUser>> {
+    let raw = std::env::var("SVYAZ_LAN_USERS").unwrap_or_default();
+    let mut users = if raw.is_empty() {
+        HashMap::new()
+    } else {
+        allowlist(&raw)?
+    };
+    let mut keys: HashSet<_> = users.values().map(|u| u.key.to_bytes()).collect();
+    let db = state.db.conn();
+    let mut stmt = db
+        .prepare("SELECT user_id,pubkey FROM lan_pairs WHERE node=? AND status='approved'")
+        .ok()?;
+    let rows = stmt
+        .query_map([state.node.node_id()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .ok()?;
+    for row in rows {
+        let (id, encoded) = row.ok()?;
+        let Some(key) = public_key(&encoded) else {
+            continue;
+        };
+        if messeger_shared::pairing::valid_user(&id)
+            && !users.contains_key(&id)
+            && keys.insert(key.to_bytes())
+        {
+            users.insert(id.clone(), AllowUser { id, key });
+        }
+    }
+    (!users.is_empty()).then_some(users)
+}
+
+pub(super) fn public_key(encoded: &str) -> Option<VerifyingKey> {
+    let key = VerifyingKey::from_bytes(&STANDARD.decode(encoded).ok()?.try_into().ok()?).ok()?;
+    (!key.is_weak()).then_some(key)
+}
+
+pub(super) fn verify(key: &VerifyingKey, payload: &str, encoded: &str) -> bool {
     let Ok(bytes) = STANDARD.decode(encoded) else {
         return false;
     };
@@ -104,10 +152,7 @@ pub(super) async fn ws_upgrade(
     State(state): State<std::sync::Arc<crate::AppState>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(users) = std::env::var("SVYAZ_LAN_USERS")
-        .ok()
-        .and_then(|v| allowlist(&v))
-    else {
+    let Some(users) = active(&state) else {
         return axum::http::StatusCode::NOT_FOUND.into_response();
     };
     ws.max_message_size(MAX_FRAME)
@@ -164,7 +209,12 @@ async fn session(
         return;
     };
     let scope = LanSession::new(&node_id, &nonce, &challenge, &user_id);
-    if !verify(&user.key, &scope.login(), &signature) {
+    let authorized = || {
+        active(&state)
+            .and_then(|u| u.get(&user_id).cloned())
+            .is_some_and(|u| u.key == user.key)
+    };
+    if !verify(&user.key, &scope.login(), &signature) || !authorized() {
         return;
     }
 
@@ -186,9 +236,11 @@ async fn session(
         return;
     }
     let mut ping = tokio::time::interval(PING_EVERY);
+    let mut recheck = tokio::time::interval(Duration::from_secs(2));
     ping.tick().await;
     loop {
         tokio::select! {
+            _ = recheck.tick() => {if !authorized(){break;}},
             frame = socket.recv() => {
                 let Some(Ok(message)) = frame else { break };
                 let text = match message {
@@ -197,7 +249,7 @@ async fn session(
                     Message::Ping(data) => { if socket.send(Message::Pong(data)).await.is_err() { break; } continue; },
                     _ => break,
                 };
-                if text.len() > MAX_FRAME { break; }
+                if text.len() > MAX_FRAME || !authorized() { break; }
                 let Some(next) = incoming.checked_add(1) else { break };
                 let Some((req, request)) = process_send(text.as_str(), user, &scope, next) else { break };
                 incoming = next;
@@ -205,6 +257,7 @@ async fn session(
                 fanout(&req, &node_id, payload);
             }
             delivered = rx.recv() => {
+                if !authorized(){break;}
                 let payload = match delivered {
                     Ok(payload) => payload,
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
