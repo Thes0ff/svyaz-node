@@ -12,6 +12,8 @@ test("Android patch survives regeneration, preserves existing entries and is ide
   const main = join(root, "app/src/main");
   const pkg = join(main, "java/app/svyaz/node");
   mkdirSync(pkg, { recursive: true });
+  const gradle = join(root, "app/build.gradle.kts");
+  writeFileSync(gradle, "dependencies {}\n");
   const manifest = join(main, "AndroidManifest.xml");
   writeFileSync(
     manifest,
@@ -22,13 +24,17 @@ test("Android patch survives regeneration, preserves existing entries and is ide
   const patch = () => execFileSync(process.execPath, [script, root]);
   patch();
   const snapshot = () =>
-    [manifest, join(pkg, "Permissions.kt"), join(pkg, "Calls.kt"), join(pkg, "Ble.kt")].map((path) =>
+    [manifest, join(pkg, "Permissions.kt"), join(pkg, "Calls.kt"), join(pkg, "Ble.kt"), gradle, join(pkg, "UnifiedPushBridge.kt")].map((path) =>
       readFileSync(path, "utf8"),
     );
   const first = snapshot();
   patch();
   assert.deepEqual(snapshot(), first);
-  const [xml, permissions, calls, ble] = first;
+  const [xml, permissions, calls, ble, build, push] = first;
+  assert.match(xml, /<service android:name="\.PushServiceImpl" android:exported="false">\s*<intent-filter>\s*<action android:name="org\.unifiedpush\.android\.connector\.PUSH_EVENT"/);
+  assert.match(build, /org\.unifiedpush\.android:connector:3\.3\.6/);
+  assert.doesNotMatch(build, /firebase|play-services/);
+  assert.match(push, /class PushServiceImpl : PushService\(\)/);
   for (const name of [
     "CAMERA",
     "MODIFY_AUDIO_SETTINGS",

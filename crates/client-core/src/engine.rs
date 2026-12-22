@@ -2774,6 +2774,72 @@ impl Engine {
         Ok(())
     }
 
+    #[cfg(target_os = "android")]
+    pub fn push_owner(&self) -> Result<String, EngineError> {
+        let binding = [self.server_url(), self.require_me()?.id, self.device_id()].join("\0");
+        Ok(blake3::hash(binding.as_bytes()).to_hex().to_string())
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn unified_push_key(&self) -> Result<String, EngineError> {
+        let resp = self
+            .http
+            .get(self.url("/api/push/vapid-public-key"))
+            .send()
+            .await?;
+        let config: serde_json::Value = parse_json(resp).await?;
+        if config["enabled"] != true || config["wake_only"] != true {
+            return Err(EngineError::Other(
+                "Узел не поддерживает фоновые уведомления UnifiedPush".into(),
+            ));
+        }
+        config["public_key"]
+            .as_str()
+            .filter(|s| s.len() == 87)
+            .map(str::to_owned)
+            .ok_or_else(|| EngineError::Other("Некорректный ключ VAPID".into()))
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn update_unified_push(
+        &self,
+        owner: &str,
+        subscription: Option<serde_json::Value>,
+    ) -> Result<(), EngineError> {
+        let request = match subscription {
+            Some(mut data) => {
+                data["wake_only"] = true.into();
+                self.http
+                    .post(self.url("/api/push/web-subscribe"))
+                    .json(&data)
+            }
+            None => self
+                .http
+                .delete(self.url("/api/push/web-subscribe?wake_only=true")),
+        };
+        let request = {
+            let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+            if self.push_owner()? != owner {
+                return Err(EngineError::NotAuthenticated);
+            }
+            self.authed(request)?
+        };
+        let _: serde_json::Value = parse_json(request.send().await?).await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn test_unified_push(&self) -> Result<(), EngineError> {
+        let request = self.authed(self.http.post(self.url("/api/push/test")))?;
+        let result: serde_json::Value = parse_json(request.send().await?).await?;
+        if result["sent"] != true {
+            return Err(EngineError::Other(
+                "Push-сервер не подтвердил приём уведомления".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Register the opaque APNs/FCM token of this installation. The relay only
     /// stores it and uses it for blind “something arrived” alerts.
     pub async fn register_push_token(

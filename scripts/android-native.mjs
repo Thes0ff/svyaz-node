@@ -49,12 +49,29 @@ ensure("service", ".CallService", 'android:exported="false" android:foregroundSe
 ensure("activity", ".CallActivity", 'android:exported="false" android:excludeFromRecents="true" android:taskAffinity=""', true);
 ensure("service", ".BleForegroundService", 'android:exported="false" android:foregroundServiceType="connectedDevice" android:stopWithTask="true"', true);
 ensure("receiver", ".BleStopReceiver", 'android:exported="false"', true);
+const pushService = `<service android:name=".PushServiceImpl" android:exported="false">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />
+            </intent-filter>
+        </service>`;
+if (!xml.includes(pushService)) {
+  if (xml.includes('android:name=".PushServiceImpl"')) throw new Error("Conflicting UnifiedPush service");
+  xml = xml.replace("</application>", `    ${pushService}\n    </application>`);
+}
 writeFileSync(manifest, xml);
 
+const gradleFile = join(app, "build.gradle.kts");
+const gradle = readFileSync(gradleFile, "utf8");
+const connector = 'implementation("org.unifiedpush.android:connector:3.3.6")';
+if (!gradle.includes(connector)) {
+  if (gradle.includes("org.unifiedpush.android:connector:")) throw new Error("Conflicting UnifiedPush dependency");
+  writeFileSync(gradleFile, `${gradle}\ndependencies { ${connector} }\n`);
+}
+
 mkdirSync(pkg, { recursive: true });
-for (const file of ["Permissions.kt", "Calls.kt", "Ble.kt", "BlePolicy.kt"]) {
+for (const file of ["Permissions.kt", "Calls.kt", "Ble.kt", "BlePolicy.kt", "UnifiedPushBridge.kt"]) {
   copyFileSync(new URL(`../apps/client/src-tauri/android/${file}`, import.meta.url), join(pkg, file));
 }
 // The plugin classes are resolved by name via JNI, including in minified APKs.
 writeFileSync(join(app, "svyaz-native.pro"),
-  "-keep class app.svyaz.node.PermissionsPlugin { *; }\n-keep class app.svyaz.node.CallsPlugin { *; }\n-keep class app.svyaz.node.BlePlugin { *; }\n");
+  "-keep class app.svyaz.node.PermissionsPlugin { *; }\n-keep class app.svyaz.node.CallsPlugin { *; }\n-keep class app.svyaz.node.BlePlugin { *; }\n-keep class app.svyaz.node.UnifiedPushPlugin { *; }\n");

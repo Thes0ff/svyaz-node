@@ -39,6 +39,8 @@ mod instance;
 #[cfg(desktop)]
 mod shell_log;
 mod ssh;
+#[cfg(target_os = "android")]
+mod unified_push;
 mod window_state;
 use window_state::PendingWakeup;
 #[cfg(desktop)]
@@ -1149,6 +1151,8 @@ fn take_pending_deep_link(state: tauri::State<'_, DeepLinkState>) -> Option<Stri
 #[tauri::command]
 async fn logout(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
     let engine = state.engine.clone();
+    #[cfg(target_os = "android")]
+    unified_push::forget(&app).await;
     let result = engine.logout_remote().await.map_err(err);
     #[cfg(target_os = "android")]
     android_native::sync(&app, None).await;
@@ -4755,7 +4759,7 @@ pub fn run() {
 
     let builder = tauri::Builder::default();
     #[cfg(target_os = "android")]
-    let builder = ble::android::install(android_native::install(builder));
+    let builder = unified_push::install(ble::android::install(android_native::install(builder)));
     // Per-profile single-instance guard (see `instance.rs`). It runs inside
     // `setup`, before the engine opens SQLite and before any WebView2 window is
     // created, so a duplicate launch can never touch the profile on disk.
@@ -5020,6 +5024,8 @@ pub fn run() {
             let handle = app.handle().clone();
             #[cfg(target_os = "android")]
             android_native::watch(handle.clone(), engine.clone());
+            #[cfg(target_os = "android")]
+            unified_push::watch(handle.clone(), engine.clone());
             #[cfg(desktop)]
             let engine_events = engine.clone();
             let mut rx = engine.subscribe();
@@ -5082,6 +5088,8 @@ pub fn run() {
             android_native::open_permission_settings,
             #[cfg(target_os = "android")]
             android_native::take_call_action,
+            #[cfg(target_os = "android")]
+            unified_push::unified_push,
             engine_info,
             cache_limit_options,
             auto_download_options,
