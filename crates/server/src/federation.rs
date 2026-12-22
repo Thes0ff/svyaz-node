@@ -2559,6 +2559,37 @@ mod tests {
     use crate::node::NodeIdentity;
 
     #[test]
+    fn ratchet_routes_require_pinned_fresh_fed3_on_every_peer() {
+        use messeger_shared::ratchet::*;
+        let dir = tempfile::tempdir().unwrap();
+        let peer = NodeIdentity::load_or_create(dir.path()).unwrap();
+        let node = peer.node_id();
+        let key = peer.public_key_b64();
+        let mut caps = E2eeCapabilities {node_id:node.clone(),versions:vec![1,2,3], flags:vec!["events3".into(),"prekeys1".into(),"ratchet3".into()], issued_at:1,expires_at:50,signature:String::new()};
+        let address = DeviceAddress {node_id:node.clone(),identity_id:"identity".into(),device_id:"d".into(),generation:2};
+        let hash="A".repeat(43);
+        let mut packet=RatchetEnvelope {e2e_version:3,suite:"olm1".into(),event_id:uuid::Uuid::new_v4().to_string(),chat_id:"c".into(),sender_device:"s".into(),generation:1,epoch:1,roster_hash:hash.clone(),payload:Payload::Olm(vec![OlmPart {to:address.clone(), session_id:hash.clone(),message_type:0,ciphertext:"AQI".into()}])};
+        let roster=[address];
+        let route = |p:&RatchetEnvelope, c:Option<&E2eeCapabilities>, time| {
+            let peers = [RatchetPeer {node_id:&node, public_key:&key, capabilities:c}];
+            ratchet_routes(p, &RatchetRoute {local_node:"local",chat_id:"c",event_id:&packet.event_id,sender_device:"s",generation:1,epoch:1,roster_hash:&hash,recipients:&roster,peers:&peers},time)
+        };
+        assert!(route(&packet,None,2).is_err());
+        caps.signature=peer.sign_bytes(&caps.signing_payload());
+        assert!(route(&packet,Some(&caps),2).is_err());
+        caps.flags.push("fed3".into());
+        assert!(route(&packet,Some(&caps),2).is_err());
+        caps.signature=peer.sign_bytes(&caps.signing_payload());
+        assert_eq!(route(&packet,Some(&caps),2).unwrap(),vec![node.clone()]);
+        assert!(route(&packet,Some(&caps),50).is_err());
+        packet.epoch=2;
+        assert!(route(&packet,Some(&caps),2).is_err());
+        packet.epoch=1;
+        if let Payload::Olm(parts)=&mut packet.payload { parts[0].to.generation+=1; }
+        assert!(route(&packet,Some(&caps),2).is_err());
+    }
+
+    #[test]
     fn wave3b_retry_after() {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("retry-after", "17".parse().unwrap());
