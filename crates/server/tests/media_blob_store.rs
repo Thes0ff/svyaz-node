@@ -435,6 +435,9 @@ async fn admin_storage_stats_and_prune_are_admin_only() {
     assert_eq!(stats.max_disk_gb, 10);
     assert_eq!(stats.limit_bytes, 10 * 1024 * 1024 * 1024);
     assert_eq!(stats.used_bytes, 0);
+    let disk = stats.data_dir.expect("test filesystem capacity");
+    assert!(disk.total_bytes > 0);
+    assert_eq!(disk.used_bytes + disk.free_bytes, disk.total_bytes);
 
     let denied = client
         .get(format!("{base}/api/admin/storage/stats"))
@@ -485,6 +488,7 @@ async fn admin_storage_stats_and_prune_are_admin_only() {
     assert_eq!(pruned.removed_originals, 0);
     assert_eq!(pruned.removed_previews, 0);
     assert_eq!(pruned.stats.mode, "ttl_days");
+    assert!(pruned.stats.data_dir.is_some());
 
     let denied = client
         .post(format!("{base}/api/admin/storage/prune"))

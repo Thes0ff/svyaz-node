@@ -76,6 +76,7 @@ mdns-sd = "0.13"
 http-body-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
+fs4 = "0.13.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

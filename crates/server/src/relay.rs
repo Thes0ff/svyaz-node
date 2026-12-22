@@ -780,6 +780,7 @@ impl RelayStore {
             previews_bytes: usage.previews_bytes,
             originals_count: usage.originals_count,
             previews_count: usage.previews_count,
+            data_dir: None,
         })
     }
 

@@ -35,9 +35,9 @@ use messeger_shared::{
     CallParticipantDto, CallParticipantState, CallSignal, ChangePasswordRequest, ChannelViewCount,
     ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatKind, ChatMemberDevice, ChatMemberKey,
     ChatMemberRole, ClearChatHistoryRequest, ClientEvent, CreateChatRequest,
-    CreateGroupChatRequest, CreateInviteRequest, CreateInvitesRequest, DeclineRequest,
-    DeliveredResponse, DirectoryEntry, DirectorySearchResult, DirectoryStatus, E2eEnvelope,
-    EditMessageRequest, EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys,
+    CreateGroupChatRequest, CreateInviteRequest, CreateInvitesRequest, DataDirDiskStats,
+    DeclineRequest, DeliveredResponse, DirectoryEntry, DirectorySearchResult, DirectoryStatus,
+    E2eEnvelope, EditMessageRequest, EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys,
     FeedbackCreated, FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
     GroupFederationStatus, GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse,
     IceServerConfig, IdentityBackupDto, IdentityBackupRequest, IdentityStatus, InviteCodeInfo,
@@ -6282,7 +6282,32 @@ async fn admin_storage_stats(
     let me = require_user(&state, &headers)?;
     require_server_admin(&me)?;
     let relay = state.relay.clone();
-    Ok(Json(blocking(move || relay.storage_stats()).await?))
+    let data_dir = state.config.data_dir.clone();
+    blocking(move || {
+        let mut stats = relay.storage_stats()?;
+        stats.data_dir = data_dir_disk_stats(&data_dir);
+        Ok(Json(stats))
+    })
+    .await
+}
+
+fn data_dir_disk_stats(path: &FsPath) -> Option<DataDirDiskStats> {
+    let fs = fs4::statvfs(path).ok()?;
+    disk_space(fs.total_space(), fs.available_space())
+}
+
+fn disk_space(total_bytes: u64, free_bytes: u64) -> Option<DataDirDiskStats> {
+    if total_bytes == 0 || free_bytes > total_bytes {
+        return None;
+    }
+    let scaled = u128::from(free_bytes) * 100;
+    Some(DataDirDiskStats {
+        total_bytes,
+        free_bytes,
+        used_bytes: total_bytes - free_bytes,
+        low_space: free_bytes < 2 * 1024 * 1024 * 1024 || scaled < u128::from(total_bytes) * 10,
+        critical_space: free_bytes < 512 * 1024 * 1024 || scaled < u128::from(total_bytes) * 5,
+    })
 }
 
 /// `POST /api/admin/storage/prune` — run one retention sweep right now and
@@ -6294,15 +6319,47 @@ async fn admin_storage_prune(
     let me = require_user(&state, &headers)?;
     require_server_admin(&me)?;
     let relay = state.relay.clone();
-    let report = blocking(move || relay.gc()).await?;
-    let relay = state.relay.clone();
-    let stats = blocking(move || relay.storage_stats()).await?;
+    let data_dir = state.config.data_dir.clone();
+    let (report, stats) = blocking(move || {
+        let report = relay.gc()?;
+        let mut stats = relay.storage_stats()?;
+        stats.data_dir = data_dir_disk_stats(&data_dir);
+        Ok((report, stats))
+    })
+    .await?;
     Ok(Json(StoragePruneResult {
         stats,
         removed_originals: report.evicted_originals as u64,
         removed_previews: report.evicted_previews as u64,
         freed_bytes: report.freed_bytes,
     }))
+}
+
+#[cfg(test)]
+mod storage_disk_tests {
+    use super::disk_space;
+
+    #[test]
+    fn storage_disk_thresholds_are_strict_and_use_either_limit() {
+        const GB: u64 = 1 << 30;
+        for (total, free, low, critical) in [
+            (100 * GB, 10 * GB, false, false),
+            (100 * GB, 10 * GB - 1, true, false),
+            (100 * GB, 5 * GB, true, false),
+            (100 * GB, 5 * GB - 1, true, true),
+            (4 * GB, 2 * GB, false, false),
+            (4 * GB, 2 * GB - 1, true, false),
+            (4 * GB, GB / 2, true, false),
+            (4 * GB, GB / 2 - 1, true, true),
+            (GB, 0, true, true),
+        ] {
+            let disk = disk_space(total, free).unwrap();
+            assert_eq!(disk.used_bytes, total - free);
+            assert_eq!((disk.low_space, disk.critical_space), (low, critical));
+        }
+        assert!(disk_space(0, 0).is_none());
+        assert!(disk_space(1, 2).is_none());
+    }
 }
 
 /// `POST /api/admin/federation/directory/sync` — one manual gossip pass.

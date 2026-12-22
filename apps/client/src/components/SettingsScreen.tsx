@@ -691,6 +691,14 @@ function MediaStorageCard() {
   const used = stats?.used_bytes ?? 0;
   const limit = stats?.limit_bytes ?? 0;
   const percent = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const disk = stats?.data_dir;
+  const diskPercent = disk && disk.total_bytes > 0
+    ? (disk.used_bytes / disk.total_bytes) * 100
+    : 0;
+  const diskWarning = disk?.low_space || disk?.critical_space;
+  const cleanup = <button type="button" className="ghost" disabled={busy} onClick={() => void prune()}>
+    Запустить очистку сейчас
+  </button>;
   const modeHelp =
     mode === "forever"
       ? "Файлы хранятся на узле, пока их не удалит администратор."
@@ -716,6 +724,22 @@ function MediaStorageCard() {
         Оригиналов: {stats?.originals_count ?? 0} ({formatBytes(stats?.originals_bytes ?? 0)}) · превью:{" "}
         {stats?.previews_count ?? 0} ({formatBytes(stats?.previews_bytes ?? 0)})
       </div>
+      {disk && (
+        <div className="small">
+          Свободно на диске: {formatBytes(disk.free_bytes)} из {formatBytes(disk.total_bytes)}
+          <div className="storage-bar" role="img" aria-label={`Занято ${Math.round(diskPercent)}% диска`}>
+            <span
+              className="storage-seg"
+              style={{ width: `${diskPercent}%`, background: disk.critical_space ? "var(--danger)" : diskWarning ? "var(--warning, #d89b18)" : undefined }}
+            />
+          </div>
+          {diskWarning && <div className="node-note" role="alert">
+            <strong>{disk.critical_space ? "Критически мало места на диске." : "Мало места на диске."}</strong>
+            <div>Очистка применит сохранённую политику хранения медиа.</div>
+            {cleanup}
+          </div>}
+        </div>
+      )}
 
       <label className="field">
         <span className="muted small">Политика хранения</span>
@@ -753,9 +777,7 @@ function MediaStorageCard() {
         <button type="button" disabled={busy || !settings} onClick={() => void save()}>
           {busy ? "Сохранение…" : "Сохранить политику"}
         </button>
-        <button type="button" className="ghost" disabled={busy} onClick={() => void prune()}>
-          Запустить очистку сейчас
-        </button>
+        {!diskWarning && cleanup}
       </div>
       {notice && <div className="muted small">{notice}</div>}
       {error && <div className="muted small">{error}</div>}

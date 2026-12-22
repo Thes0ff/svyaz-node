@@ -2347,6 +2347,20 @@ pub struct StorageStats {
     pub previews_bytes: u64,
     pub originals_count: u64,
     pub previews_count: u64,
+    /// Filesystem capacity for the node data directory. Missing when the
+    /// filesystem does not expose capacity information.
+    #[serde(default)]
+    pub data_dir: Option<DataDirDiskStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DataDirDiskStats {
+    pub total_bytes: u64,
+    /// Available to the service account, excluding reserved blocks.
+    pub free_bytes: u64,
+    pub used_bytes: u64,
+    pub low_space: bool,
+    pub critical_space: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

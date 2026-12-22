@@ -340,6 +340,14 @@ export interface AdminStorageStats {
   previews_bytes: number;
   originals_count: number;
   previews_count: number;
+  /** Filesystem capacity for the server data directory; absent when unavailable. */
+  data_dir?: {
+    total_bytes: number;
+    free_bytes: number;
+    used_bytes: number;
+    low_space: boolean;
+    critical_space: boolean;
+  } | null;
 }
 
 export interface StoragePruneResult {
