@@ -264,6 +264,13 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    // CLI --data-dir can replace the environment value before build_state.
+    fn resolve_releases_dir(&mut self) {
+        if self.releases_dir.as_os_str().is_empty() {
+            self.releases_dir = self.data_dir.join("releases");
+        }
+    }
+
     /// Read overrides from the environment (used by `scripts/dev-server.ps1`).
     ///
     /// Returns an error for an invalid value instead of silently falling back:
@@ -399,7 +406,7 @@ impl ServerConfig {
         }
         cfg.releases_dir = match env_any(&["MESSEGER_RELEASES_DIR", "MESSENGER_RELEASES_DIR"]) {
             Ok(raw) if !raw.trim().is_empty() => PathBuf::from(raw.trim()),
-            _ => cfg.data_dir.join("releases"),
+            _ => PathBuf::new(),
         };
         cfg.public_url = match env_any(&[
             "SVYAZ_PUBLIC_URL",
@@ -700,13 +707,25 @@ pub fn default_argon2_concurrency() -> usize {
         .clamp(2, 4)
 }
 
+#[test]
+fn releases_dir_follows_final_data_dir_unless_overridden() {
+    let mut config = ServerConfig {
+        data_dir: PathBuf::from("profile/local-server-data"),
+        ..ServerConfig::default()
+    };
+    config.resolve_releases_dir();
+    assert_eq!(config.releases_dir, config.data_dir.join("releases"));
+
+    config.releases_dir = PathBuf::from("custom");
+    config.resolve_releases_dir();
+    assert_eq!(config.releases_dir, PathBuf::from("custom"));
+}
+
 pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
     let mut config = config.clone();
-    if config.releases_dir.as_os_str().is_empty() {
-        config.releases_dir = config.data_dir.join("releases");
-    }
+    config.resolve_releases_dir();
     std::fs::create_dir_all(&config.releases_dir)
         .with_context(|| format!("create releases dir {}", config.releases_dir.display()))?;
     let config = config;
