@@ -54,7 +54,8 @@ import {
 import { openExternal } from "../links";
 import { canRunLocalServer, localServerStatus } from "../localServer";
 import { isWindowsDesktop } from "../windowsDesktop";
-import type { PinnedNode } from "../nodeSetup";
+import type { PinnedNode, SetupLink } from "../nodeSetup";
+import SshDeploy from "./SshDeploy";
 import {
   DEFAULT_BRANDING,
   DEFAULT_LEGAL,
@@ -2092,6 +2093,7 @@ export default function SettingsScreen({
   me,
   node,
   onChangeNode,
+  onSetup,
   theme,
   notifySound,
   notifyShowText,
@@ -2119,6 +2121,7 @@ export default function SettingsScreen({
   me: UserDto | null;
   node: PinnedNode | null;
   onChangeNode: () => void;
+  onSetup: (link: SetupLink) => void;
   theme: Theme;
   notifySound: boolean;
   notifyShowText: boolean;
@@ -2543,6 +2546,7 @@ export default function SettingsScreen({
               {category === "network" && !page && (
                 <>
                   <TransportSettingsCard />
+                  <SshDeploy onSetup={onSetup} />
                   <SettingsLinks category={category} open={openPage} />
                 </>
               )}

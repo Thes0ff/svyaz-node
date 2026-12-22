@@ -7,6 +7,7 @@ import BrandLogo from "./BrandLogo";
 import NodePackSummary from "./NodePackSummary";
 import LocalServerQuickBar from "./LocalServerQuickBar";
 import { invoke, isTauri } from "../bridge";
+import SshDeploy from "./SshDeploy";
 import { isNetworkConnectionError, LOCAL_SERVER_RECHECK_EVENT } from "../localServer";
 import type { ProfileInfo } from "../types";
 import { captureMedia, isAccessError } from "../permissions.ts";
@@ -366,6 +367,7 @@ export default function NodeConnectScreen({
               </button>
             )}
 
+            {!busy && <SshDeploy onSetup={link => void check(buildSetupLink(link))} />}
             <button type="button" className="ghost login-help" onClick={onClose}>
               Назад
             </button>

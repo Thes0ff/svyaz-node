@@ -6,6 +6,8 @@
 // desktop-only «создать сервер» rule testable without a DOM.
 
 import BrandLogo from "./BrandLogo";
+import SshDeploy from "./SshDeploy";
+import type { SetupLink } from "../nodeSetup";
 import Icon from "./Icon";
 import type { IconName } from "./Icon";
 import { startScreenCards, type StartPath } from "../localServer";
@@ -19,9 +21,11 @@ const ICONS: Record<StartPath, IconName> = {
 export default function StartScreen({
   desktop,
   onPick,
+  onSetup,
 }: {
   desktop: boolean;
   onPick: (path: StartPath) => void;
+  onSetup: (link: SetupLink) => void;
 }) {
   const cards = startScreenCards(desktop);
   return (
@@ -63,6 +67,7 @@ export default function StartScreen({
               )}
             </button>
           ))}
+          <SshDeploy onSetup={onSetup} />
         </div>
 
         <p className="muted small start-foot">

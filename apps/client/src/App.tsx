@@ -3362,7 +3362,7 @@ export default function App() {
     return (
       <div className="app-frame">
         <WindowTitleBar />
-        <StartScreen desktop={desktopServer} onPick={pick} />
+        <StartScreen desktop={desktopServer} onPick={pick} onSetup={openNodeConnect} />
       </div>
     );
   }
@@ -3491,6 +3491,7 @@ export default function App() {
               me={me}
               node={pinnedNode}
               onChangeNode={() => void changeNode()}
+              onSetup={openNodeConnect}
               theme={theme}
               notifySound={notifySound}
               notifyShowText={notifyShowText}

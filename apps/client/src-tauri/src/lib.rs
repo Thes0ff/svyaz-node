@@ -38,6 +38,7 @@ mod ble;
 mod instance;
 #[cfg(desktop)]
 mod shell_log;
+mod ssh;
 mod window_state;
 use window_state::PendingWakeup;
 #[cfg(desktop)]
@@ -4916,6 +4917,7 @@ pub fn run() {
             app.manage(ToastQueue::default());
             app.manage(PendingWakeup::default());
             app.manage(DeepLinkState::default());
+            app.manage(ssh::Jobs::default());
 
             // Windows starts a protocol link as `svyaz-node.exe <url>`; keep it
             // until the React UI mounts (it asks once through the command).
@@ -5069,6 +5071,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            ssh::ssh_probe,
+            ssh::ssh_install,
+            ssh::ssh_cancel,
             #[cfg(target_os = "android")]
             android_native::get_permissions_status,
             #[cfg(target_os = "android")]

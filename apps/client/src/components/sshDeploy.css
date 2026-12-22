@@ -1,0 +1,16 @@
+.ssh-dialog.modal {
+  margin: auto;
+  width: min(440px, 92vw);
+  max-height: 90dvh;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+.ssh-dialog:not([open]) { display: none; }
+.ssh-dialog::backdrop { background: var(--overlay); }
+.ssh-dialog form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.ssh-row { display: grid; grid-template-columns: minmax(0, 1fr) 84px; gap: 10px; }
+.ssh-dialog :is(input:not([type=checkbox]), textarea, progress) { min-width: 0; width: 100%; }
+.ssh-dialog button { white-space: normal; }
+.ssh-manual { min-width: 0; overflow-wrap: anywhere; }
+.ssh-manual summary { cursor: pointer; }
+.ssh-manual code { display: block; margin: 8px 0; user-select: text; }

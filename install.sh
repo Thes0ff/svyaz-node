@@ -342,6 +342,10 @@ HTTP_PORT="${HTTP_PORT_INPUT:-${EXISTING_PORT:-8443}}"
 NODE_NAME="${NODE_NAME_INPUT:-${EXISTING_NODE_NAME:-Узел Связь}}"
 REGISTRATION_MODE="${REGISTRATION_MODE_INPUT:-${EXISTING_REGISTRATION:-invite_only}}"
 PUBLIC_URL="${PUBLIC_URL_INPUT:-${EXISTING_PUBLIC_URL:-}}"
+if [ "${SVYAZ_SSH_INSTALL:-}" = 1 ] && [ -z "${DOMAIN}" ]; then
+  [ -n "${EXTERNAL_IP_ARG}" ] || die "Нужен публичный IPv4"
+  DOMAIN="${EXTERNAL_IP_ARG}"
+fi
 if [ -n "${DOMAIN}" ]; then
   PUBLIC_URL="https://${DOMAIN}"
 fi
@@ -823,14 +827,45 @@ EOF
   nginx -t >/dev/null 2>&1 || die "nginx: ошибка в конфигурации svyaz-node (проверьте nginx -t)"
   systemctl reload nginx
 
-  if command -v certbot >/dev/null 2>&1 && [ ! -s "${cert}" ]; then
+  if [ "${SVYAZ_SSH_INSTALL:-}" = 1 ] && is_ipv4 "${DOMAIN}"; then
+    # IP certificates require an ACME short-lived profile and recent Certbot.
+    say "Выпускаю сертификат Let's Encrypt для IPv4…"
+    python3 -m venv /opt/svyaz-certbot
+    /opt/svyaz-certbot/bin/pip install 'certbot>=5.4,<6'
+    /opt/svyaz-certbot/bin/certbot certonly --webroot -w "${webroot}" \
+      --ip-address "${DOMAIN}" --preferred-profile shortlived --cert-name "${DOMAIN}" \
+      --non-interactive --agree-tos --register-unsafely-without-email \
+      --deploy-hook 'systemctl reload nginx'
+    cat >/etc/systemd/system/svyaz-certbot.service <<'EOF'
+[Service]
+Type=oneshot
+ExecStart=/opt/svyaz-certbot/bin/certbot renew --quiet
+EOF
+    cat >/etc/systemd/system/svyaz-certbot.timer <<'EOF'
+[Timer]
+OnCalendar=*-*-* 00,12:00:00
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now svyaz-certbot.timer
+  elif command -v certbot >/dev/null 2>&1 && [ ! -s "${cert}" ]; then
     say "Выпускаю сертификат Let's Encrypt через certbot…"
-    certbot certonly --webroot -w "${webroot}" -d "${DOMAIN}" \
+    local -a renewal=()
+    if [ "${SVYAZ_SSH_INSTALL:-}" = 1 ]; then
+      renewal=(--deploy-hook 'systemctl reload nginx')
+    fi
+    certbot certonly --webroot -w "${webroot}" -d "${DOMAIN}" "${renewal[@]}" \
       --non-interactive --agree-tos --register-unsafely-without-email \
       --keep-until-expiring \
       || warn "certbot не смог выпустить сертификат — сайт останется на HTTP"
   fi
 
+  if [ "${SVYAZ_SSH_INSTALL:-}" = 1 ] && [ ! -s "${cert}" ]; then
+    die "Нет сертификата HTTPS"
+  fi
   if [ -s "${cert}" ]; then
     cat >"${site}" <<EOF
 map \$uri \$${map_name} {
@@ -964,7 +999,17 @@ EOF
 }
 
 if [ -n "${DOMAIN}" ]; then
-  if nginx_active; then
+  if [ "${SVYAZ_SSH_INSTALL:-}" = 1 ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    if is_ipv4 "${DOMAIN}"; then
+      apt-get install -y nginx python3-venv
+    else
+      apt-get install -y nginx certbot
+    fi
+    systemctl enable --now nginx
+    configure_nginx
+  elif nginx_active; then
     configure_nginx
   else
     configure_caddy

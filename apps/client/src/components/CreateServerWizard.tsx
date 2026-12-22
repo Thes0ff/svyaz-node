@@ -13,6 +13,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import BrandLogo from "./BrandLogo";
+import SshDeploy from "./SshDeploy";
+import { buildSetupLink } from "../nodeSetup";
+import { isTauri } from "../bridge";
+import { isIos } from "../permissions";
 import Icon from "./Icon";
 import { SupportProjectLink } from "./SupportProject";
 import { openExternal } from "../links";
@@ -130,7 +134,12 @@ export default function CreateServerWizard({
             onLocalServerChanged={onLocalServerChanged}
           />
         )}
-        {mode === "vps" && <VpsSetup onConnectAddress={onConnectAddress} />}
+        {mode === "vps" && <>
+          {isTauri() && !isIos()
+            ? <SshDeploy onSetup={link => onConnectSetup(buildSetupLink(link))} />
+            : <p className="muted small">Автоматическая установка по SSH доступна в Desktop и Android.</p>}
+          <VpsSetup onConnectAddress={onConnectAddress} />
+        </>}
         {mode === "boosty" && <TurnkeySetup />}
 
         {mode === "choose" && (
