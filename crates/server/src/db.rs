@@ -1995,7 +1995,7 @@ impl Db {
             None => return Err(DbError::Invalid("setup_token_invalid".into())),
             Some((_, Some(_))) => return Err(DbError::Invalid("setup_token_used".into())),
             Some((expires_at, None)) if expires_at <= now => {
-                return Err(DbError::Invalid("setup_token_expired".into()));
+                return Err(DbError::Invalid("setup_token_expired".into()))
             }
             Some(_) => {}
         }

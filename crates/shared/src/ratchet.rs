@@ -142,6 +142,8 @@ impl E2eeCapabilities {
             && self.expires_at - self.issued_at <= 300_000
             && self.versions.len() <= 16
             && self.flags.len() <= 32
+            && self.flags.iter().collect::<HashSet<_>>().len() == self.flags.len()
+            && self.versions.iter().collect::<HashSet<_>>().len() == self.versions.len()
             && self.flags.iter().all(|s| identifier(s))
     }
     /// Only call on a fresh response verified with the pinned node key.

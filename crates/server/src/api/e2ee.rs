@@ -16,6 +16,7 @@ static CLAIM_LIMITER: std::sync::OnceLock<crate::auth::RateLimiter> = std::sync:
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/e2ee/capabilities", get(capabilities))
+        .route("/api/e2ee/capabilities/{node_id}", get(peer_capabilities))
         .route(
             "/api/e2ee/bundle",
             put(put_bundle).layer(DefaultBodyLimit::max(MAX_BUNDLE_BYTES)),
@@ -28,6 +29,26 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             "/api/e2ee/claim",
             post(claim).layer(DefaultBodyLimit::max(4096)),
         )
+}
+
+async fn peer_capabilities(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<E2eeCapabilities>, ApiError> {
+    let (user, _, _) = require_auth_device(&state, &headers)?;
+    let peer = state
+        .db
+        .federation_peer_by_node_id(&node_id)?
+        .ok_or_else(|| ApiError::not_found("unknown_peer"))?;
+    let limiter = CLAIM_LIMITER.get_or_init(|| crate::auth::RateLimiter::new(60, 60));
+    if let Some(retry) = limiter.hit(&format!("e2ee-peer:{}", user.id), now_ms()) {
+        return Err(ApiError::rate_limited(retry));
+    }
+    federation::fetch_e2ee_capabilities(&state, &peer)
+        .await
+        .map(Json)
+        .map_err(federation_api_error)
 }
 
 async fn capabilities(
@@ -271,6 +292,27 @@ mod tests {
     use messeger_shared::ratchet::{DeviceAddress, DeviceCertificate, SignedPreKey};
 
     #[test]
+    fn legacy_ingress_is_still_v2_only() {
+        let mut envelope = E2eEnvelope {
+            e2e_version: 2,
+            ephemeral_public: "p".into(),
+            ciphertext: "c".into(),
+            nonce: "n".into(),
+            wrapped_keys: vec![messeger_shared::WrappedKey {
+                user_id: "u".into(),
+                device_id: Some("d".into()),
+                wrapped_key: "w".into(),
+                key_nonce: "n".into(),
+            }],
+        };
+        assert!(crate::db::validate_e2e_envelope(&envelope).is_ok());
+        for version in [1, 3] {
+            envelope.e2e_version = version;
+            assert!(crate::db::validate_e2e_envelope(&envelope).is_err());
+        }
+    }
+
+    #[test]
     fn published_capability_contract_is_narrow_and_short_lived() {
         let now = 1_000_000;
         let mut caps = E2eeCapabilities {
@@ -345,6 +387,13 @@ mod tests {
             keys: vec![prekey],
         };
         let auth = format!("Bearer {token}");
+        let unknown_peer = client
+            .get(format!("{base}/api/e2ee/capabilities/unknown"))
+            .header(reqwest::header::AUTHORIZATION, &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown_peer.status(), reqwest::StatusCode::NOT_FOUND);
 
         let caps: E2eeCapabilities = client
             .get(format!("{base}/api/e2ee/capabilities"))
