@@ -15,7 +15,7 @@ export const categories = {
 
 export type Category = keyof typeof categories;
 export type Destination = { category: Category; page?: string; pane?: string };
-type Result = Destination & { title: string; icon: IconName; keywords?: string; windows?: boolean; native?: boolean };
+type Result = Destination & { title: string; icon: IconName; keywords?: string; windows?: boolean; native?: boolean; android?: boolean };
 
 export const parameters: Result[] = [
   { category: "profile", title: "Имя и о себе", icon: "edit", keywords: "аватар фото загрузить удалить" },
@@ -89,8 +89,8 @@ export const parameters: Result[] = [
     keywords: "отпечаток ключа сменить узел правовые ссылки",
   },
   { category: "appearance", title: "Тема оформления", icon: "moon", keywords: "светлая тёмная" },
-  { category: "appearance", title: "Звук и текст уведомлений", icon: "bell", keywords: "push тест" },
-  { category: "appearance", title: "Единые push-уведомления", icon: "bell", keywords: "push сервис доставка уведомления объединённые" },
+  { category: "appearance", title: "Звук и текст уведомлений", icon: "bell", keywords: "тест" },
+  { category: "appearance", page: "unified-push", title: "Фоновые уведомления (UnifiedPush)", icon: "bell", keywords: "unifiedpush пуш push ntfy фон", android: true },
   {
     category: "appearance",
     page: "window",
@@ -201,7 +201,7 @@ export const parameters: Result[] = [
 
 const normalize = (text: string) => text.trim().toLowerCase().replaceAll("ё", "е");
 
-export function settingsResults(query: string, desktop: boolean, admin: boolean, windows = false, native = desktop): Result[] {
+export function settingsResults(query: string, desktop: boolean, admin: boolean, windows = false, native = desktop, android = false): Result[] {
   const visible = (category: Category) => (category !== "home" || desktop) && (category !== "admin" || admin);
   const sections = (Object.keys(categories) as Category[]).filter(visible).map((category) => {
     const [title, icon] = categories[category];
@@ -217,6 +217,7 @@ export function settingsResults(query: string, desktop: boolean, admin: boolean,
         visible(item.category) &&
         (!item.windows || windows) &&
         (!item.native || native) &&
+        (!item.android || android) &&
         words.every((word) => normalize(`${item.title} ${item.keywords ?? ""}`).includes(word)),
     ),
   ];

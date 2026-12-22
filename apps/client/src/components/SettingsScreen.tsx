@@ -2183,7 +2183,7 @@ export default function SettingsScreen({
   const [route, setRoute] = useState<Destination | null>(showUpdates ? { category: "about" } : null);
   const desktop = canRunLocalServer();
   const admin = Boolean(me?.is_server_admin);
-  const results = settingsResults(query, desktop, admin, isWindowsDesktop(platform), isTauri());
+  const results = settingsResults(query, desktop, admin, isWindowsDesktop(platform), isTauri(), platform === "android");
   const allowed = route?.category !== "admin" || admin;
   const category = (allowed && route?.category) || (wide ? "profile" : null);
   const page = allowed ? route?.page : undefined;
@@ -2632,7 +2632,7 @@ export default function SettingsScreen({
                       </button>
                     </div>
 
-                    <UnifiedPushSettings />
+                    {platform === "android" && <UnifiedPushSettings />}
 
                     <div className="settings-row">
                       <div>
@@ -2731,6 +2731,9 @@ export default function SettingsScreen({
                   {settingsError && <div className="login-error">{settingsError}</div>}
                   {isWindowsDesktop(platform) && <SettingsLinks category={category} open={openPage} />}
                 </>
+              )}
+              {category === "appearance" && page === "unified-push" && platform === "android" && (
+                <UnifiedPushSettings />
               )}
               {page === "window" && isWindowsDesktop(platform) && (
                 <div className="card">

@@ -9,27 +9,45 @@ type Status = { state: State; distributor: string; distributors: Distributor[] }
 type Action = "getStatus" | "enable" | "disable" | "sendTestPush" | "listDistributors";
 
 const labels: Record<State, string> = {
-  disabled: "Отключены",
-  missing: "Нет доступного сервиса",
-  connected: "Подключены",
+  disabled: "Выключено",
+  missing: "Не найден дистрибьютор",
+  connected: "Подключено",
   pending: "Подключение…",
-  error: "Ошибка подключения",
+  error: "Ошибка регистрации",
 };
 
 export default function UnifiedPushSettings() {
   const [status, setStatus] = useState<Status | null>(null);
+  const [distributors, setDistributors] = useState<Distributor[]>([]);
+  const [selected, setSelected] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
-  const run = useCallback(async (action: Action, distributor?: string) => {
-    return invoke<Status>("unified_push", { action, ...(distributor ? { distributor } : {}) });
-  }, []);
+  const run = useCallback((action: Action, distributor?: string) =>
+    invoke<Status>("unified_push", { action, ...(distributor ? { distributor } : {}) }), []);
 
   const refresh = useCallback(async () => {
-    try { setStatus(await run("getStatus")); } catch (error) { setMessage(errorMessage(error)); }
+    try {
+      const current = await run("getStatus");
+      setStatus(current);
+      setDistributors(current.state === "missing" ? [] : current.distributors);
+    } catch (error) {
+      setStatus((previous) => ({ state: "error", distributor: previous?.distributor ?? "", distributors: [] }));
+      setMessage(errorMessage(error));
+    }
   }, [run]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    void refresh();
+    const onFocus = () => { void refresh(); };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("pageshow", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("pageshow", onFocus);
+    };
+  }, [refresh]);
+
   useEffect(() => {
     if (status?.state !== "pending") return;
     const timer = window.setInterval(() => { void refresh(); }, 1500);
@@ -47,37 +65,60 @@ export default function UnifiedPushSettings() {
       }
       const next = await run(action, distributor);
       setStatus(next);
-      if (action === "sendTestPush") setMessage("Тестовое push-уведомление отправлено.");
-    } catch (error) { setMessage(errorMessage(error)); }
-    finally { setBusy(false); }
+      setDistributors(next.state === "missing" ? [] : next.distributors);
+      if (action === "sendTestPush") setMessage("Проверка доставки отправлена.");
+    } catch (error) {
+      setStatus((previous) => ({ state: "error", distributor: previous?.distributor ?? "", distributors: [] }));
+      setMessage(errorMessage(error));
+    } finally { setBusy(false); }
   }
 
-  async function chooseDistributor(id: string) {
-    await act("enable", id);
+  async function loadDistributors() {
+    setBusy(true);
+    setMessage("");
+    try {
+      const next = await run("listDistributors");
+      setStatus(next);
+      const available = next.state === "missing" ? [] : next.distributors;
+      setDistributors(available);
+      setSelected(available.length === 1 ? available[0].id : "");
+    } catch (error) {
+      setMessage(errorMessage(error));
+    } finally { setBusy(false); }
   }
 
-  return <section className="unified-push-compact" aria-label="Единые push-уведомления">
+  const state = status?.state ?? "pending";
+  const stateText = state === "connected"
+    ? `Подключено (${status?.distributor || "дистрибьютор"})`
+    : state === "pending" ? "Подключение…" : labels[state];
+
+  return <section className="unified-push-compact" aria-label="Фоновые уведомления (UnifiedPush)">
     <div className="unified-push-head">
-      <div><div className="setting-title">Единые push-уведомления</div>
-        <div className="muted small">Доставка уведомлений через доступный сервис.</div></div>
-      <span className={`unified-push-status state-${status?.state ?? "pending"}`} role="status">
-        {status ? labels[status.state] : "Проверка…"}
-      </span>
+      <div className="setting-title">Фоновые уведомления (UnifiedPush)</div>
+      <span className={`unified-push-status state-${state}`} role="status">{stateText}</span>
     </div>
-    {status?.distributor && <div className="muted small">Сервис: {status.distributor}</div>}
-    {status?.state === "missing" && status.distributors.length > 0 && <div className="unified-push-distributors">
-      {status.distributors.map((item) => <button key={item.id} className="ghost small-btn" disabled={busy}
-        onClick={() => void chooseDistributor(item.id)}>{item.name}</button>)}
-    </div>}
+    {state === "missing" && <p className="muted small unified-push-hint">
+      Для фоновой доставки установите дистрибьютор, например ntfy или NextPush.
+    </p>}
+    {distributors.length > 1 && <label className="unified-push-select">
+      <span className="muted small">Дистрибьютор</span>
+      <select aria-label="Дистрибьютор" value={selected} onChange={(event) => setSelected(event.target.value)}>
+        <option value="">Выберите дистрибьютор</option>
+        {distributors.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select>
+    </label>}
     <div className="unified-push-actions">
-      <button className={status?.state === "connected" ? "ghost small-btn" : "primary small-btn"}
-        disabled={busy || status?.state === "pending" || status?.state === "missing"}
-        onClick={() => void act(status?.state === "connected" ? "disable" : "enable")}>
-        {busy ? "…" : status?.state === "connected" ? "Отключить" : "Включить"}
-      </button>
-      <button className="ghost small-btn" disabled={busy || status?.state !== "connected"}
-        onClick={() => void act("sendTestPush")}>Тест</button>
-      <button className="ghost small-btn" disabled={busy} onClick={() => void act("listDistributors")}>Обновить</button>
+      {state === "missing" ? <button className="ghost small-btn" disabled={busy}
+        onClick={() => void loadDistributors()}>Выбрать дистрибьютор</button> : null}
+      {state === "connected" || state === "pending" || state === "error" ?
+        <button className="ghost small-btn" disabled={busy} onClick={() => void act("disable")}>Отключить</button> : null}
+      {(state === "disabled" || (state !== "missing" && distributors.length > 0)) &&
+        <button className="primary small-btn" disabled={busy || (distributors.length > 1 && !selected)}
+          onClick={() => void act("enable", selected || undefined)}>
+          {distributors.length > 1 ? "Выбрать дистрибьютор" : "Включить"}
+        </button>}
+      {state === "connected" && <button className="ghost small-btn" disabled={busy}
+        onClick={() => void act("sendTestPush")}>Проверить доставку</button>}
     </div>
     {message && <div className="muted small" role="status">{message}</div>}
   </section>;
