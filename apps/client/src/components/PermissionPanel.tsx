@@ -160,10 +160,10 @@ function AccessRows({
               <li className="perm-row" key={kind}>
                 <div className="perm-text">
                   <div className="setting-title">{title}</div>
-                  <div className="muted small">
+                  {(wizard || hint || (!resolved && instructions)) && <div className="muted small">
                     {!resolved && (hint || (instructions && state !== "unsupported")) ? help.text : text}
-                  </div>
-                  <div className="perm-sub small">{labels[state]}</div>
+                  </div>}
+                  <div className="perm-sub small" data-state={state}>{labels[state]}</div>
                 </div>
                 <div className="perm-buttons">
                   {granted && !wizard && !hint && env === "android" && (
@@ -280,7 +280,7 @@ export function PermissionPanel() {
   return (
     <>
       <h3 className="section-title">Разрешения</h3>
-      <div className="card">
+      <div className="card device-settings-card permission-panel">
         <AccessRows />
         <button className="ghost small-btn" onClick={() => setOpen(true)}>
           Открыть мастер настройки

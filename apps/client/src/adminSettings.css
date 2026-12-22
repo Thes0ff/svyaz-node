@@ -1,0 +1,67 @@
+.admin-pack-tabs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0 0 12px;
+  padding: 4px;
+  border: 1px solid var(--border, rgba(127, 127, 127, .2));
+  border-radius: 12px;
+}
+.admin-pack-tabs button {
+  min-width: 0;
+  padding: 8px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: .86rem;
+  cursor: pointer;
+}
+.admin-pack-tabs button.active { background: var(--accent-soft); font-weight: 650; }
+.admin-pack-tabs button:hover { color: var(--accent); }
+.admin-pack .admin-views { display: flex; margin: 0 0 12px; width: 100%; }
+.admin-views button { flex: 1; }
+.admin-pack :is(.admin-journal,.admin-users-list,.feedback-list,.invite-list) { max-height: 48vh; overflow-y: auto; }
+.admin-journal > div { padding: 8px; border-bottom: 1px solid var(--border-subtle); }
+.admin-pack .admin-journal, .admin-pack .node-trust { margin-block: 8px; }
+.admin-pack .card .field { margin: 0; }
+.admin-pack .card .admin-document-field { margin-block: 10px; }
+.admin-pack .admin-pack-fields { margin-block: 10px; }
+.admin-pack input[type="color"] { padding: 3px; height: 38px; }
+.admin-pack .admin-pack-tabs button, .admin-pack .segmented button { transition: none; }
+.admin-pack .admin-node-pack .admin-pack-fields > label:nth-last-child(-n+2) { grid-column: 1/-1; }
+.admin-pack :is(input:not([type=checkbox]),textarea) { width: 100%; }
+.admin-pack fieldset { margin: 0; min-width: 0; padding: 8px 0; border: 0; }
+.admin-pack .admin-node-pack button.ghost { margin: 4px; }
+.admin-pack > .card + .card,
+.admin-pack > .admin-pack-actions + .card,
+.admin-pack > .admin-pack-actions + * + .card { margin-top: 12px; }
+.admin-pack-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
+.admin-pack-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0 0 14px; }
+.admin-pack-presets button { min-width: 0; white-space: normal; height: auto; background: var(--bg-elevated); color: var(--text-primary); padding: 10px; text-align: left; border: 1px solid var(--border-strong); border-radius: 10px; }
+.admin-pack-presets button:hover { border-color: var(--accent); }
+.admin-pack-presets .small { display: block; margin-top: 5px; }
+.admin-pack-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.admin-pack-fields > *, .admin-pack-fields .field { min-width: 0; width: 100%; }
+.admin-document-field textarea { min-height: 260px; resize: vertical; }
+.admin-pack-rule { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: end; }
+.admin-pack-rule .field { margin: 0; }
+.admin-pack-rule > * { min-width: 0; }
+.admin-pack .admin-access .invite-create { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.admin-pack .admin-access .invite-create > .invite-label-field { grid-column: 1 / -1; }
+.admin-pack .admin-access .invite-create .segmented { width: 100%; }
+.admin-pack .admin-access .invite-create .segmented button { flex: 1; min-width: 0; white-space: normal; }
+.admin-pack > .card, .admin-pack > .admin-access { margin-bottom: 12px; }
+@media (max-width: 650px) {
+  .admin-pack-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 4px; }
+  .admin-pack-tabs button:last-child { grid-column: 1/-1; }
+  .admin-pack-tabs button { padding: 7px 4px; font-size: .78rem; }
+  .admin-pack-presets { grid-template-columns: 1fr; gap: 5px; }
+  .admin-pack-presets button { padding: 6px 9px; }
+  .admin-pack-presets .small { margin-top: 2px; }
+  .admin-pack .admin-node-pack textarea { height: 70px; min-height: 60px; }
+  .admin-pack-fields, .admin-pack-rule { grid-template-columns: minmax(0, 1fr); }
+  .admin-pack .admin-access .invite-create { grid-template-columns: minmax(0, 1fr); }
+  .admin-pack .invite-row, .admin-pack .admin-user-row, .admin-pack .admin-user-actions { flex-wrap: wrap; }
+}

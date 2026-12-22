@@ -178,9 +178,7 @@ export default function AudioSettingsCard() {
       const inputChanged = previous?.input_device_id !== normalised.input_device_id;
       if (testing && inputChanged) await restartTest(loopback);
       if (testing && previous?.noise_suppression !== normalised.noise_suppression) {
-        setLevel((current) =>
-          current ? { ...current, denoised: normalised.noise_suppression } : current,
-        );
+        setLevel((current) => (current ? { ...current, denoised: normalised.noise_suppression } : current));
       }
     } catch (reason) {
       setError(String(reason));
@@ -209,7 +207,6 @@ export default function AudioSettingsCard() {
     }
   }
 
-  const denoised = level?.denoised ?? settings?.noise_suppression ?? true;
   const percent = levelPercent(level?.rms ?? 0);
   const inputOptions = sideDevices(devices, "input");
   const outputOptions = sideDevices(devices, "output");
@@ -217,7 +214,7 @@ export default function AudioSettingsCard() {
   return (
     <>
       <h3 className="section-title">Звук и голос</h3>
-      <div className="card audio-card">
+      <div className="card audio-card device-settings-card">
         <div className="setting-title call-card-title">
           <span className="icon-badge kind-call">
             <Icon name="headphones" size={16} />
@@ -232,10 +229,7 @@ export default function AudioSettingsCard() {
           <select
             value={settings?.input_device_id ?? DEFAULT_DEVICE_ID}
             disabled={busy || !settings}
-            onChange={(event) =>
-              settings &&
-              void apply({ ...settings, input_device_id: event.target.value })
-            }
+            onChange={(event) => settings && void apply({ ...settings, input_device_id: event.target.value })}
           >
             {inputOptions.map((device) => (
               <option key={device.id} value={device.id}>
@@ -251,8 +245,7 @@ export default function AudioSettingsCard() {
             value={settings?.output_device_id ?? DEFAULT_DEVICE_ID}
             disabled={busy || !settings}
             onChange={(event) =>
-              settings &&
-              void apply({ ...settings, output_device_id: event.target.value })
+              settings && void apply({ ...settings, output_device_id: event.target.value })
             }
           >
             {outputOptions.map((device) => (
@@ -267,11 +260,10 @@ export default function AudioSettingsCard() {
           <div>
             <div className="setting-title">
               <Icon name="sparkles" size={15} /> Подавление шума
-              {denoised && <span className="audio-live-badge">вкл</span>}
             </div>
             <p className="muted small">
-              Убирает гул, улицу и эхо комнаты. Работает на этом устройстве — запись уходит
-              собеседнику уже очищенной.
+              Убирает гул, улицу и эхо комнаты. Работает на этом устройстве — запись уходит собеседнику уже
+              очищенной.
             </p>
           </div>
           <button
@@ -281,8 +273,7 @@ export default function AudioSettingsCard() {
             className={`switch ${settings?.noise_suppression ? "on" : ""}`}
             disabled={busy || !settings}
             onClick={() =>
-              settings &&
-              void apply({ ...settings, noise_suppression: !settings.noise_suppression })
+              settings && void apply({ ...settings, noise_suppression: !settings.noise_suppression })
             }
           >
             <span className="switch-knob" />
@@ -294,12 +285,10 @@ export default function AudioSettingsCard() {
             <div>
               <div className="setting-title">
                 <Icon name="headphones" size={15} /> Нативный аудиодвижок (бета)
-                {nativeEnabled && <span className="audio-live-badge">вкл</span>}
               </div>
               <p className="muted small">
-                Обрабатывает звук внутри приложения: меньше задержка и стабильнее связь.
-                Применяется к новым аудиозвонкам; если движок не подключится, звонок сам
-                переключится на WebRTC.
+                Обрабатывает звук внутри приложения: меньше задержка и стабильнее связь. Применяется к новым
+                аудиозвонкам; если движок не подключится, звонок сам переключится на WebRTC.
               </p>
             </div>
             <button
@@ -316,18 +305,10 @@ export default function AudioSettingsCard() {
         )}
 
         <div className="audio-actions">
-          <button
-            type="button"
-            className="ghost"
-            disabled={refreshing}
-            onClick={() => void refresh()}
-          >
+          <button type="button" className="ghost" disabled={refreshing} onClick={() => void refresh()}>
             <Icon name="refresh" size={16} />
             {refreshing ? "Обновляем…" : "Обновить список"}
           </button>
-        </div>
-
-        <div className="audio-test">
           <button
             type="button"
             className={`audio-test-btn ${testing ? "on" : ""}`}
@@ -336,37 +317,36 @@ export default function AudioSettingsCard() {
             <Icon name={testing ? "mic-off" : "mic"} size={16} />
             {testing ? "Остановить проверку" : "Проверить микрофон"}
           </button>
-
-          {testing && (
-            <>
-              <div
-                className="audio-meter"
-                role="meter"
-                aria-label="Уровень микрофона"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={percent}
-              >
-                <div className="audio-meter-fill" style={{ width: `${percent}%` }} />
-              </div>
-              <div className="audio-meter-row">
-                <span className="muted small">{meterText(level)}</span>
-                <span className={`audio-speech ${level && isSpeech(level.vad) ? "on" : ""}`}>
-                  {level ? speechLabel(level.vad) : "—"}
-                </span>
-              </div>
-              <label className="audio-loopback">
-                <input
-                  type="checkbox"
-                  checked={loopback}
-                  onChange={(event) => void chooseLoopback(event.target.checked)}
-                />
-                Слышать себя
-              </label>
-              <p className="muted small">{loopbackHint(loopback)}</p>
-            </>
-          )}
         </div>
+        {testing && (
+          <div className="audio-test">
+            <div
+              className="audio-meter"
+              role="meter"
+              aria-label="Уровень микрофона"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent}
+            >
+              <div className="audio-meter-fill" style={{ width: `${percent}%` }} />
+            </div>
+            <div className="audio-meter-row">
+              <span className="muted small">{meterText(level)}</span>
+              <span className={`audio-speech ${level && isSpeech(level.vad) ? "on" : ""}`}>
+                {level ? speechLabel(level.vad) : "—"}
+              </span>
+            </div>
+            <label className="audio-loopback">
+              <input
+                type="checkbox"
+                checked={loopback}
+                onChange={(event) => void chooseLoopback(event.target.checked)}
+              />
+              Слышать себя
+            </label>
+            <p className="muted small">{loopbackHint(loopback)}</p>
+          </div>
+        )}
 
         {error && <div className="login-error">{error}</div>}
       </div>

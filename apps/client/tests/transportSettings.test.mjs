@@ -101,7 +101,8 @@ test("hint follows the selected mode and what the server offers", () => {
 });
 
 test("settings screen mounts the transport card", () => {
-  assert.match(settings, /import TransportSettingsCard from "\.\/TransportSettings"/);
+  assert.match(settings, /import TransportSettingsCard, \{ HomeNodeSettings \} from "\.\/TransportSettings"/);
+  assert.match(settings, /page === "lan" && isTauri\(\) && <HomeNodeSettings \/>/);
   assert.match(settings, /<TransportSettingsCard \/>/);
 });
 

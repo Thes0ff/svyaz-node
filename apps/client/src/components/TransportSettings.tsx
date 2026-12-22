@@ -8,7 +8,6 @@ import {
   bleLabel,
   type BleStatus,
   TRANSPORT_MODE_OPTIONS,
-  connectionDot,
   transportHint,
   transportSectionBody,
   transportStatusLine,
@@ -86,10 +85,7 @@ export default function TransportSettingsCard() {
 
   return (
     <>
-      <h3 className="section-title">Сеть и транспорт</h3>
-      <BluetoothSettings />
-      {native && <HomeNodeSettings />}
-      <div className="card transport-card">
+      <div className="card transport-card device-settings-card">
         {body === "web-note" ? (
           <div className="settings-row">
             <div>
@@ -105,12 +101,6 @@ export default function TransportSettingsCard() {
         ) : (
           <>
             <div className="transport-active">
-              <span
-                className={`transport-dot ${connectionDot(
-                  settings?.active_transport ?? "disconnected",
-                )}`}
-                aria-hidden
-              />
               <div>
                 <div className="setting-title">
                   {settings ? transportStatusLine(settings, serverUrl) : "Проверка транспорта…"}
@@ -121,6 +111,7 @@ export default function TransportSettingsCard() {
                     : "Определяем доступные способы подключения к серверу."}
                 </div>
               </div>
+              {settings && settings.active_transport !== "disconnected" && <span className="transport-badge">Активно сейчас</span>}
             </div>
 
             <div className="transport-modes" role="group" aria-label="Транспорт">
@@ -145,6 +136,7 @@ export default function TransportSettingsCard() {
           </>
         )}
       </div>
+      <BluetoothSettings />
     </>
   );
 }
@@ -180,7 +172,7 @@ function BluetoothSettings() {
 
   return <div className="card transport-card">
     <label className="settings-row">
-      <span className="setting-title">Офлайн-режим по Bluetooth (экспериментально)</span>
+      <span className="setting-title">Офлайн по Bluetooth (BLE) · экспериментально</span>
       {android && <input type="checkbox" role="switch" checked={active}
         disabled={busy || status.state === "unsupported"} onChange={toggle} />}
     </label>
@@ -195,7 +187,7 @@ function BluetoothSettings() {
   </div>;
 }
 
-function HomeNodeSettings() {
+export function HomeNodeSettings() {
   const [settings, setSettings] = useState<HomeSettings>();
   const [url, setUrl] = useState("");
   const [proof, setProof] = useState<HomeProof>();
@@ -220,8 +212,7 @@ function HomeNodeSettings() {
     run(() => invoke("lan_update", { nodeId, enabled }));
 
   return (
-    <details className="card transport-card">
-      <summary className="setting-title">Домашний резерв по Wi-Fi</summary>
+    <div className="card transport-card">
       <p className="muted small">Если основной узел недоступен, дома можно отправлять текст в личных чатах. Заранее откройте сведения E2E каждого чата. Ключи устройств действуют сутки, отзыв устройства может стать известен позже.</p>
       {settings?.nodes.map(node => (
         <div className="settings-row" key={node.node_id}>
@@ -253,6 +244,6 @@ function HomeNodeSettings() {
       </div>}
       </details>
       {error && <p role="alert">{error}</p>}
-    </details>
+    </div>
   );
 }

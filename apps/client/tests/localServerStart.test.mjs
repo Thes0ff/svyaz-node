@@ -600,7 +600,8 @@ test("settings consolidate Boosty and keep the local server panel free of promot
   // Create-server: turnkey setup.
   assert.match(read("components/CreateServerWizard.tsx"), /Настроить сервер под ключ \(Boosty\)/);
   // Settings: devlogs, betas, themes, admin pack.
-  assert.match(read("support.ts"), /BOOSTY_PERKS_TITLE = "Связь на Boosty"/);
+  assert.match(read("support.ts"), /SUPPORT_TITLE = "Наш Boosty"/);
+  assert.match(read("components/SupportProject.tsx"), /onClick=\{openSupportProject\}>\{SUPPORT_TITLE\}/);
   assert.match(read("support.ts"), /Админ-пак: автобэкапы и мониторинг сервера/);
   assert.match(read("components/SettingsScreen.tsx"), /<BoostyPerksCard \/>/);
   assert.ok(!read("components/SettingsScreen.tsx").includes("<SupportProjectCard"));

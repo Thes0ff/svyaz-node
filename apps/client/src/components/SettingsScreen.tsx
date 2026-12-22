@@ -12,6 +12,7 @@ import type {
   NodeSettings,
   NodeUpdateCheck,
   PrivacySettings,
+  SecurityStatus,
   SessionInfo,
   StoragePruneResult,
   StorageStats,
@@ -20,10 +21,10 @@ import type {
 } from "../types";
 import type { PushState as WebPushState } from "../web/push";
 import StorageSettings from "./StorageSettings";
-import TransportSettingsCard from "./TransportSettings";
+import TransportSettingsCard, { HomeNodeSettings } from "./TransportSettings";
 import AudioSettingsCard from "./AudioSettingsCard";
 import { AdminFeedback, DiagnosticsPanel, FeedbackCard } from "./SupportSettings";
-import { BoostyPerksCard, SupportProjectCard } from "./SupportProject";
+import { BoostyPerksCard } from "./SupportProject";
 import PerkSettings from "./PerkSettings";
 import PerkBadge from "./PerkBadge";
 import LocalServerPanel from "./LocalServerPanel";
@@ -31,7 +32,10 @@ import NodePackSummary from "./NodePackSummary";
 import BridgeSettings from "./BridgeSettings";
 import SecuritySettings from "./SecuritySettings";
 import Avatar from "./Avatar";
-import { ChevronLeftIcon } from "./icons";
+import { categories, parameters, settingsResults, type Destination } from "../settingsNavigation";
+import "../settings.css";
+import "../adminSettings.css";
+import "../deviceSettings.css";
 import Icon from "./Icon";
 import { currentVersionMessage } from "../updateCheck";
 import {
@@ -48,10 +52,20 @@ import {
   type AppUpdateInfo,
 } from "../updateFeed";
 import { openExternal } from "../links";
-import { localServerStatus } from "../localServer";
-import { isWindowsDesktop } from "../windowsDesktop"
-import type { PinnedNode } from "../nodeSetup";;
-import { DEFAULT_BRANDING, DEFAULT_LEGAL, PACK_PRESETS, applyPackPreset, normalizePack, presetRequiresLegal, type LegalDocs, type Pack, type FederationRule } from "../pack";
+import { canRunLocalServer, localServerStatus } from "../localServer";
+import { isWindowsDesktop } from "../windowsDesktop";
+import type { PinnedNode } from "../nodeSetup";
+import {
+  DEFAULT_BRANDING,
+  DEFAULT_LEGAL,
+  PACK_PRESETS,
+  applyPackPreset,
+  normalizePack,
+  presetRequiresLegal,
+  type LegalDocs,
+  type Pack,
+  type FederationRule,
+} from "../pack";
 import { stage5 } from "../stage5";
 import { PermissionPanel, IncomingWarning } from "./PermissionPanel";
 import { hintIncoming, reportPermissionError, requestAccess, watchForeground } from "../permissions.ts";
@@ -67,7 +81,7 @@ function formatDate(ms: number | null | undefined): string {
   });
 }
 
-function PasswordAndDevices({ onLogout }: { onLogout: () => Promise<void> }) {
+function PasswordAndDevices({ page }: { page: string }) {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [sessionsError, setSessionsError] = useState<string | null>(null);
   const [sessionsBusy, setSessionsBusy] = useState(false);
@@ -116,9 +130,7 @@ function PasswordAndDevices({ onLogout }: { onLogout: () => Promise<void> }) {
         newPassword,
         revokeOtherSessions: revokeOthers,
       });
-      setPasswordMessage(
-        revokeOthers ? "Пароль изменён, остальные сессии завершены" : "Пароль изменён",
-      );
+      setPasswordMessage(revokeOthers ? "Пароль изменён, остальные сессии завершены" : "Пароль изменён");
       setCurrentPassword("");
       setNewPassword("");
       setConfirmNewPassword("");
@@ -139,10 +151,9 @@ function PasswordAndDevices({ onLogout }: { onLogout: () => Promise<void> }) {
     }
   }
 
-  return (
-    <>
+  if (page === "password")
+    return (
       <div className="card">
-        <div className="setting-title">Смена пароля</div>
         <form className="security-form" onSubmit={submitPassword}>
           <label className="field">
             <span className="muted small">Текущий пароль</span>
@@ -187,67 +198,57 @@ function PasswordAndDevices({ onLogout }: { onLogout: () => Promise<void> }) {
           {passwordMessage && <div className="muted small">{passwordMessage}</div>}
         </form>
       </div>
+    );
 
-      <div className="card">
-        <div className="setting-title">Активные устройства</div>
-        <p className="muted small">
-          Каждый вход создаёт отдельное устройство. Завершение сессии сразу закрывает
-          её подключение к серверу.
-        </p>
-        {sessionsError && <div className="login-error">{sessionsError}</div>}
-        <div className="session-list">
-          {sessions.map((session) => (
-            <div className="session-row" key={session.id}>
-              <div className="session-main">
-                <div className="session-name">
-                  {session.device_name || "Устройство"}
-                  {session.is_current && (
-                    <span className="session-badge">Текущее</span>
-                  )}
-                  {session.has_e2e_key === false && (
-                    <span
-                      className="session-badge session-badge-warn"
-                      title="Устройство не получает зашифрованные сообщения"
-                    >
-                      без ключа
-                    </span>
-                  )}
-                </div>
-                <div className="muted small">
-                  Вход: {formatDate(session.created_at)}
-                  {session.last_used_at
-                    ? ` · активна: ${formatDate(session.last_used_at)}`
-                    : ""}
-                </div>
+  const ordered = [...sessions].sort((a, b) => Number(b.is_current) - Number(a.is_current));
+  return (
+    <div className="card">
+      <p className="muted small">
+        Каждый вход создаёт отдельное устройство. Завершение сессии сразу закрывает её подключение к серверу.
+      </p>
+      {sessionsError && <div className="login-error">{sessionsError}</div>}
+      <div className="session-list">
+        {ordered.map((session) => (
+          <div className="session-row" key={session.id}>
+            <div className="session-main">
+              <div className="session-name">
+                {session.device_name || "Устройство"}
+                {session.is_current && <span className="session-badge">Текущее</span>}
+                {session.has_e2e_key === false && (
+                  <span
+                    className="session-badge session-badge-warn"
+                    title="Устройство не получает зашифрованные сообщения"
+                  >
+                    без ключа
+                  </span>
+                )}
               </div>
-              {!session.is_current && (
-                <button
-                  type="button"
-                  className="ghost"
-                  disabled={sessionsBusy}
-                  onClick={() => void revokeSession(session)}
-                >
-                  Завершить
-                </button>
-              )}
+              <div className="muted small">
+                Вход: {formatDate(session.created_at)}
+                {session.last_used_at ? ` · активна: ${formatDate(session.last_used_at)}` : ""}
+              </div>
             </div>
-          ))}
-          {!sessions.length && !sessionsError && (
-            <div className="muted small">{sessionsBusy ? "Загрузка…" : "Сессий нет"}</div>
-          )}
-        </div>
+            {!session.is_current && (
+              <button
+                type="button"
+                className="ghost"
+                disabled={sessionsBusy}
+                onClick={() => void revokeSession(session)}
+              >
+                Завершить
+              </button>
+            )}
+          </div>
+        ))}
+        {!sessions.length && !sessionsError && (
+          <div className="muted small">{sessionsBusy ? "Загрузка…" : "Сессий нет"}</div>
+        )}
       </div>
-
-      <div className="card">
-        <button className="danger logout-button" onClick={() => void onLogout()}>
-          Выйти из аккаунта
-        </button>
-      </div>
-    </>
+    </div>
   );
 }
 
-function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
+function PinAndBlocked({ page, onBlockedChanged }: { page: string; onBlockedChanged: () => void }) {
   const [pinEnabled, setPinEnabled] = useState(false);
   const [pin, setPin] = useState("");
   const [pinConfirm, setPinConfirm] = useState("");
@@ -269,11 +270,12 @@ function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
   };
 
   useEffect(() => {
-    void invoke<boolean>("pin_status")
-      .then(setPinEnabled)
-      .catch(() => undefined);
-    void loadBlocked();
-  }, []);
+    if (page === "blocked") void loadBlocked();
+    else
+      void invoke<boolean>("pin_status")
+        .then(setPinEnabled)
+        .catch(() => undefined);
+  }, [page]);
 
   async function enablePin(event: React.FormEvent) {
     event.preventDefault();
@@ -331,13 +333,11 @@ function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
     }
   }
 
-  return (
-    <>
+  if (page === "pin")
+    return (
       <div className="card">
-        <div className="setting-title">ПИН-код приложения</div>
         <p className="muted small">
-          Локальная блокировка на этом устройстве. ПИН-код запрашивается при каждом
-          запуске.
+          Локальная блокировка на этом устройстве. ПИН-код запрашивается при каждом запуске.
         </p>
         {pinEnabled ? (
           <div className="security-form">
@@ -348,9 +348,7 @@ function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
                 inputMode="numeric"
                 maxLength={8}
                 value={pinCurrent}
-                onChange={(event) =>
-                  setPinCurrent(event.target.value.replace(/\D/g, "").slice(0, 8))
-                }
+                onChange={(event) => setPinCurrent(event.target.value.replace(/\D/g, "").slice(0, 8))}
               />
             </label>
             <button
@@ -380,9 +378,7 @@ function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
                 inputMode="numeric"
                 maxLength={8}
                 value={pinConfirm}
-                onChange={(event) =>
-                  setPinConfirm(event.target.value.replace(/\D/g, "").slice(0, 8))
-                }
+                onChange={(event) => setPinConfirm(event.target.value.replace(/\D/g, "").slice(0, 8))}
               />
             </label>
             <button type="submit" className="primary" disabled={pinBusy}>
@@ -393,30 +389,29 @@ function PinAndBlocked({ onBlockedChanged }: { onBlockedChanged: () => void }) {
         {pinError && <div className="login-error">{pinError}</div>}
         {pinMessage && <div className="muted small">{pinMessage}</div>}
       </div>
-
-      <div className="card">
-        <div className="setting-title">Чёрный список</div>
-        <p className="muted small">
-          Сообщения заблокированных пользователей не показываются и не считаются
-          непрочитанными. Заблокировать можно из карточки чата.
-        </p>
-        {blockedError && <div className="login-error">{blockedError}</div>}
-        <div className="session-list">
-          {blocked.map((user) => (
-            <div className="session-row" key={user.user_id}>
-              <div className="session-main">
-                <div className="session-name">{user.display_name || user.username}</div>
-                <div className="muted small">@{user.username}</div>
-              </div>
-              <button className="ghost" onClick={() => void unblock(user.user_id)}>
-                Разблокировать
-              </button>
+    );
+  return (
+    <div className="card">
+      <p className="muted small">
+        Сообщения заблокированных пользователей не показываются и не считаются непрочитанными. Заблокировать
+        можно из карточки чата.
+      </p>
+      {blockedError && <div className="login-error">{blockedError}</div>}
+      <div className="session-list">
+        {blocked.map((user) => (
+          <div className="session-row" key={user.user_id}>
+            <div className="session-main">
+              <div className="session-name">{user.display_name || user.username}</div>
+              <div className="muted small">@{user.username}</div>
             </div>
-          ))}
-          {!blocked.length && <div className="muted small">Никого не заблокировали</div>}
-        </div>
+            <button className="ghost" onClick={() => void unblock(user.user_id)}>
+              Разблокировать
+            </button>
+          </div>
+        ))}
+        {!blocked.length && <div className="muted small">Никого не заблокировали</div>}
       </div>
-    </>
+    </div>
   );
 }
 
@@ -464,8 +459,8 @@ function DirectoryPrivacyCard() {
         <div>
           <div className="setting-title">Меня можно найти в других узлах</div>
           <div className="muted small">
-            Ник записи в общей сети узлов, которые включили публичный справочник.
-            Выключено — вас не видно никому, кроме своего узла.
+            Ник записи в общей сети узлов, которые включили публичный справочник. Выключено — вас не видно
+            никому, кроме своего узла.
           </div>
         </div>
         <button
@@ -483,8 +478,8 @@ function DirectoryPrivacyCard() {
         <div>
           <div className="setting-title">Кто может писать первым</div>
           <div className="muted small">
-            Незнакомцы всё равно попадают в тихую папку «Запросы» и могут
-            отправить только одно сообщение, пока вы не примете запрос.
+            Незнакомцы всё равно попадают в тихую папку «Запросы» и могут отправить только одно сообщение,
+            пока вы не примете запрос.
           </div>
         </div>
         <select
@@ -499,6 +494,61 @@ function DirectoryPrivacyCard() {
         </select>
       </div>
       {error && <div className="muted small">{error}</div>}
+    </div>
+  );
+}
+
+function SettingsLinks({
+  category,
+  open,
+}: {
+  category: Destination["category"];
+  open: (page: string) => void;
+}) {
+  const [statuses, setStatuses] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let active = true;
+    function status(key: string, value: string) {
+      if (active) setStatuses((previous) => ({ ...previous, [key]: value }));
+    }
+    if (category === "security") {
+      void invoke<SecurityStatus>("security_status")
+        .then((data) => {
+          status("totp", data.totp_enabled ? "Вкл" : "Выкл");
+          status("recovery", data.has_recovery_key ? "Создан" : "Ключ не создан");
+        })
+        .catch(() => undefined);
+      void invoke<boolean>("pin_status")
+        .then((on) => status("pin", on ? "Задан" : "Не задан"))
+        .catch(() => undefined);
+      void invoke<SessionInfo[]>("list_sessions")
+        .then((list) => status("devices", String(list.length)))
+        .catch(() => undefined);
+    } else if (category === "privacy") {
+      void invoke<BlockedUserDto[]>("list_blocked_users")
+        .then((list) => status("blocked", String(list.length)))
+        .catch(() => undefined);
+    }
+    return () => {
+      active = false;
+    };
+  }, [category]);
+
+  return (
+    <div className="card settings-links">
+      {parameters.map(
+        ({ category: group, page, title, icon, native }) =>
+          group === category &&
+          (!native || isTauri()) &&
+          page && (
+            <button key={page} className="settings-link" onClick={() => open(page)}>
+              <Icon name={icon} size={19} />
+              <span>{title}</span>
+              <small>{statuses[page]}</small>
+              <Icon name="chevron-right" size={16} />
+            </button>
+          ),
+      )}
     </div>
   );
 }
@@ -542,9 +592,8 @@ function DirectoryNodeCard() {
         <div>
           <div className="setting-title">Публичный узел</div>
           <div className="muted small">
-            Публиковать ники своих пользователей (только тех, кто разрешил
-            поиск) в общей сети узлов и принимать чужие записи. Выключено —
-            узел не участвует в справочнике.
+            Публиковать ники своих пользователей (только тех, кто разрешил поиск) в общей сети узлов и
+            принимать чужие записи. Выключено — узел не участвует в справочнике.
           </div>
         </div>
         <button
@@ -653,18 +702,15 @@ function MediaStorageCard() {
     <div className="card" id="media-storage">
       <div className="setting-title">Хранилище медиа</div>
       <p className="muted small">
-        Сервер видит только шифртекст: ни имён файлов, ни типа содержимого. Медиа
-        хранится на узле по выбранной политике.
+        Сервер видит только шифртекст: ни имён файлов, ни типа содержимого. Медиа хранится на узле по
+        выбранной политике.
       </p>
       <div className="usage-line">
         <span className="usage-value">{formatBytes(used)}</span>
         <span className="muted"> / {limit > 0 ? formatBytes(limit) : "без квоты"}</span>
       </div>
       <div className="storage-bar" role="img" aria-label={`Занято ${percent}% хранилища`}>
-        <span
-          className="storage-seg"
-          style={{ width: `${limit > 0 ? percent : used > 0 ? 100 : 0}%` }}
-        />
+        <span className="storage-seg" style={{ width: `${limit > 0 ? percent : used > 0 ? 100 : 0}%` }} />
       </div>
       <div className="muted small">
         Оригиналов: {stats?.originals_count ?? 0} ({formatBytes(stats?.originals_bytes ?? 0)}) · превью:{" "}
@@ -717,7 +763,7 @@ function MediaStorageCard() {
   );
 }
 
-function AdminAccess({ meId }: { meId: string | null }) {
+function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: boolean }) {
   const [invites, setInvites] = useState<InviteCodeInfo[]>([]);
   const [users, setUsers] = useState<AdminUserDto[]>([]);
   const [label, setLabel] = useState("");
@@ -806,10 +852,9 @@ function AdminAccess({ meId }: { meId: string | null }) {
     setError(null);
     setAdminNotice(null);
     try {
-      const response = await invoke<{ code: string; expires_at: number }>(
-        "admin_issue_recovery_code",
-        { userId: user.user_id },
-      );
+      const response = await invoke<{ code: string; expires_at: number }>("admin_issue_recovery_code", {
+        userId: user.user_id,
+      });
       setRecovery({
         userId: user.user_id,
         username: user.username,
@@ -856,15 +901,10 @@ function AdminAccess({ meId }: { meId: string | null }) {
     setError(null);
     setAdminNotice(null);
     try {
-      await stage5(
-        banned ? "POST" : "DELETE",
-        `/api/admin/users/${encodeURIComponent(user.user_id)}/ban`,
-      );
+      await stage5(banned ? "POST" : "DELETE", `/api/admin/users/${encodeURIComponent(user.user_id)}/ban`);
       setUsers(await invoke<AdminUserDto[]>("admin_users"));
       setAdminNotice(
-        banned
-          ? `Пользователь @${user.username} забанен`
-          : `Пользователь @${user.username} разбанен`,
+        banned ? `Пользователь @${user.username} забанен` : `Пользователь @${user.username} разбанен`,
       );
     } catch (err) {
       setError(errorMessage(err));
@@ -875,221 +915,199 @@ function AdminAccess({ meId }: { meId: string | null }) {
 
   return (
     <div className="card admin-access" id="settings-invites">
-      <div className="setting-title">Приглашения и доступ</div>
-      <p className="muted small">
-        Новые участники могут зарегистрироваться только по приглашению. Ссылку можно
-        отправить в любом мессенджере — она откроет приложение.
-      </p>
-
-      <div className="invite-create">
-        <label className="field compact invite-label-field">
-          <span className="muted small">Кому</span>
-          <input
-            value={label}
-            onChange={(event) => setLabel(event.target.value)}
-            maxLength={64}
-            placeholder="например, Анна"
-          />
-        </label>
-        <div className="field compact">
-          <span className="muted small">Использований</span>
-          <div className="segmented" role="group" aria-label="Сколько раз можно использовать">
-            {[1, 5, 10].map((value) => (
-              <button
-                key={value}
-                type="button"
-                className={maxUses === value ? "active" : ""}
-                onClick={() => setMaxUses(value)}
-              >
-                {value}
-              </button>
-            ))}
-          </div>
-        </div>
-        <div className="field compact">
-          <span className="muted small">Срок</span>
-          <div className="segmented" role="group" aria-label="Срок действия ссылки">
-            {[
-              { hours: 24, label: "24 часа" },
-              { hours: 168, label: "7 дней" },
-              { hours: null, label: "Бессрочно" },
-            ].map((option) => (
-              <button
-                key={option.label}
-                type="button"
-                className={ttlHours === option.hours ? "active" : ""}
-                onClick={() => setTtlHours(option.hours)}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      <button type="button" className="primary" disabled={busy} onClick={() => void createInvite()}>
-        {busy ? "Создание…" : "Создать ссылку-приглашение"}
-      </button>
       {error && <div className="login-error">{error}</div>}
-
-      {created && (
-        <div className="invite-created">
-          <div className="muted small">Готовая ссылка</div>
-          <div className="invite-link-row">
-            <span className="mono invite-link-text">{inviteLink(created)}</span>
-            <button
-              type="button"
-              className="ghost"
-              onClick={() => void copy(inviteLink(created), created.code)}
-            >
-              {copied === created.code ? "Скопировано" : "Скопировать"}
-            </button>
+      {!usersOnly ? (
+        <>
+          <div className="invite-create">
+            <label className="field compact invite-label-field">
+              <span className="muted small">Кому</span>
+              <input
+                value={label}
+                onChange={(event) => setLabel(event.target.value)}
+                maxLength={64}
+                placeholder="например, Анна"
+              />
+            </label>
+            <div className="field compact">
+              <span className="muted small">Использований</span>
+              <div className="segmented" role="group" aria-label="Сколько раз можно использовать">
+                {[1, 5, 10].map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    className={maxUses === value ? "active" : ""}
+                    onClick={() => setMaxUses(value)}
+                  >
+                    {value}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="field compact">
+              <span className="muted small">Срок</span>
+              <div className="segmented" role="group" aria-label="Срок действия ссылки">
+                {[
+                  { hours: 24, label: "24 часа" },
+                  { hours: 168, label: "7 дней" },
+                  { hours: null, label: "Бессрочно" },
+                ].map((option) => (
+                  <button
+                    key={option.label}
+                    type="button"
+                    className={ttlHours === option.hours ? "active" : ""}
+                    onClick={() => setTtlHours(option.hours)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
+
+          <button type="button" className="primary" disabled={busy} onClick={() => void createInvite()}>
+            {busy ? "Создание…" : "Создать ссылку-приглашение"}
+          </button>
+
+          {created && (
+            <div className="invite-created">
+              <div className="muted small">Готовая ссылка</div>
+              <div className="invite-link-row">
+                <span className="mono invite-link-text">{inviteLink(created)}</span>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => void copy(inviteLink(created), created.code)}
+                >
+                  {copied === created.code ? "Скопировано" : "Скопировать"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="invite-list">
+            {active.map((invite) => (
+              <div className="invite-row" key={invite.code}>
+                <div className="invite-row-main">
+                  <div className="invite-row-title">
+                    {invite.label?.trim() || "Без названия"}
+                    <span className="muted small">
+                      {" "}
+                      · {invite.uses}/{invite.max_uses}
+                      {invite.expires_at ? ` · до ${formatDate(invite.expires_at)}` : " · бессрочная"}
+                    </span>
+                  </div>
+                  <div className="mono small invite-link-text muted">{inviteLink(invite)}</div>
+                </div>
+                <div className="invite-actions">
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => void copy(inviteLink(invite), invite.code)}
+                  >
+                    {copied === invite.code ? "Скопировано" : "Скопировать"}
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost danger-text"
+                    disabled={busy}
+                    onClick={() => void revoke(invite.code)}
+                  >
+                    Отозвать
+                  </button>
+                </div>
+              </div>
+            ))}
+            {!active.length && <div className="muted small">Активных ссылок пока нет</div>}
+          </div>
+        </>
+      ) : (
+        <div className="admin-users">
+          <div className="setting-title">Зарегистрированные ({users.length})</div>
+          <div className="admin-users-list">
+            {users.map((user) => (
+              <div className="admin-user-row" key={user.user_id}>
+                <div className="admin-user-main">
+                  <span className="admin-user-name">{user.display_name || user.username}</span>
+                  <span className="muted small">@{user.username}</span>
+                  {user.is_server_admin && <span className="session-badge">Админ</span>}
+                  {user.totp_enabled && <span className="session-badge">2FA</span>}
+                  {user.backup_mode === "strict" && <span className="session-badge">Приватность</span>}
+                  {user.banned && <span className="session-badge danger-text">Забанен</span>}
+                </div>
+                <div className="admin-user-actions">
+                  <span className="muted small">{formatDate(user.created_at)}</span>
+                  {pendingTotp === user.user_id ? (
+                    <span className="invite-actions">
+                      <span className="muted small">Сбросить 2FA?</span>
+                      <button
+                        type="button"
+                        className="ghost danger-text"
+                        disabled={busy}
+                        onClick={() => void resetTotp(user.user_id, user.username)}
+                      >
+                        Да
+                      </button>
+                      <button type="button" className="ghost" onClick={() => setPendingTotp(null)}>
+                        Нет
+                      </button>
+                    </span>
+                  ) : (
+                    <span className="invite-actions">
+                      <button
+                        type="button"
+                        className="ghost small-btn"
+                        disabled={busy}
+                        onClick={() => void issueRecovery(user)}
+                      >
+                        Сброс пароля
+                      </button>
+                      {user.totp_enabled && (
+                        <button
+                          type="button"
+                          className="ghost small-btn danger-text"
+                          disabled={busy}
+                          onClick={() => setPendingTotp(user.user_id)}
+                        >
+                          Сбросить 2FA
+                        </button>
+                      )}
+                      {user.user_id !== meId && (
+                        <button
+                          type="button"
+                          className={`ghost small-btn${user.banned ? "" : " danger-text"}`}
+                          disabled={busy}
+                          onClick={() => void setUserBanned(user, !user.banned)}
+                        >
+                          {user.banned ? "Разбанить" : "Забанить"}
+                        </button>
+                      )}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+            {!users.length && <div className="muted small">Пока никого нет</div>}
+          </div>
+          {adminNotice && (
+            <div className="muted small" role="status">
+              {adminNotice}
+            </div>
+          )}
         </div>
       )}
 
-      <div className="invite-list">
-        {active.map((invite) => (
-          <div className="invite-row" key={invite.code}>
-            <div className="invite-row-main">
-              <div className="invite-row-title">
-                {invite.label?.trim() || "Без названия"}
-                <span className="muted small">
-                  {" "}
-                  · {invite.uses}/{invite.max_uses}
-                  {invite.expires_at
-                    ? ` · до ${formatDate(invite.expires_at)}`
-                    : " · бессрочная"}
-                </span>
-              </div>
-              <div className="mono small invite-link-text muted">{inviteLink(invite)}</div>
-            </div>
-            <div className="invite-actions">
-              <button
-                type="button"
-                className="ghost"
-                onClick={() => void copy(inviteLink(invite), invite.code)}
-              >
-                {copied === invite.code ? "Скопировано" : "Скопировать"}
-              </button>
-              <button
-                type="button"
-                className="ghost danger-text"
-                disabled={busy}
-                onClick={() => void revoke(invite.code)}
-              >
-                Отозвать
-              </button>
-            </div>
-          </div>
-        ))}
-        {!active.length && <div className="muted small">Активных ссылок пока нет</div>}
-      </div>
-
-      <div className="admin-users">
-        <div className="setting-title">Зарегистрированные ({users.length})</div>
-        <div className="admin-users-list">
-          {users.map((user) => (
-            <div className="admin-user-row" key={user.user_id}>
-              <div className="admin-user-main">
-                <span className="admin-user-name">{user.display_name || user.username}</span>
-                <span className="muted small">@{user.username}</span>
-                {user.is_server_admin && <span className="session-badge">Админ</span>}
-                {user.totp_enabled && <span className="session-badge">2FA</span>}
-                {user.backup_mode === "strict" && (
-                  <span className="session-badge">Приватность</span>
-                )}
-                {user.banned && (
-                  <span className="session-badge danger-text">Забанен</span>
-                )}
-              </div>
-              <div className="admin-user-actions">
-                <span className="muted small">{formatDate(user.created_at)}</span>
-                {pendingTotp === user.user_id ? (
-                  <span className="invite-actions">
-                    <span className="muted small">Сбросить 2FA?</span>
-                    <button
-                      type="button"
-                      className="ghost danger-text"
-                      disabled={busy}
-                      onClick={() => void resetTotp(user.user_id, user.username)}
-                    >
-                      Да
-                    </button>
-                    <button
-                      type="button"
-                      className="ghost"
-                      onClick={() => setPendingTotp(null)}
-                    >
-                      Нет
-                    </button>
-                  </span>
-                ) : (
-                  <span className="invite-actions">
-                    <button
-                      type="button"
-                      className="ghost small-btn"
-                      disabled={busy}
-                      onClick={() => void issueRecovery(user)}
-                    >
-                      Сброс пароля
-                    </button>
-                    {user.totp_enabled && (
-                      <button
-                        type="button"
-                        className="ghost small-btn danger-text"
-                        disabled={busy}
-                        onClick={() => setPendingTotp(user.user_id)}
-                      >
-                        Сбросить 2FA
-                      </button>
-                    )}
-                    {user.user_id !== meId && (
-                      <button
-                        type="button"
-                        className={`ghost small-btn${user.banned ? "" : " danger-text"}`}
-                        disabled={busy}
-                        onClick={() => void setUserBanned(user, !user.banned)}
-                      >
-                        {user.banned ? "Разбанить" : "Забанить"}
-                      </button>
-                    )}
-                  </span>
-                )}
-              </div>
-            </div>
-          ))}
-          {!users.length && <div className="muted small">Пока никого нет</div>}
-        </div>
-        {adminNotice && (
-          <div className="muted small" role="status">
-            {adminNotice}
-          </div>
-        )}
-      </div>
-
       {recovery && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Код восстановления"
-        >
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Код восстановления">
           <div className="modal">
             <div className="modal-head">
               <h3>Код восстановления доступа</h3>
-              <button
-                type="button"
-                className="icon"
-                onClick={() => setRecovery(null)}
-              >
+              <button type="button" className="icon" onClick={() => setRecovery(null)}>
                 <Icon name="x" size={18} />
               </button>
             </div>
             <p className="muted small">
-              Передайте этот одноразовый код пользователю @{recovery.username} по
-              доверенному каналу. Код действует до {formatDate(recovery.expiresAt)} и
-              работает один раз.
+              Передайте этот одноразовый код пользователю @{recovery.username} по доверенному каналу. Код
+              действует до {formatDate(recovery.expiresAt)} и работает один раз.
             </p>
             <div className="totp-secret">
               <code className="mono">{recovery.code}</code>
@@ -1121,7 +1139,24 @@ function AdminAccess({ meId }: { meId: string | null }) {
   );
 }
 
-function AdminNodePack({ platform, role }: { platform: string; role: "admin" | "user" }) {
+function AdminNodePack({
+  platform,
+  role,
+  meId,
+  tab,
+  onTab,
+  pane,
+  onPane,
+}: {
+  platform: string;
+  role: "admin" | "user";
+  meId: string | null;
+  tab: string;
+  pane?: string;
+  onPane: (value: string) => void;
+  onTab: (page: string) => void;
+}) {
+  const [docTab, setDocTab] = useState<"terms" | "privacy">("terms");
   const [sidecar, setSidecar] = useState(false);
   const [copied, setCopied] = useState(false);
   const [pack, setPack] = useState<Pack>(() => normalizePack(null));
@@ -1134,16 +1169,28 @@ function AdminNodePack({ platform, role }: { platform: string; role: "admin" | "
   const [updateError, setUpdateError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const importRef = useRef<HTMLInputElement | null>(null);
-  type AuditEntry = { id: number; actor_user_id: string; action: string; target: string; details_json: string; created_at: number };
+  type AuditEntry = {
+    id: number;
+    actor_user_id: string;
+    action: string;
+    target: string;
+    details_json: string;
+    created_at: number;
+  };
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [more, setMore] = useState(false);
   const [note, setNote] = useState("");
   const readAudit = useCallback(async (before?: number) => {
     try {
-      const page = await stage5<AuditEntry[]>("GET", `/api/admin/audit-log?limit=20${before ? `&before=${before}` : ""}`);
-      setEntries(old => before ? [...old, ...page] : page);
+      const page = await stage5<AuditEntry[]>(
+        "GET",
+        `/api/admin/audit-log?limit=20${before ? `&before=${before}` : ""}`,
+      );
+      setEntries((old) => (before ? [...old, ...page] : page));
       setMore(page.length === 20);
-    } catch (err) { setError(errorMessage(err)); }
+    } catch (err) {
+      setError(errorMessage(err));
+    }
   }, []);
 
   const load = useCallback(async () => {
@@ -1157,7 +1204,9 @@ function AdminNodePack({ platform, role }: { platform: string; role: "admin" | "
       setPack(normalizePack({ policies, branding, federation_rules: rules, legal }));
       setError(null);
       await readAudit();
-    } catch (err) { setError(errorMessage(err)); }
+    } catch (err) {
+      setError(errorMessage(err));
+    }
   }, [readAudit]);
 
   const checkNodeUpdate = useCallback(async () => {
@@ -1179,11 +1228,19 @@ function AdminNodePack({ platform, role }: { platform: string; role: "admin" | "
       setUpdateBusy(false);
     }
   }, [platform]);
-  useEffect(() => { void load(); }, [load]);
-  useEffect(() => { if (platform && role === "admin") void checkNodeUpdate(); }, [checkNodeUpdate, platform, role]);
-  const notice = serverUpdateForAdmin(nodeUpdate && {
-    server: { version: nodeUpdate.latest_version, notes: nodeUpdate.notes ?? "" },
-  }, nodeUpdate?.current_version ?? "", role);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  useEffect(() => {
+    if (platform && role === "admin") void checkNodeUpdate();
+  }, [checkNodeUpdate, platform, role]);
+  const notice = serverUpdateForAdmin(
+    nodeUpdate && {
+      server: { version: nodeUpdate.latest_version, notes: nodeUpdate.notes ?? "" },
+    },
+    nodeUpdate?.current_version ?? "",
+    role,
+  );
 
   function updateBrand(key: keyof typeof DEFAULT_BRANDING, value: string) {
     setPack((current) => ({ ...current, branding: { ...current.branding, [key]: value } }));
@@ -1193,7 +1250,8 @@ function AdminNodePack({ platform, role }: { platform: string; role: "admin" | "
     setPack((current) => ({ ...current, legal: { ...(current.legal ?? DEFAULT_LEGAL), [key]: value } }));
   }
   async function save() {
-    setBusy(true); setError(null);
+    setBusy(true);
+    setError(null);
     try {
       await Promise.all([
         stage5("PATCH", "/api/admin/policies", pack.policies),
@@ -1201,36 +1259,70 @@ function AdminNodePack({ platform, role }: { platform: string; role: "admin" | "
         pack.legal ? stage5("PATCH", "/api/admin/legal", pack.legal) : Promise.resolve(null),
       ]);
       await load();
-    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
   }
   async function addRule(event: React.FormEvent) {
     event.preventDefault();
-    const value = target.trim(); if (!value) return;
-    setBusy(true); setError(null);
+    const value = target.trim();
+    if (!value) return;
+    setBusy(true);
+    setError(null);
     try {
-      const rule = await stage5<FederationRule>("POST", "/api/admin/federation/rules", { target: value, rule_type: ruleType, note });
-      setPack(old => ({ ...old, federation_rules: [...old.federation_rules.filter(r => r.target !== rule.target), rule] }));
-      setTarget(""); setNote(""); await readAudit();
+      const rule = await stage5<FederationRule>("POST", "/api/admin/federation/rules", {
+        target: value,
+        rule_type: ruleType,
+        note,
+      });
+      setPack((old) => ({
+        ...old,
+        federation_rules: [...old.federation_rules.filter((r) => r.target !== rule.target), rule],
+      }));
+      setTarget("");
+      setNote("");
+      await readAudit();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
     }
-    catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
   }
   async function removeRule(rule: FederationRule) {
-    setBusy(true); setError(null);
+    setBusy(true);
+    setError(null);
     try {
       await stage5("DELETE", "/api/admin/federation/rules", { target: rule.target });
-      setPack(old => ({ ...old, federation_rules: old.federation_rules.filter(r => r.target !== rule.target) }));
+      setPack((old) => ({
+        ...old,
+        federation_rules: old.federation_rules.filter((r) => r.target !== rule.target),
+      }));
       await readAudit();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
     }
-    catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
   }
   async function exportPack() {
-    setBusy(true); setError(null);
+    setBusy(true);
+    setError(null);
     try {
       const profile = await stage5<unknown>("GET", "/api/admin/pack/export");
       const blob = new Blob([JSON.stringify(profile, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob); const link = document.createElement("a");
-      link.href = url; link.download = "svyaz-node-profile.json"; link.click(); URL.revokeObjectURL(url);
-    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "svyaz-node-profile.json";
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
   }
   async function importPack(file?: File) {
     if (!file) return;
@@ -1239,119 +1331,526 @@ function AdminNodePack({ platform, role }: { platform: string; role: "admin" | "
       const parsed: unknown = JSON.parse(await file.text());
       await stage5("POST", "/api/admin/pack/import", parsed);
       await load();
-    } catch (err) { setError(`Не удалось импортировать набор настроек: ${errorMessage(err)}`); }
+    } catch (err) {
+      setError(`Не удалось импортировать набор настроек: ${errorMessage(err)}`);
+    }
   }
   async function uploadLogo(file?: File) {
     if (!file) return;
     setError(null);
-    if (!/^image\/(png|jpeg|webp)$/.test(file.type) || file.size > 2 * 1024 * 1024) { setError("Выберите PNG, JPEG или WebP до 2 МиБ."); return; }
+    if (!/^image\/(png|jpeg|webp)$/.test(file.type) || file.size > 2 * 1024 * 1024) {
+      setError("Выберите PNG, JPEG или WebP до 2 МиБ.");
+      return;
+    }
     try {
       const base64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader(); reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
-        reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? ""); reader.readAsDataURL(file);
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+        reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? "");
+        reader.readAsDataURL(file);
       });
       await stage5("POST", "/api/admin/branding/logo", { mime: file.type, base64 });
       updateBrand("logo_url", "/api/node/logo");
       setError(null);
-    } catch (err) { setError(errorMessage(err)); }
+    } catch (err) {
+      setError(errorMessage(err));
+    }
   }
 
-  return <div className="card admin-node-pack">
-    <div className="setting-title">Политики и Админ-пак</div>
-    <p className="muted small">Публичное оформление, правила узла, доступ и хранение данных.</p>
-    {error && <div className="login-error">{error}</div>}
-    <div className="segmented" role="group" aria-label="Пресет правил">
-      {PACK_PRESETS.map((preset) => <button key={preset.id} type="button" title={preset.preview} onClick={() => setPack((current) => ({ ...current, policies: { ...applyPackPreset(preset.id), official_news_enabled: current.policies.official_news_enabled }, legal: { ...(current.legal ?? DEFAULT_LEGAL), require_acceptance: presetRequiresLegal(preset.id) } }))}>{preset.label}<span className="muted small">{preset.preview}</span></button>)}
-    </div>
-    <div className="invite-create">
-      <label className="field compact"><span className="muted small">Публичное имя</span><input value={pack.branding.display_name} maxLength={120} onChange={(event) => updateBrand("display_name", event.target.value)} /></label>
-      <label className="field compact"><span className="muted small">Описание</span><textarea value={pack.branding.description} maxLength={1000} onChange={(event) => updateBrand("description", event.target.value)} /></label>
-      <label className="field compact"><span className="muted small">Правила (Markdown, отображаются как текст)</span><textarea value={pack.branding.rules_markdown} maxLength={12000} rows={5} onChange={(event) => updateBrand("rules_markdown", event.target.value)} /></label>
-      <label className="field compact"><span className="muted small">Акцентный цвет</span><input type="color" value={pack.branding.accent_color} onChange={(event) => updateBrand("accent_color", event.target.value)} /></label>
-      <label className="field compact"><span className="muted small">Поддержка (только HTTPS)</span><input value={pack.branding.support_url} maxLength={500} placeholder="https://…" onChange={(event) => updateBrand("support_url", event.target.value)} /></label>
-      <label className="field compact"><span className="muted small">Название ссылки поддержки</span><input value={pack.branding.support_label} maxLength={80} onChange={(event) => updateBrand("support_label", event.target.value)} /></label>
-    </div>
-    {pack.branding.logo_url && <button className="ghost" type="button" onClick={() => updateBrand("logo_url", "")}>Скрыть логотип</button>}
-    <div className="setting-title" style={{ marginTop: 18 }}>Правовые документы (ToS / Приватность)</div>
-    <p className="muted small">
-      Текст показывается на экране подключения, в регистрации, гостевым участникам звонка и в разделе «О сервере».
-      Редакция {legal.version || "—"} увеличивается автоматически при изменении текста; уже созданные аккаунты увидят плашку принятия.
-    </p>
-    <div className="invite-create">
-      <label className="field compact"><span className="muted small">Условия использования (Markdown)</span><textarea value={legal.terms_markdown} maxLength={32768} rows={6} onChange={(event) => updateLegal("terms_markdown", event.target.value)} /></label>
-      <label className="field compact"><span className="muted small">Политика конфиденциальности (Markdown)</span><textarea value={legal.privacy_markdown} maxLength={32768} rows={6} onChange={(event) => updateLegal("privacy_markdown", event.target.value)} /></label>
-      <label className="field compact"><span className="muted small">Контакт для жалоб и запросов</span><input value={legal.contact} maxLength={256} placeholder="например, abuse@example.org" onChange={(event) => updateLegal("contact", event.target.value)} /></label>
-      <label className="node-trust"><input type="checkbox" checked={legal.require_acceptance} onChange={(event) => updateLegal("require_acceptance", event.target.checked)} />Требовать согласие при регистрации</label>
-    </div>
-    <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(event) => { void uploadLogo(event.target.files?.[0]); event.target.value = ""; }} />
-    <input ref={importRef} type="file" accept="application/json,.json" hidden onChange={(event) => { void importPack(event.target.files?.[0]); event.target.value = ""; }} />
-    <button className="ghost" type="button" onClick={() => fileRef.current?.click()}>Загрузить логотип</button>
-    <div className="invite-create">
-      <label className="field compact"><span className="muted small">Регистрация</span><select value={pack.policies.registration_mode} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, registration_mode: event.target.value as Pack["policies"]["registration_mode"] } }))}><option value="invite_only">По приглашениям</option><option value="open">Открытая</option><option value="closed">Закрыта</option></select></label>
-      <label className="field compact"><span className="muted small">Федерация</span><select value={pack.policies.federation_policy} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, federation_policy: event.target.value as Pack["policies"]["federation_policy"] } }))}><option value="disabled">Отключена</option><option value="allowlist">По списку</option><option value="blocklist">С блок-листом</option><option value="open">Открытая</option></select></label>
-      <label className="node-trust"><input type="checkbox" checked={pack.policies.guest_calls_enabled} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, guest_calls_enabled: event.target.checked } }))} />Гостевые звонки разрешены</label>
-      <label className="node-trust"><input type="checkbox" checked={pack.policies.official_news_enabled} onChange={(event) => {
-        const { checked } = event.target;
-        setPack((current) => ({ ...current, policies: { ...current.policies, official_news_enabled: checked } }));
-      }} />Получать официальные новости Связи</label>
-      <label className="field compact"><span className="muted small">Макс. загрузка, МиБ</span><input type="number" min="1" max="200" value={pack.policies.max_upload_mb} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, max_upload_mb: Number(event.target.value) } }))} /></label>
-      <label className="field compact"><span className="muted small">Срок хранения медиа, дней (пусто — без срока)</span><input type="number" min="1" max="3650" value={pack.policies.media_retention_days ?? ""} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, media_retention_days: event.target.value ? Number(event.target.value) : null } }))} /></label>
-      <label className="field compact"><span className="muted small">Макс. пользователей (пусто — без лимита)</span><input type="number" min="1" value={pack.policies.max_users ?? ""} onChange={(event) => setPack((current) => ({ ...current, policies: { ...current.policies, max_users: event.target.value ? Number(event.target.value) : null } }))} /></label>
-    </div>
-    <button type="button" className="primary" disabled={busy} onClick={() => void save()}>{busy ? "Сохранение…" : "Сохранить правила и оформление"}</button>
-    <form className="invite-create" onSubmit={(event) => void addRule(event)}>
-      <label className="field compact"><span className="muted small">Узел федерации</span><input value={target} maxLength={256} onChange={(event) => setTarget(event.target.value)} placeholder="node-id или адрес узла" /></label>
-      <select value={ruleType} onChange={(event) => setRuleType(event.target.value as "allow" | "block")} aria-label="Тип правила"><option value="allow">Разрешить</option><option value="block">Заблокировать</option></select>
-      <input value={note} aria-label="Примечание" placeholder="Примечание" maxLength={256} onChange={event => setNote(event.target.value)} />
-      <button className="ghost" disabled={busy || !target.trim()}>Добавить правило</button>
-    </form>
-    <div className="invite-list">{pack.federation_rules.map(rule => <div className="invite-row" key={rule.target}>
-      <span>{rule.rule_type === "allow" ? "Разрешён" : "Заблокирован"}: {rule.target} {rule.note}</span>
-      <button className="ghost danger-text" type="button" disabled={busy} onClick={() => void removeRule(rule)}>Удалить</button>
-    </div>)}</div>
-    <div className="node-connect-actions">
-      <button className="ghost" type="button" disabled={busy} onClick={() => void exportPack()}>Экспорт профиля узла (.json)</button>
-      <button className="ghost" type="button" disabled={busy} onClick={() => importRef.current?.click()}>Импорт профиля</button>
-      <button className="ghost" type="button" onClick={() => void readAudit()}>Обновить аудит</button>
-    </div>
-    <div className="admin-users"><div className="setting-title">Обновления узла</div>
-      <p className="muted small">
-        При открытии настроек узел проверяет свою ленту релизов.
-      </p>
-      <button className="ghost" type="button" disabled={updateBusy} onClick={() => void checkNodeUpdate()}>
-        {updateBusy ? "Проверяем…" : "Проверить обновления узла"}
-      </button>
-      {nodeUpdate && (
-        <div className="muted small" style={{ marginTop: 8 }}>
-          {notice ? <>
-            <strong>Доступно обновление сервера v{notice.version}</strong>
-            {notice.notes && <p>{notice.notes}</p>}
-            {sidecar ? <p>Чтобы обновить локальный узел, обновите приложение «Связь».</p> : (
-              <button className="ghost small-btn" type="button" onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText("sudo svyaz-update");
-                  setCopied(true);
-                } catch { setUpdateError("Скопируйте команду вручную: sudo svyaz-update"); }
-              }}>{copied ? "Команда скопирована" : "Скопировать sudo svyaz-update"}</button>
-            )}
-          </> : `Узел обновлён: ${nodeUpdate.current_version}.`}
-          {nodeUpdate.sha256 ? ` · sha256 ${nodeUpdate.sha256.slice(0, 12)}…` : ""}
-          {nodeUpdate.release_url && (
-            <button className="ghost small-btn" type="button" onClick={() => void openExternal(nodeUpdate.release_url as string, setUpdateError)}>
-              Открыть страницу релиза
+  const tabs = parameters.filter((item) => item.category === "admin" && !item.pane);
+  const views: Record<string, string[][]> = {
+    access: [
+      ["rules", "Правила"],
+      ["invites", "Приглашения"],
+      ["users", "Участники"],
+    ],
+    media: [
+      ["storage", "Хранилище"],
+      ["bridge", "Узел-мост"],
+      ["connect", "Подключение к мосту"],
+    ],
+    audit: [
+      ["updates", "Обновления"],
+      ["journal", "Аудит"],
+      ["feedback", "Обращения"],
+    ],
+  };
+  const view = pane ?? views[tab]?.[0][0];
+  return (
+    <section className="admin-pack">
+      <nav className="admin-pack-tabs" aria-label="Разделы настроек узла">
+        {tabs.map(
+          ({ page, title }) =>
+            page && (
+              <button
+                key={page}
+                type="button"
+                className={tab === page ? "active" : ""}
+                aria-current={tab === page ? "page" : undefined}
+                onClick={() => onTab(page)}
+              >
+                {title}
+              </button>
+            ),
+        )}
+      </nav>
+      {views[tab] && (
+        <div className="segmented admin-views">
+          {views[tab].map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={view === key ? "active" : ""}
+              aria-pressed={view === key}
+              onClick={() => onPane(key)}
+            >
+              {label}
             </button>
-          )}
+          ))}
         </div>
       )}
-      {updateError && <div className="login-error">{updateError}</div>}
-    </div>
-    <div className="admin-users"><div className="setting-title">Журнал аудита</div>
-      {entries.map(entry => <div className="muted small" key={entry.id}>
-        {new Date(entry.created_at).toLocaleString()} · {entry.actor_user_id} · {entry.action} · {entry.target}
-      </div>)}
-      {more && <button className="ghost" onClick={() => void readAudit(entries[entries.length - 1]?.id)}>Показать ещё</button>}
-    </div>
-  </div>;
+      {error && (
+        <div className="login-error" role="alert">
+          {error}
+        </div>
+      )}
+      {tab === "branding" && (
+        <div className="card admin-node-pack">
+          <div className="admin-pack-presets" role="group" aria-label="Пресет правил">
+            {PACK_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                title={preset.preview}
+                onClick={() =>
+                  setPack((current) => ({
+                    ...current,
+                    policies: {
+                      ...applyPackPreset(preset.id),
+                      official_news_enabled: current.policies.official_news_enabled,
+                    },
+                    legal: {
+                      ...(current.legal ?? DEFAULT_LEGAL),
+                      require_acceptance: presetRequiresLegal(preset.id),
+                    },
+                  }))
+                }
+              >
+                {preset.label}
+                <span className="muted small">{preset.preview}</span>
+              </button>
+            ))}
+          </div>
+          <div className="admin-pack-fields">
+            <label className="field compact">
+              <span className="muted small">Публичное имя</span>
+              <input
+                value={pack.branding.display_name}
+                maxLength={120}
+                onChange={(event) => updateBrand("display_name", event.target.value)}
+              />
+            </label>
+            <label className="field compact">
+              <span className="muted small">Акцентный цвет</span>
+              <input
+                type="color"
+                value={pack.branding.accent_color}
+                onChange={(event) => updateBrand("accent_color", event.target.value)}
+              />
+            </label>
+            <label className="field compact">
+              <span className="muted small">Поддержка (только HTTPS)</span>
+              <input
+                value={pack.branding.support_url}
+                maxLength={500}
+                placeholder="https://…"
+                onChange={(event) => updateBrand("support_url", event.target.value)}
+              />
+            </label>
+            <label className="field compact">
+              <span className="muted small">Название ссылки поддержки</span>
+              <input
+                value={pack.branding.support_label}
+                maxLength={80}
+                onChange={(event) => updateBrand("support_label", event.target.value)}
+              />
+            </label>
+            <label className="field compact">
+              <span className="muted small">Описание</span>
+              <textarea
+                value={pack.branding.description}
+                maxLength={1000}
+                onChange={(event) => updateBrand("description", event.target.value)}
+              />
+            </label>
+            <label className="field compact">
+              <span className="muted small">Правила (Markdown, отображаются как текст)</span>
+              <textarea
+                value={pack.branding.rules_markdown}
+                maxLength={12000}
+                rows={5}
+                onChange={(event) => updateBrand("rules_markdown", event.target.value)}
+              />
+            </label>
+          </div>
+          {pack.branding.logo_url && (
+            <button className="ghost" type="button" onClick={() => updateBrand("logo_url", "")}>
+              Скрыть логотип
+            </button>
+          )}
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            hidden
+            onChange={(event) => {
+              void uploadLogo(event.target.files?.[0]);
+              event.target.value = "";
+            }}
+          />
+          <input
+            ref={importRef}
+            type="file"
+            accept="application/json,.json"
+            hidden
+            onChange={(event) => {
+              void importPack(event.target.files?.[0]);
+              event.target.value = "";
+            }}
+          />
+          <button className="ghost" type="button" onClick={() => fileRef.current?.click()}>
+            Загрузить логотип
+          </button>
+          <button className="ghost" type="button" disabled={busy} onClick={() => void exportPack()}>
+            Экспорт профиля узла (.json)
+          </button>
+          <button className="ghost" type="button" disabled={busy} onClick={() => importRef.current?.click()}>
+            Импорт профиля
+          </button>
+        </div>
+      )}
+      {tab === "documents" && (
+        <div className="card">
+          <div className="setting-title">Правовые документы (ToS / Приватность)</div>
+          <p className="muted small">Редакция {legal.version || "—"} обновляется при изменении текста.</p>
+          <div className="segmented" role="group" aria-label="Документ">
+            <button
+              type="button"
+              className={docTab === "terms" ? "active" : ""}
+              onClick={() => setDocTab("terms")}
+            >
+              ToS
+            </button>
+            <button
+              type="button"
+              className={docTab === "privacy" ? "active" : ""}
+              onClick={() => setDocTab("privacy")}
+            >
+              Приватность
+            </button>
+          </div>
+          <label className="field admin-document-field">
+            <span>
+              {docTab === "terms"
+                ? "Условия использования (Markdown)"
+                : "Политика конфиденциальности (Markdown)"}
+            </span>
+            <textarea
+              value={docTab === "terms" ? legal.terms_markdown : legal.privacy_markdown}
+              maxLength={32768}
+              onChange={(event) =>
+                updateLegal(docTab === "terms" ? "terms_markdown" : "privacy_markdown", event.target.value)
+              }
+            />
+          </label>
+          <label className="field compact">
+            <span>Контакт для жалоб и запросов</span>
+            <input
+              value={legal.contact}
+              maxLength={256}
+              placeholder="Электронная почта"
+              onChange={(event) => updateLegal("contact", event.target.value)}
+            />
+          </label>
+          <label className="node-trust">
+            <input
+              type="checkbox"
+              checked={legal.require_acceptance}
+              onChange={(event) => updateLegal("require_acceptance", event.target.checked)}
+            />
+            Требовать согласие при регистрации
+          </label>
+        </div>
+      )}
+      {tab === "access" &&
+        (view === "rules" ? (
+          <>
+            <DirectoryNodeCard />
+            <div className="card">
+              <div className="admin-pack-fields">
+                <label className="field compact">
+                  <span className="muted small">Регистрация</span>
+                  <select
+                    value={pack.policies.registration_mode}
+                    onChange={(event) =>
+                      setPack((current) => ({
+                        ...current,
+                        policies: {
+                          ...current.policies,
+                          registration_mode: event.target.value as Pack["policies"]["registration_mode"],
+                        },
+                      }))
+                    }
+                  >
+                    <option value="invite_only">По приглашениям</option>
+                    <option value="open">Открытая</option>
+                    <option value="closed">Закрыта</option>
+                  </select>
+                </label>
+                <label className="field compact">
+                  <span className="muted small">Федерация</span>
+                  <select
+                    value={pack.policies.federation_policy}
+                    onChange={(event) =>
+                      setPack((current) => ({
+                        ...current,
+                        policies: {
+                          ...current.policies,
+                          federation_policy: event.target.value as Pack["policies"]["federation_policy"],
+                        },
+                      }))
+                    }
+                  >
+                    <option value="disabled">Отключена</option>
+                    <option value="allowlist">По списку</option>
+                    <option value="blocklist">С блок-листом</option>
+                    <option value="open">Открытая</option>
+                  </select>
+                </label>
+                <label className="node-trust">
+                  <input
+                    type="checkbox"
+                    checked={pack.policies.guest_calls_enabled}
+                    onChange={(event) =>
+                      setPack((current) => ({
+                        ...current,
+                        policies: { ...current.policies, guest_calls_enabled: event.target.checked },
+                      }))
+                    }
+                  />
+                  Гостевые звонки разрешены
+                </label>
+                <label className="node-trust">
+                  <input
+                    type="checkbox"
+                    checked={pack.policies.official_news_enabled}
+                    onChange={(event) => {
+                      const { checked } = event.target;
+                      setPack((current) => ({
+                        ...current,
+                        policies: { ...current.policies, official_news_enabled: checked },
+                      }));
+                    }}
+                  />
+                  Получать официальные новости Связи
+                </label>
+                <label className="field compact">
+                  <span className="muted small">Макс. пользователей (пусто — без лимита)</span>
+                  <input
+                    type="number"
+                    min="1"
+                    value={pack.policies.max_users ?? ""}
+                    onChange={(event) =>
+                      setPack((current) => ({
+                        ...current,
+                        policies: {
+                          ...current.policies,
+                          max_users: event.target.value ? Number(event.target.value) : null,
+                        },
+                      }))
+                    }
+                  />
+                </label>
+              </div>
+              <form className="admin-pack-rule" onSubmit={(event) => void addRule(event)}>
+                <label className="field compact">
+                  <span className="muted small">Узел федерации</span>
+                  <input
+                    value={target}
+                    maxLength={256}
+                    onChange={(event) => setTarget(event.target.value)}
+                    placeholder="node-id или адрес узла"
+                  />
+                </label>
+                <select
+                  value={ruleType}
+                  onChange={(event) => setRuleType(event.target.value as "allow" | "block")}
+                  aria-label="Тип правила"
+                >
+                  <option value="allow">Разрешить</option>
+                  <option value="block">Заблокировать</option>
+                </select>
+                <input
+                  value={note}
+                  aria-label="Примечание"
+                  placeholder="Примечание"
+                  maxLength={256}
+                  onChange={(event) => setNote(event.target.value)}
+                />
+                <button className="ghost" disabled={busy || !target.trim()}>
+                  Добавить правило
+                </button>
+              </form>
+              <div className="invite-list">
+                {pack.federation_rules.map((rule) => (
+                  <div className="invite-row" key={rule.target}>
+                    <span>
+                      {rule.rule_type === "allow" ? "Разрешён" : "Заблокирован"}: {rule.target} {rule.note}
+                    </span>
+                    <button
+                      className="ghost danger-text"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void removeRule(rule)}
+                    >
+                      Удалить
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </>
+        ) : (
+          <AdminAccess meId={meId} usersOnly={view === "users"} />
+        ))}
+      {tab === "media" &&
+        (view === "storage" ? (
+          <>
+            <div className="card admin-pack-fields">
+              <label className="field compact">
+                <span className="muted small">Макс. загрузка, МиБ</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="200"
+                  value={pack.policies.max_upload_mb}
+                  onChange={(event) =>
+                    setPack((current) => ({
+                      ...current,
+                      policies: { ...current.policies, max_upload_mb: Number(event.target.value) },
+                    }))
+                  }
+                />
+              </label>
+              <label className="field compact">
+                <span className="muted small">Срок хранения медиа, дней (пусто — без срока)</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="3650"
+                  value={pack.policies.media_retention_days ?? ""}
+                  onChange={(event) =>
+                    setPack((current) => ({
+                      ...current,
+                      policies: {
+                        ...current.policies,
+                        media_retention_days: event.target.value ? Number(event.target.value) : null,
+                      },
+                    }))
+                  }
+                />
+              </label>
+            </div>
+          </>
+        ) : (
+          <BridgeSettings connect={view === "connect"} />
+        ))}
+      {(tab === "branding" || tab === "documents" || view === "rules" || view === "storage") && (
+        <div className="admin-pack-actions">
+          <button type="button" className="primary" disabled={busy} onClick={() => void save()}>
+            {busy ? "Сохранение…" : view === "storage" ? "Сохранить лимиты" : "Сохранить изменения"}
+          </button>
+        </div>
+      )}
+      {view === "storage" && <MediaStorageCard />}
+      {tab === "audit" && view === "updates" && (
+        <div className="card">
+          <div className="setting-title">Обновления узла</div>
+          <p className="muted small">При открытии настроек узел проверяет свою ленту релизов.</p>
+          <button
+            className="ghost"
+            type="button"
+            disabled={updateBusy}
+            onClick={() => void checkNodeUpdate()}
+          >
+            {updateBusy ? "Проверяем…" : "Проверить обновления узла"}
+          </button>
+          {nodeUpdate && (
+            <div className="muted small" style={{ marginTop: 8 }}>
+              {notice ? (
+                <>
+                  <strong>Доступно обновление сервера v{notice.version}</strong>
+                  {notice.notes && <p>{notice.notes}</p>}
+                  {sidecar ? (
+                    <p>Чтобы обновить локальный узел, обновите приложение «Связь».</p>
+                  ) : (
+                    <button
+                      className="ghost small-btn"
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText("sudo svyaz-update");
+                          setCopied(true);
+                        } catch {
+                          setUpdateError("Скопируйте команду вручную: sudo svyaz-update");
+                        }
+                      }}
+                    >
+                      {copied ? "Команда скопирована" : "Скопировать sudo svyaz-update"}
+                    </button>
+                  )}
+                </>
+              ) : (
+                `Узел обновлён: ${nodeUpdate.current_version}.`
+              )}
+              {nodeUpdate.sha256 ? ` · sha256 ${nodeUpdate.sha256.slice(0, 12)}…` : ""}
+              {nodeUpdate.release_url && (
+                <button
+                  className="ghost small-btn"
+                  type="button"
+                  onClick={() => void openExternal(nodeUpdate.release_url as string, setUpdateError)}
+                >
+                  Открыть страницу релиза
+                </button>
+              )}
+            </div>
+          )}
+          {updateError && <div className="login-error">{updateError}</div>}
+        </div>
+      )}
+      {tab === "audit" && view === "journal" && (
+        <div className="card">
+          <button className="ghost" type="button" onClick={() => void readAudit()}>
+            Обновить аудит
+          </button>
+          <div className="admin-journal">
+            {entries.map((entry) => (
+              <div className="muted small" key={entry.id}>
+                {new Date(entry.created_at).toLocaleString()} · {entry.actor_user_id} · {entry.action} ·{" "}
+                {entry.target}
+              </div>
+            ))}
+            {more && (
+              <button className="ghost" onClick={() => void readAudit(entries[entries.length - 1]?.id)}>
+                Показать ещё
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {tab === "audit" && view === "feedback" && <AdminFeedback />}
+    </section>
+  );
 }
 
 function UpdateSettings() {
@@ -1424,7 +1923,11 @@ function UpdateSettings() {
     setChecked(false);
     try {
       if (!isTauri() && feedUrl === DEFAULT_UPDATE_FEED) {
-        const response = await fetch(PWA_RELEASE_API, { cache: "no-store", credentials: "omit", redirect: "error" });
+        const response = await fetch(PWA_RELEASE_API, {
+          cache: "no-store",
+          credentials: "omit",
+          redirect: "error",
+        });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const version = currentVersion || (await invoke<string>("app_version"));
         setCurrentVersion(version);
@@ -1450,7 +1953,7 @@ function UpdateSettings() {
     } catch (err) {
       diag.error("updates", "check_app_update failed", { error: String(err) });
       setError(
-          "Не удалось проверить обновления. Проверьте подключение, адрес ленты и наличие подписанного списка SHA256SUMS.txt.",
+        "Не удалось проверить обновления. Проверьте подключение, адрес ленты и наличие подписанного списка SHA256SUMS.txt.",
       );
     } finally {
       setBusy(false);
@@ -1479,26 +1982,22 @@ function UpdateSettings() {
     }
   }
 
-  const canInstall = update?.available && isTauri() && platform !== "android" && isInstallableAsset(update.url);
+  const canInstall =
+    update?.available && isTauri() && platform !== "android" && isInstallableAsset(update.url);
 
   return (
     <div className="card" id="settings-updates">
-      <div className="setting-title">О приложении и обновлениях</div>
-      <p className="muted small">
-        Связь обновляется независимо от узла: приложение читает подписанный манифест
-        релизов и проверяет SHA-256 перед установкой. Версия приложения:{" "}
-        <strong>{currentVersion || "—"}</strong>
-        {platform && <> · платформа: {platform}</>}
-      </p>
+      <div className="settings-brand">
+        <BrandLogo size={42} />
+        <div>
+          <strong>Связь · {currentVersion || "—"}</strong>
+          <span className="muted small">{platform}</span>
+        </div>
+      </div>
       <label className="node-trust">
         <input type="checkbox" checked={autoCheck} onChange={(event) => void setAuto(event.target.checked)} />
         Проверять обновления при запуске
       </label>
-      <p className="muted small">
-        {autoCheck
-          ? "При запуске приложение проверяет наличие обновлений на узле."
-          : "Фоновых запросов нет — обновления проверяются только вручную."}
-      </p>
       <label className="field compact">
         <span className="muted small">Источник релизов (latest.json)</span>
         <input
@@ -1533,11 +2032,19 @@ function UpdateSettings() {
                 {installing ? "Загружаем…" : "Скачать и установить"}
               </button>
             )}
-            <button className="ghost" type="button" onClick={() => void openExternal(update.releasePage, setError)}>
+            <button
+              className="ghost"
+              type="button"
+              onClick={() => void openExternal(update.releasePage, setError)}
+            >
               Открыть страницу релиза
             </button>
             {platform === "android" && (
-              <button className="primary" type="button" onClick={() => void openExternal(update.url, setError)}>
+              <button
+                className="primary"
+                type="button"
+                onClick={() => void openExternal(update.url, setError)}
+              >
                 Скачать APK
               </button>
             )}
@@ -1556,6 +2063,8 @@ function UpdateSettings() {
 }
 
 export default function SettingsScreen({
+  showUpdates,
+  backRef,
   stats,
   limits,
   me,
@@ -1581,6 +2090,8 @@ export default function SettingsScreen({
   onClearFiltered,
   onBack,
 }: {
+  showUpdates: boolean;
+  backRef: React.MutableRefObject<(() => void) | null>;
   stats: StorageStats | null;
   limits: number[];
   me: UserDto | null;
@@ -1603,11 +2114,7 @@ export default function SettingsScreen({
   onBlockedChanged: () => void;
   onLimit: (bytes: number) => Promise<void>;
   onClear: () => Promise<void>;
-  onClearFiltered: (
-    chatId: string | null,
-    types: string[],
-    includeProtected: boolean,
-  ) => Promise<void>;
+  onClearFiltered: (chatId: string | null, types: string[], includeProtected: boolean) => Promise<void>;
   onBack: () => void;
 }) {
   const limit = stats?.limit_bytes ?? 1;
@@ -1645,12 +2152,47 @@ export default function SettingsScreen({
     setBioDraft(me?.bio ?? "");
   }, [me?.display_name, me?.bio]);
 
-  // The screen is remounted on every visit, but Safari keeps the previous scroll
-  // offset on a recycled layer; starting at the very top keeps the profile card
-  // in view and matches the header being pinned above the cards.
+  const [wide, setWide] = useState(() => matchMedia("(min-width: 900px)").matches);
+  const [query, setQuery] = useState("");
+  const [route, setRoute] = useState<Destination | null>(showUpdates ? { category: "about" } : null);
+  const desktop = canRunLocalServer();
+  const admin = Boolean(me?.is_server_admin);
+  const results = settingsResults(query, desktop, admin, isWindowsDesktop(platform), isTauri());
+  const allowed = route?.category !== "admin" || admin;
+  const category = (allowed && route?.category) || (wide ? "profile" : null);
+  const page = allowed ? route?.page : undefined;
+  const detail = page && category !== "admin" ? parameters.find((item) => item.page === page) : null;
+  const title = category ? categories[category][0] : "Настройки";
+  function navigate({ category, page, pane }: Destination) {
+    setRoute({ category, page, pane });
+    setQuery("");
+  }
+  function openPage(page: string) {
+    if (category) navigate({ category, page });
+  }
+  function back() {
+    if (detail && category) navigate({ category });
+    else if (!wide && category) setRoute(null);
+    else onBack();
+  }
+  useEffect(() => {
+    backRef.current = back;
+    return () => {
+      backRef.current = null;
+    };
+  });
+  useEffect(() => {
+    if (showUpdates) navigate({ category: "about" });
+  }, [showUpdates]);
+  useEffect(() => {
+    const media = matchMedia("(min-width: 900px)");
+    const resize = () => setWide(media.matches);
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
   useEffect(() => {
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
-  }, []);
+  }, [category, page, route?.pane]);
 
   useEffect(() => {
     void invoke<string>("current_platform")
@@ -1672,7 +2214,9 @@ export default function SettingsScreen({
   useEffect(() => {
     if (platform !== "web") return;
     const refresh = () => {
-      void invoke<WebPushState>("web_push_state").then(setWebPush).catch(() => undefined);
+      void invoke<WebPushState>("web_push_state")
+        .then(setWebPush)
+        .catch(() => undefined);
       void refreshWebPushDiag();
     };
     refresh();
@@ -1688,7 +2232,7 @@ export default function SettingsScreen({
     setSettingsError(null);
     setTestInfo("");
     try {
-      if (await requestAccess("notifications") !== "granted") {
+      if ((await requestAccess("notifications")) !== "granted") {
         reportPermissionError("notifications", "denied");
         return;
       }
@@ -1771,511 +2315,574 @@ export default function SettingsScreen({
   const sliderMax = Math.max(0, limits.length - 1);
   const sliderIndex = Math.min(Math.max(limitDraft ?? index, 0), sliderMax);
   // Recomputed on every render from the option the thumb is actually on.
-  const sliderPct =
-    sliderMax > 0 ? ((sliderIndex - 0) / (sliderMax - 0)) * 100 : 0;
+  const sliderPct = sliderMax > 0 ? ((sliderIndex - 0) / (sliderMax - 0)) * 100 : 0;
 
   return (
     <div className="settings">
       <header className="settings-head">
-        <button
-          type="button"
-          className="settings-back"
-          onClick={onBack}
-          aria-label="Вернуться к чатам"
-        >
-          <ChevronLeftIcon size={20} />
-          <span>К чатам</span>
-        </button>
-        <h2 className="settings-title">Настройки</h2>
+        {(!wide || detail) && (
+          <button className="settings-back" onClick={back}>
+            <Icon name="chevron-left" size={19} /> Назад
+          </button>
+        )}
+        <h2 className="settings-title">{detail ? `${wide ? title + " › " : ""}${detail.title}` : title}</h2>
+        {wide && (
+          <button className="icon settings-close" onClick={onBack} aria-label="Закрыть настройки">
+            <Icon name="x" size={20} />
+          </button>
+        )}
       </header>
-
-      <div className="settings-body" ref={bodyRef}>
-        <div className="card profile-card">
-        <Avatar
-          className="profile-avatar-large"
-          user={me}
-          avatarId={me?.avatar_id}
-          hash={me?.avatar_hash}
-          name={me?.username ?? "Профиль"}
-        />
-        <div className="profile-card-body">
-          <div className="setting-title">{me?.display_name || me?.username || "Профиль"}<PerkBadge user={me} /></div>
-          <p className="muted small">
-            Фото сжимается на этом устройстве до 256×256 JPEG и только потом отправляется.
-          </p>
-          <div className="profile-actions">
-            <button className="ghost" onClick={() => avatarInputRef.current?.click()}>
-              Загрузить фото
-            </button>
-            {(me?.avatar_id || me?.avatar_hash) && (
-              <button className="ghost" onClick={onAvatarDelete}>
-                Удалить
-              </button>
-            )}
-            <input
-              ref={avatarInputRef}
-              type="file"
-              accept="image/*"
-              hidden
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (file) onAvatarUpload(file);
-                event.target.value = "";
-              }}
-            />
-          </div>
-          <form
-            className="profile-edit"
-            onSubmit={async (event) => {
-              event.preventDefault();
-              if (profileBusy) return;
-              setProfileBusy(true);
-              try {
-                await onSaveProfile(displayNameDraft.trim(), bioDraft.trim());
-              } finally {
-                setProfileBusy(false);
-              }
-            }}
-          >
-            <label>
-              <span className="muted small">Имя</span>
+      <div className="settings-layout">
+        {(wide || !category) && (
+          <nav className="settings-nav" aria-label="Настройки">
+            <label className="settings-search">
+              <Icon name="search" size={17} />
               <input
-                value={displayNameDraft}
-                maxLength={64}
-                placeholder="Отображаемое имя"
-                onChange={(event) => setDisplayNameDraft(event.target.value)}
+                type="search"
+                aria-label="Поиск по настройкам"
+                placeholder="Поиск по настройкам"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && results.length) navigate(results[0]);
+                }}
               />
             </label>
-            <label>
-              <span className="muted small">О себе</span>
-              <textarea
-                value={bioDraft}
-                maxLength={300}
-                rows={3}
-                placeholder="Немного о себе (до 300 символов)"
-                onChange={(event) => setBioDraft(event.target.value)}
-              />
-            </label>
-            <div className="profile-edit-actions">
-              <span className="muted small">{bioDraft.length}/300</span>
+            {results.map((item) => (
               <button
-                type="submit"
-                className="ghost small-btn"
-                disabled={
-                  profileBusy ||
-                  !displayNameDraft.trim() ||
-                  (displayNameDraft.trim() === (me?.display_name ?? "") &&
-                    bioDraft.trim() === (me?.bio ?? ""))
+                key={`${item.category}:${item.title}`}
+                className="settings-link"
+                aria-current={
+                  category === item.category && (!query || (item.page === page && item.pane === route?.pane))
+                    ? "page"
+                    : undefined
                 }
+                onClick={() => navigate(item)}
               >
-                Сохранить профиль
+                <Icon name={item.icon} size={18} />
+                <span>{item.title}</span>
+                {!wide && (
+                  <>
+                    <small>
+                      {item.category === "appearance"
+                        ? theme === "dark"
+                          ? "Тёмная"
+                          : "Светлая"
+                        : item.category === "storage" && stats
+                          ? formatBytes(stats.total_bytes)
+                          : item.category === "admin"
+                            ? "Админ"
+                            : ""}
+                    </small>
+                    <Icon name="chevron-right" size={16} />
+                  </>
+                )}
               </button>
+            ))}
+            {!results.length && (
+              <p className="muted small" role="status">
+                Ничего не найдено
+              </p>
+            )}
+          </nav>
+        )}
+        {category && (
+          <div className="settings-body" ref={bodyRef}>
+            <div className="settings-content" data-section={category}>
+              {category === "profile" && (
+                <>
+                  <div className="card">
+                    <div className="profile-line">
+                      <Avatar
+                        className="profile-avatar-large"
+                        user={me}
+                        avatarId={me?.avatar_id}
+                        hash={me?.avatar_hash}
+                        name={me?.username ?? "Профиль"}
+                      />
+                      <PerkBadge user={me} />
+                      <div className="profile-actions">
+                        <button className="ghost" onClick={() => avatarInputRef.current?.click()}>
+                          Загрузить фото
+                        </button>
+                        {(me?.avatar_id || me?.avatar_hash) && (
+                          <button className="ghost" onClick={onAvatarDelete}>
+                            Удалить
+                          </button>
+                        )}
+                        <input
+                          ref={avatarInputRef}
+                          type="file"
+                          accept="image/*"
+                          hidden
+                          onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            if (file) onAvatarUpload(file);
+                            event.target.value = "";
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <form
+                      className="profile-edit"
+                      onSubmit={async (event) => {
+                        event.preventDefault();
+                        if (profileBusy) return;
+                        setProfileBusy(true);
+                        try {
+                          await onSaveProfile(displayNameDraft.trim(), bioDraft.trim());
+                        } finally {
+                          setProfileBusy(false);
+                        }
+                      }}
+                    >
+                      <label>
+                        <span className="muted small">Имя</span>
+                        <input
+                          value={displayNameDraft}
+                          maxLength={64}
+                          placeholder="Отображаемое имя"
+                          onChange={(event) => setDisplayNameDraft(event.target.value)}
+                        />
+                      </label>
+                      <label>
+                        <span className="muted small">О себе</span>
+                        <textarea
+                          value={bioDraft}
+                          maxLength={300}
+                          rows={3}
+                          placeholder="Немного о себе (до 300 символов)"
+                          onChange={(event) => setBioDraft(event.target.value)}
+                        />
+                      </label>
+                      <div className="profile-edit-actions">
+                        <span className="muted small">{bioDraft.length}/300</span>
+                        <button
+                          type="submit"
+                          className="primary"
+                          disabled={
+                            profileBusy ||
+                            !displayNameDraft.trim() ||
+                            (displayNameDraft.trim() === (me?.display_name ?? "") &&
+                              bioDraft.trim() === (me?.bio ?? ""))
+                          }
+                        >
+                          Сохранить
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                  <button className="ghost danger-text settings-logout" onClick={() => void onLogout()}>
+                    <Icon name="log-out" size={17} /> Выйти из аккаунта
+                  </button>
+                </>
+              )}
+              {category === "privacy" && !page && (
+                <>
+                  <DirectoryPrivacyCard />
+                  <div className="card">
+                    <div className="settings-row">
+                      <div>
+                        <div className="setting-title">Отчёты о прочтении</div>
+                        <div className="muted small">
+                          Собеседники видят «✓✓», когда вы прочитали сообщение. Если выключить, ваши отметки
+                          перестанут отправляться, но чужие вы всё равно увидите.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={me?.read_receipts_enabled ?? true}
+                        className={`switch ${(me?.read_receipts_enabled ?? true) ? "on" : ""}`}
+                        onClick={() => onReadReceipts(!(me?.read_receipts_enabled ?? true))}
+                      >
+                        <span className="switch-knob" />
+                      </button>
+                    </div>
+                  </div>
+                  <SettingsLinks category={category} open={openPage} />
+                </>
+              )}
+              {category === "security" && !page && (
+                <>
+                  <SettingsLinks category={category} open={openPage} />
+                  <p className="muted small">
+                    До отправки «Связь» удаляет из фото данные EXIF, включая координаты и модель камеры.
+                  </p>
+                </>
+              )}
+              {(page === "pin" || page === "blocked") && (
+                <PinAndBlocked page={page} onBlockedChanged={onBlockedChanged} />
+              )}
+              {(page === "password" || page === "devices") && <PasswordAndDevices page={page} />}
+              {(page === "totp" || page === "recovery" || page === "identity") && (
+                <SecuritySettings onChangeNode={onChangeNode} page={page} />
+              )}
+              {category === "network" && !page && (
+                <>
+                  <TransportSettingsCard />
+                  <SettingsLinks category={category} open={openPage} />
+                </>
+              )}
+              {page === "lan" && isTauri() && <HomeNodeSettings />}
+              {page === "server" && (
+                <div className="card node-settings-card">
+                  <div className="node-card-head">
+                    <div>
+                      <div className="setting-title">{node?.nodeName || "Узел Связь"}</div>
+                      <div className="muted small">{node?.url || "адрес не сохранён"}</div>
+                    </div>
+                    <span className={node?.registrationMode === "open" ? "node-badge open" : "node-badge"}>
+                      {node?.registrationMode === "open"
+                        ? "Открытая регистрация"
+                        : node?.registrationMode === "closed"
+                          ? "Регистрация закрыта"
+                          : "По приглашениям"}
+                    </span>
+                  </div>
+                  <div className="node-fingerprint-row">
+                    <span className="muted small">Отпечаток ключа</span>
+                    <span className="node-fingerprint">{node?.fingerprint || "—"}</span>
+                  </div>
+                  <p className="muted small">
+                    Ключ узла проверяется при каждом подключении. Смена ключа потребует подтверждения, а вход
+                    на другой узел завершит текущую сессию.
+                  </p>
+                  <div className="node-connect-actions">
+                    <button type="button" className="ghost" onClick={onChangeNode}>
+                      Сменить узел
+                    </button>
+                  </div>
+                  <NodePackSummary
+                    base={node?.url}
+                    branding={node?.branding}
+                    policies={node?.policies}
+                    legal={node?.legal}
+                  />
+                </div>
+              )}
+              {category === "appearance" && !page && (
+                <>
+                  <div className="card">
+                    <div className="settings-row">
+                      <div>
+                        <div className="setting-title">Тема оформления</div>
+                      </div>
+                      <div className="segmented" role="group" aria-label="Тема">
+                        <button
+                          type="button"
+                          className={theme === "dark" ? "active" : ""}
+                          onClick={() => onTheme("dark")}
+                        >
+                          <Icon name="moon" size={14} /> Тёмная
+                        </button>
+                        <button
+                          type="button"
+                          className={theme === "light" ? "active" : ""}
+                          onClick={() => onTheme("light")}
+                        >
+                          <Icon name="sun" size={14} /> Светлая
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="settings-row">
+                      <div>
+                        <div className="setting-title">Звук уведомлений</div>
+                        <div className="muted small">Мягкий сигнал для входящих в неактивном чате.</div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={notifySound}
+                        className={`switch ${notifySound ? "on" : ""}`}
+                        onClick={() => {
+                          if (!notifySound) hintIncoming();
+                          onNotify(!notifySound);
+                        }}
+                      >
+                        <span className="switch-knob" />
+                      </button>
+                    </div>
+
+                    <div className="settings-row">
+                      <div>
+                        <div className="setting-title">Текст в уведомлениях</div>
+                        <div className="muted small">
+                          По умолчанию на компьютере видно имя чата и текст сообщения; на телефоне — только
+                          «Новое сообщение». Выключите, чтобы скрыть текст.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={notifyShowText}
+                        className={`switch ${notifyShowText ? "on" : ""}`}
+                        onClick={() => onNotifyShowText(!notifyShowText)}
+                      >
+                        <span className="switch-knob" />
+                      </button>
+                    </div>
+
+                    {platform === "web" && (
+                      <div className="settings-row">
+                        <div>
+                          <div className="setting-title">Push-уведомления в браузере</div>
+                          <div className="muted small">
+                            {webPush?.status === "subscribed"
+                              ? "Приходят, даже когда вкладка закрыта."
+                              : webPush?.iosNeedsInstall
+                                ? "На iPhone: «Поделиться» → «На экран «Домой»», затем включите здесь."
+                                : webPush?.status === "denied"
+                                  ? "Уведомления запрещены в настройках браузера."
+                                  : webPush?.status === "unsupported"
+                                    ? "Браузер не поддерживает push-уведомления."
+                                    : "Сообщения и звонки, когда приложение закрыто."}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className={
+                            webPush?.status === "subscribed" ? "ghost small-btn" : "primary small-btn"
+                          }
+                          disabled={
+                            webPushBusy ||
+                            webPush?.status === "unsupported" ||
+                            webPush?.status === "denied" ||
+                            webPush?.iosNeedsInstall === true
+                          }
+                          onClick={() => void toggleWebPush()}
+                        >
+                          {webPushBusy ? "…" : webPush?.status === "subscribed" ? "Отключить" : "Включить"}
+                        </button>
+                      </div>
+                    )}
+
+                    {webPushError && <div className="login-error">{webPushError}</div>}
+
+                    {platform === "web" && webPushDiag && (
+                      <div className="settings-row">
+                        <div className="muted small">
+                          Разрешение:{" "}
+                          {webPushDiag.permission === "granted"
+                            ? "выдано"
+                            : webPushDiag.permission === "denied"
+                              ? "запрещено"
+                              : "не выдано"}
+                          {" · "}
+                          Подписка: {webPushDiag.subscribed ? "есть" : "нет"}
+                          {" · "}
+                          Сервер:{" "}
+                          {webPushDiag.serverEnabled === null
+                            ? "нет ответа"
+                            : webPushDiag.serverEnabled
+                              ? "push включён"
+                              : "push не настроен"}
+                          {" · "}
+                          {webPushDiag.standalone ? "установленное приложение" : "вкладка браузера"}
+                        </div>
+                      </div>
+                    )}
+
+                    {(platform === "web" || platform === "android") && (
+                      <div className="settings-row">
+                        <div className="muted small">
+                          {testInfo || "Проверка уведомлений на этом устройстве"}
+                        </div>
+                        <button
+                          type="button"
+                          className="ghost small-btn"
+                          onClick={() => void sendTestNotification()}
+                        >
+                          Отправить тестовое уведомление
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {settingsError && <div className="login-error">{settingsError}</div>}
+                  {isWindowsDesktop(platform) && <SettingsLinks category={category} open={openPage} />}
+                </>
+              )}
+              {page === "window" && isWindowsDesktop(platform) && (
+                <div className="card">
+                  <div className="settings-row">
+                    <div>
+                      <div className="setting-title">Всплывающие уведомления в углу экрана</div>
+                      <div className="muted small">
+                        Карточки в правом нижнем углу поверх других окон: клик открывает диалог, крестик —
+                        только закрывает карточку.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={desktopToastEnabled}
+                      className={`switch ${desktopToastEnabled ? "on" : ""}`}
+                      onClick={() => onDesktopToast(!desktopToastEnabled)}
+                    >
+                      <span className="switch-knob" />
+                    </button>
+                  </div>
+                  <div className="settings-row">
+                    <div>
+                      <div className="setting-title">Сворачивать в трей при закрытии окна</div>
+                      <div className="muted small">
+                        Приложение продолжает работать и получать сообщения без окна.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={closeToTray}
+                      className={`switch ${closeToTray ? "on" : ""}`}
+                      onClick={() => {
+                        const next = !closeToTray;
+                        setCloseToTray(next);
+                        void invoke("set_setting", {
+                          key: "close_to_tray",
+                          value: next ? "1" : "0",
+                        }).catch(() => undefined);
+                      }}
+                    >
+                      <span className="switch-knob" />
+                    </button>
+                  </div>
+                  <div className="settings-row">
+                    <div>
+                      <div className="setting-title">Холодный трей (экономия ОЗУ)</div>
+                      <div className="muted small">
+                        Выгружать интерфейс при закрытии окна, оставляя в фоне только лёгкое ядро для
+                        сообщений и звонков.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={coldTray}
+                      className={`switch ${coldTray ? "on" : ""}`}
+                      onClick={() => {
+                        const next = !coldTray;
+                        setColdTray(next);
+                        void invoke("set_setting", {
+                          key: "cold_tray",
+                          value: next ? "1" : "0",
+                        }).catch(() => undefined);
+                      }}
+                    >
+                      <span className="switch-knob" />
+                    </button>
+                  </div>
+                  <div className="settings-row">
+                    <div>
+                      <div className="setting-title">Запускать при старте Windows</div>
+                      <div className="muted small">Тихо открывать в трее при включении компьютера.</div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autostart}
+                      aria-busy={autostartBusy}
+                      disabled={autostartBusy}
+                      className={`switch ${autostart ? "on" : ""}`}
+                      onClick={() => void toggleAutostart(!autostart)}
+                    >
+                      <span className="switch-knob" />
+                    </button>
+                  </div>
+                  {settingsError && <div className="login-error">{settingsError}</div>}
+                </div>
+              )}
+              {category === "storage" && (
+                <StorageSettings
+                  stats={stats}
+                  onClearFiltered={onClearFiltered}
+                  onClearAll={onClear}
+                  cleanup={page === "cleanup"}
+                  onCleanup={() => openPage("cleanup")}
+                >
+                  <div className="slider-head">
+                    <span>Максимальный объём кэша</span>
+                    <strong>{formatBytes(limits[sliderIndex] ?? limit)}</strong>
+                  </div>
+                  <input
+                    className="slider"
+                    type="range"
+                    min={0}
+                    max={sliderMax}
+                    step={1}
+                    value={sliderIndex}
+                    style={{ "--range-pct": `${sliderPct}%` } as CSSProperties}
+                    onPointerDown={() => {
+                      limitDragging.current = true;
+                    }}
+                    onPointerUp={() => {
+                      limitDragging.current = false;
+                    }}
+                    onPointerCancel={() => {
+                      limitDragging.current = false;
+                    }}
+                    onBlur={() => {
+                      limitDragging.current = false;
+                    }}
+                    onChange={(event) => {
+                      const next = Number(event.target.value);
+                      setLimitDraft(next);
+                      const bytes = limits[next];
+                      if (bytes) void onLimit(bytes);
+                    }}
+                  />
+                  <div className="slider-stops">
+                    {limits.map((value) => (
+                      <span key={value} className="small muted">
+                        {formatBytes(value).replace(".0 ", " ")}
+                      </span>
+                    ))}
+                  </div>
+                  <p className="muted small">
+                    При уменьшении лимита самые старые файлы удаляются сразу. Сообщения остаются с заглушкой.
+                  </p>
+                </StorageSettings>
+              )}
+              {category === "calls" && (
+                <>
+                  <PermissionPanel />
+                  <IncomingWarning />
+                  <AudioSettingsCard />
+                  <p className="muted small">Аудио и видео звонков защищены шифрованием.</p>
+                </>
+              )}
+              {category === "home" && desktop && (
+                <LocalServerPanel
+                  isAdmin={admin}
+                  internet={page === "internet"}
+                  onInternet={() => openPage("internet")}
+                  onMedia={() => navigate({ category: "admin", page: "media" })}
+                />
+              )}
+              {category === "admin" && me?.is_server_admin && (
+                <AdminNodePack
+                  platform={platform}
+                  role="admin"
+                  meId={me.id}
+                  tab={page || "branding"}
+                  onTab={openPage}
+                  pane={route?.pane}
+                  onPane={(pane) => navigate({ category, page, pane })}
+                />
+              )}
+              {category === "about" && !page && (
+                <>
+                  <UpdateSettings />
+                  <SettingsLinks category={category} open={openPage} />
+                  <BoostyPerksCard />
+                </>
+              )}
+              {page === "perks" && me && <PerkSettings key={me.id} me={me} onUpdate={onPerkUpdate} />}
+              {page === "feedback" && <FeedbackCard />}
+              {page === "logs" && <DiagnosticsPanel />}
             </div>
-          </form>
-        </div>
-      </div>
-
-      <TransportSettingsCard />
-
-      <h3 className="section-title">О сервере</h3>
-      <div className="card node-settings-card">
-        <div className="node-card-head">
-          <div>
-            <div className="setting-title">{node?.nodeName || "Узел Связь"}</div>
-            <div className="muted small">{node?.url || "адрес не сохранён"}</div>
-          </div>
-          <span
-            className={
-              node?.registrationMode === "open" ? "node-badge open" : "node-badge"
-            }
-          >
-            {node?.registrationMode === "open"
-              ? "Открытая регистрация"
-              : node?.registrationMode === "closed" ? "Регистрация закрыта" : "По приглашениям"}
-          </span>
-        </div>
-        <div className="node-fingerprint-row">
-          <span className="muted small">Отпечаток ключа</span>
-          <span className="node-fingerprint">{node?.fingerprint || "—"}</span>
-        </div>
-        <p className="muted small">
-          Ключ узла проверяется при каждом подключении. Смена ключа потребует
-          подтверждения, а вход на другой узел завершит текущую сессию.
-        </p>
-        <div className="node-connect-actions">
-          <button type="button" className="ghost" onClick={onChangeNode}>
-            Сменить узел
-          </button>
-        </div>
-        <NodePackSummary base={node?.url} branding={node?.branding} policies={node?.policies} legal={node?.legal} />
-      </div>
-
-      <LocalServerPanel isAdmin={Boolean(me?.is_server_admin)} />
-
-      <h3 className="section-title">Внешний вид и уведомления</h3>
-      <div className="card">
-        <div className="settings-row">
-          <div>
-            <div className="setting-title">Тема оформления</div>
-            <div className="muted small">
-              <Icon name="moon" size={13} /> Тёмная или <Icon name="sun" size={13} /> светлая.
-            </div>
-          </div>
-          <div className="segmented" role="group" aria-label="Тема">
-            <button
-              type="button"
-              className={theme === "dark" ? "active" : ""}
-              onClick={() => onTheme("dark")}
-            >
-              <Icon name="moon" size={14} /> Тёмная
-            </button>
-            <button
-              type="button"
-              className={theme === "light" ? "active" : ""}
-              onClick={() => onTheme("light")}
-            >
-              <Icon name="sun" size={14} /> Светлая
-            </button>
-          </div>
-        </div>
-
-        <div className="settings-row">
-          <div>
-            <div className="setting-title">Звук уведомлений</div>
-            <div className="muted small">Мягкий сигнал для входящих в неактивном чате.</div>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={notifySound}
-            className={`switch ${notifySound ? "on" : ""}`}
-            onClick={() => {
-              if (!notifySound) hintIncoming();
-              onNotify(!notifySound);
-            }}
-          >
-            <span className="switch-knob" />
-          </button>
-        </div>
-
-        <div className="settings-row">
-          <div>
-            <div className="setting-title">Текст в уведомлениях</div>
-            <div className="muted small">
-              По умолчанию на компьютере видно имя чата и текст сообщения; на телефоне
-              — только «Новое сообщение». Выключите, чтобы скрыть текст.
-            </div>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={notifyShowText}
-            className={`switch ${notifyShowText ? "on" : ""}`}
-            onClick={() => onNotifyShowText(!notifyShowText)}
-          >
-            <span className="switch-knob" />
-          </button>
-        </div>
-
-        <div className="settings-row">
-          <div>
-            <div className="setting-title">Отчёты о прочтении</div>
-            <div className="muted small">
-              Собеседники видят «✓✓», когда вы прочитали сообщение. Если выключить,
-              ваши отметки перестанут отправляться, но чужие вы всё равно увидите.
-            </div>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={me?.read_receipts_enabled ?? true}
-            className={`switch ${me?.read_receipts_enabled ?? true ? "on" : ""}`}
-            onClick={() => onReadReceipts(!(me?.read_receipts_enabled ?? true))}
-          >
-            <span className="switch-knob" />
-          </button>
-        </div>
-      </div>
-
-      <h3 className="section-title">Приватность</h3>
-      <DirectoryPrivacyCard />
-
-      <PermissionPanel />
-      <h3 className="section-title">Уведомления</h3>
-      <div className="card">
-        {platform === "web" && (
-          <div className="settings-row">
-            <div>
-              <div className="setting-title">Push-уведомления в браузере</div>
-              <div className="muted small">
-                {webPush?.status === "subscribed"
-                  ? "Приходят, даже когда вкладка закрыта."
-                  : webPush?.iosNeedsInstall
-                    ? "На iPhone: «Поделиться» → «На экран «Домой»», затем включите здесь."
-                    : webPush?.status === "denied"
-                      ? "Уведомления запрещены в настройках браузера."
-                      : webPush?.status === "unsupported"
-                        ? "Браузер не поддерживает push-уведомления."
-                        : "Сообщения и звонки, когда приложение закрыто."}
-              </div>
-            </div>
-            <button
-              type="button"
-              className={
-                webPush?.status === "subscribed" ? "ghost small-btn" : "primary small-btn"
-              }
-              disabled={
-                webPushBusy ||
-                webPush?.status === "unsupported" ||
-                webPush?.status === "denied" ||
-                webPush?.iosNeedsInstall === true
-              }
-              onClick={() => void toggleWebPush()}
-            >
-              {webPushBusy
-                ? "…"
-                : webPush?.status === "subscribed"
-                  ? "Отключить"
-                  : "Включить"}
-            </button>
           </div>
         )}
-
-        {webPushError && <div className="login-error">{webPushError}</div>}
-
-        {platform === "web" && webPushDiag && (
-          <div className="settings-row">
-            <div className="muted small">
-              Разрешение: {webPushDiag.permission === "granted" ? "выдано" : webPushDiag.permission === "denied" ? "запрещено" : "не выдано"}
-              {" · "}
-              Подписка: {webPushDiag.subscribed ? "есть" : "нет"}
-              {" · "}
-              Сервер: {webPushDiag.serverEnabled === null ? "нет ответа" : webPushDiag.serverEnabled ? "push включён" : "push не настроен"}
-              {" · "}
-              {webPushDiag.standalone ? "установленное приложение" : "вкладка браузера"}
-            </div>
-          </div>
-        )}
-
-        {(platform === "web" || platform === "android") && (
-          <div className="settings-row">
-            <div className="muted small">{testInfo || "Проверка уведомлений на этом устройстве"}</div>
-            <button type="button" className="ghost small-btn" onClick={() => void sendTestNotification()}>
-              Отправить тестовое уведомление
-            </button>
-          </div>
-        )}
-
-        {isWindowsDesktop(platform) && (
-          <>
-            <div className="settings-row">
-              <div>
-                <div className="setting-title">Всплывающие уведомления в углу экрана</div>
-                <div className="muted small">
-                  Карточки в правом нижнем углу поверх других окон: клик открывает диалог,
-                  крестик — только закрывает карточку.
-                </div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={desktopToastEnabled}
-                className={`switch ${desktopToastEnabled ? "on" : ""}`}
-                onClick={() => onDesktopToast(!desktopToastEnabled)}
-              >
-                <span className="switch-knob" />
-              </button>
-            </div>
-            <div className="settings-row">
-              <div>
-                <div className="setting-title">Сворачивать в трей при закрытии окна</div>
-                <div className="muted small">
-                  Приложение продолжает работать и получать сообщения без окна.
-                </div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={closeToTray}
-                className={`switch ${closeToTray ? "on" : ""}`}
-                onClick={() => {
-                  const next = !closeToTray;
-                  setCloseToTray(next);
-                  void invoke("set_setting", {
-                    key: "close_to_tray",
-                    value: next ? "1" : "0",
-                  }).catch(() => undefined);
-                }}
-              >
-                <span className="switch-knob" />
-              </button>
-            </div>
-            <div className="settings-row">
-              <div>
-                <div className="setting-title">Холодный трей (экономия ОЗУ)</div>
-                <div className="muted small">
-                  Выгружать интерфейс при закрытии окна, оставляя в фоне только лёгкое
-                  ядро для сообщений и звонков.
-                </div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={coldTray}
-                className={`switch ${coldTray ? "on" : ""}`}
-                onClick={() => {
-                  const next = !coldTray;
-                  setColdTray(next);
-                  void invoke("set_setting", {
-                    key: "cold_tray",
-                    value: next ? "1" : "0",
-                  }).catch(() => undefined);
-                }}
-              >
-                <span className="switch-knob" />
-              </button>
-            </div>
-            <div className="settings-row">
-              <div>
-                <div className="setting-title">Запускать при старте Windows</div>
-                <div className="muted small">
-                  Тихо открывать в трее при включении компьютера.
-                </div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={autostart}
-                aria-busy={autostartBusy}
-                disabled={autostartBusy}
-                className={`switch ${autostart ? "on" : ""}`}
-                onClick={() => void toggleAutostart(!autostart)}
-              >
-                <span className="switch-knob" />
-              </button>
-            </div>
-          </>
-        )}
-
-        {settingsError && <div className="login-error">{settingsError}</div>}
-      </div>
-
-      <h3 className="section-title">Хранилище и кэш</h3>
-      <StorageSettings
-        stats={stats}
-        onClearFiltered={onClearFiltered}
-        onClearAll={onClear}
-      />
-      <div className="card">
-        <div className="slider-head">
-          <span>Максимальный объём кэша</span>
-          <strong>{formatBytes(limits[sliderIndex] ?? limit)}</strong>
-        </div>
-        <input
-          className="slider"
-          type="range"
-          min={0}
-          max={sliderMax}
-          step={1}
-          value={sliderIndex}
-          style={{ "--range-pct": `${sliderPct}%` } as CSSProperties}
-          onPointerDown={() => {
-            limitDragging.current = true;
-          }}
-          onPointerUp={() => {
-            limitDragging.current = false;
-          }}
-          onPointerCancel={() => {
-            limitDragging.current = false;
-          }}
-          onBlur={() => {
-            limitDragging.current = false;
-          }}
-          onChange={(event) => {
-            const next = Number(event.target.value);
-            setLimitDraft(next);
-            const bytes = limits[next];
-            if (bytes) void onLimit(bytes);
-          }}
-        />
-        <div className="slider-stops">
-          {limits.map((value) => (
-            <span key={value} className="small muted">
-              {formatBytes(value).replace(".0 ", " ")}
-            </span>
-          ))}
-        </div>
-        <p className="muted small">
-          При уменьшении лимита самые старые файлы удаляются сразу. Сообщения остаются с
-          заглушкой.
-        </p>
-      </div>
-
-      <h3 className="section-title">Звонки</h3>
-      <IncomingWarning />
-      <div className="card">
-        <div className="setting-title call-card-title">
-          <span className="icon-badge kind-call">
-            <Icon name="headphones" size={16} />
-          </span>
-          Защищённый звонок
-        </div>
-        <p className="muted small">
-          Аудио и видео идут напрямую между устройствами и защищены шифрованием. Сервер
-          только помогает установить соединение.
-        </p>
-      </div>
-
-      <AudioSettingsCard />
-
-      <h3 className="section-title">Безопасность</h3>
-      <div className="card">
-        <div className="setting-title call-card-title">
-          <span className="icon-badge kind-photo">
-            <Icon name="shield" size={16} />
-          </span>
-          Фото очищаются до отправки
-        </div>
-        <p className="muted small">
-          Перед шифрованием «Связь» удаляет из фотографий EXIF, GPS-координаты, модель
-          камеры и прочие метаданные, а слишком большие снимки уменьшает. Всё происходит
-          на этом устройстве — сервер получает только уже очищенное изображение.
-        </p>
-      </div>
-      <PasswordAndDevices onLogout={onLogout} />
-      <SecuritySettings onChangeNode={onChangeNode} />
-      <PinAndBlocked onBlockedChanged={onBlockedChanged} />
-
-      <div className="settings-brand">
-        <BrandLogo size={44} />
-        <div>
-          <strong>Связь</strong>
-          <span className="muted small">Простой и безопасный мессенджер</span>
-        </div>
-      </div>
-
-      <SupportProjectCard />
-      <BoostyPerksCard />
-      {me && <PerkSettings key={me.id} me={me} onUpdate={onPerkUpdate} />}
-
-      <h3 className="section-title">Обновление приложения</h3>
-      <UpdateSettings />
-
-      <h3 className="section-title">Поддержка</h3>
-      <FeedbackCard />
-      <DiagnosticsPanel />
-
-      {me?.is_server_admin && (
-        <>
-          <h3 className="section-title">Приглашения и доступ</h3>
-          <DirectoryNodeCard />
-          <AdminNodePack platform={platform} role={me.is_server_admin ? "admin" : "user"} />
-          <MediaStorageCard />
-          <BridgeSettings />
-          <AdminAccess meId={me?.id ?? null} />
-          <AdminFeedback />
-        </>
-      )}
       </div>
     </div>
   );

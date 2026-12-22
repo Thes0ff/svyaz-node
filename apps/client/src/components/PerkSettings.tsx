@@ -5,7 +5,6 @@ import { changePerk, levels, perkError, supporterNames } from "../perks";
 import { stage5 } from "../stage5";
 import type { UserDto } from "../types";
 import PerkBadge, { usePerk } from "./PerkBadge";
-import { openSupportProject, SUPPORT_TITLE } from "../support";
 
 function Thanks() {
   const [names, setNames] = useState<string[] | null>(null);
@@ -33,7 +32,6 @@ function Thanks() {
         </ul>
       ) : <p className="small muted" role="status">{failed ? "Не удалось загрузить список. Откройте раздел ещё раз." :
         names ? "В ленте пока нет опубликованных имён." : "Загружаем список…"}</p>}
-      <button type="button" className="primary support-cta" onClick={openSupportProject}>{SUPPORT_TITLE}</button>
     </div>
   );
 }

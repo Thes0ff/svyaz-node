@@ -3,7 +3,7 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 
 test("official news switch defaults on and preserves both choices", () => {
-  const ui = readFileSync(new URL("../src/components/SettingsScreen.tsx", import.meta.url), "utf8");
+  const ui = readFileSync(new URL("../src/components/SettingsScreen.tsx", import.meta.url), "utf8").replace(/\s+/g, " ");
   assert.match(ui, /checked=\{pack.policies.official_news_enabled\}[\s\S]{0,250}official_news_enabled: checked[\s\S]{0,60}Получать официальные новости Связи/);
   assert.equal(normalizePack({}).policies.official_news_enabled, true);
   for (const enabled of [false, true]) {

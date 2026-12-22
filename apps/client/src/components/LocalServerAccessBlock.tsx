@@ -26,20 +26,20 @@ import {
 
 export default function LocalServerAccessBlock({
   status,
+  standalone = false,
   bridgeClient,
   onSaved,
   onServerChanged,
 }: {
   status: LocalServerStatus;
+  standalone?: boolean;
   bridgeClient?: ReactNode;
   onSaved?: (next: LocalServerStatus) => void;
   onServerChanged?: () => Promise<void> | void;
 }) {
   const [publicDraft, setPublicDraft] = useState(status.config.public_url ?? "");
   const [bridgeDraft, setBridgeDraft] = useState(status.config.bridge_upstream_url ?? "");
-  const [advancedOpen, setAdvancedOpen] = useState(() =>
-    advancedAccessOpenByDefault(status.config),
-  );
+  const [advancedOpen, setAdvancedOpen] = useState(() => advancedAccessOpenByDefault(status.config));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -53,7 +53,7 @@ export default function LocalServerAccessBlock({
   }, [status.config.bridge_upstream_url]);
 
   const access = publicAccessInfo(status);
-  const vpnUrls = status.vpn_urls.filter(url => publicUrlInputState(url).ok);
+  const vpnUrls = status.vpn_urls.filter((url) => publicUrlInputState(url).ok);
   const publicState = publicUrlInputState(publicDraft);
   const bridgeState = bridgeUpstreamInputState(bridgeDraft, status);
   const savedPublic = status.config.public_url ?? "";
@@ -70,10 +70,7 @@ export default function LocalServerAccessBlock({
     setCopied(ok ? value : null);
   }
 
-  async function savePatch(
-    patch: Partial<LocalServerConfig>,
-    message: string,
-  ): Promise<boolean> {
+  async function savePatch(patch: Partial<LocalServerConfig>, message: string): Promise<boolean> {
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -110,10 +107,7 @@ export default function LocalServerAccessBlock({
 
   async function useVpn(url: string) {
     setPublicDraft(url);
-    await savePatch(
-      { public_url: url },
-      `Адрес ${vpnNetworkName(url)} сохранён как внешний`,
-    );
+    await savePatch({ public_url: url }, `Адрес ${vpnNetworkName(url)} сохранён как внешний`);
   }
 
   async function saveBridge(disconnect = false) {
@@ -137,130 +131,124 @@ export default function LocalServerAccessBlock({
     );
   }
 
-  return (
-    <section className="local-access-block" aria-label="Доступ из других сетей и городов">
-      <BridgeSection status={status.bridge_status}>
-      <div className="local-access-solution local-access-bridge">
-        {bridgeClient || <>
-        <div className="setting-title">Доступ через узел-мост (VPS)</div>
-        <p className="muted small">
-          Работает за CGNAT и без проброса портов на роутере. Сразу выдаёт HTTPS-ссылку
-          для браузера и звонков.
-        </p>
+  const bridge = (
+    <div className="local-access-solution local-access-bridge">
+      {bridgeClient || (
+        <>
+          <div className="setting-title">Доступ через узел-мост (VPS)</div>
+          <p className="muted small">
+            Работает за CGNAT и без проброса портов на роутере. Сразу выдаёт HTTPS-ссылку для браузера и
+            звонков.
+          </p>
 
-        <div
-          className={`node-note${
-            bridgeStatus.tone === "ok" ? " ok" : bridgeStatus.tone === "warn" ? " warn" : ""
-          }`}
-          role="status"
-        >
-          <strong>{bridgeStatus.title}.</strong>
-          <p className="muted small">{bridgeStatus.text}</p>
-        </div>
-
-        <label className="field">
-          <span className="muted small">HTTPS-адрес узла-моста (VPS)</span>
-          <input
-            value={bridgeDraft}
-            onChange={(event) => {
-              setBridgeDraft(event.target.value);
-              setError(null);
-              setNotice(null);
-            }}
-            placeholder="https://bridge.example.com"
-            spellCheck={false}
-            autoCapitalize="none"
-            autoCorrect="off"
-            autoComplete="off"
-          />
-        </label>
-        {bridgeDraft.trim() !== "" && !bridgeState.ok && (
-          <div className="login-error">{bridgeState.error}</div>
-        )}
-        <div className="node-connect-actions">
-          <button
-            type="button"
-            className="primary small-btn"
-            disabled={busy || !bridgeState.ok || !bridgeDirty || !bridgeState.value}
-            onClick={() => void saveBridge(false)}
+          <div
+            className={`node-note${
+              bridgeStatus.tone === "ok" ? " ok" : bridgeStatus.tone === "warn" ? " warn" : ""
+            }`}
+            role="status"
           >
-            {busy ? "Сохраняем…" : savedBridge ? "Сохранить узел-мост" : "Подключить узел-мост"}
-          </button>
-          {savedBridge && (
+            <strong>{bridgeStatus.title}.</strong>
+            <p className="muted small">{bridgeStatus.text}</p>
+          </div>
+
+          <label className="field">
+            <span className="muted small">HTTPS-адрес узла-моста (VPS)</span>
+            <input
+              value={bridgeDraft}
+              onChange={(event) => {
+                setBridgeDraft(event.target.value);
+                setError(null);
+                setNotice(null);
+              }}
+              placeholder="https://bridge.example.com"
+              spellCheck={false}
+              autoCapitalize="none"
+              autoCorrect="off"
+              autoComplete="off"
+            />
+          </label>
+          {bridgeDraft.trim() !== "" && !bridgeState.ok && (
+            <div className="login-error">{bridgeState.error}</div>
+          )}
+          <div className="node-connect-actions">
             <button
               type="button"
-              className="ghost small-btn"
-              disabled={busy}
-              onClick={() => void saveBridge(true)}
+              className="primary small-btn"
+              disabled={busy || !bridgeState.ok || !bridgeDirty || !bridgeState.value}
+              onClick={() => void saveBridge(false)}
             >
-              Отключить мост
+              {busy ? "Сохраняем…" : savedBridge ? "Сохранить узел-мост" : "Подключить узел-мост"}
             </button>
-          )}
-        </div>
-
-        {nodeId ? (
-          <>
-            <div className="node-fingerprint-row local-node-id-row">
-              <span className="muted small">Node ID этого узла</span>
-              <code className="node-fingerprint local-node-id">{nodeId}</code>
-              <button
-                type="button"
-                className="ghost small-btn"
-                onClick={() => void copy(nodeId)}
-              >
-                {copied === nodeId ? "Скопировано" : "Скопировать Node ID"}
-              </button>
-            </div>
-            <p className="muted small">
-              Передайте этот ID администратору моста, если на мосту включён список
-              разрешённых узлов.
-            </p>
-          </>
-        ) : (
-          <p className="muted small">
-            Node ID появится после первого запуска узла. Запустите узел на этом ПК, затем
-            вернитесь сюда, чтобы скопировать ID для администратора моста.
-          </p>
-        )}
-
-        </>}
-        {conflict && (
-          <div className="node-note warn">
-            <strong>Указан и узел-мост, и ручной внешний адрес.</strong>
-            <p className="muted small">
-              Для CGNAT лучше оставить только мост: старый ручной адрес может подменять
-              публичную HTTPS-ссылку в приглашениях.
-            </p>
-            <div className="node-connect-actions">
+            {savedBridge && (
               <button
                 type="button"
                 className="ghost small-btn"
                 disabled={busy}
-                onClick={() => void clearPublic()}
+                onClick={() => void saveBridge(true)}
               >
-                Очистить ручной адрес
+                Отключить мост
               </button>
-            </div>
+            )}
           </div>
-        )}
 
-        {publicBridgeLink && (
-          <div className="local-access-result">
-            <div className="setting-title">Публичная HTTPS-ссылка готова</div>
-            <div className="address-copy-row">
-              <code>{publicBridgeLink}</code>
-              <button
-                type="button"
-                className="ghost small-btn"
-                onClick={() => void copy(publicBridgeLink)}
-              >
-                {copied === publicBridgeLink ? "Скопировано" : "Копировать ссылку"}
-              </button>
-            </div>
+          {nodeId ? (
+            <>
+              <div className="node-fingerprint-row local-node-id-row">
+                <span className="muted small">Node ID этого узла</span>
+                <code className="node-fingerprint local-node-id">{nodeId}</code>
+                <button type="button" className="ghost small-btn" onClick={() => void copy(nodeId)}>
+                  {copied === nodeId ? "Скопировано" : "Скопировать Node ID"}
+                </button>
+              </div>
+              <p className="muted small">
+                Передайте этот ID администратору моста, если на мосту включён список разрешённых узлов.
+              </p>
+            </>
+          ) : (
+            <p className="muted small">
+              Node ID появится после первого запуска узла. Запустите узел на этом ПК, затем вернитесь сюда,
+              чтобы скопировать ID для администратора моста.
+            </p>
+          )}
+        </>
+      )}
+      {conflict && (
+        <div className="node-note warn">
+          <strong>Указан и узел-мост, и ручной внешний адрес.</strong>
+          <p className="muted small">
+            Для CGNAT лучше оставить только мост: старый ручной адрес может подменять публичную HTTPS-ссылку в
+            приглашениях.
+          </p>
+          <div className="node-connect-actions">
+            <button
+              type="button"
+              className="ghost small-btn"
+              disabled={busy}
+              onClick={() => void clearPublic()}
+            >
+              Очистить ручной адрес
+            </button>
           </div>
-        )}
-      </div>
-      </BridgeSection>
+        </div>
+      )}
+
+      {publicBridgeLink && (
+        <div className="local-access-result">
+          <div className="setting-title">Публичная HTTPS-ссылка готова</div>
+          <div className="address-copy-row">
+            <code>{publicBridgeLink}</code>
+            <button type="button" className="ghost small-btn" onClick={() => void copy(publicBridgeLink)}>
+              {copied === publicBridgeLink ? "Скопировано" : "Копировать ссылку"}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <section className="local-access-block" aria-label="Доступ из других сетей и городов">
+      {standalone ? bridge : <BridgeSection status={status.bridge_status}>{bridge}</BridgeSection>}
 
       <div className="local-access-advanced">
         <button
@@ -284,20 +272,14 @@ export default function LocalServerAccessBlock({
 
             {(access.mode === "configured" || access.mode === "upnp") && (
               <div
-                className={`node-note${
-                  access.tone === "ok" ? " ok" : access.tone === "warn" ? " warn" : ""
-                }`}
+                className={`node-note${access.tone === "ok" ? " ok" : access.tone === "warn" ? " warn" : ""}`}
               >
                 <strong>{access.title}.</strong>
                 <p className="muted small">{access.text}</p>
                 {access.url && (
                   <div className="address-copy-row">
                     <code>{access.url}</code>
-                    <button
-                      type="button"
-                      className="ghost small-btn"
-                      onClick={() => void copy(access.url!)}
-                    >
+                    <button type="button" className="ghost small-btn" onClick={() => void copy(access.url!)}>
                       {copied === access.url ? "Скопировано" : "Копировать"}
                     </button>
                   </div>
@@ -308,9 +290,7 @@ export default function LocalServerAccessBlock({
             <div className="local-access-subsection">
               <div className="setting-title">Указать внешний адрес вручную</div>
               <label className="field">
-                <span className="muted small">
-                  Белый IP или адрес Radmin / Hamachi / Tailscale
-                </span>
+                <span className="muted small">Белый IP или адрес Radmin / Hamachi / Tailscale</span>
                 <input
                   value={publicDraft}
                   onChange={(event) => {
@@ -349,8 +329,8 @@ export default function LocalServerAccessBlock({
               <div>
                 <div className="setting-title">Автоматический проброс портов (UPnP)</div>
                 <div className="muted small">
-                  Узел попробует открыть порты на роутере сам. Работает только при белом
-                  IP или корректном UPnP; за CGNAT всё равно нужен узел-мост.
+                  Узел попробует открыть порты на роутере сам. Работает только при белом IP или корректном
+                  UPnP; за CGNAT всё равно нужен узел-мост.
                 </div>
               </div>
               <button
@@ -372,11 +352,7 @@ export default function LocalServerAccessBlock({
                   <div className="address-copy-row" key={url}>
                     <span className="muted small">{vpnNetworkName(url)}</span>
                     <code>{url}</code>
-                    <button
-                      type="button"
-                      className="ghost small-btn"
-                      onClick={() => void copy(url)}
-                    >
+                    <button type="button" className="ghost small-btn" onClick={() => void copy(url)}>
                       {copied === url ? "Скопировано" : "Копировать"}
                     </button>
                     <button
@@ -396,8 +372,7 @@ export default function LocalServerAccessBlock({
       </div>
 
       <p className="muted small">
-        Изменение адреса, порта или моста сохраняется в local_server.json и перезапускает
-        запущенный узел.
+        Изменение адреса, порта или моста сохраняется в local_server.json и перезапускает запущенный узел.
       </p>
       {notice && <div className="node-note ok">{notice}</div>}
       {error && <div className="login-error">{error}</div>}

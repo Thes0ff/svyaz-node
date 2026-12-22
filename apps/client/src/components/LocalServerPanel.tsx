@@ -10,7 +10,6 @@ import QRCode from "qrcode";
 import { BridgeClient } from "./BridgeSettings";
 import { errorMessage } from "../errorText";
 import Icon from "./Icon";
-import { SupportProjectLink } from "./SupportProject";
 import {
   canRunLocalServer,
   formatUptime,
@@ -32,14 +31,36 @@ import { formatBytes } from "../format";
 import LocalServerAccessBlock from "./LocalServerAccessBlock";
 import { parseNodeAddress } from "../nodeSetup";
 
-export default function LocalServerPanel({ isAdmin }: { isAdmin: boolean }) {
+export default function LocalServerPanel({
+  isAdmin,
+  internet,
+  onInternet,
+  onMedia,
+}: {
+  isAdmin: boolean;
+  internet: boolean;
+  onInternet: () => void;
+  onMedia: () => void;
+}) {
   // The Rust commands refuse on mobile anyway; skipping the whole card also
   // keeps the settings list honest instead of showing a dead switch.
   if (!canRunLocalServer()) return null;
-  return <LocalServerPanelBody isAdmin={isAdmin} />;
+  return (
+    <LocalServerPanelBody isAdmin={isAdmin} internet={internet} onInternet={onInternet} onMedia={onMedia} />
+  );
 }
 
-function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
+function LocalServerPanelBody({
+  isAdmin,
+  internet,
+  onInternet,
+  onMedia,
+}: {
+  isAdmin: boolean;
+  internet: boolean;
+  onInternet: () => void;
+  onMedia: () => void;
+}) {
   const [status, setStatus] = useState<LocalServerStatus | null>(null);
   const [draft, setDraft] = useState<LocalServerConfig | null>(null);
   const [busy, setBusy] = useState(false);
@@ -109,11 +130,13 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
     };
   }, [status?.setup_link]);
 
-  const validLanUrl = status?.lan_urls.map(parseNodeAddress).find(url => url?.startsWith("http://")) ?? null;
-  const addresses = status?.lan_urls.filter(url => /^http:\/\/[\d.]+:\d+$/.test(url) && parseNodeAddress(url)) ?? [];
+  const validLanUrl =
+    status?.lan_urls.map(parseNodeAddress).find((url) => url?.startsWith("http://")) ?? null;
+  const addresses =
+    status?.lan_urls.filter((url) => /^http:\/\/[\d.]+:\d+$/.test(url) && parseNodeAddress(url)) ?? [];
   const pairUrl = addresses.includes(pairAddress) ? pairAddress : addresses[0];
   useEffect(() => {
-    if (!status?.running || !pairOpen) return;
+    if (!status?.running || !pairOpen || internet) return;
     let active = true;
     let timer = 0;
     const refresh = async () => {
@@ -122,12 +145,17 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
         if (active && Array.isArray(value)) {
           setPairRequests(value as LocalServerPairRequest[]);
         }
-      } catch (err) { if (active) setPairError(errorMessage(err)); }
+      } catch (err) {
+        if (active) setPairError(errorMessage(err));
+      }
       if (active) timer = window.setTimeout(refresh, 2_000);
     };
     void refresh();
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [status?.running, pairOpen]);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [status?.running, pairOpen, internet]);
 
   useEffect(() => {
     if (!pairExpiresAt) return;
@@ -142,25 +170,30 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
     setPairCode("");
     setPairExpiresAt(null);
     try {
-      const payload = await localServerPair("create", pairUrl) as LocalServerPairQr;
+      const payload = (await localServerPair("create", pairUrl)) as LocalServerPairQr;
       const code = JSON.stringify(payload);
       const data = await QRCode.toDataURL(code, { margin: 4, width: 320, errorCorrectionLevel: "M" });
       setPairCode(code);
       setPairQr(data);
       setPairExpiresAt(payload.expires_at);
       setPairNow(Date.now());
-    } catch (err) { setPairError(errorMessage(err)); }
+    } catch (err) {
+      setPairError(errorMessage(err));
+    }
   }
 
   async function pairAction(action: "approve" | "reject" | "revoke", id: string) {
     setPairError("");
     try {
       await localServerPair(action, id);
-      setPairRequests(current => action === "approve"
-        ? current.map(request => request.id === id ? { ...request, status: "approved" } : request)
-        : current.filter(request => request.id !== id));
+      setPairRequests((current) =>
+        action === "approve"
+          ? current.map((request) => (request.id === id ? { ...request, status: "approved" } : request))
+          : current.filter((request) => request.id !== id),
+      );
+    } catch (err) {
+      setPairError(errorMessage(err));
     }
-    catch (err) { setPairError(errorMessage(err)); }
   }
   useEffect(() => {
     if (!validLanUrl) {
@@ -223,9 +256,7 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
     try {
       const next = await localServerUpdateConfig(config);
       apply(next);
-      setNotice(
-        next.running ? "Настройки узла сохранены" : "Настройки сохранены — узел остановлен",
-      );
+      setNotice(next.running ? "Настройки узла сохранены" : "Настройки сохранены — узел остановлен");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -245,289 +276,412 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
     }
   }
 
-  function jumpToMediaPolicy() {
-    document
-      .getElementById("media-storage")
-      ?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-
   return (
     <>
-      <h3 className="section-title">Мой сервер (на этом ПК)</h3>
       <div className="card local-server-card">
         {!status && !error && <p className="muted small">Проверяем локальный узел…</p>}
 
         {status && (
           <>
-            <div className="node-card-head">
-              <div>
-                <div className="setting-title">
-                  {status.node_name ?? status.config.node_name}
-                </div>
-                <div className="muted small">
-                  {status.running
-                    ? `работает · ${formatUptime(status.uptime_secs)} · порт ${status.config.port}`
-                    : status.available
-                      ? "остановлен"
-                      : "встроенный сервер не найден"}
-                </div>
-              </div>
-              <span className={status.running ? "node-badge open" : "node-badge"}>
-                {status.running ? "Узел запущен" : "Остановлен"}
-              </span>
-            </div>
-
-            {status.available ? (
-              <div className="node-connect-actions">
-                {status.running ? (
-                  <>
-                    <button
-                      type="button"
-                      className="ghost"
-                      disabled={busy}
-                      onClick={() => void act(localServerStop, "Узел остановлен")}
-                    >
-                      Остановить
-                    </button>
-                    <button
-                      type="button"
-                      className="ghost"
-                      disabled={busy}
-                      onClick={() => void act(localServerRestart, "Узел перезапущен")}
-                    >
-                      <Icon name="refresh" size={14} /> Перезапустить
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={busy}
-                    onClick={() => void act(localServerStart, "Узел запущен")}
-                  >
-                    Запустить узел
-                  </button>
-                )}
-              </div>
+            {internet ? (
+              <LocalServerAccessBlock
+                standalone
+                status={status}
+                bridgeClient={
+                  status.running &&
+                  status.node_id &&
+                  (isAdmin || status.setup_required) && (
+                    <BridgeClient
+                      key={status.node_id}
+                      network={{ ...status, node_id: status.node_id }}
+                      initial={status.config.bridge_upstream_url}
+                      setup={status.setup_required}
+                      persist={async (url) => {
+                        const next = await localServerUpdateConfig({
+                          ...status.config,
+                          bridge_upstream_url: url,
+                        });
+                        setStatus(next);
+                        setDraft((old) => old && { ...old, bridge_upstream_url: url });
+                      }}
+                    />
+                  )
+                }
+                onSaved={(next) => {
+                  setStatus(next);
+                  setDraft((old) => old && { ...old, ...next.config });
+                }}
+              />
             ) : (
-              <div className="node-note warn">
-                <strong>{missing?.title}</strong>
-                <p className="muted small">{missing?.text}</p>
-              </div>
-            )}
-
-            {status.running && network && (
-              <div
-                className={`node-note${
-                  network.tone === "ok" ? " ok" : network.tone === "warn" ? " warn" : ""
-                }`}
-              >
-                <strong>{network.title}.</strong>
-                <p className="muted small">{network.text}</p>
-                {status.upnp_error && (
-                  <p className="muted small">UPnP: {status.upnp_error}</p>
-                )}
-              </div>
-            )}
-
-            {status.running && validLanUrl && (
-              <div className="local-lan-block">
-                <div className="node-fingerprint-row local-lan-row">
-                  <span className="muted small">Адрес для телефона в этой сети</span>
-                  <span className="node-fingerprint">{validLanUrl}</span>
+              <>
+                <div className="node-card-head">
+                  <div>
+                    <div className="setting-title">{status.node_name ?? status.config.node_name}</div>
+                    <div className="muted small">
+                      {status.running
+                        ? `работает · ${formatUptime(status.uptime_secs)} · порт ${status.config.port}`
+                        : status.available
+                          ? null
+                          : "встроенный сервер не найден"}
+                    </div>
+                  </div>
+                  <span className={status.running ? "node-badge open" : "node-badge"}>
+                    {status.running ? "Узел запущен" : "Остановлен"}
+                  </span>
                 </div>
-                {lanQr && (
-                  <div className="local-qr">
-                    <img src={lanQr} alt="QR-код адреса узла в локальной сети" width={200} height={200} />
+
+                {status.available ? (
+                  <div className="node-connect-actions">
+                    {status.running ? (
+                      <>
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={busy}
+                          onClick={() => void act(localServerStop, "Узел остановлен")}
+                        >
+                          Остановить
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={busy}
+                          onClick={() => void act(localServerRestart, "Узел перезапущен")}
+                        >
+                          <Icon name="refresh" size={14} /> Перезапустить
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={busy}
+                        onClick={() => void act(localServerStart, "Узел запущен")}
+                      >
+                        Запустить узел
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="node-note warn">
+                    <strong>{missing?.title}</strong>
+                    <p className="muted small">{missing?.text}</p>
                   </div>
                 )}
-                <p className="muted small">
-                  Отсканируйте камерой или в приложении Связь (телефон и ПК должны быть в одном Wi-Fi)
-                </p>
-                {/Windows/i.test(navigator.userAgent) && <p className="muted small">
-                  Если телефон не подключается, разрешите TCP-порт {status.config.port} в брандмауэре Windows для частной сети.
-                </p>}
-                <button type="button" className="ghost small-btn" onClick={() => void copyLanAddress()}>
-                  Скопировать адрес
+
+                {status.running && network && (
+                  <div
+                    className={`node-note${
+                      network.tone === "ok" ? " ok" : network.tone === "warn" ? " warn" : ""
+                    }`}
+                  >
+                    <strong>{network.title}.</strong>
+                    <p className="muted small">{network.text}</p>
+                    {status.upnp_error && <p className="muted small">UPnP: {status.upnp_error}</p>}
+                  </div>
+                )}
+
+                <button type="button" className="settings-link" onClick={onInternet}>
+                  <Icon name="globe" size={18} />
+                  <span>Доступ из интернета</span>
+                  <Icon name="chevron-right" size={16} />
                 </button>
-              </div>
-            )}
+                {status.running && validLanUrl && (
+                  <details className="local-lan-block">
+                    <summary className="setting-title">Адрес и QR-код для телефона</summary>
+                    <div className="node-fingerprint-row local-lan-row">
+                      <span className="muted small">Адрес для телефона в этой сети</span>
+                      <span className="node-fingerprint">{validLanUrl}</span>
+                    </div>
+                    {lanQr && (
+                      <div className="local-qr">
+                        <img src={lanQr} alt="QR-код адреса узла в локальной сети" width={200} height={200} />
+                      </div>
+                    )}
+                    <p className="muted small">
+                      Отсканируйте камерой или в приложении Связь (телефон и ПК должны быть в одном Wi-Fi)
+                    </p>
+                    {/Windows/i.test(navigator.userAgent) && (
+                      <p className="muted small">
+                        Если телефон не подключается, разрешите TCP-порт {status.config.port} в брандмауэре
+                        Windows для частной сети.
+                      </p>
+                    )}
+                    <button type="button" className="ghost small-btn" onClick={() => void copyLanAddress()}>
+                      Скопировать адрес
+                    </button>
+                  </details>
+                )}
 
-            {status.running && <details className="local-lan-block" onToggle={event => setPairOpen(event.currentTarget.open)}>
-              <summary className="setting-title">Привязка устройств по локальной сети</summary>
-              <p className="muted small">Покажите QR-код устройству в той же сети. Перед подтверждением сверьте код безопасности с пользователем.</p>
-              {pairUrl ? <select aria-label="Адрес домашнего узла для QR" value={pairUrl} onChange={event => { setPairAddress(event.target.value); setPairQr(null); setPairExpiresAt(null); }}>
-                {addresses.map(url => <option key={url}>{url}</option>)}
-              </select> : <p>Локальный IPv4-адрес не найден.</p>}
-              <button type="button" disabled={!pairUrl} className="ghost small-btn" onClick={() => void createPairQr()}>Создать QR для привязки</button>
-              {pairExpiresAt && pairExpiresAt <= pairNow ? <p role="status">Срок QR-кода истёк. Создайте новый.</p> : pairQr && <>
-                <div className="local-qr"><img src={pairQr} alt="QR-код привязки устройства" style={{width: 320, maxWidth: "100%"}} /></div>
-                <p className="muted small">Код действует ещё {Math.max(0, Math.ceil((pairExpiresAt! - pairNow) / 1000))} с.</p>
-                <div className="address-copy-row"><input aria-label="Код привязки" readOnly value={pairCode} onFocus={e => e.target.select()} /><button type="button" className="ghost small-btn" onClick={() => void navigator.clipboard.writeText(pairCode).then(() => setPairError("")).catch(() => setPairError("Не удалось скопировать код"))}>Скопировать код</button></div>
-              </>}
-              {pairRequests.map(request => <div className="settings-row" key={request.id}>
-                <div><div className="setting-title">Запрос {request.user_id}</div><div className="muted small">Код безопасности: <strong>{request.sas}</strong> · {request.status === "pending" ? "ожидает" : "подключено"}</div></div>
-                {request.status === "pending" ? <div className="node-connect-actions"><button type="button" className="primary small-btn" onClick={() => void pairAction("approve", request.id)}>Подтвердить</button><button type="button" className="ghost small-btn" onClick={() => void pairAction("reject", request.id)}>Отклонить</button></div> : <button type="button" className="ghost small-btn" onClick={() => void pairAction("revoke", request.id)}>Отозвать</button>}
-              </div>)}
-              {pairError && <div className="login-error" role="alert">{pairError}</div>}
-            </details>}
+                {status.running && (
+                  <details
+                    open={pairOpen}
+                    className="local-lan-block"
+                    onToggle={(event) => setPairOpen(event.currentTarget.open)}
+                  >
+                    <summary className="setting-title">Привязка устройств по локальной сети</summary>
+                    <p className="muted small">
+                      Покажите QR-код устройству в той же сети. Перед подтверждением сверьте код безопасности
+                      с пользователем.
+                    </p>
+                    {pairUrl ? (
+                      <select
+                        aria-label="Адрес домашнего узла для QR"
+                        value={pairUrl}
+                        onChange={(event) => {
+                          setPairAddress(event.target.value);
+                          setPairQr(null);
+                          setPairExpiresAt(null);
+                        }}
+                      >
+                        {addresses.map((url) => (
+                          <option key={url}>{url}</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <p>Локальный IPv4-адрес не найден.</p>
+                    )}
+                    <button
+                      type="button"
+                      disabled={!pairUrl}
+                      className="ghost small-btn"
+                      onClick={() => void createPairQr()}
+                    >
+                      Создать QR для привязки
+                    </button>
+                    {pairExpiresAt && pairExpiresAt <= pairNow ? (
+                      <p role="status">Срок QR-кода истёк. Создайте новый.</p>
+                    ) : (
+                      pairQr && (
+                        <>
+                          <div className="local-qr">
+                            <img
+                              src={pairQr}
+                              alt="QR-код привязки устройства"
+                              style={{ width: 320, maxWidth: "100%" }}
+                            />
+                          </div>
+                          <p className="muted small">
+                            Код действует ещё {Math.max(0, Math.ceil((pairExpiresAt! - pairNow) / 1000))} с.
+                          </p>
+                          <div className="address-copy-row">
+                            <input
+                              aria-label="Код привязки"
+                              readOnly
+                              value={pairCode}
+                              onFocus={(e) => e.target.select()}
+                            />
+                            <button
+                              type="button"
+                              className="ghost small-btn"
+                              onClick={() =>
+                                void navigator.clipboard
+                                  .writeText(pairCode)
+                                  .then(() => setPairError(""))
+                                  .catch(() => setPairError("Не удалось скопировать код"))
+                              }
+                            >
+                              Скопировать код
+                            </button>
+                          </div>
+                        </>
+                      )
+                    )}
+                    {pairRequests.map((request) => (
+                      <div className="settings-row" key={request.id}>
+                        <div>
+                          <div className="setting-title">Запрос {request.user_id}</div>
+                          <div className="muted small">
+                            Код безопасности: <strong>{request.sas}</strong> ·{" "}
+                            {request.status === "pending" ? "ожидает" : "подключено"}
+                          </div>
+                        </div>
+                        {request.status === "pending" ? (
+                          <div className="node-connect-actions">
+                            <button
+                              type="button"
+                              className="primary small-btn"
+                              onClick={() => void pairAction("approve", request.id)}
+                            >
+                              Подтвердить
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost small-btn"
+                              onClick={() => void pairAction("reject", request.id)}
+                            >
+                              Отклонить
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ghost small-btn"
+                            onClick={() => void pairAction("revoke", request.id)}
+                          >
+                            Отозвать
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {pairError && (
+                      <div className="login-error" role="alert">
+                        {pairError}
+                      </div>
+                    )}
+                  </details>
+                )}
 
-            <LocalServerAccessBlock
-              status={status}
-              bridgeClient={status.running && status.node_id && (isAdmin || status.setup_required) && (
-                <BridgeClient key={status.node_id} network={{...status, node_id: status.node_id}}
-                  initial={status.config.bridge_upstream_url} setup={status.setup_required}
-                  persist={async (url) => {
-                    const next = await localServerUpdateConfig({...status.config, bridge_upstream_url: url});
-                    setStatus(next);
-                    setDraft((old) => old && ({...old, bridge_upstream_url: url}));
-                  }} />
-              )}
-              onSaved={(next) => {
-                setStatus(next);
-                setDraft((old) => old && ({ ...old, ...next.config }));
-              }}
-            />
-
-            {status.setup_required && status.setup_link && (
-              <div className="node-note">
-                <p className="muted small">
-                  Узел ждёт первого администратора: отсканируйте код в «Связи»
-                  на телефоне или создайте аккаунт здесь — первый пользователь
-                  узла становится админом.
-                </p>
-                {qr && (
-                  <div className="local-qr">
-                    <img src={qr} alt="QR-код настройки узла" width={200} height={200} />
+                {status.setup_required && status.setup_link && (
+                  <div className="node-note">
+                    <p className="muted small">
+                      Узел ждёт первого администратора: отсканируйте код в «Связи» на телефоне или создайте
+                      аккаунт здесь — первый пользователь узла становится админом.
+                    </p>
+                    {qr && (
+                      <div className="local-qr">
+                        <img src={qr} alt="QR-код настройки узла" width={200} height={200} />
+                      </div>
+                    )}
                   </div>
                 )}
-              </div>
-            )}
 
-            {config && (
-              <div className="local-server-form">
-                <label className="field">
-                  <span className="muted small">Имя узла</span>
-                  <input
-                    value={config.node_name}
-                    maxLength={64}
-                    onChange={(event) =>
-                      setDraft({ ...config, node_name: event.target.value })
-                    }
-                  />
-                </label>
-                <label className="field">
-                  <span className="muted small">Порт HTTP/API</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={config.port}
-                    onChange={(event) =>
-                      setDraft({ ...config, port: Number(event.target.value) || 0 })
-                    }
-                  />
-                </label>
+                {config && (
+                  <div className="local-server-form">
+                    <label className="field">
+                      <span className="muted small">Имя узла</span>
+                      <input
+                        value={config.node_name}
+                        maxLength={64}
+                        onChange={(event) => setDraft({ ...config, node_name: event.target.value })}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="muted small">Порт HTTP/API</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={config.port}
+                        onChange={(event) => setDraft({ ...config, port: Number(event.target.value) || 0 })}
+                      />
+                    </label>
 
-                <div className="settings-row">
-                  <div>
-                    <div className="setting-title">Открывать порты на роутере (UPnP)</div>
-                    <div className="muted small">
-                      Пробует автоматически пробросить порт узла. Если роутер не
-                      умеет UPnP, узел останется доступен только в этой сети.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className={`switch${config.upnp_enabled ? " on" : ""}`}
-                    aria-pressed={config.upnp_enabled}
-                    onClick={() => setDraft({ ...config, upnp_enabled: !config.upnp_enabled })}
-                  >
-                    <span className="switch-knob" />
-                  </button>
-                </div>
-
-                <div className="settings-row">
-                  <div>
-                    <div className="setting-title">Запускать вместе с системой</div>
-                    <div className="muted small">
-                      «Связь» стартует при входе в систему и поднимает узел в фоне.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className={`switch${config.autostart_with_system ? " on" : ""}`}
-                    aria-pressed={config.autostart_with_system}
-                    onClick={() =>
-                      setDraft({
-                        ...config,
-                        autostart_with_system: !config.autostart_with_system,
-                      })
-                    }
-                  >
-                    <span className="switch-knob" />
-                  </button>
-                </div>
-
-                <div className="settings-row">
-                  <div>
-                    <div className="setting-title">Каталог данных</div>
-                    <div className="muted small local-path">{config.data_dir}</div>
-                    <div className="muted small">
-                      Занято {formatBytes(status.data_bytes)}. SQLite, файлы и ключи
-                      узла лежат только здесь.
-                    </div>
-                  </div>
-                  <button type="button" className="ghost small-btn" onClick={() => void pickDataDir()}>
-                    Изменить
-                  </button>
-                </div>
-
-                {isAdmin && (
-                  <div className="settings-row">
-                    <div>
-                      <div className="setting-title">Срок хранения медиа</div>
-                      <div className="muted small">
-                        Сколько узел держит вложения и когда вытесняет старые файлы.
+                    <div className="settings-row">
+                      <div>
+                        <div className="setting-title">Открывать порты на роутере (UPnP)</div>
+                        <div className="muted small">
+                          Пробует автоматически пробросить порт узла. Если роутер не умеет UPnP, узел
+                          останется доступен только в этой сети.
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        className={`switch${config.upnp_enabled ? " on" : ""}`}
+                        aria-pressed={config.upnp_enabled}
+                        onClick={() => setDraft({ ...config, upnp_enabled: !config.upnp_enabled })}
+                      >
+                        <span className="switch-knob" />
+                      </button>
                     </div>
-                    <button type="button" className="ghost small-btn" onClick={jumpToMediaPolicy}>
-                      К политике хранения
+
+                    <div className="settings-row">
+                      <div>
+                        <div className="setting-title">Запускать узел вместе с системой</div>
+                        <div className="muted small">
+                          «Связь» стартует при входе в систему и поднимает узел в фоне.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className={`switch${config.autostart_with_system ? " on" : ""}`}
+                        aria-pressed={config.autostart_with_system}
+                        onClick={() =>
+                          setDraft({
+                            ...config,
+                            autostart_with_system: !config.autostart_with_system,
+                          })
+                        }
+                      >
+                        <span className="switch-knob" />
+                      </button>
+                    </div>
+
+                    <div className="settings-row">
+                      <div>
+                        <div className="setting-title">Каталог данных</div>
+                        <div className="muted small local-path">{config.data_dir}</div>
+                        <div className="muted small">
+                          Занято {formatBytes(status.data_bytes)}. SQLite, файлы и ключи узла лежат только
+                          здесь.
+                        </div>
+                      </div>
+                      <button type="button" className="ghost small-btn" onClick={() => void pickDataDir()}>
+                        Изменить
+                      </button>
+                    </div>
+
+                    {isAdmin && (
+                      <div className="settings-row">
+                        <div>
+                          <div className="setting-title">Срок хранения медиа</div>
+                          <div className="muted small">
+                            Сколько узел держит вложения и когда вытесняет старые файлы.
+                          </div>
+                        </div>
+                        <button type="button" className="ghost small-btn" onClick={onMedia}>
+                          К политике хранения
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="node-connect-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={busy || !dirty}
+                        onClick={() => void save()}
+                      >
+                        {busy ? "Сохраняем…" : "Сохранить"}
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost"
+                        disabled={busy || !dirty}
+                        onClick={() => setDraft(status.config)}
+                      >
+                        Отменить
+                      </button>
+                    </div>
+                    {dirty && status.running && (
+                      <p className="muted small">
+                        Смена порта, каталога, имени, внешнего адреса, моста или UPnP перезапустит узел.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <details>
+                  <summary className="setting-title">Журнал узла</summary>
+                  <div className="node-fingerprint-row">
+                    <span className="node-fingerprint local-path">{status.log_path}</span>
+                    <button
+                      type="button"
+                      className="ghost small-btn"
+                      onClick={() =>
+                        void navigator.clipboard
+                          .writeText(status.log_path)
+                          .then(() => setNotice("Путь к журналу скопирован"))
+                          .catch(() => setError("Скопируйте путь к журналу вручную"))
+                      }
+                    >
+                      Скопировать путь
                     </button>
                   </div>
-                )}
-
-                <div className="node-connect-actions">
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={busy || !dirty}
-                    onClick={() => void save()}
-                  >
-                    {busy ? "Сохраняем…" : "Сохранить"}
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost"
-                    disabled={busy || !dirty}
-                    onClick={() => setDraft(status.config)}
-                  >
-                    Отменить
-                  </button>
-                </div>
-                {dirty && status.running && (
-                  <p className="muted small">
-                    Смена порта, каталога, имени, внешнего адреса, моста или UPnP
-                    перезапустит узел.
-                  </p>
-                )}
-              </div>
+                  {!!status.log_tail?.length && <pre className="diag-view">{status.log_tail.join("\n")}</pre>}
+                </details>
+              </>
             )}
-
-            <div className="node-fingerprint-row">
-              <span className="muted small">Журнал узла</span>
-              <span className="node-fingerprint local-path">{status.log_path}</span>
-            </div>
             {status.last_error && <div className="login-error">{errorMessage(status.last_error)}</div>}
             {error && <div className="login-error">{error}</div>}
             {notice && <div className="node-note ok">{notice}</div>}
@@ -535,20 +689,6 @@ function LocalServerPanelBody({ isAdmin }: { isAdmin: boolean }) {
         )}
 
         {!status && error && <div className="login-error">{error}</div>}
-
-        <div className="local-boosty">
-          <div>
-            <div className="setting-title">Админ-пак на Boosty</div>
-            <div className="muted small">
-              Автоматические бэкапы узла, мониторинг доступности и помощь с
-              обновлениями — на странице проекта. Сам узел при этом остаётся
-              вашим.
-            </div>
-          </div>
-          <SupportProjectLink className="support-cta">
-            Админ-пак на Boosty
-          </SupportProjectLink>
-        </div>
       </div>
     </>
   );

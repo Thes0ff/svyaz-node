@@ -167,7 +167,7 @@ test("helper rows and equality", () => {
   const [fallback] = sideDevices(null, "input");
   assert.equal(fallback.id, DEFAULT_DEVICE_ID);
   assert.equal(sideDevices(devices, "input").length, 2);
-  assert.equal(deviceOptionLabel(devices.inputs[0]), "Микрофон по умолчанию (системный)");
+  assert.equal(deviceOptionLabel(devices.inputs[0]), "Микрофон по умолчанию");
   assert.equal(deviceOptionLabel(devices.inputs[1]), "USB Mic");
   assert.equal(loopbackHint(true), "Звук с микрофона идёт в динамики. Наденьте наушники, иначе будет эхо.");
   assert.match(loopbackHint(false), /Слышать себя выключено/);

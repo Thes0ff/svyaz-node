@@ -47,7 +47,7 @@ test("SecuritySettings exposes the portable identity card and migration wizard",
 
 test("SettingsScreen wires the node switch callback into SecuritySettings", () => {
   const source = read("components/SettingsScreen.tsx");
-  assert.match(source, /<SecuritySettings onChangeNode=\{onChangeNode\} \/>/);
+  assert.match(source, /<SecuritySettings onChangeNode=\{onChangeNode\} page=\{page\} \/>/);
 });
 
 test("ChatView renders the compact verified-migration notice", () => {

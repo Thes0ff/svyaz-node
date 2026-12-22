@@ -1172,7 +1172,7 @@ type Wizard =
     }
   | { step: "codes"; codes: string[] };
 
-export default function SecuritySettings({ onChangeNode }: { onChangeNode: () => void }) {
+export default function SecuritySettings({ onChangeNode, page }: { onChangeNode: () => void; page: string }) {
   const [status, setStatus] = useState<SecurityStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -1276,8 +1276,7 @@ export default function SecuritySettings({ onChangeNode }: { onChangeNode: () =>
 
   return (
     <>
-      <div className="card">
-        <div className="setting-title">Двухфакторная защита</div>
+      {page === "totp" && <div className="card">
         <p className="muted small">
           Дополнительный код из приложения-аутентификатора при входе. Даже если пароль
           узнают, без кода войти не получится.
@@ -1307,10 +1306,10 @@ export default function SecuritySettings({ onChangeNode }: { onChangeNode: () =>
             Включить двухфакторную защиту
           </button>
         )}
-      </div>
+      </div>}
 
-      <div className="card">
-        <div className="setting-title">Восстановление доступа</div>
+      {page === "recovery" && <div className="card">
+        {error && <div className="login-error">{error}</div>}
         <p className="muted small">
           {strict
             ? "Максимальная приватность: сервер не хранит копию ключей переписки. После сброса пароля историю откроет только личный ключ или устройство, где она уже есть."
@@ -1364,9 +1363,9 @@ export default function SecuritySettings({ onChangeNode }: { onChangeNode: () =>
             Чтобы включить максимальную приватность, сначала создайте ключ восстановления.
           </p>
         )}
-      </div>
+      </div>}
 
-      <PortableIdentityCard onChangeNode={onChangeNode} />
+      {page === "identity" && <PortableIdentityCard onChangeNode={onChangeNode} />}
 
       {notice && (
         <div className="settings-notice" onClick={() => setNotice(null)} role="status">

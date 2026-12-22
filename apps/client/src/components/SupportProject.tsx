@@ -4,8 +4,6 @@ import { isTauri } from "../bridge";
 import { BOOSTY_URL } from "../projectLinks";
 import {
   BOOSTY_PERKS,
-  BOOSTY_PERKS_TEXT,
-  BOOSTY_PERKS_TITLE,
   SUPPORT_CTA,
   SUPPORT_TEXT,
   SUPPORT_TITLE,
@@ -93,42 +91,16 @@ export default function SupportProjectModal({
   );
 }
 
-/** Card in «Настройки»: same wording, one tap opens the support link. */
-export function SupportProjectCard() {
-  return (
-    <div className="card support-card">
-      <div className="support-card-head">
-        <span className="support-heart" aria-hidden="true">
-          <HeartIcon size={20} />
-        </span>
-        <div className="setting-title">{SUPPORT_TITLE}</div>
-      </div>
-      <p className="muted small support-text">{SUPPORT_TEXT}</p>
-      <SupportProjectLink />
-    </div>
-  );
-}
-
 /**
  * «Связь на Boosty»: what the project page is for. The same `BOOSTY_URL` powers
  * every entry point — there is no second donation link anywhere in the client.
  */
 export function BoostyPerksCard() {
   return (
-    <div className="card support-card">
-      <div className="support-card-head">
-        <span className="support-heart" aria-hidden="true">
-          <HeartIcon size={20} />
-        </span>
-        <div className="setting-title">{BOOSTY_PERKS_TITLE}</div>
-      </div>
-      <p className="muted small support-text">{BOOSTY_PERKS_TEXT}</p>
-      <ul className="boosty-perks">
-        {BOOSTY_PERKS.map((perk) => (
-          <li key={perk}>{perk}</li>
-        ))}
-      </ul>
-      <SupportProjectLink />
+    <div className="card settings-row">
+      <HeartIcon size={20} />
+      <span className="muted small">{BOOSTY_PERKS.join(" · ")}</span>
+      <button className="primary" onClick={openSupportProject}>{SUPPORT_TITLE}</button>
     </div>
   );
 }

@@ -196,6 +196,8 @@ export default function App() {
   const [stats, setStats] = useState<StorageStats | null>(null);
   const [limits, setLimits] = useState<number[]>([]);
   const [screen, setScreen] = useState<Screen>("chats");
+  const [showUpdates, setShowUpdates] = useState(false);
+  const settingsBack = useRef<(() => void) | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>("disconnected");
   const online = connectionState === "connected";
   const [home, setHome] = useState(false);
@@ -1764,7 +1766,8 @@ export default function App() {
         return true;
       }
       if (screen === "settings") {
-        setScreen("chats");
+        if (settingsBack.current) settingsBack.current();
+        else setScreen("chats");
         return true;
       }
       if (activeId) {
@@ -2187,12 +2190,8 @@ export default function App() {
 
   function openUpdates() {
     setUpdateRelease(null);
+    setShowUpdates(true);
     setScreen("settings");
-    window.setTimeout(() => {
-      document
-        .getElementById("settings-updates")
-        ?.scrollIntoView({ behavior: "smooth", block: "start" });
-    }, 80);
   }
 
   async function doCreateChat(peer: string) {
@@ -3453,7 +3452,7 @@ export default function App() {
           onDismiss={() => setLegalBannerDismissed(true)}
         />
       )}
-      <div className={`app ${activeId || screen === "settings" ? "show-main" : ""}`}>
+      <div className={`app ${activeId || screen === "settings" ? "show-main" : ""} ${screen === "settings" ? "settings-open" : ""}`}>
         <Sidebar
           me={me}
           online={online}
@@ -3476,7 +3475,7 @@ export default function App() {
           onDeclineInvite={declineInvite}
           blockedIds={blockedIds}
           onChatAction={(id, chat) => void runChatAction(id, chat)}
-          onSettings={() => setScreen(screen === "settings" ? "chats" : "settings")}
+          onSettings={() => { setShowUpdates(false); setScreen(screen === "settings" ? "chats" : "settings"); }}
           onSearch={globalSearch}
           onJumpToHit={(hit) => void jumpToSearchHit(hit)}
         />
@@ -3485,6 +3484,8 @@ export default function App() {
           {screen === "settings" ? (
             <Suspense fallback={<div className="screen-fallback" />}>
               <SettingsScreen
+              showUpdates={showUpdates}
+              backRef={settingsBack}
               stats={stats}
               limits={limits}
               me={me}

@@ -16,11 +16,6 @@ export const SUPPORT_TEXT =
 export const SUPPORT_CTA = "Перейти на Boosty";
 
 /** Settings block: what the project page actually contains (no upsell, no ads). */
-export const BOOSTY_PERKS_TITLE = "Связь на Boosty";
-
-export const BOOSTY_PERKS_TEXT =
-  "Страница проекта — это дневник разработки и уровни поддержки. Мессенджер остаётся бесплатным и без рекламы.";
-
 export const BOOSTY_PERKS: string[] = [
   "девлоги о разработке",
   "ранние беты",

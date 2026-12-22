@@ -115,7 +115,7 @@ export function BridgeClient({network, initial, persist, setup}: {
   </div>;
 }
 
-export default function BridgeSettings() {
+export default function BridgeSettings({ connect }: { connect: boolean }) {
   const [settings, setSettings] = useState<Settings>();
   const [network, setNetwork] = useState<Network>();
   const [nodes, setNodes] = useState<Home[]>([]);
@@ -146,12 +146,11 @@ export default function BridgeSettings() {
     } catch (e) {setError(errorMessage(e));}
     finally {setBusy(false);}
   }
+  if (connect) return <div className="card">
+    {settings && network && <BridgeClient key={network.node_id} network={network} initial={settings.bridge_upstream_url} />}
+    {error && <div role="alert">{error}</div>}
+  </div>;
   return <>
-    {settings && network && <div className="card">
-      <BridgeSection status={network.bridge_status}>
-        <BridgeClient key={network.node_id} network={network} initial={settings.bridge_upstream_url} />
-      </BridgeSection>
-    </div>}
     <div className="card">
       <div className="settings-row">
         <strong>Узел-мост (помощь домашним узлам)</strong>

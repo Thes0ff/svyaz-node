@@ -203,11 +203,9 @@ export function loopbackHint(loopback: boolean): string {
     : "Слышать себя выключено — оценивайте голос по шкале.";
 }
 
-/** Format a device for a `<select>`; the default row gets the OS marker. */
+/** The default device already has a localized name. */
 export function deviceOptionLabel(device: AudioDeviceInfo): string {
-  return device.is_default && device.id === DEFAULT_DEVICE_ID
-    ? `${device.name} (системный)`
-    : device.name;
+  return device.name;
 }
 
 export function sideDevices(devices: AudioDevices | null, side: AudioSide): AudioDeviceInfo[] {
