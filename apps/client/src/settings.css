@@ -149,19 +149,23 @@
 }
 .unified-push-compact {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
   gap: 8px;
   padding: 10px 12px;
   margin: 4px 0;
-  border: 1px solid var(--border, rgba(128, 128, 128, .2));
+  border: 1px solid var(--line);
   border-radius: 12px;
 }
-.unified-push-head, .unified-push-actions, .unified-push-distributors {
+.unified-push-head, .unified-push-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
 }
-.unified-push-status { font-size: 12px; white-space: nowrap; }
+.unified-push-select select { width: 100%; background: var(--field); color: var(--text-primary); }
+.unified-push-hint { margin: 0; }
+.unified-push-status { font-size: 12px; }
 .unified-push-status.state-connected { color: var(--success, #25865a); }
 .unified-push-status.state-error { color: var(--danger, #c44); }

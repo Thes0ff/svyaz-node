@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { settingsResults } from "../src/settingsNavigation.ts";
+import { unifiedPushLabel } from "../src/unifiedPush.ts";
 import { readFile } from "node:fs/promises";
 
 test("unified push search terms are available only on Android", () => {
@@ -9,6 +10,16 @@ test("unified push search terms are available only on Android", () => {
     const [result] = settingsResults(query, false, false, false, false, true);
     assert.equal(result?.category, "appearance", query);
     assert.equal(result?.page, "unified-push", query);
+  }
+});
+
+test("UnifiedPush distinguishes discovery, registration and active delivery", () => {
+  assert.equal(unifiedPushLabel(null), "Проверка…");
+  for (const [state, expected] of Object.entries({
+    disabled: "Выключено", missing: "Не найден дистрибьютор", pending: "Подключение…",
+    error: "Ошибка регистрации", connected: "Подключено (ntfy)",
+  })) {
+    assert.equal(unifiedPushLabel({ state, distributor: "ntfy", distributors: [] }), expected);
   }
 });
 
@@ -21,12 +32,12 @@ test("unified push UI uses the agreed exact labels and command actions", async (
   assert.match(source, /requestAccess\("notifications"\)/);
   assert.match(source, /state === "pending"/);
   assert.match(source, /unified-push-compact/);
-  for (const text of ["Фоновые уведомления (UnifiedPush)", "Выключено", "Не найден дистрибьютор", "Ошибка регистрации", "Выбрать дистрибьютор", "Проверить доставку", "Отключить", "ntfy", "NextPush"]) {
+  for (const text of ["Фоновые уведомления (UnifiedPush)", "Выбрать дистрибьютор", "Проверить доставку", "Отключить", "ntfy", "NextPush"]) {
     assert.ok(source.includes(text), text);
   }
   assert.match(source, /window\.addEventListener\("focus"/);
   assert.match(source, /window\.addEventListener\("pageshow"/);
-  assert.match(source, /current\.state === "missing"\s*\?\s*\[\]/);
+  assert.match(source, /state === "missing" && <p/);
   assert.match(screen, /platform === "android" && <UnifiedPushSettings\s*\/>/);
   assert.match(screen, /page === "unified-push" && platform === "android"/);
 });
