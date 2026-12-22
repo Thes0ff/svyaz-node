@@ -9,7 +9,7 @@
 - [ ] `apps/client/package.json`, `apps/client/src-tauri/tauri.conf.json`
 - [ ] Проверить в выводе `aapt2 dump badging` версию APK. Tauri берёт
       `versionName` из `tauri.conf.json` и вычисляет `versionCode` по формуле
-      `major * 1000000 + minor * 1000 + patch` (для `0.8.0` это `8000`).
+      `major * 1000000 + minor * 1000 + patch` (для `0.8.1` это `8001`).
       Сгенерированный `tauri.properties` в Git не добавлять.
 - [ ] `apps/client/public/sw.js` (`svyaz-node-<version>`), `index.html`,
       `manifest.webmanifest`, `apps/client/src/web/push.ts`,
