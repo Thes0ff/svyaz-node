@@ -595,7 +595,7 @@ test("BOOSTY_URL is defined once and imported everywhere else", () => {
   assert.deepEqual(offenders, ["projectLinks.ts"], "the donation link has a single source");
 });
 
-test("the three Boosty entry points name their own purpose", () => {
+test("settings consolidate Boosty and keep the local server panel free of promotion", () => {
   const read = (path) => readFileSync(join(srcDir, path), "utf8");
   // Create-server: turnkey setup.
   assert.match(read("components/CreateServerWizard.tsx"), /Настроить сервер под ключ \(Boosty\)/);
@@ -603,8 +603,8 @@ test("the three Boosty entry points name their own purpose", () => {
   assert.match(read("support.ts"), /BOOSTY_PERKS_TITLE = "Связь на Boosty"/);
   assert.match(read("support.ts"), /Админ-пак: автобэкапы и мониторинг сервера/);
   assert.match(read("components/SettingsScreen.tsx"), /<BoostyPerksCard \/>/);
-  // Local-server panel: admin pack.
-  assert.match(read("components/LocalServerPanel.tsx"), /Админ-пак на Boosty/);
+  assert.ok(!read("components/SettingsScreen.tsx").includes("<SupportProjectCard"));
+  assert.ok(!read("components/LocalServerPanel.tsx").includes("Админ-пак на Boosty"));
   // No «Поддержать проект» wording anywhere.
   for (const path of ["components/CreateServerWizard.tsx", "components/LocalServerPanel.tsx"]) {
     assert.doesNotMatch(read(path), /Поддержать проект/);
