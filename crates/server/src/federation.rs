@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
 use base64::Engine as _;
+use messeger_shared::ratchet::{DeviceAddress, E2eeCapabilities, Payload, RatchetEnvelope};
 use messeger_shared::{
     identity_bind_payload, now_ms, CallKind, CallSignal, ChatMemberDevice, DirectoryEntry,
     DirectoryResponse, E2eEnvelope, FederatedUserKeys, GroupCallParticipant, IceServerConfig,
@@ -1464,6 +1465,142 @@ pub async fn verify_s2s_request(
 // Envelopes, inbox and outbox
 // ---------------------------------------------------------------------------
 
+/// A pin from the local peer table, never from a submitted packet. Missing
+/// responses (including 0.8.x peers) cannot authorize a ratchet route.
+pub struct RatchetPeer<'a> {
+    pub node_id: &'a str,
+    pub public_key: &'a str,
+    pub capabilities: Option<&'a E2eeCapabilities>,
+}
+
+impl RatchetPeer<'_> {
+    fn verify(&self, now: u64) -> Result<(), FederationError> {
+        let caps = self
+            .capabilities
+            .ok_or_else(|| FederationError::UnsupportedEvent("fed3".into()))?;
+        if !public_key_matches_node_id(self.public_key, self.node_id) {
+            return Err(FederationError::NodeIdMismatch);
+        }
+        if !messeger_crypto::ratchet::verify_capabilities(self.public_key, self.node_id, caps, now)
+        {
+            return Err(FederationError::BadSignature);
+        }
+        Ok(())
+    }
+}
+
+/// Retrieve the original signed document. A timeout, 404 or invalid signature
+/// is an error, never a request to retransmit a protected event as legacy.
+pub async fn fetch_e2ee_capabilities(
+    state: &AppState,
+    peer: &FederationPeer,
+) -> Result<E2eeCapabilities, FederationError> {
+    enforce_outbound_policy(state, peer)?;
+    let url = Url::parse(&format!(
+        "{}/api/e2ee/capabilities",
+        peer.base_url.trim_end_matches('/')
+    ))
+    .map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
+    ensure_public_address(&url, state.config.federation_allow_private_net).await?;
+    let network = |e: reqwest::Error| FederationError::Network(e.to_string());
+    let mut response = state
+        .federation
+        .http
+        .get(url)
+        .send()
+        .await
+        .map_err(network)?;
+    if !response.status().is_success() {
+        return Err(FederationError::BadStatus {
+            base_url: peer.base_url.clone(),
+            status: response.status().as_u16(),
+        });
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network)? {
+        if bytes.len() + chunk.len() > 16384 {
+            return Err(FederationError::BadHeader("capabilities"));
+        }
+        bytes.extend(chunk);
+    }
+    let caps =
+        serde_json::from_slice(&bytes).map_err(|_| FederationError::BadHeader("capabilities"))?;
+    RatchetPeer {
+        node_id: &peer.node_id,
+        public_key: &peer.public_key,
+        capabilities: Some(&caps),
+    }
+    .verify(now_ms() as u64)?;
+    Ok(caps)
+}
+
+/// Authenticated routing context from the committed roster, excluding the
+/// sending device. Membership and ACL checks precede route construction.
+pub struct RatchetRoute<'a> {
+    pub local_node: &'a str,
+    pub chat_id: &'a str,
+    pub event_id: &'a str,
+    pub sender_device: &'a str,
+    pub generation: u64,
+    pub epoch: u64,
+    pub roster_hash: &'a str,
+    pub recipients: &'a [DeviceAddress],
+    pub peers: &'a [RatchetPeer<'a>],
+}
+
+/// Compute all destinations (including local delivery) before enqueueing any
+/// packet. Does not advance a cursor, send push or create a legacy message.
+pub fn ratchet_routes(
+    packet: &RatchetEnvelope,
+    route: &RatchetRoute<'_>,
+    now: u64,
+) -> Result<Vec<String>, FederationError> {
+    use std::collections::{BTreeSet, HashSet};
+    if !packet.valid()
+        || packet.chat_id != route.chat_id
+        || packet.event_id != route.event_id
+        || packet.sender_device != route.sender_device
+        || packet.generation != route.generation
+        || packet.epoch != route.epoch
+        || packet.roster_hash != route.roster_hash
+        || route.recipients.is_empty()
+        || route.recipients.iter().any(|a| !a.valid())
+    {
+        return Err(FederationError::BadHeader("ratchet context"));
+    }
+    let roster: HashSet<_> = route.recipients.iter().collect();
+    if roster.len() != route.recipients.len() {
+        return Err(FederationError::BadHeader("duplicate address"));
+    }
+    if let Payload::Olm(parts) = &packet.payload {
+        if parts.len() != roster.len() || parts.iter().any(|p| !roster.contains(&p.to)) {
+            return Err(FederationError::BadHeader("ratchet recipients"));
+        }
+    }
+    let nodes: BTreeSet<_> = roster
+        .into_iter()
+        .map(|addr| addr.node_id.as_str())
+        .collect();
+    for &node in &nodes {
+        if node == route.local_node {
+            continue;
+        }
+        let peer = route
+            .peers
+            .iter()
+            .find(|p| p.node_id == node)
+            .ok_or_else(|| FederationError::UnknownPeer(node.into()))?;
+        peer.verify(now)?;
+        if !peer
+            .capabilities
+            .is_some_and(|caps| caps.supports_ratchet(true))
+        {
+            return Err(FederationError::UnsupportedEvent("fed3".into()));
+        }
+    }
+    Ok(nodes.into_iter().map(String::from).collect())
+}
+
 /// A delivered federation event. The envelope is deliberately generic; stage 2B
 /// adds chat/message payloads without changing the transport.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1602,6 +1739,11 @@ pub async fn deliver_outbox_event(
         .federation_peer_by_node_id(&row.target_node_id)?
         .ok_or_else(|| FederationError::PeerNotFound(row.target_node_id.clone()))?;
     enforce_outbound_policy(state, &peer)?;
+    // This binary has no committed v3 chat log yet. Do not drain a newer
+    // binary's protected outbox through the untyped legacy transport on rollback.
+    if row.event_type.starts_with("e2ee.") {
+        return Err(FederationError::UnsupportedEvent(row.event_type.clone()));
+    }
     if peer.trust_state == TRUST_BLOCKED {
         return Err(FederationError::Blocked(peer.node_id));
     }
@@ -2565,28 +2707,75 @@ mod tests {
         let peer = NodeIdentity::load_or_create(dir.path()).unwrap();
         let node = peer.node_id();
         let key = peer.public_key_b64();
-        let mut caps = E2eeCapabilities {node_id:node.clone(),versions:vec![1,2,3], flags:vec!["events3".into(),"prekeys1".into(),"ratchet3".into()], issued_at:1,expires_at:50,signature:String::new()};
-        let address = DeviceAddress {node_id:node.clone(),identity_id:"identity".into(),device_id:"d".into(),generation:2};
-        let hash="A".repeat(43);
-        let mut packet=RatchetEnvelope {e2e_version:3,suite:"olm1".into(),event_id:uuid::Uuid::new_v4().to_string(),chat_id:"c".into(),sender_device:"s".into(),generation:1,epoch:1,roster_hash:hash.clone(),payload:Payload::Olm(vec![OlmPart {to:address.clone(), session_id:hash.clone(),message_type:0,ciphertext:"AQI".into()}])};
-        let roster=[address];
-        let route = |p:&RatchetEnvelope, c:Option<&E2eeCapabilities>, time| {
-            let peers = [RatchetPeer {node_id:&node, public_key:&key, capabilities:c}];
-            ratchet_routes(p, &RatchetRoute {local_node:"local",chat_id:"c",event_id:&packet.event_id,sender_device:"s",generation:1,epoch:1,roster_hash:&hash,recipients:&roster,peers:&peers},time)
+        let mut caps = E2eeCapabilities {
+            node_id: node.clone(),
+            versions: vec![1, 2, 3],
+            flags: vec!["events3".into(), "prekeys1".into(), "ratchet3".into()],
+            issued_at: 1,
+            expires_at: 50,
+            signature: String::new(),
         };
-        assert!(route(&packet,None,2).is_err());
-        caps.signature=peer.sign_bytes(&caps.signing_payload());
-        assert!(route(&packet,Some(&caps),2).is_err());
+        let address = DeviceAddress {
+            node_id: node.clone(),
+            identity_id: "identity".into(),
+            device_id: "d".into(),
+            generation: 2,
+        };
+        let hash = "A".repeat(43);
+        let mut packet = RatchetEnvelope {
+            e2e_version: 3,
+            suite: "olm1".into(),
+            event_id: uuid::Uuid::new_v4().to_string(),
+            chat_id: "c".into(),
+            sender_device: "s".into(),
+            generation: 1,
+            epoch: 1,
+            roster_hash: hash.clone(),
+            payload: Payload::Olm(vec![OlmPart {
+                to: address.clone(),
+                session_id: hash.clone(),
+                message_type: 0,
+                ciphertext: "AQI".into(),
+            }]),
+        };
+        let roster = [address];
+        let route = |p: &RatchetEnvelope, c: Option<&E2eeCapabilities>, time| {
+            let peers = [RatchetPeer {
+                node_id: &node,
+                public_key: &key,
+                capabilities: c,
+            }];
+            ratchet_routes(
+                p,
+                &RatchetRoute {
+                    local_node: "local",
+                    chat_id: "c",
+                    event_id: &packet.event_id,
+                    sender_device: "s",
+                    generation: 1,
+                    epoch: 1,
+                    roster_hash: &hash,
+                    recipients: &roster,
+                    peers: &peers,
+                },
+                time,
+            )
+        };
+        assert!(route(&packet, None, 2).is_err());
+        caps.signature = peer.sign_bytes(&caps.signing_payload());
+        assert!(route(&packet, Some(&caps), 2).is_err());
         caps.flags.push("fed3".into());
-        assert!(route(&packet,Some(&caps),2).is_err());
-        caps.signature=peer.sign_bytes(&caps.signing_payload());
-        assert_eq!(route(&packet,Some(&caps),2).unwrap(),vec![node.clone()]);
-        assert!(route(&packet,Some(&caps),50).is_err());
-        packet.epoch=2;
-        assert!(route(&packet,Some(&caps),2).is_err());
-        packet.epoch=1;
-        if let Payload::Olm(parts)=&mut packet.payload { parts[0].to.generation+=1; }
-        assert!(route(&packet,Some(&caps),2).is_err());
+        assert!(route(&packet, Some(&caps), 2).is_err());
+        caps.signature = peer.sign_bytes(&caps.signing_payload());
+        assert_eq!(route(&packet, Some(&caps), 2).unwrap(), vec![node.clone()]);
+        assert!(route(&packet, Some(&caps), 50).is_err());
+        packet.epoch = 2;
+        assert!(route(&packet, Some(&caps), 2).is_err());
+        packet.epoch = 1;
+        if let Payload::Olm(parts) = &mut packet.payload {
+            parts[0].to.generation += 1;
+        }
+        assert!(route(&packet, Some(&caps), 2).is_err());
     }
 
     #[test]
