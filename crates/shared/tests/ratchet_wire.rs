@@ -49,6 +49,8 @@ fn signatures_use_big_endian_lengths_and_fixed_order() {
     assert!(!caps.supports_ratchet(true));
     caps.flags.push("fed3".into());
     assert!(caps.supports_ratchet(true));
+    caps.flags.push("fed3".into());
+    assert!(!caps.fresh_for("n",1));
 }
 
 #[test]

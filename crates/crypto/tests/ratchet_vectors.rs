@@ -49,6 +49,9 @@ fn prekey_normal_reordering_and_corruption() {
 fn group_keys_cannot_cross_membership_or_time_limits() {
     let mut group = SendingGroup::new(1, 0);
     let key = group.export();
+    let first=group.session_id();
+    assert!(group.encrypt(1,0,b"before distribution").is_err());
+    assert!(group.confirm_distribution(1,&first));
     let mut old = import_group(&key).unwrap();
     for i in 0..100 {
         let message = group.encrypt(1, 0, b"test").unwrap();
@@ -59,11 +62,15 @@ fn group_keys_cannot_cross_membership_or_time_limits() {
     assert!(group.rotate_if_needed(1, 1).unwrap());
     assert!(!group.rotate_if_needed(1, 2).unwrap());
     let mut current = import_group(&group.export()).unwrap();
+    assert!(!group.confirm_distribution(1,&first));
+    assert!(group.encrypt(1,2,b"late ACK").is_err());
+    assert!(group.confirm_distribution(1,&group.session_id()));
     let msg = group.encrypt(1, 2, b"after limit").unwrap();
     assert!(megolm_decrypt(&mut old, &msg).is_err());
     assert!(group.encrypt(2, 2, b"join").is_err());
     assert!(group.rotate_if_needed(2, 2).unwrap());
     assert!(group.rotate_if_needed(1, 3).is_err());
+    assert!(group.confirm_distribution(2,&group.session_id()));
     assert!(megolm_decrypt(&mut current, &group.encrypt(2, 3, b"removed").unwrap()).is_err());
     assert!(group.rotate_if_needed(2, 604800002).unwrap());
     assert!(import_group(&messeger_crypto::SecretVec::from_slice(b"corrupt")).is_err());
