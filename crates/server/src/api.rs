@@ -7902,9 +7902,6 @@ async fn web_push_subscribe(
     if endpoint.len() < 12 || endpoint.len() > 4096 {
         return Err(ApiError::bad_request("invalid push endpoint"));
     }
-    if !state.webpush.endpoint_allowed(endpoint) {
-        return Err(ApiError::bad_request("push endpoint must be https"));
-    }
     let p256dh = req.p256dh.trim();
     let auth = req.auth.trim();
     if !crate::webpush::valid_subscription_keys(p256dh, auth) {
@@ -7937,6 +7934,9 @@ async fn web_push_test(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (me, _session, device_id) = require_auth_device(&state, &headers)?;
+    if let Some(retry) = state.rate.hit(&format!("push-test:{}", me.id), now_ms()) {
+        return Err(ApiError::rate_limited(retry));
+    }
     let Some(sub) = state.db.wake_web_push_for_device(&me.id, &device_id)? else {
         return Err(ApiError::bad_request(
             "wake-only Web Push is not registered",

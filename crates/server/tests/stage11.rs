@@ -256,6 +256,86 @@ fn urlencoding(value: &str) -> String {
 }
 
 #[tokio::test]
+async fn unified_push_probe_checks_headers_cooldown_and_stale_endpoints() {
+    use axum::{body::Bytes, http::HeaderMap, routing::post, Router};
+    prepare_push_env();
+    let (base, handle, dir) = start(default_test_config(scratch("wake"))).await;
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let app = Router::new().route(
+        "/{status}",
+        post(
+            move |axum::extract::Path(status): axum::extract::Path<u16>,
+                  headers: HeaderMap,
+                  body: Bytes| async move {
+                tx.send((headers, body)).await.unwrap();
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    [("Retry-After", "60"), ("Location", "/201")],
+                )
+            },
+        ),
+    );
+    let mock = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let alice = register(&client, &base, "alice").await;
+    let bob = register(&client, &base, "bob").await;
+    let (p256dh, auth) = sample_subscription_keys(15);
+    let probe = |token: &str| {
+        client
+            .post(format!("{base}/api/push/test"))
+            .bearer_auth(token)
+    };
+    for status in [201, 307, 429, 404, 410] {
+        let response = client.post(format!("{base}/api/push/web-subscribe"))
+            .bearer_auth(&alice.token)
+            .json(&serde_json::json!({"endpoint": format!("http://{addr}/{status}"), "p256dh": p256dh, "auth": auth, "wake_only":true}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(subscription_rows(&dir), 1);
+        assert_eq!(
+            probe(&bob.token).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        let result: serde_json::Value = probe(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result["sent"], status == 201);
+        let (headers, body) = rx.try_recv().unwrap();
+        assert_eq!(headers["content-encoding"], "aes128gcm");
+        assert_eq!(headers["content-type"], "application/octet-stream");
+        assert!(headers["ttl"].to_str().unwrap().parse::<u32>().is_ok());
+        assert!(matches!(
+            headers["urgency"].to_str().unwrap(),
+            "normal" | "high"
+        ));
+        assert!(headers["authorization"]
+            .to_str()
+            .unwrap()
+            .starts_with("vapid "));
+        assert!((1..=4096).contains(&body.len()));
+        if status == 429 {
+            probe(&alice.token).send().await.unwrap();
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "unexpected second POST after {status}"
+        );
+        assert_eq!(
+            subscription_rows(&dir),
+            i64::from(!matches!(status, 404 | 410))
+        );
+    }
+    mock.abort();
+    handle.abort();
+}
+
+#[tokio::test]
 async fn dead_subscription_is_deleted_after_a_blind_push() {
     prepare_push_env();
     let dir = scratch("push-gone");

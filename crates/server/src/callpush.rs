@@ -224,7 +224,10 @@ async fn web_series(
             if row.wake_only {
                 let state = state.clone();
                 tokio::spawn(async move {
-                    let outcome = state.webpush.send_wake(&sub).await;
+                    let outcome = state
+                        .webpush
+                        .send_with(&sub, &BlindPushPayload::wake(), SendOptions::CALL)
+                        .await;
                     if outcome == PushOutcome::Gone {
                         let _ = state.db.delete_web_push_by_endpoint(&sub.endpoint);
                     }
