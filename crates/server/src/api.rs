@@ -75,6 +75,7 @@ use tokio_util::io::ReaderStream;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::info;
 
+mod e2ee;
 pub(crate) mod guests;
 mod lan;
 mod pack;
@@ -88,6 +89,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/node/active-calls", get(active_calls))
         .route("/api/server-info", get(server_info))
         .route("/api/node/info", get(node_info))
+        .merge(e2ee::routes())
         .route("/api/node/local-network", get(node_local_network))
         .route("/api/node/legal", get(node_legal))
         .route("/api/federation/v1/ping", post(federation_ping))

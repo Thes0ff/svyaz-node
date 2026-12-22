@@ -105,6 +105,12 @@ impl NodeIdentity {
         base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())
     }
 
+    /// Sign a canonical binary protocol payload without text conversion.
+    pub fn sign_bytes(&self, payload: &[u8]) -> String {
+        let signature = self.signing.sign(payload);
+        base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())
+    }
+
     /// Ed25519 signature over `payload`, base64url without padding. This is the
     /// wire format of the `X-Svyaz-Signature` header of the S2S protocol.
     pub fn sign_url_safe(&self, payload: &str) -> String {

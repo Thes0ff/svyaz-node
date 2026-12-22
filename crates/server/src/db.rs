@@ -10,7 +10,7 @@ use messeger_shared::{
     MessageDto, MessageKind, PendingMediaItem, ReactionDto, SessionInfo, SyncBundleDto, UserDto,
     UserSearchResult, SESSION_TTL_MS, SYNC_BUNDLE_TTL_MS,
 };
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -274,6 +274,17 @@ pub struct ChallengeRow {
 
 /// `(id, chat_id, inviter_id, invitee_id, status)` for one `group_invites` row.
 type GroupInviteRow = (String, String, String, String, GroupInviteStatus);
+
+pub(crate) struct RatchetUpload<'a> {
+    pub user_id: &'a str,
+    pub device_id: &'a str,
+    pub session_id: &'a str,
+    pub root_pubkey: &'a str,
+    pub generation: u64,
+    pub cert: &'a str,
+    pub cert_expires_at: u64,
+    pub keys: &'a [(String, String, String, u64)],
+}
 
 pub struct Db {
     conn: Mutex<Connection>,
@@ -930,6 +941,66 @@ impl Db {
         )?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS federated_chat_aliases (\n                 canonical_chat_id TEXT PRIMARY KEY,\n                 local_chat_id     TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,\n                 created_at        INTEGER NOT NULL\n             );\n             CREATE INDEX IF NOT EXISTS idx_federated_chat_aliases_local\n                 ON federated_chat_aliases(local_chat_id);",
+        )?;
+        // Stage 3B: public device certificates and one-time prekeys. These
+        // tables intentionally contain no private ratchet state.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS device_bundles (
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 device_id TEXT NOT NULL,
+                 generation INTEGER NOT NULL,
+                 cert TEXT NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 revoked_at INTEGER,
+                 PRIMARY KEY (user_id, device_id, generation)
+             );
+             CREATE TABLE IF NOT EXISTS device_otk (
+                 device_id TEXT NOT NULL,
+                 generation INTEGER NOT NULL,
+                 key_id TEXT NOT NULL,
+                 public TEXT NOT NULL,
+                 sig TEXT NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 claimed_by TEXT,
+                 request_id TEXT,
+                 claimed_at INTEGER,
+                 PRIMARY KEY (device_id, generation, key_id),
+                 UNIQUE (device_id, generation, claimed_by, request_id)
+             );",
+        )?;
+        ensure_column(&conn, "device_otk", "claimed_at", "INTEGER")?;
+        ensure_column(&conn, "device_bundles", "session_id", "TEXT")?;
+        // New-column indexes are created only after the additive migration.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_device_otk_available
+                 ON device_otk(device_id, generation, expires_at)
+                 WHERE claimed_by IS NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_device_otk_unique_public
+                 ON device_otk(public);
+             CREATE INDEX IF NOT EXISTS idx_device_otk_quota ON device_otk(claimed_at);
+             CREATE INDEX IF NOT EXISTS idx_device_bundle_session ON device_bundles(session_id);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_device_bundle_generation ON device_bundles(device_id,generation);
+             CREATE TRIGGER IF NOT EXISTS ratchet_revoke_pool AFTER UPDATE OF revoked_at ON device_bundles
+             WHEN NEW.revoked_at IS NOT NULL BEGIN
+               DELETE FROM device_otk WHERE device_id=NEW.device_id AND generation=NEW.generation AND claimed_by IS NULL;
+             END;
+             CREATE TRIGGER IF NOT EXISTS ratchet_remove_pool AFTER DELETE ON device_bundles BEGIN
+               DELETE FROM device_otk WHERE device_id=OLD.device_id AND generation=OLD.generation;
+             END;
+             CREATE TRIGGER IF NOT EXISTS ratchet_logout AFTER DELETE ON sessions BEGIN
+               UPDATE device_bundles SET revoked_at=unixepoch()*1000 WHERE session_id=OLD.id AND revoked_at IS NULL;
+             END;
+             CREATE TRIGGER IF NOT EXISTS ratchet_rebind AFTER UPDATE OF device_id ON sessions
+             WHEN OLD.device_id IS NOT NEW.device_id BEGIN
+               UPDATE device_bundles SET revoked_at=unixepoch()*1000 WHERE session_id=OLD.id AND revoked_at IS NULL;
+             END;
+             CREATE TRIGGER IF NOT EXISTS ratchet_device_deleted AFTER DELETE ON user_devices BEGIN
+               UPDATE device_bundles SET revoked_at=unixepoch()*1000 WHERE device_id=OLD.device_id AND revoked_at IS NULL;
+             END;
+             CREATE TRIGGER IF NOT EXISTS ratchet_root_changed AFTER UPDATE OF identity_pubkey ON users
+             WHEN OLD.identity_pubkey IS NOT NEW.identity_pubkey BEGIN
+               UPDATE device_bundles SET revoked_at=unixepoch()*1000 WHERE user_id=OLD.id AND revoked_at IS NULL;
+             END;",
         )?;
         Ok(())
     }
@@ -1924,7 +1995,7 @@ impl Db {
             None => return Err(DbError::Invalid("setup_token_invalid".into())),
             Some((_, Some(_))) => return Err(DbError::Invalid("setup_token_used".into())),
             Some((expires_at, None)) if expires_at <= now => {
-                return Err(DbError::Invalid("setup_token_expired".into()))
+                return Err(DbError::Invalid("setup_token_expired".into()));
             }
             Some(_) => {}
         }
@@ -4009,6 +4080,261 @@ impl Db {
             .optional()?
             .is_some();
         Ok(found)
+    }
+
+    /// Store the signed public certificate and insert only unseen public OTKs.
+    /// Matching retries are no-ops, including after a claim.
+    pub(crate) fn put_ratchet_bundle(&self, upload: RatchetUpload<'_>, now: u64) -> DbResult<()> {
+        let RatchetUpload {
+            user_id,
+            device_id,
+            session_id,
+            root_pubkey,
+            generation,
+            cert,
+            cert_expires_at,
+            keys,
+        } = upload;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session_valid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s
+             JOIN user_devices d ON d.user_id=s.user_id AND d.device_id=s.device_id
+             JOIN users u ON u.id=s.user_id
+             WHERE s.id=?1 AND s.user_id=?2 AND s.device_id=?3
+               AND (s.expires_at IS NULL OR s.expires_at>?4)
+               AND u.identity_pubkey=?5)",
+            params![session_id, user_id, device_id, now as i64, root_pubkey],
+            |r| r.get(0),
+        )?;
+        if !session_valid {
+            return Err(DbError::Invalid(
+                "ratchet_session_or_identity_changed".into(),
+            ));
+        }
+        let current_cert: Option<String> = tx
+            .query_row(
+                "SELECT cert FROM device_bundles WHERE user_id=?1 AND device_id=?2 AND generation=?3",
+                params![user_id, device_id, generation as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current_cert
+            .as_deref()
+            .is_some_and(|existing| existing != cert)
+        {
+            return Err(DbError::Invalid(
+                "device certificate changed without generation bump".into(),
+            ));
+        }
+        let generation_revoked: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_bundles WHERE device_id=?2 AND
+             (generation>?3 OR (generation=?3 AND (revoked_at IS NOT NULL OR user_id<>?1 OR session_id IS NOT ?4))))",
+            params![user_id, device_id, generation as i64, session_id],
+            |r| r.get(0),
+        )?;
+        if generation_revoked {
+            return Err(DbError::Invalid("ratchet_generation_revoked".into()));
+        }
+        tx.execute(
+            "UPDATE device_bundles SET revoked_at=?3
+             WHERE device_id=?1 AND generation<?2 AND revoked_at IS NULL",
+            params![device_id, generation as i64, now as i64],
+        )?;
+        let mut active_count: usize = tx.query_row(
+            "SELECT COUNT(*) FROM device_otk WHERE device_id=?1 AND generation=?2 AND expires_at>?3 AND claimed_by IS NULL",
+            params![device_id, generation as i64, now as i64],
+            |r| r.get::<_, i64>(0).map(|count| count.max(0) as usize),
+        )?;
+        tx.execute(
+            "INSERT INTO device_bundles(user_id,device_id,generation,cert,expires_at,session_id)
+             VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(user_id,device_id,generation) DO NOTHING",
+            params![
+                user_id,
+                device_id,
+                generation as i64,
+                cert,
+                cert_expires_at as i64,
+                session_id
+            ],
+        )?;
+        for (key_id, public, sig, expires_at) in keys {
+            let existing: Option<(String, String, i64)> = tx
+                .query_row(
+                    "SELECT public,sig,expires_at FROM device_otk
+                 WHERE device_id=?1 AND generation=?2 AND key_id=?3",
+                    params![device_id, generation as i64, key_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((old_public, old_sig, old_expires)) = existing {
+                if old_public != *public || old_sig != *sig || old_expires != *expires_at as i64 {
+                    return Err(DbError::Invalid("one_time_key_id_reused".into()));
+                }
+                continue;
+            }
+            let duplicate_material: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM device_otk WHERE public=?1)",
+                params![public],
+                |r| r.get(0),
+            )?;
+            if duplicate_material {
+                return Err(DbError::Invalid("one_time_key_material_reused".into()));
+            }
+            if active_count >= 50 {
+                return Err(DbError::Invalid("one_time_key_pool_limit".into()));
+            }
+            tx.execute(
+                "INSERT INTO device_otk
+                 (device_id,generation,key_id,public,sig,expires_at,claimed_by,request_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,NULL,NULL)",
+                params![
+                    device_id,
+                    generation as i64,
+                    key_id,
+                    public,
+                    sig,
+                    *expires_at as i64
+                ],
+            )?;
+            active_count += 1;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Return the same claimed key for a retry by the same caller and request
+    /// ID, otherwise atomically consume one still-live public OTK.
+    pub fn claim_ratchet_key(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        generation: u64,
+        claimant: &str,
+        request_id: &str,
+        now: u64,
+    ) -> DbResult<Option<(String, String, String, u64)>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let bundle_active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_bundles
+             WHERE user_id=?1 AND device_id=?2 AND generation=?3
+               AND revoked_at IS NULL AND expires_at>?4
+               AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=device_bundles.session_id AND s.user_id=?1 AND s.device_id=?2 AND (s.expires_at IS NULL OR s.expires_at>?4)))",
+            params![user_id, device_id, generation as i64, now as i64],
+            |r| r.get(0),
+        )?;
+        if !bundle_active {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let previous = tx
+            .query_row(
+                "SELECT key_id,public,sig,expires_at FROM device_otk
+             WHERE device_id=?1 AND generation=?2 AND claimed_by=?3 AND request_id=?4",
+                params![device_id, generation as i64, claimant, request_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? as u64,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some(key) = previous {
+            tx.commit()?;
+            return Ok((key.3 > now).then_some(key));
+        }
+        // Check quotas after idempotent retries and under the same write lock
+        // as the claim. Device IDs are opaque and must not be LIKE patterns.
+        let user = claimant.split_once('/').map_or(claimant, |(id, _)| id);
+        let limited: bool = tx.query_row(
+            "SELECT COUNT(*)>=10000 OR COUNT(*) FILTER(WHERE substr(claimed_by,1,length(?1))=?1)>=50
+             OR COUNT(*) FILTER(WHERE claimed_by=?2 AND device_id=?3 AND generation=?4)>=10
+             FROM device_otk WHERE claimed_at>=?5",
+            params![format!("{user}/"), claimant, device_id, generation as i64, now.saturating_sub(86_400_000) as i64],
+            |r| r.get(0),
+        )?;
+        if limited {
+            return Err(DbError::Invalid("ratchet_claim_limit".into()));
+        }
+        let key = tx
+            .query_row(
+                "SELECT key_id,public,sig,expires_at FROM device_otk
+             WHERE device_id=?1 AND generation=?2 AND claimed_by IS NULL AND expires_at>?3
+             ORDER BY key_id LIMIT 1",
+                params![device_id, generation as i64, now as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? as u64,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((key_id, public, sig, expires_at)) = key else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let changed = tx.execute(
+            "UPDATE device_otk SET claimed_by=?4,request_id=?5,claimed_at=?6
+             WHERE device_id=?1 AND generation=?2 AND key_id=?3 AND claimed_by IS NULL",
+            params![
+                device_id,
+                generation as i64,
+                key_id,
+                claimant,
+                request_id,
+                now as i64
+            ],
+        )?;
+        tx.commit()?;
+        Ok((changed == 1).then_some((key_id, public, sig, expires_at)))
+    }
+
+    pub fn ratchet_bundle_owner(
+        &self,
+        identity_id: &str,
+        device_id: &str,
+        generation: u64,
+        now: u64,
+    ) -> DbResult<Option<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+             "SELECT user_id,cert FROM device_bundles WHERE device_id=?1 AND generation=?2
+             AND revoked_at IS NULL AND expires_at>?3 AND EXISTS(SELECT 1 FROM sessions s
+             WHERE s.id=device_bundles.session_id AND s.user_id=device_bundles.user_id AND s.device_id=?1
+             AND (s.expires_at IS NULL OR s.expires_at>?3))",
+        )?;
+        let rows = stmt
+            .query_map(params![device_id, generation as i64, now as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().find(|(_, raw)| {
+            serde_json::from_str::<messeger_shared::ratchet::DeviceCertificate>(raw)
+                .is_ok_and(|cert| cert.address.identity_id == identity_id)
+        }))
+    }
+
+    pub fn has_accepted_common_chat(&self, left: &str, right: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_members a
+             JOIN chat_members b ON b.chat_id=a.chat_id
+             JOIN chats c ON c.id=a.chat_id
+             WHERE a.user_id=?1 AND b.user_id=?2 AND a.user_id<>b.user_id
+               AND a.request_state='none' AND b.request_state='none'
+               AND NOT EXISTS(SELECT 1 FROM blocked_users WHERE (blocker_id=?1 AND blocked_id=?2) OR (blocker_id=?2 AND blocked_id=?1))
+               AND c.kind<>'saved')",
+            params![left, right],
+            |r| r.get(0),
+        )?)
     }
 
     /// Remember (or replace) the push token of one installation.
@@ -7544,6 +7870,184 @@ pub(crate) fn test_envelope(chat: &str, sender: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ratchet_catalog_migration_is_additive_and_idempotent() -> DbResult<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ratchet.db");
+        let db = Db::open(&path)?;
+        let user = db.get_or_create_user("ratchet-migration")?;
+        drop(db);
+
+        let db = Db::open(&path)?;
+        assert!(db.user_by_id(&user.id)?.is_some());
+        let conn = db.conn();
+        for table in ["device_bundles", "device_otk"] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                params![table],
+                |row| row.get(0),
+            )?;
+            assert!(exists, "missing table {table}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ratchet_claim_is_single_use_and_idempotent_per_caller_request() -> DbResult<()> {
+        let db = Db::open_in_memory()?;
+        let user = db.get_or_create_user("ratchet-claims")?;
+        db.bind_user_identity(&user.id, "test-root")?;
+        let (_, session_id) = db.create_session(&user.id, "device-a", "test")?;
+        db.upsert_device(&user.id, "device-a", &session_id, "test", None)?;
+        let upload = || {
+            db.put_ratchet_bundle(
+                RatchetUpload {
+                    user_id: &user.id,
+                    device_id: "device-a",
+                    session_id: &session_id,
+                    root_pubkey: "test-root",
+                    generation: 4,
+                    cert: "{}",
+                    cert_expires_at: 1_000,
+                    keys: &[("k1".into(), "pub1".into(), "sig1".into(), 1_000)],
+                },
+                1,
+            )
+        };
+        upload()?;
+        let caller = format!("{}/device-a", user.id);
+        let first = db.claim_ratchet_key(&user.id, "device-a", 4, &caller, "r1", 10)?;
+        assert_eq!(
+            first,
+            Some(("k1".into(), "pub1".into(), "sig1".into(), 1_000))
+        );
+        assert_eq!(
+            db.claim_ratchet_key(&user.id, "device-a", 4, &caller, "r1", 11)?,
+            first
+        );
+        assert_eq!(
+            db.claim_ratchet_key(&user.id, "device-a", 4, "bob", "r2", 12)?,
+            None
+        );
+        upload()?;
+        assert!(db
+            .claim_ratchet_key(&user.id, "device-a", 4, &caller, "fresh", 13)?
+            .is_none());
+        assert_eq!(
+            db.claim_ratchet_key(&user.id, "device-a", 4, "carol", "r3", 1_000)?,
+            None
+        );
+        db.revoke_session(&user.id, &session_id)?;
+        assert!(upload().is_err());
+        assert!(db
+            .claim_ratchet_key(&user.id, "device-a", 4, &caller, "r1", 21)?
+            .is_none());
+        assert_eq!(
+            db.claim_ratchet_key(&user.id, "device-a", 4, &caller, "r4", 21)?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ratchet_competing_claims_cannot_reuse_one_key() -> DbResult<()> {
+        let db = Db::open_in_memory()?;
+        let user = db.get_or_create_user("ratchet-race")?;
+        db.bind_user_identity(&user.id, "race-root")?;
+        let (_, session_id) = db.create_session(&user.id, "race-device", "test")?;
+        db.upsert_device(&user.id, "race-device", &session_id, "test", None)?;
+        db.put_ratchet_bundle(
+            RatchetUpload {
+                user_id: &user.id,
+                device_id: "race-device",
+                session_id: &session_id,
+                root_pubkey: "race-root",
+                generation: 1,
+                cert: "race-cert",
+                cert_expires_at: 1000,
+                keys: &[(
+                    "race-key".into(),
+                    "race-public".into(),
+                    "race-signature".into(),
+                    900,
+                )],
+            },
+            1,
+        )?;
+        let db = std::sync::Arc::new(db);
+        let threads = ["caller-a", "caller-b"].map(|caller| {
+            let db = db.clone();
+            let owner = user.id.clone();
+            std::thread::spawn(move || {
+                db.claim_ratchet_key(&owner, "race-device", 1, caller, caller, 2)
+                    .unwrap()
+            })
+        });
+        let outcomes = threads.map(|thread| thread.join().unwrap());
+        assert_eq!(outcomes.iter().filter(|result| result.is_some()).count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ratchet_refill_quota_rotation_and_device_removal() -> DbResult<()> {
+        let db = Db::open_in_memory()?;
+        let user = db.get_or_create_user("ratchetquota")?;
+        db.bind_user_identity(&user.id, "root")?;
+        let (_, session) = db.create_session(&user.id, "device", "test")?;
+        db.upsert_device(&user.id, "device", &session, "test", None)?;
+        let keys: Vec<_> = (0..52)
+            .map(|i| (i.to_string(), format!("p{i}"), "sig".into(), 500))
+            .collect();
+        let put = |generation, keys: &[_]| {
+            db.put_ratchet_bundle(
+                RatchetUpload {
+                    user_id: &user.id,
+                    device_id: "device",
+                    session_id: &session,
+                    root_pubkey: "root",
+                    generation,
+                    cert: "cert",
+                    cert_expires_at: 1000,
+                    keys,
+                },
+                1,
+            )
+        };
+        put(1, &keys[..50])?;
+        assert!(put(1, &keys[50..51]).is_err());
+        for i in 0..10 {
+            assert!(db
+                .claim_ratchet_key(&user.id, "device", 1, "u/d", &i.to_string(), 2)?
+                .is_some());
+        }
+        put(1, &keys[50..51])?;
+        assert!(db
+            .claim_ratchet_key(&user.id, "device", 1, "u/d", "11", 2)
+            .is_err());
+        assert!(db
+            .claim_ratchet_key(&user.id, "device", 1, "u/d", "0", 3)?
+            .is_some());
+        assert!(db
+            .claim_ratchet_key(&user.id, "device", 1, "u/d", "0", 500)?
+            .is_none());
+        put(2, &keys[51..])?;
+        assert!(put(1, &keys[..1]).is_err());
+        assert!(db
+            .claim_ratchet_key(&user.id, "device", 1, "other", "12", 4)?
+            .is_none());
+        db.remove_device("device")?;
+        assert!(db
+            .claim_ratchet_key(&user.id, "device", 2, "other", "13", 5)?
+            .is_none());
+        let free: i64 = db.conn().query_row(
+            "SELECT count(*) FROM device_otk WHERE claimed_by IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(free, 0);
+        Ok(())
+    }
 
     #[test]
     fn legacy_web_push_survives_wake_rotation_and_disable() -> DbResult<()> {
