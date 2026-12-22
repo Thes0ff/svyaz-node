@@ -23,6 +23,10 @@ hkdf = { workspace = true }
 rand = { workspace = true }
 argon2 = { workspace = true }
 zeroize = { workspace = true }
+vodozemac = { version = "=0.11.2", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vodozemac = { version = "=0.11.2", default-features = false, features = ["wasm_js"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

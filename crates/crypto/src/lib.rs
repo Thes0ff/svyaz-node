@@ -31,6 +31,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub mod ble;
 mod chunked;
+pub mod ratchet;
 mod secret;
 pub use chunked::{
     chunk_frame_ranges, decode_chunked, decode_media, decrypt_chunk, encode_chunked, encrypt_chunk,
@@ -39,6 +40,12 @@ pub use chunked::{
     CHUNK_VERSION,
 };
 pub use secret::{SecretBytes, SecretVec};
+
+/// Quick runtime check used by the WASM wrapper to fail closed when crypto
+/// primitives, entropy or encrypted vodozemac pickles are unavailable.
+pub fn self_test() -> bool {
+    ratchet::self_test()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
