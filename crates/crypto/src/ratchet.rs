@@ -171,7 +171,7 @@ pub fn inbound(
     peer: &KeyBundle,
     message: &OlmMessage,
     now: u64,
-) -> CryptoResult<(Session, Zeroizing<Vec<u8>>)> {
+) -> CryptoResult<(Session, SecretVec)> {
     verify_bundle(root, peer, now)?;
     let OlmMessage::PreKey(pre) = message else {
         return Err(CryptoError::Format("expected Olm PreKey".into()));
@@ -183,7 +183,7 @@ pub fn inbound(
             pre,
         )
         .map_err(|_| CryptoError::Decrypt("invalid Olm PreKey".into()))?;
-    Ok((result.session, Zeroizing::new(result.plaintext)))
+    Ok((result.session, SecretVec::new(result.plaintext)))
 }
 
 /// One sender per chat. A changed roster must advance epoch before encryption.
@@ -191,6 +191,7 @@ pub struct SendingGroup {
     session: megolm::GroupSession,
     epoch: u64,
     created_at: u64,
+    distributed: bool,
 }
 
 impl SendingGroup {
@@ -199,6 +200,7 @@ impl SendingGroup {
             session: megolm::GroupSession::new(megolm::SessionConfig::version_1()),
             epoch,
             created_at: now,
+            distributed: false,
         }
     }
     fn due(&self, epoch: u64, now: u64) -> bool {
@@ -226,12 +228,26 @@ impl SendingGroup {
     pub fn session_id(&self) -> String {
         self.session.session_id()
     }
+    /// Call only after all roster devices have durable key packets. An ACK
+    /// from a previous rotation cannot authorize a new sending chain.
+    pub fn confirm_distribution(&mut self, epoch: u64, session_id: &str) -> bool {
+        if self.epoch != epoch || self.session_id() != session_id {
+            return false;
+        }
+        self.distributed = true;
+        true
+    }
     pub fn encrypt(
         &mut self,
         epoch: u64,
         now: u64,
         body: &[u8],
     ) -> CryptoResult<megolm::MegolmMessage> {
+        if !self.distributed {
+            return Err(CryptoError::Integrity(
+                "group key distribution pending".into(),
+            ));
+        }
         if epoch == 0 || now < self.created_at || self.due(epoch, now) {
             return Err(CryptoError::Integrity("group rotation required".into()));
         }
@@ -241,13 +257,19 @@ impl SendingGroup {
         seal_pickle(
             key,
             context,
-            &(self.session.pickle(), self.epoch, self.created_at),
+            &(
+                self.session.pickle(),
+                self.epoch,
+                self.created_at,
+                self.distributed,
+            ),
         )
     }
     pub fn open(key: &[u8; 32], context: &PickleContext, bytes: &[u8]) -> CryptoResult<Self> {
-        let (pickle, epoch, created_at) = open_pickle(key, context, bytes)?;
+        let (pickle, epoch, created_at, distributed) = open_pickle(key, context, bytes)?;
         Ok(Self {
             session: megolm::GroupSession::from_pickle(pickle),
+            distributed,
             epoch,
             created_at,
         })
@@ -594,27 +616,20 @@ pub fn olm_encrypt(
 pub fn olm_decrypt(
     session: &mut vodozemac::olm::Session,
     message: &vodozemac::olm::OlmMessage,
-) -> CryptoResult<Zeroizing<Vec<u8>>> {
+) -> CryptoResult<SecretVec> {
     session
         .decrypt(message)
-        .map(Zeroizing::new)
+        .map(SecretVec::new)
         .map_err(|_| CryptoError::Decrypt("Olm message rejected".into()))
-}
-
-pub fn megolm_encrypt(
-    session: &mut vodozemac::megolm::GroupSession,
-    plaintext: &[u8],
-) -> vodozemac::megolm::MegolmMessage {
-    session.encrypt(plaintext)
 }
 
 pub fn megolm_decrypt(
     session: &mut vodozemac::megolm::InboundGroupSession,
     message: &vodozemac::megolm::MegolmMessage,
-) -> CryptoResult<Zeroizing<Vec<u8>>> {
+) -> CryptoResult<SecretVec> {
     session
         .decrypt(message)
-        .map(|result| Zeroizing::new(result.plaintext))
+        .map(|result| SecretVec::new(result.plaintext))
         .map_err(|_| CryptoError::Decrypt("Megolm message rejected".into()))
 }
 
