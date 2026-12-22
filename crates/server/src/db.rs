@@ -63,13 +63,14 @@ pub struct PushToken {
     pub session_id: Option<String>,
 }
 
-/// One browser push subscription row.
+/// A browser or Android Web Push subscription.
 #[derive(Debug, Clone)]
 pub struct WebPushRow {
     pub id: String,
     pub endpoint: String,
     pub p256dh: String,
     pub auth: String,
+    pub wake_only: bool,
     /// Session bound to the browser's device, if the install is still online.
     pub session_id: Option<String>,
 }
@@ -644,6 +645,7 @@ impl Db {
                  endpoint     TEXT NOT NULL,
                  p256dh       TEXT NOT NULL,
                  auth         TEXT NOT NULL,
+                 wake_only    INTEGER NOT NULL DEFAULT 0,
                  created_at   INTEGER NOT NULL,
                  last_seen_at INTEGER NOT NULL
              );
@@ -651,6 +653,12 @@ impl Db {
                  ON web_push_subscriptions(endpoint);
              CREATE INDEX IF NOT EXISTS idx_web_push_user
                  ON web_push_subscriptions(user_id);",
+        )?;
+        ensure_column(
+            &conn,
+            "web_push_subscriptions",
+            "wake_only",
+            "INTEGER NOT NULL DEFAULT 0",
         )?;
         // Stage 10: TOTP 2FA, short-lived login challenges, administrator-issued
         // one-time recovery codes and the optional identity escrow. All tables
@@ -4082,18 +4090,29 @@ impl Db {
         endpoint: &str,
         p256dh: &str,
         auth: &str,
+        wake_only: bool,
     ) -> DbResult<String> {
-        let conn = self.conn();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if wake_only {
+            // Rotation must not evict browser subscriptions or leave a gap if the insert fails.
+            tx.execute(
+                "DELETE FROM web_push_subscriptions
+                 WHERE user_id = ?1 AND device_id = ?2 AND wake_only = 1 AND endpoint <> ?3",
+                params![user_id, device_id, endpoint],
+            )?;
+        }
         let now = now_ms();
-        conn.execute(
+        tx.execute(
             "INSERT INTO web_push_subscriptions
-                (id, user_id, device_id, endpoint, p256dh, auth, created_at, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                (id, user_id, device_id, endpoint, p256dh, auth, wake_only, created_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
              ON CONFLICT(endpoint) DO UPDATE SET
                 user_id = excluded.user_id,
                 device_id = excluded.device_id,
                 p256dh = excluded.p256dh,
                 auth = excluded.auth,
+                wake_only = excluded.wake_only,
                 last_seen_at = excluded.last_seen_at",
             params![
                 uuid::Uuid::new_v4().simple().to_string(),
@@ -4102,14 +4121,16 @@ impl Db {
                 endpoint,
                 p256dh,
                 auth,
+                wake_only as i64,
                 now
             ],
         )?;
-        let id: String = conn.query_row(
+        let id: String = tx.query_row(
             "SELECT id FROM web_push_subscriptions WHERE endpoint = ?1",
             params![endpoint],
             |r| r.get(0),
         )?;
+        tx.commit()?;
         Ok(id)
     }
 
@@ -4149,7 +4170,7 @@ impl Db {
     pub fn web_push_for_user(&self, user_id: &str) -> DbResult<Vec<WebPushRow>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT w.id, w.endpoint, w.p256dh, w.auth, d.session_id
+            "SELECT w.id, w.endpoint, w.p256dh, w.auth, d.session_id, w.wake_only
              FROM web_push_subscriptions w
              LEFT JOIN user_devices d ON d.device_id = w.device_id
              WHERE w.user_id = ?1",
@@ -4162,10 +4183,46 @@ impl Db {
                     p256dh: r.get(2)?,
                     auth: r.get(3)?,
                     session_id: r.get(4)?,
+                    wake_only: r.get::<_, i64>(5)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn wake_web_push_for_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> DbResult<Option<crate::webpush::WebPushSubscription>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, endpoint, p256dh, auth FROM web_push_subscriptions
+             WHERE user_id = ?1 AND device_id = ?2 AND wake_only = 1",
+                params![user_id, device_id],
+                |r| {
+                    Ok(crate::webpush::WebPushSubscription {
+                        id: r.get(0)?,
+                        endpoint: r.get(1)?,
+                        p256dh: r.get(2)?,
+                        auth: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn delete_wake_web_push_for_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> DbResult<bool> {
+        let conn = self.conn();
+        Ok(conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE user_id = ?1 AND device_id = ?2 AND wake_only = 1",
+            params![user_id, device_id],
+        )? > 0)
     }
 
     /// Pending media acks of one device.
@@ -7458,6 +7515,39 @@ pub(crate) fn test_envelope(chat: &str, sender: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_web_push_survives_wake_rotation_and_disable() -> DbResult<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("push.db");
+        let db = Db::open(&path)?;
+        let user = db.get_or_create_user("alice")?.id;
+        let browser =
+            db.upsert_web_push_subscription(&user, "phone", "web", "pk", "auth", false)?;
+        db.conn()
+            .execute_batch("ALTER TABLE web_push_subscriptions DROP COLUMN wake_only")?;
+        drop(db);
+
+        let db = Db::open(&path)?;
+        for endpoint in ["first", "second", "second"] {
+            db.upsert_web_push_subscription(&user, "phone", endpoint, "pk", "auth", true)?;
+        }
+        assert_eq!(db.web_push_for_user(&user)?.len(), 2);
+        assert_eq!(
+            db.wake_web_push_for_device(&user, "phone")?
+                .unwrap()
+                .endpoint,
+            "second"
+        );
+        assert!(db.wake_web_push_for_device(&user, "other")?.is_none());
+        assert!(!db.delete_wake_web_push_for_device("other", "phone")?);
+        assert!(db.delete_wake_web_push_for_device(&user, "phone")?);
+        let rows = db.web_push_for_user(&user)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, browser);
+        assert!(!rows[0].wake_only);
+        Ok(())
+    }
 
     #[test]
     fn perk_visibility_in_search_and_members() {

@@ -188,6 +188,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(set_push_token).delete(delete_push_token),
         )
         .route("/api/push/vapid-public-key", get(vapid_public_key))
+        .route("/api/push/test", post(web_push_test))
         .route(
             "/api/push/web-subscribe",
             post(web_push_subscribe).delete(web_push_unsubscribe),
@@ -7881,6 +7882,7 @@ async fn vapid_public_key(State(state): State<Arc<AppState>>) -> Json<VapidPubli
     Json(VapidPublicKeyResponse {
         public_key: state.webpush.public_key().unwrap_or_default(),
         enabled: state.webpush.enabled(),
+        wake_only: true,
     })
 }
 
@@ -7911,9 +7913,17 @@ async fn web_push_subscribe(
     if device_id.trim().is_empty() {
         return Err(ApiError::internal("session has no device id"));
     }
-    let id = state
-        .db
-        .upsert_web_push_subscription(&me.id, &device_id, endpoint, p256dh, auth)?;
+    if !state.webpush.endpoint_dns_allowed(endpoint).await {
+        return Err(ApiError::bad_request("invalid push endpoint"));
+    }
+    let id = state.db.upsert_web_push_subscription(
+        &me.id,
+        &device_id,
+        endpoint,
+        p256dh,
+        auth,
+        req.wake_only,
+    )?;
     info!(
         "[push] web subscription user={} device={} id={}",
         me.username, device_id, id
@@ -7921,10 +7931,32 @@ async fn web_push_subscribe(
     Ok(Json(WebPushSubscribeResponse { id }))
 }
 
+/// Send a metadata-free wake probe to the current installation's wake-only endpoint.
+async fn web_push_test(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (me, _session, device_id) = require_auth_device(&state, &headers)?;
+    let Some(sub) = state.db.wake_web_push_for_device(&me.id, &device_id)? else {
+        return Err(ApiError::bad_request(
+            "wake-only Web Push is not registered",
+        ));
+    };
+    let result = state.webpush.send_wake(&sub).await;
+    if result == crate::webpush::PushOutcome::Gone {
+        let _ = state.db.delete_web_push_by_endpoint(&sub.endpoint);
+    }
+    Ok(Json(
+        serde_json::json!({"sent": result == crate::webpush::PushOutcome::Delivered}),
+    ))
+}
+
 #[derive(Deserialize)]
 struct UnsubscribeQuery {
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    wake_only: bool,
 }
 
 /// Remove one subscription by id, or every subscription of this installation
@@ -7936,16 +7968,22 @@ async fn web_push_unsubscribe(
     Query(query): Query<UnsubscribeQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (me, _session, device_id) = require_auth_device(&state, &headers)?;
-    let deleted = match query
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
-        Some(id) => state.db.delete_web_push_subscription(id, &me.id)?,
-        None => {
-            state.db.delete_web_push_for_device(&device_id)?;
-            true
+    let deleted = if query.wake_only {
+        state
+            .db
+            .delete_wake_web_push_for_device(&me.id, &device_id)?
+    } else {
+        match query
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            Some(id) => state.db.delete_web_push_subscription(id, &me.id)?,
+            None => {
+                state.db.delete_web_push_for_device(&device_id)?;
+                true
+            }
         }
     };
     Ok(Json(serde_json::json!({ "deleted": deleted })))
@@ -7972,10 +8010,15 @@ fn push_web_offline(state: &Arc<AppState>, user_id: &str, kind: &str, chat_id: &
             p256dh: row.p256dh,
             auth: row.auth,
         };
-        let payload = crate::webpush::BlindPushPayload::blind(kind, chat_id);
+        let payload =
+            (!row.wake_only).then(|| crate::webpush::BlindPushPayload::blind(kind, chat_id));
         let state = state.clone();
         tokio::spawn(async move {
-            if state.webpush.send(&sub, &payload).await == crate::webpush::PushOutcome::Gone {
+            let result = match payload {
+                Some(payload) => state.webpush.send(&sub, &payload).await,
+                None => state.webpush.send_wake(&sub).await,
+            };
+            if result == crate::webpush::PushOutcome::Gone {
                 let _ = state.db.delete_web_push_by_endpoint(&sub.endpoint);
             }
         });
