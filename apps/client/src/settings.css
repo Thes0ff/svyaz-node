@@ -123,8 +123,10 @@
 .settings .settings-logout, .settings .danger-text { color: var(--danger); }
 .settings .profile-line { gap: 12px; }
 .settings .profile-line .profile-actions { margin: 0; flex-wrap: wrap; }
-.settings-content .profile-edit { display: grid; gap: 12px; }
-.settings-content .profile-edit label { display: grid; gap: 5px; }
+.settings-content .profile-edit { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.settings-content .profile-edit label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
+.settings-content .profile-edit-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+.settings-content .profile-edit-actions button.primary { justify-self: end; box-shadow: none; }
 .settings-content .session-list { max-height: 60vh; overflow-y: auto; }
 .settings-content .session-row { flex-wrap: wrap; }
 .settings-content .session-main { flex: 1 1 175px; }

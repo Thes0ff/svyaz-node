@@ -56,14 +56,6 @@ import {
 } from "./audio";
 import * as crypto from "./crypto";
 import { AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS, WebEngine } from "./engine";
-import {
-  disableWebPush,
-  enableWebPush,
-  resyncWebPush,
-  showWebTestNotification,
-  webPushDiagnostics,
-  webPushState,
-} from "./push";
 
 export let engine = new WebEngine();
 
@@ -791,17 +783,17 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       openExternal(str(args, "url"));
       return undefined;
     case "web_push_state":
-      return webPushState();
+      return (await import("./push")).webPushState();
     case "enable_web_push":
-      return enableWebPush();
+      return (await import("./push")).enableWebPush();
     case "disable_web_push":
-      return disableWebPush();
+      return (await import("./push")).disableWebPush();
     case "web_push_resync":
-      return resyncWebPush();
+      return (await import("./push")).resyncWebPush();
     case "web_push_diagnostics":
-      return webPushDiagnostics();
+      return (await import("./push")).webPushDiagnostics();
     case "web_push_test":
-      return showWebTestNotification();
+      return (await import("./push")).showWebTestNotification();
 
     // -- desktop-only no-ops -------------------------------------------------
     case "get_autostart_enabled":
