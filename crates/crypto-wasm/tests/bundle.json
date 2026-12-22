@@ -1,0 +1,19 @@
+{
+  "root": "nm/jCJAVU9WvlMuKlmwZXuplfOXcSX87XcpEzmZZkNo=",
+  "bundle": {
+    "cert": {
+      "address": { "node_id": "n", "identity_id": "id-71d7c6c73e0b260e", "device_id": "d", "generation": 1 },
+      "curve25519": "CLgfTLF3mkAztZKk3siKqx+w0g0wpFPEVDx0qTZNjhw",
+      "ed25519": "hkDLe/sxiRnk4/ADyKB3LoX1+Qjp92AhjE/MwimcilE",
+      "capabilities": ["olm1"],
+      "expires_at": 3,
+      "signature": "2f7pD+ePTt3IYGQL0dcxrbtlIn9JJACHjJ9XV0YqKjmKzaQAuh6w9aa+7YvAKUFMYhtGaOi/j9z3NbPXeLgcBw=="
+    },
+    "keys": [{
+      "key_id": "k",
+      "public": "P4tzndU+dNUCcvClHQ9VoeHEt8tOByDdMQpFO+8m8Uo",
+      "expires_at": 2,
+      "signature": "mbtum2F+oz/9X3V1gDeTbke3B/ZEBjOBi/FKJUMgci2y9gB6xsombC7nj7+Lrp6lqX5beKjprFD5MjpdQiY0CQ"
+    }]
+  }
+}

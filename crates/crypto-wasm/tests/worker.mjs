@@ -23,4 +23,9 @@ if (isMainThread) {
   assert.equal(typeof wasm.identity_generate, 'function');
   assert.equal(typeof wasm.ratchet_self_test, 'function');
   assert.equal(wasm.ratchet_self_test(), entropy);
+  const { root, bundle } = JSON.parse(await readFile(new URL('bundle.json', import.meta.url)));
+  assert.equal(wasm.ratchet_verify_bundle(root, JSON.stringify(bundle), 1n), true);
+  assert.equal(wasm.ratchet_verify_bundle(root, JSON.stringify(bundle), 2n), false);
+  bundle.keys[0].key_id = 'substituted';
+  assert.equal(wasm.ratchet_verify_bundle(root, JSON.stringify(bundle), 1n), false);
 }

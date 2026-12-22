@@ -7,6 +7,7 @@
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
+use crypto_core as messeger_crypto;
 use messeger_crypto::{
     b64_encode, decrypt_account_snapshot, decrypt_account_snapshot_with_recovery_key,
     decrypt_media, encrypt_account_snapshot, encrypt_account_snapshot_with_recovery_key,
@@ -20,6 +21,43 @@ use messeger_shared::{AccountSnapshotData, E2eEnvelope, MigrationCert};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroize;
+
+/// Worker startup probe. No key material crosses the JS boundary. A false
+/// result disables the new suite, never silently downgrades a protected chat.
+#[wasm_bindgen]
+pub fn ratchet_self_test() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut probe = [0; 32];
+        if getrandom04::fill(&mut probe).is_err() || getrandom::getrandom(&mut probe).is_err() {
+            return false;
+        }
+    }
+    messeger_crypto::ratchet::self_test()
+}
+
+/// Verify public material against a caller-pinned root. No private state is
+/// returned to JavaScript or accepted as part of this strict DTO.
+#[wasm_bindgen]
+pub fn ratchet_verify_bundle(root: &str, json: &str, now_ms: u64) -> bool {
+    root.len() == 44
+        && json.len() <= 65536
+        && serde_json::from_str::<messeger_shared::ratchet::KeyBundle>(json).is_ok_and(|bundle| {
+            bundle.keys.len() <= 50
+                && messeger_crypto::ratchet::verify_bundle(root, &bundle, now_ms).is_ok()
+        })
+}
+
+#[test]
+fn independent_ed25519_bundle_vector() {
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/bundle.json")).unwrap();
+    let root = vector["root"].as_str().unwrap();
+    let bundle = vector["bundle"].to_string();
+    assert!(ratchet_verify_bundle(root, &bundle, 1));
+    assert!(!ratchet_verify_bundle(root, &bundle, 2));
+    assert!(ratchet_self_test());
+}
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
@@ -364,7 +402,8 @@ pub fn decrypt_account_snapshot_with_recovery_json(
     file: &str,
     recovery_key: &str,
 ) -> Result<String, JsValue> {
-    let snapshot = decrypt_account_snapshot_with_recovery_key(file, recovery_key).map_err(js_err)?;
+    let snapshot =
+        decrypt_account_snapshot_with_recovery_key(file, recovery_key).map_err(js_err)?;
     serde_json::to_string(&snapshot).map_err(js_err)
 }
 
@@ -377,12 +416,8 @@ pub fn wrap_identity_for_recovery_with_root_json(
 ) -> Result<String, JsValue> {
     let mut secret = decode_secret32(secret_b64)?;
     let mut root = decode_secret32(root_secret_b64)?;
-    let wrapped = wrap_identity_for_recovery_with_root(
-        recovery_key,
-        device_id,
-        &secret,
-        Some(&root),
-    );
+    let wrapped =
+        wrap_identity_for_recovery_with_root(recovery_key, device_id, &secret, Some(&root));
     secret.zeroize();
     root.zeroize();
     wrapped.map_err(js_err)
