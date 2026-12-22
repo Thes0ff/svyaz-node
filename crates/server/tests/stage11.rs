@@ -114,6 +114,7 @@ async fn gone_push_service() -> (String, tokio::task::JoinHandle<()>) {
 fn prepare_push_env() {
     std::env::remove_var("MESSEGER_VAPID_DISABLE");
     std::env::set_var("MESSEGER_VAPID_ALLOW_HTTP", "1");
+    std::env::set_var("MESSEGER_VAPID_TEST_LOOPBACK", "1");
 }
 
 #[tokio::test]
@@ -148,9 +149,10 @@ async fn vapid_key_and_subscription_lifecycle_are_idor_safe() {
         .post(format!("{base}/api/push/web-subscribe"))
         .bearer_auth(&alice.token)
         .json(&WebPushSubscribeRequest {
-            endpoint: "https://push.example.test/sub".to_string(),
+            endpoint: "https://127.0.0.1/sub".to_string(),
             p256dh: "not-a-point".to_string(),
             auth: auth.clone(),
+            wake_only: false,
         })
         .send()
         .await
@@ -164,6 +166,7 @@ async fn vapid_key_and_subscription_lifecycle_are_idor_safe() {
             endpoint: "ftp://insecure.example.test/sub".to_string(),
             p256dh: p256dh.clone(),
             auth: auth.clone(),
+            wake_only: false,
         })
         .send()
         .await
@@ -175,7 +178,7 @@ async fn vapid_key_and_subscription_lifecycle_are_idor_safe() {
     );
 
     // -- subscribe ----------------------------------------------------------
-    let endpoint = "https://push.example.test/alice";
+    let endpoint = "https://127.0.0.1/alice";
     let resp = client
         .post(format!("{base}/api/push/web-subscribe"))
         .bearer_auth(&alice.token)
@@ -183,6 +186,7 @@ async fn vapid_key_and_subscription_lifecycle_are_idor_safe() {
             endpoint: endpoint.to_string(),
             p256dh: p256dh.clone(),
             auth: auth.clone(),
+            wake_only: false,
         })
         .send()
         .await
@@ -200,6 +204,7 @@ async fn vapid_key_and_subscription_lifecycle_are_idor_safe() {
             endpoint: endpoint.to_string(),
             p256dh,
             auth,
+            wake_only: false,
         })
         .send()
         .await
@@ -285,6 +290,7 @@ async fn dead_subscription_is_deleted_after_a_blind_push() {
             endpoint,
             p256dh,
             auth,
+            wake_only: false,
         })
         .send()
         .await

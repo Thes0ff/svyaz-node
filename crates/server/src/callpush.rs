@@ -221,6 +221,16 @@ async fn web_series(
                 p256dh: row.p256dh,
                 auth: row.auth,
             };
+            if row.wake_only {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let outcome = state.webpush.send_wake(&sub).await;
+                    if outcome == PushOutcome::Gone {
+                        let _ = state.db.delete_web_push_by_endpoint(&sub.endpoint);
+                    }
+                });
+                continue;
+            }
             let payload =
                 BlindPushPayload::call_incoming(&call_id, &chat_id, &caller, has_video, attempt);
             let state = state.clone();

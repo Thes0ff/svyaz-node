@@ -2160,6 +2160,9 @@ pub struct WebPushSubscribeRequest {
     pub p256dh: String,
     /// base64url 16-byte auth secret (`getKey("auth")`).
     pub auth: String,
+    /// Keep this browser endpoint only for opaque wake-up hints.
+    #[serde(default)]
+    pub wake_only: bool,
 }
 
 /// `GET /api/push/vapid-public-key`.
@@ -2169,6 +2172,9 @@ pub struct VapidPublicKeyResponse {
     pub public_key: String,
     /// `false` when the operator disabled Web Push on this server.
     pub enabled: bool,
+    /// The server supports opaque wake-only Web Push subscriptions.
+    #[serde(default)]
+    pub wake_only: bool,
 }
 
 /// `POST /api/push/web-subscribe`.

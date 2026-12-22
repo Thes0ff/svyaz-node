@@ -240,6 +240,7 @@ fn token_body(platform: &str, token: &str) -> PushTokenRequest {
 fn prepare_push_env() {
     std::env::remove_var("MESSEGER_VAPID_DISABLE");
     std::env::set_var("MESSEGER_VAPID_ALLOW_HTTP", "1");
+    std::env::set_var("MESSEGER_VAPID_TEST_LOOPBACK", "1");
 }
 
 #[tokio::test]
@@ -451,6 +452,7 @@ async fn call_web_push_series_is_urgent_and_stops_when_the_call_ends() {
             endpoint: format!("{push_base}/push/bob"),
             p256dh,
             auth,
+            wake_only: false,
         })
         .send()
         .await
@@ -500,6 +502,7 @@ async fn call_web_push_series_sends_three_urgent_pushes_when_nobody_answers() {
             endpoint: format!("{push_base}/push/bob"),
             p256dh,
             auth,
+            wake_only: false,
         })
         .send()
         .await

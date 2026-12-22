@@ -36,7 +36,10 @@ pub struct WebPushSubscription {
 /// say who is calling and has to be ready to render without a round trip.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlindPushPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u8>,
     pub kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub chat_id: String,
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub event_type: Option<String>,
@@ -55,9 +58,25 @@ pub struct BlindPushPayload {
 }
 
 impl BlindPushPayload {
+    pub fn wake() -> Self {
+        Self {
+            v: Some(1),
+            kind: "wake".into(),
+            chat_id: String::new(),
+            event_type: None,
+            call_id: None,
+            caller_name: None,
+            has_video: None,
+            title: None,
+            body: None,
+            tag: None,
+        }
+    }
+
     /// Blind payload for an ordinary event.
     pub fn blind(kind: &str, chat_id: &str) -> Self {
         Self {
+            v: None,
             kind: kind.to_string(),
             chat_id: chat_id.to_string(),
             event_type: None,
@@ -85,6 +104,7 @@ impl BlindPushPayload {
             "📞 Входящий звонок"
         };
         Self {
+            v: None,
             kind: "call".to_string(),
             chat_id: chat_id.to_string(),
             event_type: Some("call_incoming".to_string()),
@@ -221,7 +241,6 @@ pub struct WebPush {
     keys: Option<VapidKeys>,
     subject: String,
     allow_insecure: bool,
-    client: reqwest::Client,
     key_path: PathBuf,
 }
 
@@ -239,7 +258,6 @@ impl WebPush {
                 keys: None,
                 subject: String::new(),
                 allow_insecure: false,
-                client: build_client(),
                 key_path: path,
             });
         }
@@ -266,7 +284,6 @@ impl WebPush {
             keys: Some(keys),
             subject,
             allow_insecure,
-            client: build_client(),
             key_path: path,
         })
     }
@@ -292,6 +309,43 @@ impl WebPush {
         }
     }
 
+    /// Resolve once before persistence and reject every non-public answer.
+    pub async fn endpoint_dns_allowed(&self, endpoint: &str) -> bool {
+        let Ok(url) = reqwest::Url::parse(endpoint) else {
+            return false;
+        };
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addresses = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            vec![std::net::SocketAddr::new(ip, port)]
+        } else {
+            let Ok(result) = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::lookup_host((host, port)),
+            )
+            .await
+            else {
+                return false;
+            };
+            let Ok(addresses) = result else {
+                return false;
+            };
+            addresses.collect::<Vec<_>>()
+        };
+        !addresses.is_empty()
+            && (addresses.iter().all(|a| public_ip(a.ip()))
+                || (cfg!(debug_assertions)
+                    && std::env::var("MESSEGER_VAPID_TEST_LOOPBACK")
+                        .ok()
+                        .as_deref()
+                        == Some("1")
+                    && addresses
+                        .iter()
+                        .all(|a| a.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))))
+    }
+
     /// Encrypt and POST one payload with the default (message) options.
     pub async fn send(&self, sub: &WebPushSubscription, payload: &BlindPushPayload) -> PushOutcome {
         self.send_with(sub, payload, SendOptions::MESSAGE).await
@@ -307,7 +361,21 @@ impl WebPush {
         payload: &BlindPushPayload,
         options: SendOptions,
     ) -> PushOutcome {
-        let host = endpoint_host(&sub.endpoint);
+        self.send_payload_with(sub, payload, options).await
+    }
+
+    pub async fn send_wake(&self, sub: &WebPushSubscription) -> PushOutcome {
+        let payload = BlindPushPayload::wake();
+        self.send_payload_with(sub, &payload, SendOptions::CALL)
+            .await
+    }
+
+    async fn send_payload_with(
+        &self,
+        sub: &WebPushSubscription,
+        payload: &BlindPushPayload,
+        options: SendOptions,
+    ) -> PushOutcome {
         let Some(keys) = &self.keys else {
             warn!("[webpush] skipped: VAPID is disabled");
             return PushOutcome::Failed;
@@ -316,24 +384,63 @@ impl WebPush {
             return PushOutcome::Failed;
         };
         let Ok(body) = encrypt_payload(&sub.p256dh, &sub.auth, &plaintext) else {
-            warn!(
-                "[webpush] sub={} host={host}: corrupt key material, dropping",
-                sub.id
-            );
+            warn!("[webpush] sub={} corrupt key material, dropping", sub.id);
             return PushOutcome::Gone;
         };
         let auth = match keys.authorization(&sub.endpoint, &self.subject) {
             Ok(auth) => auth,
-            Err(e) => {
-                warn!(
-                    "[webpush] sub={} host={host}: VAPID header failed: {e}",
-                    sub.id
-                );
+            Err(_) => {
+                warn!("[webpush] sub={} VAPID header failed", sub.id);
                 return PushOutcome::Failed;
             }
         };
-        let request = self
-            .client
+        let Ok(url) = reqwest::Url::parse(&sub.endpoint) else {
+            return PushOutcome::Failed;
+        };
+        let Some(host) = url.host_str() else {
+            return PushOutcome::Failed;
+        };
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addresses: Vec<_> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            vec![std::net::SocketAddr::new(ip, port)]
+        } else {
+            let Ok(result) = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::lookup_host((host, port)),
+            )
+            .await
+            else {
+                return PushOutcome::Failed;
+            };
+            let Ok(addresses) = result else {
+                return PushOutcome::Failed;
+            };
+            addresses.collect()
+        };
+        let test_loopback = cfg!(debug_assertions)
+            && std::env::var("MESSEGER_VAPID_TEST_LOOPBACK")
+                .ok()
+                .as_deref()
+                == Some("1")
+            && addresses
+                .iter()
+                .all(|a| a.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        if addresses.is_empty() || (!test_loopback && addresses.iter().any(|a| !public_ip(a.ip())))
+        {
+            warn!("[webpush] endpoint DNS rejected");
+            return PushOutcome::Failed;
+        }
+        let client = match reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(host, &addresses)
+            .timeout(Duration::from_secs(8))
+            .build()
+        {
+            Ok(client) => client,
+            Err(_) => return PushOutcome::Failed,
+        };
+        let request = client
             .post(&sub.endpoint)
             .header(reqwest::header::AUTHORIZATION, auth)
             .header(reqwest::header::CONTENT_ENCODING, "aes128gcm")
@@ -348,50 +455,62 @@ impl WebPush {
                 let status = resp.status();
                 if status.is_success() {
                     info!(
-                        "[webpush] sub={} host={host} kind={} status={}",
+                        "[webpush] sub={} kind={} status={}",
                         sub.id,
                         payload.kind,
                         status.as_u16()
                     );
                     return PushOutcome::Delivered;
                 }
-                let reason: String = resp
-                    .text()
-                    .await
-                    .unwrap_or_default()
-                    .chars()
-                    .take(240)
-                    .collect();
                 if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
                     info!(
-                        "[webpush] sub={} host={host} status={} — subscription is gone, removing",
+                        "[webpush] sub={} status={} — subscription is gone, removing",
                         sub.id,
                         status.as_u16()
                     );
                     PushOutcome::Gone
                 } else {
-                    warn!(
-                        "[webpush] sub={} host={host} status={} reason={reason}",
-                        sub.id,
-                        status.as_u16()
-                    );
+                    warn!("[webpush] sub={} status={}", sub.id, status.as_u16());
                     PushOutcome::Failed
                 }
             }
-            Err(e) => {
-                warn!("[webpush] sub={} host={host} request failed: {e}", sub.id);
+            Err(_) => {
+                warn!("[webpush] sub={} request failed", sub.id);
                 PushOutcome::Failed
             }
         }
     }
 }
 
-fn endpoint_host(endpoint: &str) -> String {
-    reqwest::Url::parse(endpoint)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_else(|| "?".to_string())
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, _c, _d] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || a == 0
+                || a == 10
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || (a == 192 && b == 0)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 224)
+        }
+        std::net::IpAddr::V6(ip) => {
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local())
+        }
+    }
 }
+
 /// Parse the two base64url blobs a browser hands us. Rejecting malformed key
 /// material at subscribe time keeps the sender from failing on every push.
 pub fn valid_subscription_keys(p256dh: &str, auth: &str) -> bool {
@@ -422,13 +541,6 @@ pub fn sample_subscription_keys(seed: u8) -> (String, String) {
     let point = secret.public_key().to_uncompressed_point();
     let auth = Sha256::digest([seed.wrapping_add(77)])[..16].to_vec();
     (B64URL.encode(point), B64URL.encode(auth))
-}
-
-fn build_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .build()
-        .unwrap_or_default()
 }
 
 fn decode_private_key(raw: &str) -> Result<Vec<u8>> {
@@ -538,7 +650,6 @@ mod tests {
             keys: None,
             subject: String::new(),
             allow_insecure,
-            client: build_client(),
             key_path: PathBuf::new(),
         };
         let strict = make(false);
@@ -556,6 +667,31 @@ mod tests {
         let public = PublicKey::from_sec1_bytes(&B64URL.decode(point).unwrap()).unwrap();
         let compressed = B64URL.encode(public.to_compressed_point());
         assert!(!valid_subscription_keys(&compressed, &auth));
+    }
+
+    #[test]
+    fn wake_payload_has_only_version_and_kind() {
+        let value = serde_json::to_value(BlindPushPayload::wake()).unwrap();
+        assert_eq!(value, serde_json::json!({"v": 1, "kind": "wake"}));
+    }
+
+    #[test]
+    fn public_ip_filter_rejects_ssrf_ranges() {
+        for value in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.20.1.2",
+            "192.168.1.2",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            assert!(!public_ip(value.parse().unwrap()), "{value}");
+        }
+        assert!(public_ip("1.1.1.1".parse().unwrap()));
+        assert!(public_ip("2606:4700:4700::1111".parse().unwrap()));
     }
 
     #[test]
