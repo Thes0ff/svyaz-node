@@ -3,6 +3,7 @@
 //! Android wake-only subscriptions receive a versioned marker even for calls.
 //! Browser subscriptions retain their existing message and call formats.
 
+use crate::db::Db;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use anyhow::{Context, Result};
@@ -16,11 +17,9 @@ use p256::{PublicKey, SecretKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 /// One stored subscription of a web device.
@@ -40,6 +39,8 @@ pub struct BlindPushPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v: Option<u8>,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<i64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub chat_id: String,
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
@@ -71,6 +72,7 @@ impl BlindPushPayload {
         Self {
             v: None,
             kind: kind.to_string(),
+            ts: None,
             chat_id: chat_id.to_string(),
             event_type: None,
             call_id: None,
@@ -99,6 +101,7 @@ impl BlindPushPayload {
         Self {
             v: None,
             kind: "call".to_string(),
+            ts: None,
             chat_id: chat_id.to_string(),
             event_type: Some("call_incoming".to_string()),
             call_id: Some(call_id.to_string()),
@@ -108,6 +111,30 @@ impl BlindPushPayload {
             body: Some(format!("От {caller_name} — нажмите, чтобы ответить")),
             tag: Some(format!("call-{call_id}-{attempt}")),
         }
+    }
+}
+
+pub enum WakeKind {
+    Message,
+    Call,
+    Probe,
+}
+
+impl WakeKind {
+    fn delivery(self, ts: i64) -> (BlindPushPayload, SendOptions) {
+        let (kind, options) = match self {
+            Self::Message => ("message", SendOptions::MESSAGE),
+            Self::Call => ("call", SendOptions::CALL),
+            Self::Probe => return (BlindPushPayload::wake(), SendOptions::MESSAGE),
+        };
+        (
+            BlindPushPayload {
+                kind: kind.into(),
+                ts: Some(ts),
+                ..BlindPushPayload::wake()
+            },
+            options,
+        )
     }
 }
 
@@ -231,7 +258,6 @@ fn endpoint_origin(endpoint: &str) -> Result<String> {
 
 /// Web Push dispatcher. Disabled only when the operator explicitly disables it.
 pub struct WebPush {
-    cooldowns: Mutex<HashMap<[u8; 32], Instant>>,
     keys: Option<VapidKeys>,
     subject: String,
     allow_insecure: bool,
@@ -249,7 +275,6 @@ impl WebPush {
             .unwrap_or(false);
         if disabled {
             return Ok(Self {
-                cooldowns: Mutex::default(),
                 keys: None,
                 subject: String::new(),
                 allow_insecure: false,
@@ -276,7 +301,6 @@ impl WebPush {
             .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
             .unwrap_or(false);
         Ok(Self {
-            cooldowns: Mutex::default(),
             keys: Some(keys),
             subject,
             allow_insecure,
@@ -367,17 +391,19 @@ impl WebPush {
         self.resolve(endpoint).await.is_some()
     }
 
-    /// Encrypt and POST one payload with the default (message) options.
-    pub async fn send(&self, sub: &WebPushSubscription, payload: &BlindPushPayload) -> PushOutcome {
-        self.send_with(sub, payload, SendOptions::MESSAGE).await
-    }
-
-    pub async fn send_wake(&self, sub: &WebPushSubscription) -> PushOutcome {
-        self.send(sub, &BlindPushPayload::wake()).await
+    pub async fn send_wake(
+        &self,
+        db: &Db,
+        sub: &WebPushSubscription,
+        kind: WakeKind,
+    ) -> PushOutcome {
+        let (payload, options) = kind.delivery(messeger_shared::now_ms() / 1000);
+        self.send_with(db, sub, &payload, options).await
     }
 
     pub async fn send_with(
         &self,
+        db: &Db,
         sub: &WebPushSubscription,
         payload: &BlindPushPayload,
         options: SendOptions,
@@ -386,23 +412,19 @@ impl WebPush {
             warn!("[webpush] skipped: VAPID is disabled");
             return PushOutcome::Failed;
         };
-        let key: [u8; 32] = Sha256::digest(sub.endpoint.as_bytes()).into();
-        if self
-            .cooldowns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .is_some_and(|until| *until > Instant::now())
-        {
+        if !db.web_push_ready(&sub.id).unwrap_or(false) {
             return PushOutcome::Failed;
         }
         let Some((url, addresses)) = self.resolve(&sub.endpoint).await else {
             warn!("[webpush] sub={} endpoint rejected", sub.id);
             return PushOutcome::Failed;
         };
-        let Ok(plaintext) = serde_json::to_vec(payload) else {
+        let Ok(mut plaintext) = serde_json::to_vec(payload) else {
             return PushOutcome::Failed;
         };
+        if payload.v == Some(1) && plaintext.len() < 64 {
+            plaintext.resize(64, b' ');
+        }
         let Ok(body) = encrypt_payload(&sub.p256dh, &sub.auth, &plaintext) else {
             warn!("[webpush] sub={} corrupt key material, dropping", sub.id);
             return PushOutcome::Gone;
@@ -440,11 +462,12 @@ impl WebPush {
                 let status = resp.status();
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     let delay = retry_delay(resp.headers());
-                    let now = Instant::now();
-                    let mut cooldowns = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-                    cooldowns.retain(|_, until| *until > now);
-                    let until = cooldowns.entry(key).or_insert(now);
-                    *until = (*until).max(now + delay);
+                    if db
+                        .update_web_push_retry(&sub.id, Some(delay.as_secs()))
+                        .is_err()
+                    {
+                        warn!("[webpush] sub={} cannot persist cooldown", sub.id);
+                    }
                     warn!(
                         "[webpush] sub={} status=429 retry_after={}s",
                         sub.id,
@@ -453,6 +476,9 @@ impl WebPush {
                     return PushOutcome::Failed;
                 }
                 if status.is_success() {
+                    if db.update_web_push_retry(&sub.id, None).is_err() {
+                        warn!("[webpush] sub={} cannot clear cooldown", sub.id);
+                    }
                     info!(
                         "[webpush] sub={} kind={} status={}",
                         sub.id,
@@ -663,7 +689,6 @@ mod tests {
     #[test]
     fn plain_http_endpoints_are_rejected_unless_explicitly_allowed() {
         let make = |allow_insecure: bool| WebPush {
-            cooldowns: Mutex::default(),
             keys: None,
             subject: String::new(),
             allow_insecure,
@@ -698,6 +723,22 @@ mod tests {
         let public = PublicKey::from_sec1_bytes(&B64URL.decode(point).unwrap()).unwrap();
         let compressed = B64URL.encode(public.to_compressed_point());
         assert!(!valid_subscription_keys(&compressed, &auth));
+    }
+
+    #[test]
+    fn wake_events_have_only_kind_version_and_unix_seconds_with_matching_headers() {
+        for (event, kind, ttl) in [
+            (WakeKind::Message, "message", 3600),
+            (WakeKind::Call, "call", 45),
+        ] {
+            let (payload, options) = event.delivery(1_800_000_000);
+            assert_eq!(
+                serde_json::to_value(payload).unwrap(),
+                serde_json::json!({"v":1,"kind":kind,"ts":1_800_000_000})
+            );
+            assert_eq!(options.ttl_secs, ttl);
+            assert_eq!(options.urgency, "high");
+        }
     }
 
     #[test]

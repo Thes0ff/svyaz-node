@@ -660,6 +660,12 @@ impl Db {
             "wake_only",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        ensure_column(
+            &conn,
+            "web_push_subscriptions",
+            "retry_after_until",
+            "INTEGER",
+        )?;
         // Stage 10: TOTP 2FA, short-lived login challenges, administrator-issued
         // one-time recovery codes and the optional identity escrow. All tables
         // are new, so their indexes are safe to create in the same batch.
@@ -4132,6 +4138,29 @@ impl Db {
         )?;
         tx.commit()?;
         Ok(id)
+    }
+
+    pub(crate) fn web_push_ready(&self, id: &str) -> DbResult<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM web_push_subscriptions WHERE id = ?1
+             AND (retry_after_until IS NULL OR retry_after_until <= ?2))",
+            params![id, now_ms()],
+            |r| r.get(0),
+        )?)
+    }
+
+    // Unix milliseconds. Concurrent 429s may only extend the pause; an older
+    // in-flight success must not clear a still-active deadline.
+    pub(crate) fn update_web_push_retry(&self, id: &str, delay_secs: Option<u64>) -> DbResult<()> {
+        let now = now_ms();
+        let until = delay_secs.map(|seconds| now + seconds as i64 * 1000);
+        self.conn().execute(
+            "UPDATE web_push_subscriptions SET retry_after_until = ?2 WHERE id = ?1
+             AND ((?2 IS NULL AND retry_after_until <= ?3)
+               OR (?2 IS NOT NULL AND COALESCE(retry_after_until, 0) < ?2))",
+            params![id, until, now],
+        )?;
+        Ok(())
     }
 
     /// Remove one subscription owned by `user_id`. A foreign id is reported as

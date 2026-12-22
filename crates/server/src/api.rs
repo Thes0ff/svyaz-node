@@ -7942,7 +7942,10 @@ async fn web_push_test(
             "wake-only Web Push is not registered",
         ));
     };
-    let result = state.webpush.send_wake(&sub).await;
+    let result = state
+        .webpush
+        .send_wake(&state.db, &sub, crate::webpush::WakeKind::Probe)
+        .await;
     if result == crate::webpush::PushOutcome::Gone {
         let _ = state.db.delete_web_push_by_endpoint(&sub.endpoint);
     }
@@ -8015,8 +8018,23 @@ fn push_web_offline(state: &Arc<AppState>, user_id: &str, kind: &str, chat_id: &
         let state = state.clone();
         tokio::spawn(async move {
             let result = match payload {
-                Some(payload) => state.webpush.send(&sub, &payload).await,
-                None => state.webpush.send_wake(&sub).await,
+                Some(payload) => {
+                    state
+                        .webpush
+                        .send_with(
+                            &state.db,
+                            &sub,
+                            &payload,
+                            crate::webpush::SendOptions::MESSAGE,
+                        )
+                        .await
+                }
+                None => {
+                    state
+                        .webpush
+                        .send_wake(&state.db, &sub, crate::webpush::WakeKind::Message)
+                        .await
+                }
             };
             if result == crate::webpush::PushOutcome::Gone {
                 let _ = state.db.delete_web_push_by_endpoint(&sub.endpoint);

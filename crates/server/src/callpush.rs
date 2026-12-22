@@ -226,7 +226,7 @@ async fn web_series(
                 tokio::spawn(async move {
                     let outcome = state
                         .webpush
-                        .send_with(&sub, &BlindPushPayload::wake(), SendOptions::CALL)
+                        .send_wake(&state.db, &sub, crate::webpush::WakeKind::Call)
                         .await;
                     if outcome == PushOutcome::Gone {
                         let _ = state.db.delete_web_push_by_endpoint(&sub.endpoint);
@@ -240,7 +240,7 @@ async fn web_series(
             tokio::spawn(async move {
                 let outcome = state
                     .webpush
-                    .send_with(&sub, &payload, SendOptions::CALL)
+                    .send_with(&state.db, &sub, &payload, SendOptions::CALL)
                     .await;
                 if outcome == PushOutcome::Gone {
                     let _ = state.db.delete_web_push_by_endpoint(&sub.endpoint);

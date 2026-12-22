@@ -263,6 +263,7 @@ async fn unified_push_probe_checks_headers_cooldown_and_stale_endpoints() {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let limited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let app = Router::new().route(
         "/{status}",
         post(
@@ -270,6 +271,12 @@ async fn unified_push_probe_checks_headers_cooldown_and_stale_endpoints() {
                   headers: HeaderMap,
                   body: Bytes| async move {
                 tx.send((headers, body)).await.unwrap();
+                let status =
+                    if status == 429 && limited.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        201
+                    } else {
+                        status
+                    };
                 (
                     StatusCode::from_u16(status).unwrap(),
                     [("Retry-After", "60"), ("Location", "/201")],
@@ -321,6 +328,37 @@ async fn unified_push_probe_checks_headers_cooldown_and_stale_endpoints() {
         assert!((1..=4096).contains(&body.len()));
         if status == 429 {
             probe(&alice.token).send().await.unwrap();
+            assert!(rx.try_recv().is_err());
+            let (reopened, server, _) = start(default_test_config(dir.clone())).await;
+            let retry = || {
+                client
+                    .post(format!("{reopened}/api/push/test"))
+                    .bearer_auth(&alice.token)
+            };
+            let result: serde_json::Value = retry().send().await.unwrap().json().await.unwrap();
+            assert_eq!(result["sent"], false);
+            assert!(rx.try_recv().is_err(), "POST during persisted cooldown");
+            let db = rusqlite::Connection::open(dir.join("server.db")).unwrap();
+            let deadline = || {
+                db.query_row(
+                    "SELECT retry_after_until FROM web_push_subscriptions",
+                    [],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .unwrap()
+            };
+            let now = messeger_shared::now_ms();
+            assert!((now + 1..=now + 60_000).contains(&deadline().unwrap()));
+            db.execute(
+                "UPDATE web_push_subscriptions SET retry_after_until = 1",
+                [],
+            )
+            .unwrap();
+            let result: serde_json::Value = retry().send().await.unwrap().json().await.unwrap();
+            assert_eq!(result["sent"], true);
+            rx.try_recv().unwrap();
+            assert_eq!(deadline(), None);
+            server.abort();
         }
         assert!(
             rx.try_recv().is_err(),
