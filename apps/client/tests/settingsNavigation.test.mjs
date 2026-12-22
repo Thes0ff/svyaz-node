@@ -9,6 +9,15 @@ test('category and search visibility follow role and platform', () => {
   assert.deepEqual(settingsResults('UPnP', false, true), []);
 });
 
+test('Windows launch settings and admin subviews open directly', () => {
+  assert.deepEqual(settingsResults('трей', true, true, false), []);
+  assert.equal(settingsResults('трей', true, false, true)[0].page, 'window');
+  for (const [query, pane] of [['приглашение','invites'], ['аудит','journal'], ['участники','users'], ['обращения','feedback']]) {
+    assert.equal(settingsResults(query, true, true)[0].pane, pane);
+    assert.deepEqual(settingsResults(query, true, false), []);
+  }
+});
+
 test('search resolves parameters to their category and nested view', () => {
   for (const [query, category, page] of [
     ['пароль','security','password'], [' ПИН ','security','pin'], ['кэш','storage'],
