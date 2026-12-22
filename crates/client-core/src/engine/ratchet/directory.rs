@@ -24,6 +24,8 @@ const PINS_KIND: &str = "directory";
 const PINS_ID: &str = "tofu";
 const PENDING_KIND: &str = "directory";
 const PENDING_ID: &str = "publication";
+const LOCAL_CERT_ID: &str = "local-certificate";
+const POOL_PATH: &str = "/api/e2ee/pool";
 const CERT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const OTK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -64,13 +66,6 @@ pub enum TrustDecision {
     Existing,
 }
 
-/// Store the vodozemac JSON pickle in the Vault's `account/self` slot. The
-/// caller must obtain this pickle from the current `Account` and must not
-/// persist it in the regular client database outside the Vault.
-pub fn store_account_pickle(vault: &Vault, db: &ClientDb, pickle: &AccountPickle) -> Result<()> {
-    vault.write(db, |state| state.put(ACCOUNT_KIND, ACCOUNT_ID, pickle))
-}
-
 /// Load the `account/self` pickle from the already-unlocked Vault.
 pub fn load_account(vault: &Vault, db: &ClientDb) -> Result<Account> {
     vault.write(db, |state| {
@@ -79,6 +74,53 @@ pub fn load_account(vault: &Vault, db: &ClientDb) -> Result<Account> {
             .ok_or_else(|| anyhow!("ratchet account is not initialized"))?;
         Ok(Account::from_pickle(pickle))
     })
+}
+
+/// Create and persist the local Olm account once. Subsequent calls leave the
+/// existing pickle byte-for-byte untouched.
+pub fn initialize_account(vault: &Vault, db: &ClientDb) -> Result<bool> {
+    vault.write(db, |state| {
+        if state
+            .get::<AccountPickle>(ACCOUNT_KIND, ACCOUNT_ID)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let account = Account::new();
+        state.put(ACCOUNT_KIND, ACCOUNT_ID, &account.pickle())?;
+        Ok(true)
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolStatus {
+    available: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishAck {
+    stored: bool,
+    key_count: usize,
+    public_keys: Vec<String>,
+}
+
+/// Fetch the server's currently available OTK count. The count is only a
+/// replenishment hint; the server remains authoritative at PUT/claim time.
+pub async fn available_one_time_keys(
+    http: &HttpClient,
+    base_url: &str,
+    token: &str,
+) -> Result<usize> {
+    let response: PoolStatus = http
+        .get(endpoint(base_url, POOL_PATH))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    Ok(response.available)
 }
 
 /// Verify an identity-root-signed node capability document.
@@ -317,32 +359,54 @@ pub async fn publish_account(
     root: &messeger_crypto::IdentityRootKey,
     address: DeviceAddress,
     now_ms: u64,
-    server_available_otks: usize,
 ) -> Result<bool> {
+    let server_available_otks = available_one_time_keys(http, base_url, token).await?;
     let staged = vault.write(db, |state| {
-        let pickle = state
-            .get::<AccountPickle>(ACCOUNT_KIND, ACCOUNT_ID)?
-            .ok_or_else(|| anyhow!("ratchet account is not initialized"))?;
-        let mut account = Account::from_pickle(pickle);
-        let pending = state.get::<PendingPublication>(PENDING_KIND, PENDING_ID)?;
-        let pending = match pending {
-            Some(pending) if pending.cert.address == address => pending,
-            _ => {
-                let cert_expiry = now_ms.saturating_add(CERT_TTL_MS);
+        // First account creation and first pickle write are in one Vault
+        // transaction. Existing pickles are never replaced through an API.
+        let mut account = match state.get::<AccountPickle>(ACCOUNT_KIND, ACCOUNT_ID)? {
+            Some(pickle) => Account::from_pickle(pickle),
+            None => Account::new(),
+        };
+        let cert = match state.get::<DeviceCertificate>(PENDING_KIND, LOCAL_CERT_ID)? {
+            Some(cert) => {
+                if cert.address != address {
+                    anyhow::bail!(
+                        "local certificate generation changed; a new ratchet account is required"
+                    );
+                }
+                if cert.expires_at <= now_ms {
+                    anyhow::bail!("local certificate expired; a new device generation is required");
+                }
+                cert
+            }
+            None => {
                 let cert = messeger_crypto::ratchet::certify(
                     &account,
                     root,
                     address.clone(),
-                    cert_expiry,
+                    now_ms.saturating_add(CERT_TTL_MS),
                 )?;
+                state.put(PENDING_KIND, LOCAL_CERT_ID, &cert)?;
+                cert
+            }
+        };
+        let pending = state.get::<PendingPublication>(PENDING_KIND, PENDING_ID)?;
+        let pending = match pending {
+            Some(pending) if pending.cert == cert => pending,
+            Some(_) => anyhow::bail!("pending OTK batch belongs to another device certificate"),
+            _ => {
                 let pending = PendingPublication {
-                    cert,
+                    cert: cert.clone(),
                     otk_expires_at: now_ms.saturating_add(OTK_TTL_MS),
                 };
                 state.put(PENDING_KIND, PENDING_ID, &pending)?;
                 pending
             }
         };
+        if pending.otk_expires_at <= now_ms {
+            anyhow::bail!("pending OTK batch expired; a new device generation is required");
+        }
         let bundle = messeger_crypto::ratchet::publication(
             &mut account,
             &pending.cert,
@@ -355,7 +419,7 @@ pub async fn publish_account(
     })?;
     let (bundle, batch) = staged;
     let Some(batch) = batch else { return Ok(false) };
-    let ack: serde_json::Value = http
+    let ack: PublishAck = http
         .put(endpoint(base_url, "/api/e2ee/bundle"))
         .bearer_auth(token)
         .json(&bundle)
@@ -363,21 +427,12 @@ pub async fn publish_account(
         .await?
         .json()
         .await?;
-    if ack.get("stored").and_then(serde_json::Value::as_bool) != Some(true) {
+    if !ack.stored {
         bail!("server did not acknowledge the OTK publication");
     }
-    let acknowledged = ack
-        .get("public_keys")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| anyhow!("server OTK acknowledgement has no public_keys"))?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| anyhow!("invalid public key in OTK acknowledgement"))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    if ack.key_count != ack.public_keys.len() {
+        bail!("server OTK acknowledgement count does not match its public_keys list");
+    }
     let updated = vault.write(db, |state| {
         let pickle = state
             .get::<AccountPickle>(ACCOUNT_KIND, ACCOUNT_ID)?
@@ -386,7 +441,7 @@ pub async fn publish_account(
         let ok = messeger_crypto::ratchet::acknowledge_one_time_key_batch(
             &mut account,
             &batch,
-            &acknowledged,
+            &ack.public_keys,
         );
         if ok {
             state.put(ACCOUNT_KIND, ACCOUNT_ID, &account.pickle())?;
@@ -468,5 +523,19 @@ mod tests {
         assert!(constant_time_eq(b"same", b"same"));
         assert!(!constant_time_eq(b"same", b"diff"));
         assert!(!constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn pool_and_put_ack_match_server_wire_shapes() -> Result<()> {
+        let pool: PoolStatus = serde_json::from_str(r#"{"available":7}"#)?;
+        assert_eq!(pool.available, 7);
+
+        let ack: PublishAck =
+            serde_json::from_str(r#"{"stored":true,"key_count":1,"public_keys":["key"]}"#)?;
+        assert!(ack.stored);
+        assert_eq!(ack.key_count, 1);
+        assert_eq!(ack.public_keys, vec!["key".to_owned()]);
+        assert!(serde_json::from_str::<PublishAck>(r#"{"stored":true,"key_count":1}"#).is_err());
+        Ok(())
     }
 }
