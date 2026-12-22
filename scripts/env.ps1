@@ -72,6 +72,35 @@ foreach ($dir in @($env:CARGO_HOME, $env:CARGO_TARGET_DIR, $env:RUSTUP_HOME, $en
 
 $env:PATH = "$env:CARGO_HOME\bin;$env:PNPM_HOME;$env:ANDROID_HOME\platform-tools;$env:PATH"
 
+# Keep CI's JDK 21+ intact. Inspect release metadata without running candidates.
+if ($env:OS -eq 'Windows_NT') {
+    & {
+        function Get-JdkMajor([string]$dir) {
+            if (!$dir -or !(Test-Path -LiteralPath "$dir\bin\javac.exe") -or
+                !(Test-Path -LiteralPath "$dir\bin\java.exe")) { return 0 }
+            $release = Get-Content -LiteralPath "$dir\release" -Raw -ErrorAction SilentlyContinue
+            if ($release -match '(?m)^JAVA_VERSION="(\d+)') { return [int]$Matches[1] }
+            return 0
+        }
+
+        if ((Get-JdkMajor $env:JAVA_HOME) -lt 21) {
+            $roots = @('Eclipse Adoptium', 'Java', 'Microsoft', 'Zulu', 'Amazon Corretto') |
+                ForEach-Object { Join-Path $env:ProgramFiles $_ }
+            $roots += "$env:USERPROFILE\.jdks"
+            $candidates = @(Get-ChildItem -LiteralPath $roots -Directory -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending | ForEach-Object FullName)
+            $candidates += "$env:ProgramFiles\Android\Android Studio\jbr"
+            $jdk = $candidates | Where-Object { (Get-JdkMajor $_) -eq 21 } | Select-Object -First 1
+            if (!$jdk) {
+                Write-Warning 'JDK 21 not found. Install JDK 21 or set JAVA_HOME before running Gradle.'
+                return
+            }
+            $env:JAVA_HOME = $jdk
+        }
+        $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
+    }
+}
+
 function Show-MessegerEnv {
     Write-Host "repo        : $Root"
     Write-Host "CARGO_HOME  : $env:CARGO_HOME"

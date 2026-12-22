@@ -24,7 +24,47 @@ import org.unifiedpush.android.connector.data.PushEndpoint
 import org.unifiedpush.android.connector.data.PushMessage
 
 private const val WAKE_ID = 7321
+private const val CALL_WAKE_ID = 7322
+private const val RECENT_WAKE_ID = 7323
 private const val CHANNEL_ID = "svyaz-wake"
+private const val CALL_CHANNEL = "svyaz-wake-call"
+private const val RECENT_CHANNEL = "svyaz-wake-recent"
+
+private enum class WakeNotice(val channel: String, val label: String, val importance: Int, val text: String) {
+    GENERAL(CHANNEL_ID, "Фоновые уведомления", NotificationManager.IMPORTANCE_DEFAULT,
+        "Новое событие — откройте приложение"),
+    MESSAGE(CHANNEL_ID, "Фоновые уведомления", NotificationManager.IMPORTANCE_DEFAULT,
+        "Новое сообщение — откройте, чтобы расшифровать"),
+    CALL(CALL_CHANNEL, "Входящие звонки", NotificationManager.IMPORTANCE_HIGH,
+        "Входящий звонок — откройте приложение"),
+    RECENT(RECENT_CHANNEL, "Недавние звонки", NotificationManager.IMPORTANCE_LOW,
+        "Пропущенный или недавний звонок — откройте приложение")
+}
+
+private fun wakeNotice(content: ByteArray, now: Long): WakeNotice {
+    val payload = runCatching { JSONObject(content.decodeToString()) }.getOrNull()
+    if (payload == null || payload.optInt("v") != 1) return WakeNotice.GENERAL
+    return when (payload.optString("kind")) {
+        "message" -> WakeNotice.MESSAGE
+        "call" -> {
+            val ts = payload.optLong("ts", -1L)
+            when {
+                ts < 0 -> WakeNotice.GENERAL
+                ts < now - 90 -> WakeNotice.RECENT
+                else -> WakeNotice.CALL
+            }
+        }
+        else -> WakeNotice.GENERAL
+    }
+}
+
+private fun Context.clearWakeNotifications() {
+    val manager = getSystemService(NotificationManager::class.java)
+    manager.cancel(WAKE_ID)
+    manager.cancel(CALL_WAKE_ID)
+    manager.cancel(RECENT_WAKE_ID)
+}
+
 private fun Context.pushPrefs() = getSharedPreferences("unified_push", Context.MODE_PRIVATE)
 private var bridge = WeakReference<UnifiedPushPlugin>(null)
 
@@ -58,20 +98,27 @@ class PushServiceImpl : PushService() {
     }
 
     override fun onMessage(message: PushMessage, instance: String) {
-        if (!current(instance) || !message.decrypted || message.content.size !in 1..4096) return
-        val payload = runCatching { JSONObject(message.content.decodeToString()) }.getOrNull() ?: return
-        if (payload.optInt("v") != 1 || payload.optString("kind") != "wake") return
+        if (!current(instance) || message.content.size > 4096) return
+        if (!message.decrypted && message.content.isNotEmpty()) return
+        val notice = wakeNotice(message.content, System.currentTimeMillis() / 1000)
         bridge.get()?.signal("wake")
         runCatching {
             val manager = getSystemService(NotificationManager::class.java)
             if (!manager.areNotificationsEnabled()) return
-            manager.createNotificationChannel(NotificationChannel(CHANNEL_ID, "Фоновые уведомления", NotificationManager.IMPORTANCE_DEFAULT))
+            manager.createNotificationChannel(NotificationChannel(notice.channel, notice.label, notice.importance))
             val open = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             val tap = PendingIntent.getActivity(this, WAKE_ID, open, PendingIntent.FLAG_IMMUTABLE)
-            manager.notify(WAKE_ID, Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_stat_svyaz).setContentTitle("Новое сообщение")
-                .setContentText("Откройте, чтобы расшифровать").setContentIntent(tap)
-                .setAutoCancel(true).setOnlyAlertOnce(true).build())
+            val id = when (notice) {
+                WakeNotice.CALL -> CALL_WAKE_ID
+                WakeNotice.RECENT -> RECENT_WAKE_ID
+                else -> WAKE_ID
+            }
+            val notification = Notification.Builder(this, notice.channel)
+                .setSmallIcon(R.drawable.ic_stat_svyaz).setContentTitle("Связь")
+                .setContentText(notice.text).setStyle(Notification.BigTextStyle().bigText(notice.text))
+                .setContentIntent(tap).setAutoCancel(true).setOnlyAlertOnce(true)
+            if (notice == WakeNotice.CALL) notification.setTimeoutAfter(60_000L)
+            manager.notify(id, notification.build())
         }
     }
 }
@@ -86,7 +133,7 @@ class UnifiedPushPlugin(private val host: Activity) : Plugin(host) {
     }
 
     override fun onResume(activity: AppCompatActivity) {
-        activity.getSystemService(NotificationManager::class.java).cancel(WAKE_ID)
+        activity.clearWakeNotifications()
         signal("publish")
     }
 
@@ -94,7 +141,7 @@ class UnifiedPushPlugin(private val host: Activity) : Plugin(host) {
         val instance = prefs.getString("instance", null)
         prefs.edit().clear().putString("owner", owner).putString("state", "disabled")
             .putString("revision", UUID.randomUUID().toString()).apply()
-        host.getSystemService(NotificationManager::class.java).cancel(WAKE_ID)
+        host.clearWakeNotifications()
         if (instance != null) runCatching { UnifiedPush.unregister(host, instance) }
     }
 
