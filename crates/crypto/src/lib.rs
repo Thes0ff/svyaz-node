@@ -41,12 +41,6 @@ pub use chunked::{
 };
 pub use secret::{SecretBytes, SecretVec};
 
-/// Quick runtime check used by the WASM wrapper to fail closed when crypto
-/// primitives, entropy or encrypted vodozemac pickles are unavailable.
-pub fn self_test() -> bool {
-    ratchet::self_test()
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
     #[error("повреждённый ключ: {0}")]

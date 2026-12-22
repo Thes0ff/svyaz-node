@@ -66,5 +66,5 @@ fn group_keys_cannot_cross_membership_or_time_limits() {
     assert!(group.rotate_if_needed(1, 3).is_err());
     assert!(megolm_decrypt(&mut current, &group.encrypt(2, 3, b"removed").unwrap()).is_err());
     assert!(group.rotate_if_needed(2, 604800002).unwrap());
-    assert!(import_group("corrupt").is_err());
+    assert!(import_group(&messeger_crypto::SecretVec::from_slice(b"corrupt")).is_err());
 }

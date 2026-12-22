@@ -3,24 +3,32 @@
 use crate::{
     identity_id_for_public, verify_identity_signature, CryptoError, CryptoResult, SecretBytes,
 };
+use crate::{IdentityRootKey, SecretVec};
 use base64::engine::general_purpose::STANDARD_NO_PAD as B64_NO_PAD;
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+use messeger_shared::ratchet::{DeviceAddress, SignedPreKey};
 use messeger_shared::ratchet::{DeviceCertificate, E2eeCapabilities, KeyBundle};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use vodozemac::olm::Account;
+pub use vodozemac::olm::{Account, OlmMessage, Session};
+use vodozemac::{megolm, olm};
 use vodozemac::{Curve25519PublicKey, Ed25519PublicKey, Ed25519Signature};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Verify root → device → one-time-key trust chain. Empty key lists are valid
 /// when the caller only needs to validate the device certificate.
 pub fn verify_bundle(root_b64: &str, bundle: &KeyBundle, now: u64) -> CryptoResult<()> {
-    if !bundle.cert.address.valid() {
+    if !bundle.cert.address.valid()
+        || bundle.keys.len() > 50
+        || bundle.cert.capabilities.len() > 32
+        || bundle.cert.ed25519.len() != 43
+        || bundle.cert.curve25519.len() != 43
+    {
         return Err(CryptoError::BadKey("invalid device address".into()));
     }
     if bundle.cert.expires_at <= now {
@@ -42,8 +50,13 @@ pub fn verify_bundle(root_b64: &str, bundle: &KeyBundle, now: u64) -> CryptoResu
     let device_key = Ed25519PublicKey::from_base64(&bundle.cert.ed25519)
         .map_err(|_| CryptoError::BadKey("invalid Olm Ed25519 key encoding".into()))?;
     let mut ids = std::collections::HashSet::new();
+    let mut keys = std::collections::HashSet::new();
     for key in &bundle.keys {
         if key.key_id.is_empty()
+            || key.key_id.len() > 128
+            || key.public.len() != 43
+            || key.signature.len() != 86
+            || !keys.insert(&key.public)
             || key.expires_at <= now
             || key.expires_at > bundle.cert.expires_at
             || !ids.insert(key.key_id.as_str())
@@ -58,14 +71,196 @@ pub fn verify_bundle(root_b64: &str, bundle: &KeyBundle, now: u64) -> CryptoResu
         device_key
             .verify(&payload, &sig)
             .map_err(|_| CryptoError::BadKey("invalid one-time-key signature".into()))?;
-        Curve25519PublicKey::from_base64(&key.public)
-            .map_err(|_| CryptoError::BadKey("invalid Olm OTK encoding".into()))?;
+        curve(&key.public)?;
     }
     // Validate the device Curve25519 key as strict unpadded base64, not merely
     // as a string that happens to be covered by the root signature.
-    Curve25519PublicKey::from_base64(&bundle.cert.curve25519)
-        .map_err(|_| CryptoError::BadKey("invalid Olm Curve25519 encoding".into()))?;
+    curve(&bundle.cert.curve25519)?;
     Ok(())
+}
+
+fn curve(raw: &str) -> CryptoResult<Curve25519PublicKey> {
+    Curve25519PublicKey::from_base64(raw)
+        .ok()
+        .filter(|k| k.to_base64() == raw)
+        .ok_or_else(|| CryptoError::BadKey("invalid Curve25519 key".into()))
+}
+
+pub fn certify(
+    account: &Account,
+    root: &IdentityRootKey,
+    address: DeviceAddress,
+    expires_at: u64,
+) -> CryptoResult<DeviceCertificate> {
+    if !address.valid() || address.identity_id != root.identity_id() {
+        return Err(CryptoError::BadKey("device identity mismatch".into()));
+    }
+    let mut cert = DeviceCertificate {
+        address,
+        curve25519: account.curve25519_key().to_base64(),
+        ed25519: account.ed25519_key().to_base64(),
+        capabilities: vec!["ratchet3".into(), "prekeys1".into()],
+        expires_at,
+        signature: String::new(),
+    };
+    cert.signature = root.sign_bytes(&cert.signing_payload());
+    Ok(cert)
+}
+
+/// Stage exactly one batch. Persist it alongside the Account before PUT.
+/// A retry must reuse the persisted expiry and the same certificate.
+pub fn publication(
+    account: &mut Account,
+    cert: &DeviceCertificate,
+    available: usize,
+    expires_at: u64,
+) -> CryptoResult<KeyBundle> {
+    if cert.curve25519 != account.curve25519_key().to_base64()
+        || cert.ed25519 != account.ed25519_key().to_base64()
+        || expires_at > cert.expires_at
+    {
+        return Err(CryptoError::BadKey("invalid publication context".into()));
+    }
+    let n = 50.min(account.max_number_of_one_time_keys());
+    if available < n.div_ceil(2) && account.one_time_keys().is_empty() {
+        replenish_one_time_keys(account, n - available, 2 * n);
+    }
+    let mut keys = Vec::new();
+    for (id, public) in account.one_time_keys() {
+        let mut key = SignedPreKey {
+            key_id: id.to_base64(),
+            public: public.to_base64(),
+            expires_at,
+            signature: String::new(),
+        };
+        key.signature = account.sign(key.signing_payload(cert)).to_base64();
+        keys.push(key);
+    }
+    keys.sort_unstable_by(|a, b| a.key_id.cmp(&b.key_id));
+    Ok(KeyBundle {
+        cert: cert.clone(),
+        keys,
+    })
+}
+
+/// The caller supplies the pinned peer root and a single claimed OTK.
+pub fn outbound(
+    account: &Account,
+    root: &str,
+    peer: &KeyBundle,
+    now: u64,
+) -> CryptoResult<Session> {
+    verify_bundle(root, peer, now)?;
+    let [key] = peer.keys.as_slice() else {
+        return Err(CryptoError::BadKey("expected one claimed key".into()));
+    };
+    account
+        .create_outbound_session(
+            olm::SessionConfig::version_1(),
+            curve(&peer.cert.curve25519)?,
+            curve(&key.public)?,
+        )
+        .map_err(|_| CryptoError::BadKey("Olm session rejected".into()))
+}
+
+/// Use a working Account copy: commit OTK consumption only together with the
+/// verified first plaintext, session and replay record.
+pub fn inbound(
+    account: &mut Account,
+    root: &str,
+    peer: &KeyBundle,
+    message: &OlmMessage,
+    now: u64,
+) -> CryptoResult<(Session, Zeroizing<Vec<u8>>)> {
+    verify_bundle(root, peer, now)?;
+    let OlmMessage::PreKey(pre) = message else {
+        return Err(CryptoError::Format("expected Olm PreKey".into()));
+    };
+    let result = account
+        .create_inbound_session(
+            olm::SessionConfig::version_1(),
+            curve(&peer.cert.curve25519)?,
+            pre,
+        )
+        .map_err(|_| CryptoError::Decrypt("invalid Olm PreKey".into()))?;
+    Ok((result.session, Zeroizing::new(result.plaintext)))
+}
+
+/// One sender per chat. A changed roster must advance epoch before encryption.
+pub struct SendingGroup {
+    session: megolm::GroupSession,
+    epoch: u64,
+    created_at: u64,
+}
+
+impl SendingGroup {
+    pub fn new(epoch: u64, now: u64) -> Self {
+        Self {
+            session: megolm::GroupSession::new(megolm::SessionConfig::version_1()),
+            epoch,
+            created_at: now,
+        }
+    }
+    fn due(&self, epoch: u64, now: u64) -> bool {
+        epoch != self.epoch
+            || should_rotate_group_session(
+                self.session.message_index().into(),
+                self.created_at,
+                now,
+            )
+    }
+    /// True means distribute the new key over authenticated Olm before sending.
+    pub fn rotate_if_needed(&mut self, epoch: u64, now: u64) -> CryptoResult<bool> {
+        if epoch < self.epoch || now < self.created_at {
+            return Err(CryptoError::Integrity("group rollback".into()));
+        }
+        let rotate = self.due(epoch, now);
+        if rotate {
+            *self = Self::new(epoch, now);
+        }
+        Ok(rotate)
+    }
+    pub fn export(&self) -> SecretVec {
+        SecretVec::new(self.session.session_key().to_bytes())
+    }
+    pub fn session_id(&self) -> String {
+        self.session.session_id()
+    }
+    pub fn encrypt(
+        &mut self,
+        epoch: u64,
+        now: u64,
+        body: &[u8],
+    ) -> CryptoResult<megolm::MegolmMessage> {
+        if epoch == 0 || now < self.created_at || self.due(epoch, now) {
+            return Err(CryptoError::Integrity("group rotation required".into()));
+        }
+        Ok(self.session.encrypt(body))
+    }
+    pub fn seal(&self, key: &[u8; 32], context: &PickleContext) -> CryptoResult<Vec<u8>> {
+        seal_pickle(
+            key,
+            context,
+            &(self.session.pickle(), self.epoch, self.created_at),
+        )
+    }
+    pub fn open(key: &[u8; 32], context: &PickleContext, bytes: &[u8]) -> CryptoResult<Self> {
+        let (pickle, epoch, created_at) = open_pickle(key, context, bytes)?;
+        Ok(Self {
+            session: megolm::GroupSession::from_pickle(pickle),
+            epoch,
+            created_at,
+        })
+    }
+}
+
+pub fn import_group(key: &SecretVec) -> CryptoResult<megolm::InboundGroupSession> {
+    let signed = megolm::SessionKey::from_bytes(key.as_slice())
+        .map_err(|_| CryptoError::BadKey("invalid group key".into()))?;
+    Ok(megolm::InboundGroupSession::new(
+        &signed,
+        megolm::SessionConfig::version_1(),
+    ))
 }
 
 /// Check a node capability document's node binding, freshness and signature.
@@ -127,10 +322,12 @@ pub fn acknowledge_one_time_key_batch(
 /// unpublished keys; vodozemac itself caps its OTK store.
 pub fn replenish_one_time_keys(account: &mut Account, target: usize, stored_limit: usize) -> usize {
     let unpublished = account.one_time_keys().len();
+    // Keep at most one outstanding pool in addition to the advertised one.
+    // This stays far below the private-key eviction limit of vodozemac 0.11.2.
     let room = stored_limit
-        .min(account.max_number_of_one_time_keys())
+        .min(2 * account.max_number_of_one_time_keys())
         .saturating_sub(account.stored_one_time_key_count());
-    let count = target.saturating_sub(unpublished).min(room);
+    let count = target.min(50).saturating_sub(unpublished).min(room);
     if count > 0 {
         account.generate_one_time_keys(count);
     }
@@ -301,10 +498,13 @@ pub fn certificate_hash(cert: &DeviceCertificate) -> [u8; 32] {
     Sha256::digest(cert.signing_payload()).into()
 }
 
-/// A domain-separated signature binding an opaque ciphertext to its routing
-/// and ratchet context. Strings are length-prefixed (u32 BE), integers u64 BE.
+/// A device signature over immutable routing metadata and the plaintext hash.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedContext {
+    pub e2e_version: u32,
+    pub roster_hash: String,
+    pub to: Option<DeviceAddress>,
     pub event_id: String,
     pub chat_id: String,
     pub sender_device: String,
@@ -312,12 +512,13 @@ pub struct SignedContext {
     pub epoch: u64,
     pub suite: String,
     pub domain: String,
-    pub ciphertext_sha256: String,
+    pub body_sha256: String,
     pub signature: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ContextualPlaintext {
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextualPlaintext {
     pub context: SignedContext,
     pub plaintext_b64: String,
 }
@@ -328,21 +529,29 @@ pub fn sign_contextual_plaintext(
     device: &Account,
     mut context: SignedContext,
     plaintext: &[u8],
-) -> CryptoResult<Vec<u8>> {
-    context.ciphertext_sha256 = hex::encode(Sha256::digest(plaintext));
+) -> CryptoResult<SecretVec> {
+    if !context.valid() {
+        return Err(CryptoError::Format("invalid event context".into()));
+    }
+    context.body_sha256 = hex::encode(Sha256::digest(plaintext));
     context.sign(device);
-    serde_json::to_vec(&ContextualPlaintext {
+    let mut payload = ContextualPlaintext {
         context,
         plaintext_b64: B64_NO_PAD.encode(plaintext),
-    })
-    .map_err(|_| CryptoError::Format("contextual plaintext serialization failed".into()))
+    };
+    let encoded = serde_json::to_vec(&payload);
+    payload.plaintext_b64.zeroize();
+    encoded
+        .map(SecretVec::new)
+        .map_err(|_| CryptoError::Format("contextual plaintext serialization failed".into()))
 }
 
 /// Validate signature/context after ratchet decryption and return the body.
 pub fn verify_contextual_plaintext(
     device_ed25519_b64: &str,
+    expected: &SignedContext,
     encoded: &[u8],
-) -> CryptoResult<(SignedContext, Zeroizing<Vec<u8>>)> {
+) -> CryptoResult<SecretVec> {
     let mut payload: ContextualPlaintext = serde_json::from_slice(encoded)
         .map_err(|_| CryptoError::Format("invalid contextual plaintext".into()))?;
     let decoded = match B64_NO_PAD.decode(payload.plaintext_b64.as_bytes()) {
@@ -355,13 +564,21 @@ pub fn verify_contextual_plaintext(
         }
     };
     payload.plaintext_b64.zeroize();
-    let plaintext = Zeroizing::new(decoded);
-    if !payload.context.verify(device_ed25519_b64, &plaintext) {
+    let plaintext = SecretVec::new(decoded);
+    let mut bound = expected.clone();
+    bound.signature.clone_from(&payload.context.signature);
+    bound.body_sha256.clone_from(&payload.context.body_sha256);
+    if !bound.valid()
+        || bound != payload.context
+        || !payload
+            .context
+            .verify(device_ed25519_b64, plaintext.as_slice())
+    {
         return Err(CryptoError::Integrity(
             "context signature or body hash mismatch".into(),
         ));
     }
-    Ok((payload.context, plaintext))
+    Ok(plaintext)
 }
 
 /// Thin, typed Olm wrappers keep downstream code on the pinned vodozemac API.
@@ -402,21 +619,43 @@ pub fn megolm_decrypt(
 }
 
 impl SignedContext {
+    fn valid(&self) -> bool {
+        self.e2e_version == 3
+            && self.generation > 0
+            && self.epoch > 0
+            && !self.roster_hash.is_empty()
+            && matches!(self.domain.as_str(), "chat" | "room-key" | "call-key")
+            && match (&*self.suite, &self.to) {
+                ("olm1", Some(to)) => to.valid(),
+                ("megolm1", None) => self.domain == "chat",
+                _ => false,
+            }
+    }
     pub fn signing_payload(&self) -> Vec<u8> {
-        let mut out = b"svyaz-ratchet-context-v1".to_vec();
+        let mut out = Vec::new();
         for field in [
+            "svyaz-ratchet-context-v1",
             &self.event_id,
             &self.chat_id,
             &self.sender_device,
             &self.suite,
             &self.domain,
-            &self.ciphertext_sha256,
+            &self.roster_hash,
+            &self.body_sha256,
         ] {
             out.extend_from_slice(&(field.len() as u32).to_be_bytes());
             out.extend_from_slice(field.as_bytes());
         }
+        out.extend(u64::from(self.e2e_version).to_be_bytes());
         out.extend_from_slice(&self.generation.to_be_bytes());
         out.extend_from_slice(&self.epoch.to_be_bytes());
+        if let Some(to) = &self.to {
+            for value in [&to.node_id, &to.identity_id, &to.device_id] {
+                out.extend((value.len() as u32).to_be_bytes());
+                out.extend(value.as_bytes());
+            }
+            out.extend(to.generation.to_be_bytes());
+        }
         out
     }
 
@@ -433,7 +672,7 @@ impl SignedContext {
         let Ok(signature) = Ed25519Signature::from_base64(&self.signature) else {
             return false;
         };
-        self.ciphertext_sha256 == expected
+        self.body_sha256 == expected
             && device_key
                 .verify(&self.signing_payload(), &signature)
                 .is_ok()
@@ -443,9 +682,8 @@ impl SignedContext {
 /// Exercise entropy, Olm, Megolm and encrypted pickle round-trips before WASM
 /// exposes the ratchet API.
 pub fn self_test() -> bool {
-    let mut secret = [0u8; 32];
-    OsRng.fill_bytes(&mut secret);
-    let key = SecretBytes::new(secret);
+    let mut key = SecretBytes::zeroed();
+    OsRng.fill_bytes(key.as_mut_bytes());
     let account = Account::new();
     let context = PickleContext {
         profile: "self-test".into(),
@@ -480,12 +718,31 @@ pub fn self_test() -> bool {
     ) else {
         return false;
     };
-    if olm.encrypt(b"svyaz self test").is_err() {
+    let Ok(OlmMessage::PreKey(first)) = olm.encrypt(b"svyaz self test") else {
+        return false;
+    };
+    let Ok(mut inbound) = peer.create_inbound_session(
+        olm::SessionConfig::version_1(),
+        account.curve25519_key(),
+        &first,
+    ) else {
+        return false;
+    };
+    let Ok(reply) = inbound.session.encrypt(b"reply") else {
+        return false;
+    };
+    if inbound.plaintext != b"svyaz self test"
+        || !olm.decrypt(&reply).is_ok_and(|msg| msg == b"reply")
+        || olm.decrypt(&reply).is_ok()
+    {
         return false;
     }
     let mut megolm =
         vodozemac::megolm::GroupSession::new(vodozemac::megolm::SessionConfig::version_1());
     let megolm_id = megolm.session_id();
+    let Ok(mut receiver) = import_group(&SecretVec::new(megolm.session_key().to_bytes())) else {
+        return false;
+    };
     let ciphertext = megolm.encrypt(b"svyaz self test");
     let group_context = PickleContext {
         kind: "megolm-outbound".into(),
@@ -522,8 +779,10 @@ pub fn self_test() -> bool {
     let authenticated =
         open_pickle::<vodozemac::olm::AccountPickle>(key.as_bytes(), &wrong_context, &sealed)
             .is_err();
-    let _ = ciphertext;
-    restored_group.session_id() == megolm_id
+    receiver
+        .decrypt(&ciphertext)
+        .is_ok_and(|msg| msg.message_index == 0 && msg.plaintext == b"svyaz self test")
+        && restored_group.session_id() == megolm_id
         && restored_olm.session_id() == olm.session_id()
         && authenticated
 }
@@ -584,6 +843,9 @@ mod tests {
         let device = Account::new();
         let ciphertext = b"opaque ciphertext";
         let mut context = SignedContext {
+            e2e_version: 3,
+            roster_hash: "hash".into(),
+            to: None,
             event_id: "event-1".into(),
             chat_id: "chat-1".into(),
             sender_device: "device-1".into(),
@@ -591,7 +853,7 @@ mod tests {
             epoch: 8,
             suite: "olm1".into(),
             domain: "chat".into(),
-            ciphertext_sha256: hex::encode(Sha256::digest(ciphertext)),
+            body_sha256: hex::encode(Sha256::digest(ciphertext)),
             signature: String::new(),
         };
         context.sign(&device);
@@ -607,6 +869,14 @@ mod tests {
     fn contextual_signature_is_inside_encrypted_plaintext_payload() {
         let device = Account::new();
         let context = SignedContext {
+            e2e_version: 3,
+            roster_hash: "hash".into(),
+            to: Some(DeviceAddress {
+                node_id: "node".into(),
+                identity_id: "identity".into(),
+                device_id: "device".into(),
+                generation: 1,
+            }),
             event_id: "event".into(),
             chat_id: "chat".into(),
             sender_device: "device".into(),
@@ -614,18 +884,20 @@ mod tests {
             epoch: 2,
             suite: "olm1".into(),
             domain: "chat".into(),
-            ciphertext_sha256: String::new(),
+            body_sha256: String::new(),
             signature: String::new(),
         };
-        let encoded = sign_contextual_plaintext(&device, context, b"secret body").unwrap();
-        let (verified, body) =
-            verify_contextual_plaintext(&device.ed25519_key().to_base64(), &encoded).unwrap();
+        let encoded = sign_contextual_plaintext(&device, context.clone(), b"secret body").unwrap();
+        let public = device.ed25519_key().to_base64();
+        let body = verify_contextual_plaintext(&public, &context, encoded.as_slice()).unwrap();
         assert_eq!(body.as_slice(), b"secret body");
-        let mut tampered: ContextualPlaintext = serde_json::from_slice(&encoded).unwrap();
+        let mut wrong = context.clone();
+        wrong.to.as_mut().unwrap().generation += 1;
+        assert!(verify_contextual_plaintext(&public, &wrong, encoded.as_slice()).is_err());
+        let mut tampered: ContextualPlaintext = serde_json::from_slice(encoded.as_slice()).unwrap();
         tampered.context.epoch += 1;
         let encoded = serde_json::to_vec(&tampered).unwrap();
-        assert!(verify_contextual_plaintext(&device.ed25519_key().to_base64(), &encoded).is_err());
-        assert_eq!(verified.epoch, 2);
+        assert!(verify_contextual_plaintext(&public, &context, &encoded).is_err());
     }
 
     #[test]
