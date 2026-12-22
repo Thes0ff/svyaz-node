@@ -1691,6 +1691,7 @@ pub struct IdentityBackupDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityBackupRequest {
     pub device_id: String,
     pub identity_secret: String,

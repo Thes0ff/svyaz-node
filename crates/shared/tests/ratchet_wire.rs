@@ -3,9 +3,9 @@ use serde_json::json;
 
 #[test]
 fn legacy_escrow_does_not_accept_ratchet_state() {
-    let mut body=json!({"device_id":"d","identity_secret":"legacy"});
+    let mut body = json!({"device_id":"d","identity_secret":"legacy"});
     assert!(serde_json::from_value::<messeger_shared::IdentityBackupRequest>(body.clone()).is_ok());
-    body["olm_pickle"]=json!("must never be archived");
+    body["olm_pickle"] = json!("must never be archived");
     assert!(serde_json::from_value::<messeger_shared::IdentityBackupRequest>(body).is_err());
 }
 
