@@ -90,6 +90,7 @@ export const parameters: Result[] = [
   },
   { category: "appearance", title: "Тема оформления", icon: "moon", keywords: "светлая тёмная" },
   { category: "appearance", title: "Звук и текст уведомлений", icon: "bell", keywords: "push тест" },
+  { category: "appearance", title: "Единые push-уведомления", icon: "bell", keywords: "push сервис доставка уведомления объединённые" },
   {
     category: "appearance",
     page: "window",

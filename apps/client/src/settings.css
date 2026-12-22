@@ -147,3 +147,21 @@
   .settings-content .settings-links button.settings-link { font-size: 13px; gap: 6px; padding-inline: 5px; }
   .settings .node-card-head, .settings .node-fingerprint-row { flex-wrap: wrap; }
 }
+.unified-push-compact {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  margin: 4px 0;
+  border: 1px solid var(--border, rgba(128, 128, 128, .2));
+  border-radius: 12px;
+}
+.unified-push-head, .unified-push-actions, .unified-push-distributors {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.unified-push-status { font-size: 12px; white-space: nowrap; }
+.unified-push-status.state-connected { color: var(--success, #25865a); }
+.unified-push-status.state-error { color: var(--danger, #c44); }

@@ -70,6 +70,7 @@ import {
 import { stage5 } from "../stage5";
 import { PermissionPanel, IncomingWarning } from "./PermissionPanel";
 import { hintIncoming, reportPermissionError, requestAccess, watchForeground } from "../permissions.ts";
+import UnifiedPushSettings from "./UnifiedPushSettings";
 
 function formatDate(ms: number | null | undefined): string {
   if (!ms) return "—";
@@ -2630,6 +2631,8 @@ export default function SettingsScreen({
                         <span className="switch-knob" />
                       </button>
                     </div>
+
+                    <UnifiedPushSettings />
 
                     <div className="settings-row">
                       <div>
