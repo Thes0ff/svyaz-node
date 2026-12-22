@@ -614,6 +614,15 @@ impl ClientDb {
             "#,
         )?;
         // Additive migrations for profiles created before E2E existed.
+        ensure_column(
+            &conn,
+            "chats",
+            "crypto_mode",
+            "TEXT NOT NULL DEFAULT 'legacy'",
+        )?;
+        ensure_column(&conn, "chats", "crypto_commit_hash", "TEXT")?;
+        ensure_column(&conn, "chats", "crypto_cutover", "INTEGER")?;
+        conn.execute_batch(include_str!("engine/ratchet/schema.sql"))?;
         ensure_column(&conn, "messages", "e2e_envelope", "TEXT")?;
         ensure_column(&conn, "messages", "encrypted", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&conn, "messages", "decrypt_error", "TEXT")?;
@@ -839,6 +848,17 @@ impl ClientDb {
         ensure_column(&conn, "pending_uploads", "thread_root_id", "TEXT")?;
         ensure_column(&conn, "pending_uploads", "preview_media_id", "TEXT")?;
         Ok(())
+    }
+
+    fn require_legacy(conn: &Connection, chat: &str) -> ClientDbResult<()> {
+        if conn.query_row("SELECT EXISTS(SELECT 1 FROM crypto_floor WHERE chat=?1 UNION ALL SELECT 1 FROM chats WHERE id=?1 AND crypto_mode<>'legacy')",[chat],|r|r.get::<_,bool>(0))? {
+            return Err(ClientDbError::Invalid("Чат E2EE v3: требуется защищённое соединение. BleCapsule v1, LAN и отправка v1/v2 отключены".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_legacy(&self, chat: &str) -> ClientDbResult<()> {
+        Self::require_legacy(&self.conn(), chat)
     }
 
     // -- settings ---------------------------------------------------------
@@ -1607,6 +1627,7 @@ impl ClientDb {
     ) -> ClientDbResult<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        Self::require_legacy(&tx, chat)?;
         if Self::deleted_for_me(&tx, id)? || tx.execute(
             "INSERT OR IGNORE INTO messages
              (id,chat_id,sender_id,kind,body,created_at,seq,status,media_state,encrypted,reply_to_message_id)

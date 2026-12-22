@@ -4,9 +4,9 @@
 //! and listens to `EngineEvent`s.
 
 pub mod ble;
-pub mod ratchet;
 mod home;
 mod pairing;
+pub mod ratchet;
 use crate::cache::{MediaCache, StoreOutcome};
 use crate::compress::{prepare_media, PreparedMedia};
 use crate::crypto::{
@@ -3999,6 +3999,9 @@ impl Engine {
 
     /// Report the local read position to the relay (no-op when receipts are off).
     pub fn mark_chat_read(&self, chat_id: &str) {
+        if self.db().ensure_legacy(chat_id).is_err() {
+            return;
+        }
         let enabled = self
             .current_user()
             .map(|u| u.read_receipts_enabled)
@@ -4335,6 +4338,7 @@ impl Engine {
             .db()
             .message(message_id)?
             .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        self.db().ensure_legacy(&existing.chat_id)?;
         let chat = self.db().chat(&existing.chat_id)?;
         let is_official = chat.as_ref().is_some_and(|c| c.is_channel && c.is_official);
         let is_admin = chat.as_ref().map(|c| c.role.is_admin()).unwrap_or(false);
@@ -4404,6 +4408,7 @@ impl Engine {
             .message(message_id)?
             .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
         if for_everyone {
+            self.db().ensure_legacy(&existing.chat_id)?;
             let resp = self
                 .authed(
                     self.http
@@ -4447,6 +4452,9 @@ impl Engine {
         message_id: &str,
         emoji: &str,
     ) -> Result<Vec<ReactionDto>, EngineError> {
+        if let Some(message) = self.db().message(message_id)? {
+            self.db().ensure_legacy(&message.chat_id)?;
+        }
         let resp = self
             .authed(
                 self.http
@@ -5033,6 +5041,7 @@ impl Engine {
 
     /// Ephemeral typing indicator (never stored).
     pub fn send_typing(&self, chat_id: &str, is_typing: bool) -> Result<(), EngineError> {
+        self.db().ensure_legacy(chat_id)?;
         self.send_client_event(ClientEvent::Typing {
             chat_id: chat_id.to_string(),
             is_typing,
@@ -5715,6 +5724,7 @@ impl Engine {
         client_id: Option<&str>,
     ) -> Result<MessageView, EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
+        self.db().ensure_legacy(chat_id)?;
         let me = self.require_me()?;
         let body = body.trim();
         if body.is_empty() {
@@ -5883,6 +5893,7 @@ impl Engine {
         thread_root_id: Option<&str>,
     ) -> Result<MessageView, EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
+        self.db().ensure_legacy(chat_id)?;
         let (base, token, _) = self.session_parts()?;
         let me = self.require_me()?;
         if bytes.is_empty() {

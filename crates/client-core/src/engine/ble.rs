@@ -178,6 +178,7 @@ impl Engine {
         body: &str,
         generation: u64,
     ) -> Result<MessageView, EngineError> {
+        self.db().ensure_legacy(chat)?;
         if body.len() > 3800 {
             return Err(EngineError::Other(
                 "Bluetooth: максимум 3800 байт текста".into(),

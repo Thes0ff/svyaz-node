@@ -56,6 +56,7 @@ impl Engine {
         generation: u64,
     ) -> Result<MessageView, EngineError> {
         let db = self.db();
+        db.ensure_legacy(chat_id)?;
         let me = self.require_me()?.id;
         let chat = db
             .chat(chat_id)?
