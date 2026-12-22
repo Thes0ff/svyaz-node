@@ -4,6 +4,7 @@
 //! and listens to `EngineEvent`s.
 
 pub mod ble;
+pub mod ratchet;
 mod home;
 mod pairing;
 use crate::cache::{MediaCache, StoreOutcome};
