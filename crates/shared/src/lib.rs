@@ -127,6 +127,7 @@ fn default_true() -> bool {
 
 pub mod ble;
 pub mod pairing;
+pub mod ratchet;
 
 /// Current Unix time in milliseconds.
 pub fn now_ms() -> i64 {
