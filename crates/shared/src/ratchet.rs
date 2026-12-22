@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 pub const E2E_VERSION_RATCHET: u32 = 3;
+pub mod commit;
 pub const MAX_PACKET: usize = 1 << 20;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
