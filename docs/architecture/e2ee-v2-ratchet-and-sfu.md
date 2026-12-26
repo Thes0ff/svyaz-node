@@ -83,8 +83,9 @@
 | v3 z + LTO | 2 932 106 | 60 262 | 2 992 368 | 726 733 | 533 954 |
 | v3 s + LTO + Oz | 1 502 714 | 60 262 | 1 562 976 | 616 820 | 476 122 |
 | v3 z + LTO + Oz | 1 467 879 | 60 262 | 1 528 141 | 607 966 | 473 682 |
+| v3 z + LTO + Oz с восстановлением Megolm | 1 489 310 | 60 262 | 1 549 572 | 614 403 | 476 764 |
 
-Выбран последний вариант: −0,83% raw, +29,85% gzip и +29,27% Brotli к пересборке. Рост Brotli выше 25%; бюджет не повышаем и сборку не блокируем. До включения по умолчанию проверить холодный старт и память на телефоне, вынести v3 в отдельный модуль с загрузкой по требованию при разблокировке, один Worker на профиль. Сейчас модуль общий. После `wasm-bindgen 0.2.130 --target web` использован Binaryen 134 `wasm-opt --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types -Oz`. `--all-features` даёт несовместимые импорты в Node. Проверка: `node crates/crypto-wasm/tests/worker.mjs apps/client/src/web/wasm`.
+Выбран последний вариант: +0,56% raw, +31,22% gzip и +30,11% Brotli к пересборке; +0,75%, +31,67% и +30,45% к старой версии ADR. Рост Brotli выше 25%; бюджет не повышаем и сборку не блокируем. До включения по умолчанию проверить холодный старт и память на телефоне, вынести v3 в отдельный модуль с загрузкой по требованию при разблокировке, один Worker на профиль. Сейчас модуль общий. После `wasm-bindgen 0.2.130 --target web` использован Binaryen 134 `wasm-opt --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types -Oz`. `--all-features` даёт несовместимые импорты в Node. Проверка: `node crates/crypto-wasm/tests/worker.mjs apps/client/src/web/wasm`.
 
 ## 4. Этап 3B: сообщения и ключи
 

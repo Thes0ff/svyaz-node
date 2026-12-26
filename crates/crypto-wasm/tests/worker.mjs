@@ -23,7 +23,7 @@ if (isMainThread) {
   assert.equal(typeof wasm.identity_generate, 'function');
   assert.equal(typeof wasm.ratchet_self_test, 'function');
   assert.equal(wasm.ratchet_self_test(), entropy);
-  if (entropy) await roundTrip(wasm);
+  if (entropy) {await roundTrip(wasm);await roundTrip(wasm,true);}
   const { root, bundle } = JSON.parse(await readFile(new URL('bundle.json', import.meta.url)));
   assert.equal(wasm.ratchet_verify_bundle(root, JSON.stringify(bundle), 1n), true);
   assert.equal(wasm.ratchet_verify_bundle(root, JSON.stringify(bundle), 2n), false);
@@ -31,7 +31,7 @@ if (isMainThread) {
   assert.equal(wasm.ratchet_verify_bundle(root, JSON.stringify(bundle), 1n), false);
 }
 
-async function roundTrip(wasm) {
+async function roundTrip(wasm,repair=false) {
   const roots = {};
   function device(name) {
     const root = JSON.parse(wasm.identity_root_generate());
@@ -65,9 +65,20 @@ async function roundTrip(wasm) {
   assert.deepEqual(b.step('receive',dm),event);
   assert.throws(()=>b.step('receive',dm));
   const key=send('distribute',true);
-  b.step('receive',{...key,class:'room-key'});
+  if(!repair)b.step('receive',{...key,class:'room-key'});
   assert.throws(()=>send('send',true));
   a.step('distributed',{id:'ack',session:key.session,group:true});
-  assert.deepEqual(b.step('receive',send('send',true)),event);
+  const message=send('send',true);
+  if(repair){
+    assert.throws(()=>b.step('receive',message));
+    const args={id:crypto.randomUUID(),target:'alice',session:key.session,packet:message.packet,seq:4};
+    assert.throws(()=>b.step('request',{...args,seq:0}));
+    const request=b.step('request',args);
+    assert.throws(()=>b.step('request',args));
+    const {answer}=a.step('receive',{...request,class:'key-control'});
+    const reply=a.step('answer',{target:'bob',session:answer,id:crypto.randomUUID()});
+    b.step('receive',{...reply,class:'key-control'});
+  }
+  assert.deepEqual(b.step('receive',message),event);
   a.vault.free();b.vault.free();
 }

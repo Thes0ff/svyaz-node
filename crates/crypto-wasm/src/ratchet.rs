@@ -30,6 +30,10 @@ struct Data {
     seen: BTreeSet<String>,
     heads: BTreeMap<String, Head>,
     approvals: BTreeMap<String, String>,
+    #[serde(default)]
+    repair: BTreeMap<String, (u64, u64, String, Vec<u8>)>,
+    #[serde(default)]
+    timers: BTreeMap<String, u64>,
 }
 #[derive(Serialize, Deserialize)]
 struct Head {
@@ -136,6 +140,8 @@ impl RatchetVault {
                 seen: BTreeSet::new(),
                 heads: BTreeMap::new(),
                 approvals: BTreeMap::new(),
+                repair: BTreeMap::new(),
+                timers: BTreeMap::new(),
             }
         } else {
             open_pickle(
@@ -258,7 +264,7 @@ impl RatchetVault {
                         .contains_key(&serde_json::to_string(&c.address).unwrap()))
                 .map(|(c, _)| &c.address)
                 .collect::<Vec<_>>()),
-            "send" | "distribute" | "distributed" => {
+            "send" | "distribute" | "distributed" | "request" | "answer" => {
                 let h = d.heads.get(&chat)?;
                 let id = field(&q, "id")?.to_string();
                 let mut e = RatchetEnvelope {
@@ -273,13 +279,80 @@ impl RatchetVault {
                     payload: Payload::Olm(vec![]),
                 };
                 let group = q["group"] == true;
+                let control = matches!(field(&q, "op")?, "request" | "answer");
                 if h.roster.iter().any(|(c, _)| c.expires_at <= now)
-                    || (!group && q["op"] != "send")
+                    || (!group && q["op"] != "send" && !control)
+                    || (group && control)
                 {
                     return None;
                 }
                 let mut body = Zeroizing::new(serde_json::to_vec(&q["event"]).ok()?);
                 let mut domain = "chat";
+                if control {
+                    let target = field(&q, "target")?;
+                    let (peer, _) = h
+                        .roster
+                        .iter()
+                        .find(|(c, _)| c.address.device_id == target && &c.address != me)?;
+                    let sid = field(&q, "session")?;
+                    let slot = format!(
+                        "{chat}/{}/{}/{sid}",
+                        h.epoch,
+                        serde_json::to_string(&peer.address).ok()?
+                    );
+                    domain = "room-key";
+                    body.clear();
+                    if q["op"] == "request" {
+                        let WireEnvelope::Ratchet(m) =
+                            WireEnvelope::parse(field(&q, "packet")?).ok()?
+                        else {
+                            return None;
+                        };
+                        let Payload::Megolm {
+                            session_id,
+                            ciphertext,
+                        } = m.payload
+                        else {
+                            return None;
+                        };
+                        MegolmMessage::from_base64(&ciphertext).ok()?;
+                        if m.chat_id != chat
+                            || m.epoch != h.epoch
+                            || m.roster_hash != commit::roster_hash(&h.roster)
+                            || m.sender_device != target
+                            || m.generation != peer.address.generation
+                            || sid != session_id
+                            || q["seq"].as_u64()? <= h.cutover
+                        {
+                            return None;
+                        }
+                        if d.rooms.contains_key(&slot)
+                            || d.timers
+                                .get(&slot)
+                                .is_some_and(|t| now.saturating_sub(*t) < 60000)
+                            || d.timers
+                                .get(&chat)
+                                .is_some_and(|t| now.saturating_sub(*t) < 10000)
+                        {
+                            return None;
+                        }
+                        d.timers.insert(slot, now);
+                        d.timers.insert(chat.clone(), now);
+                        body.push(2);
+                        body.extend_from_slice(sid.as_bytes());
+                    } else {
+                        let (epoch, created, known, raw) = d.repair.get(&chat)?;
+                        if *epoch != h.epoch
+                            || known != sid
+                            || now.saturating_sub(*created) >= 604800000
+                            || d.timers.remove(&format!("allow:{slot}")).is_none()
+                        {
+                            return None;
+                        }
+                        body.push(3);
+                        body.extend_from_slice(raw);
+                    }
+                }
                 if group {
                     let ctx = self.ctx(&format!("room/{chat}"), h.epoch);
                     let mut room = match d.sent.get(&chat) {
@@ -293,6 +366,10 @@ impl RatchetVault {
                         }
                         domain = "room-key";
                         let raw = room.export();
+                        d.repair.insert(
+                            chat.clone(),
+                            (h.epoch, now, room.session_id(), raw.as_slice().to_vec()),
+                        );
                         body.clear();
                         body.reserve(raw.as_slice().len() + 1);
                         body.push(0);
@@ -325,7 +402,9 @@ impl RatchetVault {
                             if c.expires_at <= now {
                                 return None;
                             }
-                            if &c.address == me {
+                            if &c.address == me
+                                || (control && field(&q, "target")? != c.address.device_id)
+                            {
                                 continue;
                             }
                             let peer = serde_json::to_string(&c.address).ok()?;
@@ -370,7 +449,7 @@ impl RatchetVault {
                     if !e.valid() {
                         return None;
                     }
-                    let session = if domain == "room-key" {
+                    let session = if domain == "room-key" && !control {
                         Some(
                             import_group(&SecretVec::new(body[1..].to_vec()))
                                 .ok()?
@@ -400,7 +479,15 @@ impl RatchetVault {
                 })?;
                 let peer = serde_json::to_string(&sender.address).ok()?;
                 let room_id = |sid: &str| format!("{chat}/{}/{peer}/{sid}", h.epoch);
-                let is_key = q["class"] == "room-key";
+                let control = q["class"] == "key-control";
+                let is_key = q["class"] == "room-key" || control;
+                if control
+                    && (!matches!(&e.payload,Payload::Olm(p) if p.len()==1)
+                        || sender.expires_at <= now
+                        || d.cert.expires_at <= now)
+                {
+                    return None;
+                }
                 let (plain, ctx) = match &e.payload {
                     Payload::Olm(parts) => {
                         let p = parts.iter().find(|p| &p.to == me)?;
@@ -466,7 +553,38 @@ impl RatchetVault {
                     verify_contextual_plaintext(&sender.ed25519, &ctx, plain.as_slice()).ok()?;
                 if is_key {
                     let (tag, bytes) = body.as_slice().split_first()?;
-                    if *tag == 0 {
+                    if control && *tag == 2 {
+                        let sid = std::str::from_utf8(bytes).ok()?;
+                        let slot = room_id(sid);
+                        let rate = format!("answered:{slot}");
+                        if d.repair
+                            .get(&chat)
+                            .is_some_and(|(epoch, created, known, _)| {
+                                *epoch == h.epoch
+                                    && known == sid
+                                    && now.saturating_sub(*created) < 604800000
+                            })
+                            && !d
+                                .timers
+                                .get(&rate)
+                                .is_some_and(|t| now.saturating_sub(*t) < 60000)
+                        {
+                            d.timers.insert(rate, now);
+                            d.timers.insert(format!("allow:{slot}"), now);
+                            json!({"answer":sid})
+                        } else {
+                            Value::Null
+                        }
+                    } else if control && *tag == 3 {
+                        let r = import_group(&SecretVec::new(bytes.to_vec())).ok()?;
+                        let slot = room_id(&r.session_id());
+                        if r.first_known_index() == 0 && d.timers.remove(&slot).is_some() {
+                            d.rooms.entry(slot).or_insert_with(|| r.pickle());
+                        }
+                        Value::Null
+                    } else if control {
+                        return None;
+                    } else if *tag == 0 {
                         let r = import_group(&SecretVec::new(bytes.to_vec())).ok()?;
                         if r.first_known_index() != 0
                             || d.rooms
@@ -475,8 +593,12 @@ impl RatchetVault {
                         {
                             return None;
                         }
+                        Value::Null
+                    } else if *tag == 1 {
+                        Value::Null
+                    } else {
+                        return None;
                     }
-                    Value::Null
                 } else {
                     serde_json::from_slice::<Value>(body.as_slice()).ok()?
                 }
