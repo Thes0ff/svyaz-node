@@ -53,9 +53,18 @@
       "revision": 1,
       "server_version": "0.7.0",
       "title": "Связь 0.7.0 — обязательное E2E и обновления безопасности"
+    },
+    {
+      "body": "Вышла версия 1.0.0: добавили загрузку зашифрованных файлов частями (SVYZCH01) с верхней границей политики до 32 768 МиБ (на практике рекомендуем 200 МиБ), понятную обработку ошибок 413/502/503/504 и обновлённые шаблоны Nginx. Добавили раздельные подтверждения документов узла в таблице SQLite legal_consents, отображение «Наш Boosty» по умолчанию (скрывается через VITE_SHOW_BOOSTY_SIDEBAR=false) и включённую ленту новостей (отключается через official_news_enabled=false). Проект переведён на лицензию MIT (Copyright (c) 2026 Thes0ff) с комплектом LICENSE, THIRD_PARTY_NOTICES.md и LICENSES/. Режим сообщений v3 (SVYAZ_E2EE_RATCHET=1) и покадровое E2EE для SFU остаются экспериментальными и выключены по умолчанию.",
+      "id": "2026-12-26-v100",
+      "kind": "release",
+      "published_at": 1798314503195,
+      "revision": 1,
+      "server_version": "1.0.0",
+      "title": "Связь 1.0.0 — крупные вложения, раздельные согласия и MIT"
     }
   ],
   "schema": 1,
-  "signature": "IfhU2ePIR1AiOOHVAF3M41YFWOZswDc5yHGdZxuk0r6wyZUIfp8F9Hc2vfcF20NxUvD7KzKyX9h91W1Y55KgDQ==",
+  "signature": "/Zyv41K5/+docQ6cuL+grunn/IEjZBEtfuZCTguRU33V8hfYT06/IqkZ2R/E6yPp4OdS7sCElBmBR0f2aj8XAA==",
   "supporters": []
 }
