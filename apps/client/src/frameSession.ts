@@ -119,7 +119,9 @@ export class FrameSession {
   resume(): void {
     if (this.closed) throw new Error('FrameSession is closed');
     if (!this.initialized) throw new Error('FrameSession not initialized');
-    if (this.keys.size === 0 || [...this.slots].some(slot => ![...this.keys.values()].some(key => key.slot === slot))) {
+    // A departed peer's receive transceiver can outlive its key. Its transform
+    // remains installed and drops all frames until the SFU retires the m-line.
+    if (this.keys.size === 0 || [...this.slots].some(slot => slot.startsWith('self:') && ![...this.keys.values()].some(key => key.slot === slot))) {
       throw new Error('No frame key installed for every attached slot');
     }
     if (!this.paused) return;

@@ -1,4 +1,4 @@
-import { decryptFrame, encryptFrame, type FrameKey } from './frameCrypto.ts';
+import { decryptFrame, encryptFrame, ReplayWindow, type FrameKey } from './frameCrypto.ts';
 
 interface FrameEventLike extends Event {
   transformer: {
@@ -13,8 +13,7 @@ const UNKNOWN_KEY_LIMIT = 8;
 const keys = new Map<string, FrameKey[]>();
 const installedAt = new Map<string, number>();
 const sendCounters = new Map<string, bigint>();
-const replay = new Map<string, { highest: bigint; bits: bigint }>();
-const replayPending = new Set<string>();
+const replay = new Map<FrameKey, ReplayWindow>();
 const rekeyRequested = new Set<string>();
 const unknownKeyRuns = new Map<string, number>();
 const unknownKeyFailed = new Set<string>();
@@ -25,7 +24,7 @@ let revision = 0;
 function emit(type: 'error' | 'rekey', slot?: string) { self.postMessage({ type, slot }); }
 function wipeKeys() {
   for (const list of keys.values()) for (const key of list) key.secret.fill(0);
-  keys.clear(); installedAt.clear(); sendCounters.clear(); replay.clear(); replayPending.clear();
+  keys.clear(); installedAt.clear(); sendCounters.clear(); replay.clear();
   rekeyRequested.clear(); unknownKeyRuns.clear(); unknownKeyFailed.clear();
 }
 
@@ -55,6 +54,7 @@ self.addEventListener('message', (event: MessageEvent) => {
         const list = keys.get(key.slot) ?? [];
         list.push(key);
         keys.set(key.slot, list);
+        replay.set(key, new ReplayWindow());
         installedAt.set(`${key.slot}\0${key.keyId}`, Date.now());
       }
       self.postMessage({ type: 'ack', id: message.id });
@@ -90,35 +90,6 @@ function receiveKey(slot: string, data: Uint8Array): FrameKey | undefined {
   return undefined;
 }
 
-function replayCounter(key: FrameKey, frame: Uint8Array): bigint {
-  const clearLength = clearPrefixLength(key.codec, frame);
-  return new DataView(frame.buffer, frame.byteOffset + clearLength + 10, 8).getBigUint64(0);
-}
-
-function replayAllowed(key: FrameKey, counter: bigint): boolean {
-  const id = `${key.slot}\0${key.keyId}`;
-  const pending = `${id}\0${counter}`;
-  if (replayPending.has(pending)) return false;
-  const state = replay.get(id);
-  if (state && counter <= state.highest) {
-    const behind = state.highest - counter;
-    if (behind >= 256n || (state.bits & (1n << behind)) !== 0n) return false;
-  }
-  replayPending.add(pending);
-  return true;
-}
-
-function markReplay(key: FrameKey, counter: bigint): void {
-  const id = `${key.slot}\0${key.keyId}`;
-  const state = replay.get(id);
-  if (!state) { replay.set(id, { highest: counter, bits: 1n }); return; }
-  if (counter > state.highest) {
-    const shift = counter - state.highest;
-    state.bits = shift >= 256n ? 1n : ((state.bits << shift) | 1n) & ((1n << 256n) - 1n);
-    state.highest = counter;
-  } else state.bits |= 1n << (state.highest - counter);
-}
-
 function keyExpired(key: FrameKey): boolean {
   const at = installedAt.get(`${key.slot}\0${key.keyId}`) ?? 0;
   return Date.now() - at >= KEY_LIFETIME_MS;
@@ -140,7 +111,6 @@ self.addEventListener('rtctransform', (raw: Event) => {
       if (!slot || (direction !== 'send' && direction !== 'receive') || failed) return;
       const currentRevision = revision;
       let key: FrameKey | undefined;
-      let replayCount: bigint | undefined;
       try {
         const data = new Uint8Array(frame.data);
         if (direction === 'send') {
@@ -154,11 +124,11 @@ self.addEventListener('rtctransform', (raw: Event) => {
           if (closed || paused || revision !== currentRevision) return;
           frame.data = encrypted.buffer as ArrayBuffer;
         } else {
+          if (!keys.has(slot)) return;
           key = receiveKey(slot, data);
           if (!key) {
             const count = (unknownKeyRuns.get(slot) ?? 0) + 1;
             unknownKeyRuns.set(slot, count);
-            if (count === 1) emit('rekey', slot);
             if (count >= UNKNOWN_KEY_LIMIT && !unknownKeyFailed.has(slot)) {
               unknownKeyFailed.add(slot);
               emit('error', slot);
@@ -168,21 +138,14 @@ self.addEventListener('rtctransform', (raw: Event) => {
           unknownKeyRuns.delete(slot);
           unknownKeyFailed.delete(slot);
           if (keyExpired(key)) { requestRekey(slot, key); return; }
-          replayCount = replayCounter(key, data);
-          if (!replayAllowed(key, replayCount)) return;
-          const decrypted = await decryptFrame(key, data);
-          if (closed || paused || revision !== currentRevision) return;
+          const decrypted = await replay.get(key)!.open(key, data);
+          if (!decrypted || closed || paused || revision !== currentRevision) return;
           frame.data = decrypted.buffer as ArrayBuffer;
-          markReplay(key, replayCount);
         }
         if (!closed && !paused && revision === currentRevision) controller.enqueue(frame);
       } catch {
         failed = true;
         emit('error', slot);
-      } finally {
-        if (direction === 'receive' && key && replayCount !== undefined) {
-          replayPending.delete(`${key.slot}\0${key.keyId}\0${replayCount}`);
-        }
       }
     },
   });

@@ -46,12 +46,12 @@ function context(key: FrameKey): Uint8Array {
   return out;
 }
 
-function prefixLength(key: FrameKey, data: Uint8Array): number {
+function prefixLength(key: FrameKey, data: Uint8Array, overhead = 0): number {
   if (key.codec === 'opus') {
     const config = data[0] >>> 3;
     const twentyMs = config === 1 || config === 5 || config === 9 || config === 13 ||
       config === 15 || config === 19 || config === 23 || config === 27 || config === 31;
-    if (data.length < 2 || !twentyMs || (data[0] & 3) !== 0 || data.length > 1166) {
+    if (data.length - overhead < 2 || !twentyMs || (data[0] & 3) !== 0 || data.length - overhead > 1166) {
       throw new Error('Unsupported Opus frame shape or MTU');
     }
     return 1;
@@ -116,7 +116,7 @@ export async function encryptFrame(key: FrameKey, frame: Uint8Array, counter: bi
 export async function decryptFrame(key: FrameKey, frame: Uint8Array): Promise<Uint8Array> {
   if (!validKey(key)) throw new Error('Invalid frame key');
   if (frame.length < HEADER_SIZE + TAG_SIZE + 1) throw new Error('Truncated encrypted frame');
-  const clearLength = prefixLength(key, frame);
+  const clearLength = prefixLength(key, frame, HEADER_SIZE + TAG_SIZE);
   const headerAt = clearLength;
   const header = frame.subarray(headerAt, headerAt + HEADER_SIZE);
   const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
@@ -131,4 +131,31 @@ export async function decryptFrame(key: FrameKey, frame: Uint8Array): Promise<Ui
 
 export function validateFrameKey(key: FrameKey): void {
   if (!validKey(key)) throw new Error('Invalid frame key');
+}
+
+/** One window per installed receive key. Recheck after await: concurrent
+ * transforms may have delivered the same counter or moved the lower bound. */
+export class ReplayWindow {
+  private highest = -1n;
+  private bits = 0n;
+
+  private duplicate(n: bigint) {
+    const behind = this.highest - n;
+    return behind >= 256n || (behind >= 0n && (this.bits & (1n << behind)) !== 0n);
+  }
+
+  async open(key: FrameKey, wire: Uint8Array) {
+    const offset = prefixLength(key, wire, HEADER_SIZE + TAG_SIZE) + 10;
+    const n = new DataView(wire.buffer, wire.byteOffset, wire.byteLength).getBigUint64(offset);
+    if (n >= 1n << 20n || this.duplicate(n)) return;
+    const plain = await decryptFrame(key, wire);
+    if (this.duplicate(n)) return;
+    if (n > this.highest) {
+      const shift = n - this.highest;
+      this.bits = shift >= 256n ? 0n : BigInt.asUintN(256, this.bits << shift);
+      this.highest = n;
+    }
+    this.bits |= 1n << (this.highest - n);
+    return plain;
+  }
 }

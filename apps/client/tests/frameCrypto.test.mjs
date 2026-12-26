@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decryptFrame, encryptFrame } from '../src/frameCrypto.ts';
+import { decryptFrame, encryptFrame, ReplayWindow } from '../src/frameCrypto.ts';
 
 const key = {
   slot: 'peer-a:audio', secret: new Uint8Array(32).fill(7), instance: 'call-1',
@@ -22,6 +22,28 @@ test('frame counters retain uint64 precision and reject tampering', async () => 
   assert.deepEqual(await decryptFrame(key, encrypted), plain);
   encrypted[encrypted.length - 1] ^= 1;
   await assert.rejects(decryptFrame(key, encrypted));
+});
+
+test('key ID, sender, epoch, prefix and secret are authenticated', async () => {
+  const wire = await encryptFrame(key, Uint8Array.of(8, 77), 25n);
+  for (const change of [{keyId:'2'}, {device:'other'}, {epoch:3}, {secret:new Uint8Array(32)}]) {
+    await assert.rejects(decryptFrame({...key,...change}, wire));
+  }
+  wire[0] = 0xf8;
+  await assert.rejects(decryptFrame(key, wire));
+});
+
+test('256 counters accept reordering exactly once and only advance after authentication', async () => {
+  const replay = new ReplayWindow();
+  const wire = await encryptFrame(key, Uint8Array.of(8, 77), 900n);
+  wire[19] ^= 1;
+  await assert.rejects(replay.open(key, wire));
+  for (const counter of [256n, 1n, 255n]) {
+    const packet = await encryptFrame(key, Uint8Array.of(8, 77), counter);
+    const results = await Promise.all([replay.open(key,packet), replay.open(key,packet)]);
+    assert.equal(results.filter(Boolean).length,1);
+  }
+  assert.equal(await replay.open(key, await encryptFrame(key, Uint8Array.of(8,77), 0n)), undefined);
 });
 
 test('rejects invalid key IDs, counters and unsupported codec frame shapes', async () => {

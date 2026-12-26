@@ -607,7 +607,10 @@ impl Peer {
         let cert = worker.current_dtls_cert();
         let mut builder = Rtc::builder();
         if challenge.is_some() {
-            builder = builder.clear_codecs().enable_opus(true, false).enable_vp8(true);
+            builder = builder
+                .clear_codecs()
+                .enable_opus(true, false)
+                .enable_vp8(true);
         }
         let mut rtc = builder
             .set_ice_lite(true)
