@@ -649,7 +649,7 @@ async fn guest_ws(
         Ok(_) => return forbidden(),
         Err(e) => return db_error(e),
     }
-    if !active_local_group(&state, &room_id) {
+    if !active_local_group(&state, &room_id) || guest_instance(&state, &room_id).is_none() {
         return forbidden();
     }
     ws.max_message_size(1024 * 1024)

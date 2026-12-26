@@ -24,7 +24,7 @@ struct Round {
     previous: String,
     hash: String,
     members: Vec<Member>,
-    packets: BTreeMap<(String, String, bool), String>,
+    packets: BTreeMap<(String, String, u8), String>,
 }
 
 impl Round {
@@ -62,7 +62,7 @@ pub(super) struct Request {
     #[serde(default)]
     rotate: bool,
     #[serde(default)]
-    ack: bool,
+    phase: u8,
     packet: Option<String>,
     #[serde(default)]
     received: Vec<String>,
@@ -74,7 +74,7 @@ pub(super) async fn exchange(
     headers: HeaderMap,
     Json(req): Json<Request>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (user, _, device) = require_auth_device(&state, &headers)?;
+    let (user, session, device) = require_auth_device(&state, &headers)?;
     e2ee::require_ratchet_member(&state, &user.id, &chat)?;
     let denied = || ApiError::conflict("call_keys_unavailable");
     if !state.config.e2ee_ratchet_enabled
@@ -87,15 +87,15 @@ pub(super) async fn exchange(
         .as_ref()
         .and_then(|m| m.sfu())
         .ok_or_else(denied)?;
-    let room = sfu
-        .room(&chat)
-        .filter(|r| {
-            r.protected
-                && r.participants
-                    .iter()
-                    .any(|p| p.user_id == user.id && p.device_id == device)
-        })
-        .ok_or_else(denied)?;
+    let room =
+        sfu.room(&chat)
+            .filter(|r| {
+                r.protected
+                    && r.participants.iter().zip(&r.sessions).any(|(p, id)| {
+                        p.user_id == user.id && p.device_id == device && id == &session
+                    })
+            })
+            .ok_or_else(denied)?;
     let mut members = Vec::new();
     for (p, nonce) in room.participants.iter().zip(&room.challenges) {
         if !state.db.is_member(&chat, &p.user_id)? {
@@ -145,7 +145,10 @@ pub(super) async fn exchange(
         {
             return Err(denied());
         }
-        let key = (device.clone(), to.device_id.clone(), req.ack);
+        if req.phase > 2 {
+            return Err(denied());
+        }
+        let key = (device.clone(), to.device_id.clone(), req.phase);
         if round.packets.get(&key).is_some_and(|old| old != &raw) {
             return Err(denied());
         }
@@ -154,9 +157,9 @@ pub(super) async fn exchange(
     let packets: Vec<_> = round
         .packets
         .iter()
-        .filter(|((from, to, ack), _)| {
+        .filter(|((from, to, phase), _)| {
             to == &device
-                && (req.hash != round.hash || !req.received.contains(&format!("{from}:{ack}")))
+                && (req.hash != round.hash || !req.received.contains(&format!("{from}:{phase}")))
         })
         .map(|(_, raw)| raw)
         .collect();
@@ -178,7 +181,7 @@ mod tests {
         r.update("call".into(), vec![a.clone(), b], false);
         assert_eq!(r.previous, first);
         r.packets
-            .insert(("a".into(), "b".into(), false), "opaque".into());
+            .insert(("a".into(), "b".into(), 1), "opaque".into());
         r.update("call".into(), vec![a.clone()], false);
         assert!(r.packets.is_empty());
         assert_ne!(r.hash, first);
