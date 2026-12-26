@@ -28,7 +28,9 @@ serde_json = { workspace = true }
 # Seamless self-update (Windows/macOS/Linux). Android updates through the APK
 # FileProvider bridge and iOS through TestFlight, so these plugins must never
 # be compiled for mobile targets.
-tauri-plugin-updater = "2"
+tauri-plugin-updater = "2.14.1"
+sha2.workspace = true
+rustls.workspace = true
 tauri-plugin-process = "2"
 # Stage 1C: folder picker for the embedded node data directory.
 tauri-plugin-dialog = "2"
@@ -83,3 +85,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 messeger-shared = { workspace = true }
 messeger-client-core = { workspace = true }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+tempfile.workspace = true

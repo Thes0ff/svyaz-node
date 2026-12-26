@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import BrandLogo from "./BrandLogo";
-import { invoke, isTauri, listen } from "../bridge";
+import { invoke, listen } from "../bridge";
+import { desktopProgress, DEFAULT_RELEASES_PAGE, type DesktopUpdateProgress } from "../updateFeed";
+import { openExternal } from "../links";
 import { errorMessage } from "../errorText";
 import { openDownloadPage } from "../downloadLink";
 import { formatBytes } from "../format";
@@ -8,26 +10,18 @@ import type { EngineEvent, ReleaseInfo } from "../types";
 
 export { isNewerVersion } from "../updateCheck";
 
-type Step = "idle" | "checking" | "downloading" | "installing" | "ready";
-
-/** Progress frames emitted by `install_desktop_update` (Windows/macOS/Linux). */
-interface DesktopUpdateProgress {
-  phase: "checking" | "downloading" | "installing" | "restarting";
-  downloaded?: number;
-  total?: number;
-  version?: string;
-}
-
-/** Public page with the installers, used when the signed update fails. */
+type Step = "idle" | "checking" | "downloading" | "verifying" | "installing" | "ready";
 
 export function UpdatePanel({
   release,
   showSkip = false,
   onSkip,
+  onBusy,
 }: {
   release: ReleaseInfo;
   showSkip?: boolean;
   onSkip?: () => void;
+  onBusy?: (busy: boolean) => void;
 }) {
   const [step, setStep] = useState<Step>("idle");
   const [downloaded, setDownloaded] = useState(0);
@@ -35,10 +29,7 @@ export function UpdatePanel({
   const [path, setPath] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Windows desktop uses the signed `tauri-plugin-updater` flow (progress bar,
-  // passive NSIS install, automatic restart). Android keeps the APK bridge and
-  // the web build refreshes through its service worker.
-  const [seamless, setSeamless] = useState(false);
+  const seamless = Boolean(release.feedUrl);
 
   // Reset when a different release is rendered in the same panel.
   useEffect(() => {
@@ -51,48 +42,12 @@ export function UpdatePanel({
   }, [release.filename, release.version, release.size]);
 
   useEffect(() => {
-    if (!isTauri()) return;
-    let disposed = false;
-    void invoke<string>("current_platform")
-      .then((platform) => {
-        if (!disposed) setSeamless(platform === "windows");
-      })
-      .catch(() => {
-        /* older shell without the command keeps the manual installer flow */
-      });
-    return () => {
-      disposed = true;
-    };
-  }, []);
-
-  useEffect(() => {
+    if (seamless) return;
     let disposed = false;
     const unlisten = listen<EngineEvent>("engine-event", (event) => {
       if (disposed || event.payload.type !== "update_progress") return;
       setDownloaded(event.payload.data.downloaded);
       setTotal(event.payload.data.total || release.size);
-    });
-    return () => {
-      disposed = true;
-      void unlisten.then((fn) => fn());
-    };
-  }, [release.size]);
-
-  useEffect(() => {
-    if (!seamless) return;
-    let disposed = false;
-    const unlisten = listen<DesktopUpdateProgress>("desktop-update-progress", (event) => {
-      if (disposed) return;
-      const frame = event.payload;
-      if (frame.phase === "checking") {
-        setStep("checking");
-      } else if (frame.phase === "downloading") {
-        setStep("downloading");
-        setDownloaded(frame.downloaded ?? 0);
-        setTotal(frame.total || release.size);
-      } else if (frame.phase === "installing" || frame.phase === "restarting") {
-        setStep("installing");
-      }
     });
     return () => {
       disposed = true;
@@ -136,20 +91,31 @@ export function UpdatePanel({
     }
   }
 
-  /** Windows: download the signed package, verify it and restart into NSIS. */
   async function startSeamless() {
+    onBusy?.(true);
     setError(null);
     setStatus(null);
     setDownloaded(0);
     setTotal(release.size);
     setStep("checking");
+    let stop: (() => void) | undefined;
     try {
-      await invoke("install_desktop_update");
+      stop = await listen<DesktopUpdateProgress>("desktop-update-progress", ({ payload }) => {
+        setStep(desktopProgress(payload).step);
+        setDownloaded(payload.downloaded ?? 0);
+        setTotal(payload.total ?? 0);
+      });
+      await invoke("install_desktop_update", {
+        feedUrl: release.feedUrl, version: release.version, sha256: release.sha256,
+      });
     } catch (err) {
       // The Rust side already returns a Russian explanation (network, missing
       // manifest, signature mismatch); keep the manual installer one tap away.
       setError(errorMessage(err));
       setStep("idle");
+    } finally {
+      stop?.();
+      onBusy?.(false);
     }
   }
 
@@ -177,22 +143,22 @@ export function UpdatePanel({
     );
   }
 
-  const percent = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
+  const { percent } = desktopProgress({ phase: "downloading", downloaded, total });
 
   const manualButton = (
     <button
       type="button"
       className="ghost"
-      onClick={() => void openDownloadPage()}
+      onClick={() => seamless ? void openExternal(DEFAULT_RELEASES_PAGE, setError) : void openDownloadPage()}
     >
-      Скачать установщик вручную
+      Скачать вручную
     </button>
   );
 
   return (
     <div className="update-panel">
       <div className="muted small">
-        Версия {release.version} · {formatBytes(release.size)} · sha256{" "}
+        Доступна версия {release.version}{release.size ? ` · ${formatBytes(release.size)}` : ""} · sha256{" "}
         {release.sha256.slice(0, 12)}…
       </div>
       {release.notes && <p className="muted small">{release.notes}</p>}
@@ -204,9 +170,8 @@ export function UpdatePanel({
             className="primary"
             onClick={() => void (seamless ? startSeamless() : download())}
           >
-            {seamless ? "Обновить сейчас" : "Скачать обновление"}
+            {seamless ? (error ? "Повторить" : "Установить") : "Скачать обновление"}
           </button>
-          {seamless && manualButton}
           {showSkip && (
             <button type="button" className="ghost" onClick={onSkip}>
               Пропустить
@@ -215,16 +180,17 @@ export function UpdatePanel({
         </div>
       )}
 
-      {step === "checking" && <div className="muted small">Проверяем обновление…</div>}
+      {step === "checking" && <div className="muted small">Проверка…</div>}
+      {step === "verifying" && <div className="muted small">Проверка целостности…</div>}
 
       {step === "downloading" && (
         <div className="update-progress">
           <div className="update-progress-track">
-            <div className="update-progress-fill" style={{ width: `${percent}%` }} />
+            <div className="update-progress-fill" style={{ width: `${percent ?? 0}%` }} />
           </div>
           <div className="muted small">
-            Загрузка обновления {percent}% · {formatBytes(downloaded)} из{" "}
-            {formatBytes(total || release.size)}
+            Загрузка{percent !== null ? ` (${percent}%)` : ""} · {formatBytes(downloaded)}
+            {total > 0 ? ` из ${formatBytes(total)}` : ""}
           </div>
         </div>
       )}

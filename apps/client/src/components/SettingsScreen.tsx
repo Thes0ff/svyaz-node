@@ -38,13 +38,14 @@ import "../adminSettings.css";
 import "../deviceSettings.css";
 import Icon from "./Icon";
 import { currentVersionMessage } from "../updateCheck";
+import { UpdatePanel } from "./UpdateModal";
 import {
   DEFAULT_UPDATE_FEED,
+  DEFAULT_RELEASES_PAGE,
   PWA_RELEASE_API,
   webReleaseInfo,
   fetchWebManifest,
-  fileNameFromUrl,
-  isInstallableAsset,
+  desktopRelease,
   isSafeUpdateUrl,
   parseUpdateManifest,
   resolveAppUpdate,
@@ -1995,43 +1996,17 @@ function UpdateSettings() {
       if (!currentVersion) setCurrentVersion(version);
       const target = platform === "android" ? "android" : "desktop";
       const info = resolveAppUpdate(manifest, version, target, platform || "windows");
-      if (!info) throw new Error("в манифесте нет сборки для этой платформы");
+      if (!info) throw new Error("Нет сборки для этой платформы с корректными URL, SHA-256 и подписью");
       setUpdate(info);
       setChecked(true);
     } catch (err) {
-      diag.error("updates", "check_app_update failed", { error: String(err) });
-      setError(
-        "Не удалось проверить обновления. Проверьте подключение, адрес ленты и наличие подписанного списка SHA256SUMS.txt.",
-      );
+      setError(`Ошибка проверки: ${errorMessage(err)}`);
     } finally {
       setBusy(false);
     }
   }
 
-  async function install() {
-    if (!update) return;
-    setInstalling(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const filename = fileNameFromUrl(update.url);
-      const path = await invoke<string>("download_app_update", {
-        url: update.url,
-        filename,
-        sha256: update.sha256,
-      });
-      await invoke("install_update", { path });
-      setNotice("Установщик загружен и запущен. Приложение закроется для обновления.");
-    } catch (err) {
-      diag.error("updates", "download_app_update failed", { error: String(err) });
-      setError(errorMessage(err));
-    } finally {
-      setInstalling(false);
-    }
-  }
-
-  const canInstall =
-    update?.available && isTauri() && platform !== "android" && isInstallableAsset(update.url);
+  const canInstall = isTauri() && (platform === "windows" || platform === "linux");
 
   return (
     <div className="card" id="settings-updates">
@@ -2050,23 +2025,27 @@ function UpdateSettings() {
         <span className="muted small">Источник релизов (latest.json)</span>
         <input
           value={feedUrl}
+          disabled={busy || installing}
           spellCheck={false}
-          onChange={(event) => setFeedUrl(event.target.value)}
+          onChange={(event) => { setFeedUrl(event.target.value); setUpdate(null); }}
           onBlur={(event) => void saveFeed(event.target.value)}
         />
       </label>
       <div className="profile-actions">
-        <button className="ghost" disabled={busy || !platform} onClick={() => void check()}>
-          {busy ? "Проверяем…" : "Проверить обновления"}
+        <button className="ghost" disabled={busy || installing || !platform} onClick={() => void check()}>
+          {busy ? "Проверка…" : "Проверить обновления"}
         </button>
-        <button className="ghost" type="button" onClick={() => void saveFeed(feedUrl)}>
+        <button className="ghost" type="button" disabled={busy || installing} onClick={() => void saveFeed(feedUrl)}>
           Сохранить источник
         </button>
       </div>
       {checked && update && !update.available && (
         <div className="muted small">{currentVersionMessage(update.current)}</div>
       )}
-      {update?.available && (
+      {update?.available && canInstall && (
+        <UpdatePanel release={desktopRelease(update, platform, feedUrl)} onBusy={setInstalling} />
+      )}
+      {update?.available && !canInstall && (
         <div className="update-panel">
           <div className="muted small">
             Доступна версия {update.latest} (у вас {update.current || "—"})
@@ -2075,11 +2054,6 @@ function UpdateSettings() {
           </div>
           {update.notes && <p className="muted small">{update.notes}</p>}
           <div className="profile-actions">
-            {canInstall && (
-              <button className="primary" disabled={installing} onClick={() => void install()}>
-                {installing ? "Загружаем…" : "Скачать и установить"}
-              </button>
-            )}
             <button
               className="ghost"
               type="button"
@@ -2105,6 +2079,11 @@ function UpdateSettings() {
         </div>
       )}
       {notice && <div className="muted small">{notice}</div>}
+      {error && canInstall && (
+        <button className="ghost" type="button" onClick={() => void openExternal(DEFAULT_RELEASES_PAGE, setError)}>
+          Скачать вручную
+        </button>
+      )}
       {error && <div className="login-error">{error}</div>}
     </div>
   );

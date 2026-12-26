@@ -25,6 +25,26 @@ export const DEFAULT_UPDATE_FEED = UPDATE_FEED_URL;
 /** Release page offered when an asset cannot be installed automatically. */
 export const DEFAULT_RELEASES_PAGE = RELEASES_PAGE_URL;
 
+export interface DesktopUpdateProgress {
+  phase: "checking" | "downloading" | "verifying" | "installing" | "restarting";
+  downloaded?: number;
+  total?: number;
+}
+
+export function desktopProgress({ phase, downloaded = 0, total = 0 }: DesktopUpdateProgress) {
+  return {
+    step: phase === "restarting" ? "installing" as const : phase,
+    percent: total > 0 ? Math.min(100, Math.round(downloaded * 100 / total)) : null,
+  };
+}
+
+export function desktopRelease(update: AppUpdateInfo, platform: string, feedUrl: string) {
+  return {
+    platform, feedUrl, version: update.latest, sha256: update.sha256, notes: update.notes,
+    filename: fileNameFromUrl(update.url), size: 0, uploaded_at: 0,
+  };
+}
+
 // GitHub release downloads lack browser CORS headers. The PWA only needs
 // the published tag; installation stays with the service worker.
 export const PWA_RELEASE_API = RELEASES_PAGE_URL.replace("https://github.com/", "https://api.github.com/repos/");
@@ -232,10 +252,11 @@ export function parseUpdateManifest(raw: unknown, options: { allowHttp?: boolean
       const entry = value as Record<string, unknown>;
       const url = typeof entry.url === "string" ? entry.url.trim() : "";
       const sha256 = typeof entry.sha256 === "string" ? entry.sha256.trim().toLowerCase() : "";
-      if (!isSafeUpdateUrl(url, allowHttp) || !SHA256_PATTERN.test(sha256)) continue;
+      if (!isSafeUpdateUrl(url) || !SHA256_PATTERN.test(sha256)) continue;
+      if (typeof entry.signature !== "string" || !entry.signature.trim()) continue;
       platforms[key] = {
         sha256,
-        signature: typeof entry.signature === "string" ? entry.signature : "",
+        signature: entry.signature,
         url,
       };
     }

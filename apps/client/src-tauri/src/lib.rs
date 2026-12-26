@@ -2398,40 +2398,40 @@ async fn download_app_update(
     Ok(path.to_string_lossy().to_string())
 }
 
-/// Desktop: hand the downloaded installer to the OS. Android installs through
-/// the `MessegerApk` JavaScript bridge (FileProvider + ACTION_VIEW), so this
-/// command is a no-op there.
+/// Legacy fallback for platforms without a signed desktop installer.
 #[tauri::command]
-fn install_update(path: String) -> Result<(), String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("пустой путь к обновлению".into());
+async fn install_update(path: String) -> Result<(), String> {
+    if cfg!(any(target_os = "windows", target_os = "linux")) {
+        return Err("Используйте подписанное обновление в настройках".into());
     }
-    if !std::path::Path::new(trimmed).exists() {
-        return Err("файл обновления не найден".into());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(trimmed)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(trimmed)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    blocking(move || {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("пустой путь к обновлению".into());
+        }
+        if !std::path::Path::new(trimmed).exists() {
+            return Err("файл обновления не найден".into());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(trimmed)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(all(
+            unix,
+            not(any(target_os = "macos", target_os = "android", target_os = "linux"))
+        ))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(trimmed)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Desktop: seamless signed update through `tauri-plugin-updater`.
@@ -2445,41 +2445,100 @@ fn install_update(path: String) -> Result<(), String> {
 async fn install_desktop_update(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
+    feed_url: String,
+    version: String,
+    sha256: String,
 ) -> Result<(), String> {
     #[cfg(desktop)]
     {
-        install_desktop_update_inner(app, state.engine.clone()).await
+        static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = INSTALL
+            .try_lock()
+            .map_err(|_| "Обновление уже выполняется")?;
+        install_desktop_update_inner(app, state.engine.clone(), feed_url, version, sha256).await
     }
     #[cfg(not(desktop))]
     {
-        let _ = (app, state);
+        let _ = (app, state, feed_url, version, sha256);
         Err("автоматическое обновление доступно только в настольном приложении".into())
     }
+}
+
+#[cfg(desktop)]
+fn desktop_updater<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    target: &str,
+) -> tauri_plugin_updater::UpdaterBuilder {
+    use tauri_plugin_updater::UpdaterExt;
+    // The updater uses reqwest 0.13 with rustls-no-provider. The core's
+    // reqwest 0.12 client does not register a process-wide provider.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // Same pure-Rust build policy as the transport crate (no aws-lc/CMake).
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    app.updater_builder()
+        .target(target)
+        .restart_after_install(true)
+        .configure_client(|client| {
+            client
+                .https_only(true)
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(60))
+                .timeout(std::time::Duration::from_secs(900))
+        })
 }
 
 #[cfg(desktop)]
 async fn install_desktop_update_inner(
     app: tauri::AppHandle,
     engine: Arc<Engine>,
+    feed_url: String,
+    expected_version: String,
+    expected_sha: String,
 ) -> Result<(), String> {
-    use tauri_plugin_updater::UpdaterExt;
-
     let _ = app.emit(
         "desktop-update-progress",
         serde_json::json!({ "phase": "checking" }),
     );
 
-    let updater = app.updater().map_err(|e| {
-        tracing::warn!("updater config: {e}");
-        "Автоматическое обновление недоступно. Скачайте установщик вручную.".to_string()
-    })?;
-    let update = updater.check().await.map_err(|e| {
-        tracing::warn!("updater check: {e}");
-        "Не удалось проверить обновление. Проверьте подключение к интернету.".to_string()
-    })?;
-    let Some(update) = update else {
-        return Err("Новых версий не найдено".into());
+    #[cfg(target_os = "linux")]
+    if app.env().appimage.is_none() {
+        return Err("Автообновление Linux доступно только для AppImage".into());
+    }
+    // Revalidate the signed, size-limited feed. Never trust a WebView-supplied digest
+    // or let the plugin fetch a second, possibly different, manifest.
+    let text = engine.fetch_update_manifest(&feed_url).await.map_err(err)?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).map_err(err)?;
+    let target = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let asset = &manifest["platforms"][&target];
+    let sha = asset["sha256"]
+        .as_str()
+        .ok_or("Нет SHA-256 для этой платформы")?
+        .to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Некорректный SHA-256 установщика".into());
+    }
+    if sha != expected_sha || manifest["version"] != expected_version {
+        return Err("Релиз изменился. Проверьте обновления ещё раз.".into());
+    }
+    let builder = desktop_updater(&app, &target);
+    #[cfg(windows)]
+    let builder = {
+        let handle = app.clone();
+        // ShellExecute can still fail after this hook. Tauri's default cleanup
+        // hides every window and clears IPC resources, preventing retry.
+        builder.on_before_exit(move || prepare_update_exit(&handle))
     };
+    let updater = builder.build().map_err(err)?;
+    let update = updater
+        .restore_update(manifest)
+        .map_err(err)?
+        .ok_or("Новых версий не найдено")?;
+    let url = &update.download_url;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Err("Нужен HTTPS-адрес установщика без учётных данных".into());
+    }
 
     let version = update.version.clone();
     tracing::info!("desktop update {version}: downloading");
@@ -2501,20 +2560,23 @@ async fn install_desktop_update_inner(
                     }),
                 );
             },
-            || {},
+            || {
+                let _ = app.emit(
+                    "desktop-update-progress",
+                    serde_json::json!({"phase":"verifying"}),
+                );
+            },
         )
         .await
         .map_err(|e| {
-            tracing::warn!("updater download: {e}");
             use tauri_plugin_updater::Error as UpdaterError;
-            match &e {
+            match e {
                 UpdaterError::Minisign(_)
                 | UpdaterError::Base64(_)
                 | UpdaterError::SignatureUtf8(_)
                 | UpdaterError::SignedVersionMismatch { .. }
                 | UpdaterError::MissingSignedVersion => {
-                    "Не удалось проверить подпись обновления. Скачайте установщик вручную."
-                        .to_string()
+                    format!("Ошибка подписи Minisign: {e}")
                 }
                 UpdaterError::ReleaseNotFound
                 | UpdaterError::TargetNotFound(_)
@@ -2522,44 +2584,156 @@ async fn install_desktop_update_inner(
                     "Сервер ещё не отдаёт обновление для этой версии. Скачайте установщик вручную."
                         .to_string()
                 }
-                _ => {
-                    "Не удалось скачать обновление. Проверьте подключение к интернету.".to_string()
+                UpdaterError::Reqwest(e) if e.is_timeout() => {
+                    "Истекло время ожидания загрузки".into()
                 }
+                UpdaterError::Reqwest(e) => format!("Ошибка сети: {}", e.without_url()),
+                _ => format!("Ошибка загрузки: {e}"),
             }
         })?;
 
-    // Release every file handle the installer must replace before it runs.
-    engine.stop_ws();
-    engine.db().flush_search_index();
-    if let Some(tray) = app.remove_tray_by_id("messeger-tray") {
-        drop(tray);
+    blocking(move || {
+        verify_installer_sha(&bytes, &sha)?;
+        if engine.has_native_call()
+            || engine.active_call().is_some()
+            || engine.audio_mic_test_running()
+        {
+            return Err("Завершите звонок или проверку микрофона и повторите установку".into());
+        }
+        let _ = app.emit(
+            "desktop-update-progress",
+            serde_json::json!({ "phase": "installing", "version": version }),
+        );
+
+        if let Err(e) = update.install(&bytes) {
+            #[cfg(windows)]
+            if IS_QUITTING.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let _ = setup_tray(&app);
+                local_server::spawn_autostart(app.clone());
+                engine.start_ws();
+            }
+            return Err(format!("Ошибка установки: {e}"));
+        }
+
+        // Windows exits inside `install()` after launching the NSIS installer in
+        // passive mode. macOS/Linux keep running and are restarted here.
+        #[cfg(not(target_os = "windows"))]
+        {
+            prepare_update_exit(&app);
+            let _ = app.emit(
+                "desktop-update-progress",
+                serde_json::json!({ "phase": "restarting", "version": version }),
+            );
+            app.restart();
+        }
+        #[cfg(target_os = "windows")]
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(desktop)]
+fn verify_installer_sha(bytes: &[u8], expected: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    if hex::encode(Sha256::digest(bytes)) != expected {
+        return Err("SHA-256 установщика не совпадает с манифестом".into());
     }
+    Ok(())
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn updater_rejects_modified_installer() {
+    let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert!(verify_installer_sha(b"abc", sha).is_ok());
+    assert!(verify_installer_sha(b"abd", sha).is_err());
+}
+
+#[cfg(all(test, desktop))]
+mod updater_tests {
+    use super::*;
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+
+    fn updater(target: &str) -> tauri_plugin_updater::Updater {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let mut context = mock_context(noop_assets());
+        context.config_mut().plugins = serde_json::from_value(config["plugins"].clone()).unwrap();
+        let app = mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .unwrap();
+        desktop_updater(app.handle(), target).build().unwrap()
+    }
+
+    #[test]
+    fn updater_rejects_invalid_minisign() {
+        let manifest = serde_json::json!({"version":"1.0.0", "platforms":{
+            "windows-x86_64":{"url":"https://example.org/setup.exe", "signature":"bad!", "sha256":"00"}
+        }});
+        let update = updater("windows-x86_64")
+            .restore_update(manifest)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            update.verify(b"abc"),
+            Err(tauri_plugin_updater::Error::Base64(_))
+        ));
+    }
+
+    #[test]
+    #[ignore = "downloads both published desktop packages; never installs them"]
+    fn updater_verify_published_release() {
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Engine::new(EngineConfig {
+                profile: "updater".into(),
+                profile_dir: dir.path().to_owned(),
+                server_url: "http://127.0.0.1:8088".into(),
+            })
+            .unwrap();
+            let url = DEFAULT_UPDATE_FEED_URL.replace("latest/download/", "download/v1.0.0/");
+            let manifest: serde_json::Value =
+                serde_json::from_str(&engine.fetch_update_manifest(&url).await.unwrap()).unwrap();
+            for target in ["windows-x86_64", "linux-x86_64"] {
+                let update = updater(target)
+                    .restore_update(manifest.clone())
+                    .unwrap()
+                    .unwrap();
+                let mut bytes = update.download(|_, _| {}, || {}).await.unwrap();
+                let sha = manifest["platforms"][target]["sha256"].as_str().unwrap();
+                verify_installer_sha(&bytes, sha).unwrap();
+                bytes[0] ^= 1;
+                assert!(update.verify(&bytes).is_err());
+                assert!(verify_installer_sha(&bytes, sha).is_err());
+            }
+        });
+    }
+}
+
+#[cfg(desktop)]
+fn prepare_update_exit(app: &tauri::AppHandle) {
+    IS_QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(app.remove_tray_by_id("messeger-tray"));
     if let Some(toast) = app.get_webview_window("toast") {
         let _ = toast.destroy();
     }
-    IS_QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = app.emit(
-        "desktop-update-progress",
-        serde_json::json!({ "phase": "installing", "version": version }),
-    );
-
-    update.install(&bytes).map_err(|e| {
-        tracing::warn!("updater install: {e}");
-        "Не удалось установить обновление: подпись не совпала или файл повреждён.".to_string()
-    })?;
-
-    // Windows exits inside `install()` after launching the NSIS installer in
-    // passive mode. macOS/Linux keep running and are restarted here.
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = app.emit(
-            "desktop-update-progress",
-            serde_json::json!({ "phase": "restarting", "version": version }),
-        );
-        app.restart();
-    }
-    #[cfg(target_os = "windows")]
-    Ok(())
+    // Keep ownership of SQLite and the profile mutex until process exit so a
+    // second launch cannot race the checkpoint. Bound cleanup before NSIS.
+    let engine = app.state::<AppState>().engine.clone();
+    let (done, wait) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("update-client".into())
+        .spawn(move || {
+            engine.stop_ws();
+            engine.stop_audio_mic_test();
+            engine.stop_native_call();
+            engine.db().flush_search_index();
+            engine.checkpoint_db();
+            let _ = done.send(());
+        });
+    local_server::stop_for_update(app, QUIT_NODE_GRACE);
+    let _ = wait.recv_timeout(QUIT_SHUTDOWN_BUDGET);
 }
 
 #[tauri::command]

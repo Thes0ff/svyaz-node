@@ -44,6 +44,7 @@ import PinLockOverlay from "./components/PinLockOverlay";
 import Sidebar from "./components/Sidebar";
 import WindowTitleBar from "./components/WindowTitleBar";
 import UpdateModal, { isNewerVersion } from "./components/UpdateModal";
+import { DEFAULT_UPDATE_FEED, desktopRelease, parseUpdateManifest, resolveAppUpdate } from "./updateFeed";
 import { LegalAcceptanceBanner } from "./components/LegalDocuments";
 import { acceptedAll, type LegalChecks } from "./legalText";
 import { ErrorBanner } from "./components/ErrorBanner";
@@ -1395,10 +1396,16 @@ export default function App() {
           if (autoCheck === "0") return;
           const platform = await invoke<string>("current_platform");
           const currentVersion = await invoke<string>("app_version");
-          const [latest, skipped] = await Promise.all([
-            invoke<ReleaseInfo | null>("check_update", { platform }),
-            invoke<string | null>("get_setting", { key: "skipped_update_version" }),
-          ]);
+          const skipped = await invoke<string | null>("get_setting", { key: "skipped_update_version" });
+          let latest: ReleaseInfo | null;
+          if (isTauri() && (platform === "windows" || platform === "linux")) {
+            const feedUrl = await invoke<string | null>("get_setting", { key: "update_feed_url" }) || DEFAULT_UPDATE_FEED;
+            const text = await invoke<string>("check_app_update", { feedUrl });
+            const info = resolveAppUpdate(parseUpdateManifest(JSON.parse(text)), currentVersion, "desktop", platform);
+            latest = info?.available ? desktopRelease(info, platform, feedUrl) : null;
+          } else {
+            latest = await invoke<ReleaseInfo | null>("check_update", { platform });
+          }
           if (
             latest &&
             isNewerVersion(latest.version, currentVersion) &&

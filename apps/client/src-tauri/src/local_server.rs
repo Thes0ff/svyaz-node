@@ -1163,6 +1163,15 @@ pub async fn stop(state: &LocalServerState) -> Result<(), String> {
 /// runtime is guaranteed. The caller passes its own grace period: a node that
 /// ignores `SIGTERM` must not outlive the client's shutdown deadline.
 pub fn stop_on_exit_bounded(app: &tauri::AppHandle, grace: Duration) {
+    stop_child(app, grace, false);
+}
+
+/// Preserve `enabled` so the updated client starts the user's node again.
+pub fn stop_for_update(app: &tauri::AppHandle, grace: Duration) {
+    stop_child(app, grace, true);
+}
+
+fn stop_child(app: &tauri::AppHandle, grace: Duration, restarting: bool) {
     let _ = grace;
     let Some(state) = app.try_state::<LocalServerState>() else {
         return;
@@ -1170,7 +1179,9 @@ pub fn stop_on_exit_bounded(app: &tauri::AppHandle, grace: Duration) {
     let Some(mut child) = lock(&state.child).take() else {
         return;
     };
-    mark_enabled(&state.profile_dir, false);
+    if !restarting {
+        mark_enabled(&state.profile_dir, false);
+    }
     // Unix gets a real SIGTERM so axum closes the listener and SQLite
     // checkpoints; the bounded wait keeps a hung server from blocking logout.
     // On Windows the process is terminated immediately and WAL recovery covers

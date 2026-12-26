@@ -208,11 +208,19 @@ jobs:
           mkdir -p dist
           bundle_root="apps/client/src-tauri/target/release/bundle"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cp "$bundle_root"/nsis/*-setup.exe dist/ || true
-            cp "$bundle_root"/nsis/*-setup.exe.sig dist/ || true
+            cp "$bundle_root"/nsis/*-setup.exe dist/
+            for file in dist/*-setup.exe; do
+              sig="$bundle_root/nsis/${file##*/}.sig"
+              test -s "$sig"
+              cp "$sig" dist/
+            done
           else
-            cp "$bundle_root"/appimage/*.AppImage dist/ || true
-            cp "$bundle_root"/appimage/*.AppImage.sig dist/ || true
+            cp "$bundle_root"/appimage/*.AppImage dist/
+            for file in dist/*.AppImage; do
+              sig="$bundle_root/appimage/${file##*/}.sig"
+              test -s "$sig"
+              cp "$sig" dist/
+            done
             cp "$bundle_root"/deb/*.deb dist/ || true
             cp "$bundle_root"/deb/*.deb.sig dist/ || true
           fi
@@ -384,6 +392,9 @@ jobs:
               --file SHA256SUMS.txt --out SHA256SUMS.txt.sig
             unset SVYAZ_SERVER_SIGNING_KEY
             ./svyaz-server-linux-x86_64 release-verify --file SHA256SUMS.txt --sig SHA256SUMS.txt.sig
+          elif compgen -G '*-setup.exe' >/dev/null || compgen -G '*.AppImage' >/dev/null; then
+            echo '::error::Desktop updates require SVYAZ_SERVER_SIGNING_KEY to authenticate latest.json'
+            exit 1
           fi
       - uses: actions/upload-artifact@v4
         with:

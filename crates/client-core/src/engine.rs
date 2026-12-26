@@ -7698,6 +7698,14 @@ fn update_checksum(value: &str) -> Result<&str, EngineError> {
     Ok(value)
 }
 
+fn release_network_error(error: reqwest::Error) -> EngineError {
+    EngineError::Other(if error.is_timeout() {
+        "истекло время ожидания ответа ленты обновлений".into()
+    } else {
+        format!("нет связи с лентой обновлений: {}", error.without_url())
+    })
+}
+
 async fn fetch_release_file(
     client: &reqwest::Client,
     url: reqwest::Url,
@@ -7707,7 +7715,7 @@ async fn fetch_release_file(
         .get(url)
         .send()
         .await
-        .map_err(|_| EngineError::Other("нет связи с лентой обновлений".into()))?;
+        .map_err(release_network_error)?;
     if !resp.status().is_success() {
         return Err(EngineError::Other(format!(
             "лента обновлений ответила HTTP {}",
@@ -7715,7 +7723,7 @@ async fn fetch_release_file(
         )));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk().await.map_err(release_network_error)? {
         if bytes.len() + chunk.len() > limit {
             return Err(EngineError::Other(
                 "файл ленты обновлений слишком большой".into(),
@@ -10475,6 +10483,44 @@ mod tests {
             assert_eq!(ConnectionState::from_u8(state.as_u8()), state);
             assert!(!state.is_online());
         }
+    }
+
+    #[tokio::test]
+    async fn update_manifest_network_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/latest.json", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let fetch = || super::fetch_release_file(&client, url.parse().unwrap(), 512 * 1024);
+        let (response, ()) = tokio::join!(fetch(), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.readable().await.unwrap();
+            let _ = stream.read(&mut [0; 1024]).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        assert!(response.unwrap_err().to_string().contains("404"));
+        assert!(fetch()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("время ожидания"));
+        drop(listener);
+        let offline = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(8))
+            .build()
+            .unwrap();
+        let result = super::fetch_release_file(&offline, url.parse().unwrap(), 512 * 1024).await;
+        assert!(result.unwrap_err().to_string().contains("нет связи"));
     }
 
     #[test]

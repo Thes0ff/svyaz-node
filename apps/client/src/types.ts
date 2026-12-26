@@ -502,6 +502,7 @@ export interface ServerInfoResponse {
 
 /** One build in the self-hosted update channel. */
 export interface ReleaseInfo {
+  feedUrl?: string;
   platform: string;
   version: string;
   notes: string;
