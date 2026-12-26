@@ -17,12 +17,12 @@ use messeger_shared::{
     AccountSnapshotData, AdminRecoveryCodeResponse, AdminUserDto, AvatarUploadResponse,
     BackupCodesResponse, BlockedUserDto, CallDto, CallKind, CallSignal, ChatMemberKey,
     ChatMemberRole, DirectorySearchResult, FederatedUserInfo, FeedbackCreated, FeedbackReportDto,
-    FeedbackRequest, GroupCallInfo, GroupFederationStatus, GroupInviteDto, GroupInviteInfo,
-    IceConfigResponse, IdentityStatus, InviteCodeInfo, InviteValidation, MediaKind,
-    MigrateInResponse, MigrateOutResponse, MigrationCert, MigrationPeerHint, NodeSettings,
-    PresenceStatus, PrivacySettings, ReactionDto, ReleaseInfo, SecurityStatus, ServerInfoResponse,
-    SessionInfo, StoragePruneResult, StorageStats as AdminStorageStats, TotpEnableResponse,
-    TotpSetupResponse, UserDto, UserSearchResult, AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
+    FeedbackRequest, GroupFederationStatus, GroupInviteDto, GroupInviteInfo, IceConfigResponse,
+    IdentityStatus, InviteCodeInfo, InviteValidation, MediaKind, MigrateInResponse,
+    MigrateOutResponse, MigrationCert, MigrationPeerHint, NodeSettings, PresenceStatus,
+    PrivacySettings, ReactionDto, ReleaseInfo, SecurityStatus, ServerInfoResponse, SessionInfo,
+    StoragePruneResult, StorageStats as AdminStorageStats, TotpEnableResponse, TotpSetupResponse,
+    UserDto, UserSearchResult, AUTO_DOWNLOAD_STEPS, CACHE_LIMIT_STEPS,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1953,6 +1953,68 @@ async fn ratchet_action(
 }
 
 #[tauri::command]
+async fn group_call_crypto(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    action: String,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let engine = state.engine.clone();
+    let vault = state
+        .ratchet
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| "Защищённое хранилище E2EE заблокировано".to_string())?;
+    blocking(move || {
+        tauri::async_runtime::block_on(async move {
+            use serde_json::json;
+            let failed = || "Не удалось проверить защищённый звонок".to_string();
+            if action == "init" {
+                return vault.call_init(&engine, &chat_id).map_err(|_| failed());
+            }
+            let head = data
+                .get("head")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(failed)?
+                .to_string();
+            match action.as_str() {
+                "exchange" => {
+                    let request = data.get("request").cloned().ok_or_else(failed)?;
+                    vault
+                        .call_exchange(&engine, &chat_id, &head, request)
+                        .await
+                        .map_err(|_| failed())
+                }
+                "open" => {
+                    let packet = data
+                        .get("packet")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(failed)?;
+                    vault
+                        .call_open(&engine, &chat_id, &head, packet)
+                        .map_err(|_| failed())
+                }
+                "seal" => {
+                    let target = data
+                        .get("target")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(failed)?;
+                    let event = data.get("event").cloned().ok_or_else(failed)?;
+                    let packet = vault
+                        .call_seal(&engine, &chat_id, &head, target, event)
+                        .await
+                        .map_err(|_| failed())?;
+                    Ok(json!(packet))
+                }
+                _ => Err(failed()),
+            }
+        })
+    })
+    .await
+}
+
+#[tauri::command]
 async fn send_text(
     state: tauri::State<'_, AppState>,
     chat_id: String,
@@ -3210,15 +3272,32 @@ async fn get_active_call(state: tauri::State<'_, AppState>) -> Result<Option<Cal
 async fn get_group_call(
     state: tauri::State<'_, AppState>,
     chat_id: String,
-) -> Result<GroupCallInfo, String> {
+) -> Result<messeger_shared::GroupCallInfo, String> {
     let engine = state.engine.clone();
-    engine.group_call_info(&chat_id).await.map_err(err)
+    let mut info = engine.group_call_info(&chat_id).await.map_err(err)?;
+    info.requires_frame_e2ee |= blocking(move || Ok(engine.protected_chat(&chat_id))).await?;
+    Ok(info)
 }
 
 #[tauri::command]
-async fn group_call_join(state: tauri::State<'_, AppState>, chat_id: String) -> Result<(), String> {
+async fn group_call_join(
+    state: tauri::State<'_, AppState>,
+    chat_id: String,
+    challenge: Option<String>,
+) -> Result<(), String> {
     let engine = state.engine.clone();
-    blocking(move || engine.group_call_join(&chat_id).map_err(err)).await
+    blocking(move || {
+        if let Some(challenge) = challenge {
+            engine
+                .group_call_secure_join(&chat_id, &challenge)
+                .map_err(err)
+        } else if engine.protected_chat(&chat_id) {
+            Err("Защищённый звонок требует сквозного шифрования кадров".into())
+        } else {
+            engine.group_call_join(&chat_id).map_err(err)
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -5362,6 +5441,7 @@ pub fn run() {
             get_active_call,
             get_group_call,
             group_call_join,
+            group_call_crypto,
             group_call_sdp,
             group_call_ice,
             group_call_state,

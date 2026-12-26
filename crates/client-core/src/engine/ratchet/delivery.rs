@@ -94,12 +94,23 @@ impl State<'_> {
         body: &[u8],
         claims: &HashMap<DeviceAddress, KeyBundle>,
     ) -> Result<()> {
+        self.fanout_target(p, e, domain, body, claims, None)
+    }
+    fn fanout_target(
+        &self,
+        p: &Proposal,
+        e: &mut RatchetEnvelope,
+        domain: &str,
+        body: &[u8],
+        claims: &HashMap<DeviceAddress, KeyBundle>,
+        target: Option<&DeviceAddress>,
+    ) -> Result<()> {
         let account = self.account()?;
         let pins = self.pins()?;
         let mut parts = Vec::new();
         for (c, _) in &p.roster {
             let to = &c.address;
-            if to == self.address {
+            if to == self.address || target.is_some_and(|target| target != to) {
                 continue;
             }
             let peer = peer_id(to)?;
@@ -142,10 +153,24 @@ impl State<'_> {
         sender: &DeviceCertificate,
         domain: &str,
     ) -> Result<messeger_crypto::SecretVec> {
+        self.open_olm_target(p, e, parts, sender, domain, false)
+    }
+    fn open_olm_target(
+        &self,
+        p: &Proposal,
+        e: &RatchetEnvelope,
+        parts: &[OlmPart],
+        sender: &DeviceCertificate,
+        domain: &str,
+        single_target: bool,
+    ) -> Result<messeger_crypto::SecretVec> {
         ensure!(
-            parts.len() + 1 == p.roster.len()
-                && parts.iter().all(|part| part.to != sender.address
-                    && p.roster.iter().any(|(c, _)| c.address == part.to)),
+            (if single_target {
+                parts.len() == 1
+            } else {
+                parts.len() + 1 == p.roster.len()
+            }) && parts.iter().all(|part| part.to != sender.address
+                && p.roster.iter().any(|(c, _)| c.address == part.to)),
             "partial fanout"
         );
         let part = parts
@@ -293,6 +318,119 @@ impl State<'_> {
 }
 
 impl Vault {
+    /// Return the confirmed call roster and commit head without exposing vault state.
+    pub fn call_init(&self, engine: &Engine, chat: &str) -> Result<serde_json::Value> {
+        let db = engine.db();
+        self.write(&db, |s| {
+            let p = s.current(chat)?;
+            let head = s.get::<(Proposal, String)>("commit", chat)?.context("missing commit")?.1;
+            let members: Vec<_> = p.roster.iter().map(|(cert, _)| {
+                serde_json::json!({"device": cert.address.device_id, "generation": cert.address.generation})
+            }).collect();
+            Ok(serde_json::json!({"device": self.address.device_id, "head": head, "members": members}))
+        })
+    }
+
+    fn call_current(&self, engine: &Engine, chat: &str, head: &str) -> Result<Proposal> {
+        let db = engine.db();
+        self.write(&db, |s| {
+            let p = s.current(chat)?;
+            let current = s
+                .get::<(Proposal, String)>("commit", chat)?
+                .context("missing commit")?
+                .1;
+            ensure!(current == head, "call roster changed");
+            Ok(p)
+        })
+    }
+
+    pub async fn call_exchange(
+        &self,
+        engine: &Engine,
+        chat: &str,
+        head: &str,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.call_current(engine, chat, head)?;
+        let req = engine
+            .http
+            .post(engine.url(&format!("/api/chats/{chat}/crypto-call")))
+            .json(&request);
+        let response = engine.authed(req)?.send().await?;
+        let reply = directory::require_success::<serde_json::Value>(response).await?;
+        self.call_current(engine, chat, head)?;
+        Ok(reply)
+    }
+
+    pub async fn call_seal(
+        &self,
+        engine: &Engine,
+        chat: &str,
+        head: &str,
+        target: &str,
+        event: serde_json::Value,
+    ) -> Result<String> {
+        let p = self.call_current(engine, chat, head)?;
+        let address = p
+            .roster
+            .iter()
+            .find(|(cert, _)| cert.address.device_id == target)
+            .map(|(cert, _)| cert.address.clone())
+            .context("untrusted call target")?;
+        ensure!(address != self.address, "cannot seal call event to self");
+        let claims = self.claim_for(engine, chat, Some(&address)).await?;
+        let body = Zeroizing::new(serde_json::to_vec(&event)?);
+        self.write(&engine.db(), |s| {
+            let current = s.current(chat)?;
+            ensure!(current.epoch == p.epoch && current.hash() == p.hash(), "call roster changed");
+            let mut envelope = s.envelope(&current);
+            s.fanout_target(&current, &mut envelope, "call-key", &body, &claims, Some(&address))?;
+            ensure!(matches!(&envelope.payload, Payload::Olm(parts) if parts.len() == 1 && parts[0].to == address), "invalid call fanout");
+            ensure!(envelope.valid(), "invalid call packet");
+            Ok(serde_json::to_string(&envelope)?)
+        })
+    }
+
+    pub fn call_open(
+        &self,
+        engine: &Engine,
+        chat: &str,
+        head: &str,
+        packet: &str,
+    ) -> Result<serde_json::Value> {
+        let db = engine.db();
+        self.write(&db, |s| {
+            let p = s.current(chat)?;
+            let current = s
+                .get::<(Proposal, String)>("commit", chat)?
+                .context("missing commit")?
+                .1;
+            ensure!(current == head, "call roster changed");
+            let envelope: RatchetEnvelope = serde_json::from_str(packet)?;
+            ensure!(
+                envelope.valid()
+                    && envelope.chat_id == chat
+                    && envelope.epoch == p.epoch
+                    && envelope.roster_hash == p.hash(),
+                "invalid call packet"
+            );
+            let sender = p
+                .roster
+                .iter()
+                .find(|(cert, _)| {
+                    cert.address.device_id == envelope.sender_device
+                        && cert.address.generation == envelope.generation
+                })
+                .map(|(cert, _)| cert)
+                .context("untrusted call sender")?;
+            let Payload::Olm(parts) = &envelope.payload else {
+                anyhow::bail!("invalid call packet")
+            };
+            let plain = s.open_olm_target(&p, &envelope, parts, sender, "call-key", true)?;
+            Ok(serde_json::from_slice(plain.as_slice())?)
+        })
+    }
+
     pub async fn publish(&self, engine: &Engine) -> Result<DeviceCertificate> {
         let (base, token, h) = engine.session_parts()?;
         let key = engine.verified_key().await?;

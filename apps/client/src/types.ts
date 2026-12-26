@@ -983,6 +983,7 @@ export interface GroupCallParticipant {
 }
 
 export interface GroupCallInfo {
+  requires_frame_e2ee?: boolean;
   chat_id: string;
   active: boolean;
   max_participants: number;

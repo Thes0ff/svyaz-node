@@ -4539,10 +4539,21 @@ export class WebEngine {
   // -- group calls (SFU) ---------------------------------------------------
 
   async groupCallInfo(chatId: string): Promise<GroupCallInfo> {
-    return this.api.get<GroupCallInfo>(`/api/chats/${chatId}/call`);
+    const info = await this.api.get<GroupCallInfo>(`/api/chats/${chatId}/call`);
+    return { ...info, requires_frame_e2ee: this.floor(chatId) || info.requires_frame_e2ee };
   }
 
-  groupCallJoin(chatId: string): void {
+  callChannel(chatId: string) {
+    if (!this.ratchet) throw Error();
+    return this.ratchet.callChannel(chatId);
+  }
+
+  groupCallJoin(chatId: string, challenge: string): void {
+    if (challenge) {
+      this.sendClientEvent("group_call_secure_join", { chat_id: chatId, challenge });
+      return;
+    }
+    if (this.floor(chatId)) throw Error();
     this.sendClientEvent("group_call_join", { chat_id: chatId });
   }
 

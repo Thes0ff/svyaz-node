@@ -4255,6 +4255,22 @@ impl Engine {
         })
     }
 
+    /// Join a protected group call only after the WebView has completed its
+    /// frame-encryption challenge. The challenge is ephemeral and not logged.
+    pub fn group_call_secure_join(
+        &self,
+        chat_id: &str,
+        challenge: &str,
+    ) -> Result<(), EngineError> {
+        if challenge.is_empty() || challenge.len() > 128 {
+            return Err(EngineError::Other("invalid call challenge".into()));
+        }
+        self.send_client_event(ClientEvent::GroupCallSecureJoin {
+            chat_id: chat_id.to_string(),
+            challenge: challenge.to_string(),
+        })
+    }
+
     pub fn group_call_sdp(&self, chat_id: &str, sdp: &str, kind: &str) -> Result<(), EngineError> {
         self.send_client_event(ClientEvent::GroupCallSdp {
             chat_id: chat_id.to_string(),

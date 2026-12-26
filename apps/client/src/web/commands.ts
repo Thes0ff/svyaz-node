@@ -724,9 +724,11 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
     // -- group calls (SFU) ---------------------------------------------------
     case "get_group_call":
       return engine.groupCallInfo(str(args, "chatId")) satisfies Promise<GroupCallInfo>;
+    case "group_call_channel":
+      return engine.callChannel(str(args, "chatId"));
     case "group_call_join":
       stopWebMicTest();
-      engine.groupCallJoin(str(args, "chatId"));
+      engine.groupCallJoin(str(args, "chatId"), str(args, "challenge"));
       return undefined;
     case "group_call_sdp":
       engine.groupCallSdp(str(args, "chatId"), str(args, "sdp"), str(args, "kind"));

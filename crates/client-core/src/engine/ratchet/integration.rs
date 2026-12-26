@@ -533,6 +533,20 @@ async fn ratchet_end_to_end() -> Result<()> {
             assert_eq!(vault.content(&engine.db(), &id)?.unwrap(), "group secret");
         }
         if epoch == 2 {
+            let head = previous.as_deref().unwrap();
+            let (receiver, peer) = &clients[2];
+            let event = serde_json::json!({"hash":"call-test","offer":"memory-only"});
+            let sealed = v
+                .call_seal(alice, &group, head, &receiver.device_id(), event.clone())
+                .await?;
+            assert!(!sealed.contains("memory-only"));
+            assert!(peer.call_open(receiver, &group, "wrong", &sealed).is_err());
+            assert!(clients[1]
+                .1
+                .call_open(&clients[1].0, &group, head, &sealed)
+                .is_err());
+            assert_eq!(peer.call_open(receiver, &group, head, &sealed)?, event);
+            assert!(peer.call_open(receiver, &group, head, &sealed).is_err());
             bob.db().conn().execute(
                 "DELETE FROM crypto_state WHERE kind='receiving-group' AND instr(id,?)>0",
                 [&group],

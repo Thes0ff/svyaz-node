@@ -161,6 +161,55 @@ export class WebRatchet {
     if (this.lost) return { status: "lost" };
     return this.views.get(chat) ?? { status: this.chats[chat] ? "pending" : "available" };
   }
+  // Only ratchet state and event IDs enter the vault. Call payloads never
+  // enter the history, durable outbox, echo map or recovery metadata.
+  callChannel(chat: string) {
+    const head = this.chats[chat]?.hash;
+    const check = () => {
+      if (!head || this.closed || !this.unlocked || !this.group(chat) ||
+          this.status(chat).status !== "active" || this.chats[chat]?.hash !== head) throw Error();
+    };
+    check();
+    return {
+      device: this.device,
+      trusted: (device: string, generation: number) => {
+        check();
+        return this.chats[chat].offer.roster.some(([c]) =>
+          c.address.device_id === device && c.address.generation === generation &&
+          ratchet_verify_bundle(this.chats[chat].offer.roots[c.address.identity_id],
+            JSON.stringify({ cert: c, keys: [] }), BigInt(Date.now())));
+      },
+      exchange: async (request: object) => {
+        check();
+        await this.store!.assertOwner();
+        const reply = await this.api.post<import("../callSecurity").Round>(path(chat) + "call", request);
+        check();
+        return reply;
+      },
+      open: (packet: string) => this.serialize(async () => {
+        check();
+        return this.step<import("../callSecurity").Announcement>({ op: "receive", chat, packet, class: "call-key" });
+      }),
+      seal: (target: string, event: object) => this.serialize(async () => {
+        check();
+        const keys: Record<string, unknown> = {};
+        const missing = await this.step<Address[]>({ op: "missing", chat }, (d, list) => {
+          if (list.some(a => a.device_id === target)) d[chat].claims[target] ??= crypto.randomUUID();
+        });
+        const address = missing.find(a => a.device_id === target);
+        if (address) {
+          await this.store!.assertOwner();
+          keys[target] = await this.api.post(`/api/e2ee/claim?chat_id=${encodeURIComponent(chat)}`, {
+            target: address, request_id: this.chats[chat].claims[target],
+          });
+        }
+        check();
+        const result = await this.step<Candidate>({ op: "call", chat, target, keys, id: crypto.randomUUID(), event },
+          draft => { delete draft[chat].claims[target]; });
+        return result.packet;
+      }),
+    };
+  }
   vote(chat: string, confirmation?: string) {
     return this.serialize(async (): Promise<Preview | SecureView> => {
       await this.caps();
