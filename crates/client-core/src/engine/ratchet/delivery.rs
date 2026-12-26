@@ -6,6 +6,8 @@ use messeger_shared::ratchet::{EventV1, OlmPart, Payload, RatchetEnvelope, WireE
 use serde::Deserialize;
 use std::collections::HashMap;
 use zeroize::Zeroizing;
+mod events;
+mod group;
 
 #[derive(Serialize, Deserialize)]
 struct Packet {
@@ -241,18 +243,42 @@ impl State<'_> {
             )?;
             ensure!(local == serde_json::to_vec(packet)?, "own echo mismatch");
         } else {
-            let Payload::Olm(parts) = &e.payload else {
-                anyhow::bail!("unexpected group")
+            let body = match (&e.payload, packet.class.as_str()) {
+                (Payload::Olm(parts), "room-key") => {
+                    let key = self.open_olm(&p, &e, parts, sender, "room-key")?;
+                    self.import_room(&e, sender, &key)?;
+                    None
+                }
+                (Payload::Olm(parts), _) => {
+                    ensure!(!self.group_chat(chat)?, "unexpected Olm event");
+                    Some(self.open_olm(&p, &e, parts, sender, "chat")?)
+                }
+                (
+                    Payload::Megolm {
+                        session_id,
+                        ciphertext,
+                    },
+                    _,
+                ) => {
+                    ensure!(self.group_chat(chat)?, "unexpected group event");
+                    Some(self.open_room(&e, sender, session_id, ciphertext)?)
+                }
             };
-            let body = self.open_olm(&p, &e, parts, sender, "chat")?;
-            let event: EventV1 = serde_json::from_slice(body.as_slice())?;
-            self.put("event", &e.event_id, &event)?;
+            if let Some(body) = body {
+                let event: EventV1 = serde_json::from_slice(body.as_slice())?;
+                ensure!(
+                    self.event_class(chat, &event)? == packet.class,
+                    "event class mismatch"
+                );
+                self.apply(&e, &sender.address, &event)?;
+            }
         }
         self.tx.execute(
             "UPDATE crypto_inbox SET status='done' WHERE scope=? AND event_id=?",
             params![self.scope, e.event_id],
         )?;
-        self.put("processed", chat, &seq)
+        let last = self.get::<i64>("processed", chat)?.unwrap_or_default();
+        self.put("processed", chat, &seq.max(last))
     }
 }
 
@@ -342,14 +368,32 @@ impl Vault {
         Ok(claims)
     }
     pub async fn queue(&self, engine: &Engine, chat: &str, event: &EventV1) -> Result<String> {
-        let claims = self.claims(engine, chat).await?;
+        if event.kind == "read" {
+            ensure!(
+                engine.require_me()?.read_receipts_enabled,
+                "Отчёты о прочтении отключены"
+            );
+        }
+        let group = self.write(&engine.db(), |s| s.group_chat(chat))?;
+        let claims = if group {
+            self.distribute(engine, chat).await?;
+            HashMap::new()
+        } else {
+            self.claims(engine, chat).await?
+        };
         let body = Zeroizing::new(serde_json::to_vec(event)?);
         self.write(&engine.db(), |s| {
             let p = s.current(chat)?;
             let mut e = s.envelope(&p);
-            s.fanout(&p, &mut e, "chat", &body, &claims)?;
-            s.enqueue(&e, "chat")?;
-            s.put("event", &e.event_id, event)?;
+            ensure!(group == s.group_chat(chat)?, "chat changed");
+            let class = s.event_class(chat, event)?;
+            if group {
+                s.seal_room(&mut e, &body)?;
+            } else {
+                s.fanout(&p, &mut e, "chat", &body, &claims)?;
+            }
+            s.enqueue(&e, class)?;
+            s.apply(&e, s.address, event)?;
             Ok(e.event_id)
         })
     }
@@ -383,6 +427,7 @@ impl Vault {
             );
             self.write(&h.db,|s|{
                 s.tx.execute("UPDATE crypto_outbox SET status='sent' WHERE scope=? AND event_id=? AND status='pending'",params![s.scope,packet.event_id])?;
+                if packet.class=="room-key" {s.confirm_room(chat,&packet)?;}
                 Ok(())
             })?;
         }

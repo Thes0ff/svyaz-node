@@ -168,6 +168,31 @@ impl State<'_> {
 }
 
 impl Vault {
+    /// Explicit out-of-band checkpoint for a newly invited device. The owner
+    /// supplies this hash over a previously verified channel. No historic keys.
+    pub fn trust_join_checkpoint(
+        &self,
+        db: &Db,
+        chat: &str,
+        epoch: u64,
+        hash: &str,
+        cutover: u64,
+    ) -> Result<()> {
+        ensure!(
+            epoch > 0
+                && epoch <= i64::MAX as u64
+                && cutover <= i64::MAX as u64
+                && URL_SAFE_NO_PAD.decode(hash)?.len() == 32,
+            "invalid checkpoint"
+        );
+        self.write(db, |s| {
+            s.tx.execute(
+                "INSERT INTO crypto_floor(chat,epoch,hash,cutover) VALUES(?,?,?,?)",
+                params![chat, epoch as i64, hash, cutover as i64],
+            )?;
+            s.put("downloaded", chat, &cutover)
+        })
+    }
     pub fn remember_node(&self, db: &Db, pinned_key: &str, caps: &E2eeCapabilities) -> Result<()> {
         directory::verify_capabilities(pinned_key, &caps.node_id, caps, now())?;
         self.write(db, |s| {
