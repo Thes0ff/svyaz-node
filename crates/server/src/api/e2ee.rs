@@ -428,7 +428,7 @@ fn append(
         || request.packet.len() > messeger_shared::ratchet::MAX_PACKET
         || !matches!(
             request.class.as_str(),
-            "chat" | "room-key" | "feedback" | "publish" | "comment"
+            "chat" | "room-key" | "key-control" | "feedback" | "publish" | "comment"
         )
     {
         return Err(ApiError::bad_request("invalid_crypto_event"));
@@ -464,7 +464,10 @@ fn append(
         state
             .hub
             .broadcast_except(&members, None, &ServerEvent::RatchetWake);
-        if !matches!(request.class.as_str(), "room-key" | "feedback") {
+        if !matches!(
+            request.class.as_str(),
+            "room-key" | "key-control" | "feedback"
+        ) {
             for member in members.into_iter().filter(|id| id != &user_id) {
                 push_web_offline(state, &member, "message", &chat_id);
             }

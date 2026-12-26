@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use zeroize::Zeroizing;
 mod events;
 mod group;
+mod repair;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Packet {
@@ -249,6 +250,10 @@ impl State<'_> {
             ensure!(local == serde_json::to_vec(packet)?, "own echo mismatch");
         } else {
             let body = match (&e.payload, packet.class.as_str()) {
+                (Payload::Olm(parts), "key-control") => {
+                    self.control(&p, &e, parts, sender)?;
+                    None
+                }
                 (Payload::Olm(parts), "room-key") => {
                     let key = self.open_olm(&p, &e, parts, sender, "room-key")?;
                     self.import_room(&e, sender, &key)?;
@@ -312,6 +317,14 @@ impl Vault {
         engine: &Engine,
         chat: &str,
     ) -> Result<HashMap<DeviceAddress, KeyBundle>> {
+        self.claim_for(engine, chat, None).await
+    }
+    async fn claim_for(
+        &self,
+        engine: &Engine,
+        chat: &str,
+        target: Option<&DeviceAddress>,
+    ) -> Result<HashMap<DeviceAddress, KeyBundle>> {
         let (base, token, h) = engine.session_parts()?;
         let missing = self.write(&h.db, |s| {
             let p = s.current(chat)?;
@@ -319,7 +332,7 @@ impl Vault {
             let mut missing = Vec::new();
             for (c, _) in p.roster {
                 let addr = &c.address;
-                if addr == s.address {
+                if addr == s.address || target.is_some_and(|t| t != addr) {
                     continue;
                 }
                 let peer = peer_id(addr)?;
@@ -468,7 +481,15 @@ impl Vault {
                 break;
             }
         }
-        self.retry_inbox(&h.db, chat)
+        let mut result = self.retry_inbox(&h.db, chat);
+        if result.is_err() {
+            result = self.retry_inbox(&h.db, chat);
+        }
+        if result.is_err() {
+            self.request_missing(engine, chat).await?;
+        }
+        if self.write(&h.db,|s|Ok(s.tx.query_row("SELECT EXISTS(SELECT 1 FROM crypto_outbox WHERE scope=? AND chat=? AND status='pending' AND json_extract(CAST(packet AS TEXT),'$.class')='key-control')",params![s.scope,chat],|r|r.get::<_,bool>(0))?))? { self.flush(engine,chat).await?; }
+        result
     }
     pub(super) fn retry_inbox(&self, db: &Db, chat: &str) -> Result<()> {
         let mut error = None;

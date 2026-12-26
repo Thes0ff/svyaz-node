@@ -457,6 +457,23 @@ async fn ratchet_end_to_end() -> Result<()> {
             vault.sync(engine, &group).await?;
             assert_eq!(vault.content(&engine.db(), &id)?.unwrap(), "group secret");
         }
+        if epoch == 2 {
+            bob.db().conn().execute(
+                "DELETE FROM crypto_state WHERE kind='receiving-group' AND instr(id,?)>0",
+                [&group],
+            )?;
+            let missing = v.queue(alice, &group, &text("after key loss")).await?;
+            v.flush(alice, &group).await?;
+            for _ in 0..2 {
+                assert!(b.sync(bob, &group).await.is_err());
+            }
+            let count:i64=bob.db().conn().query_row("SELECT count(*) FROM crypto_outbox WHERE chat=? AND json_extract(CAST(packet AS TEXT),'$.class')='key-control'",[&group],|r|r.get(0))?;
+            assert_eq!(count, 1);
+            v.sync(alice, &group).await?;
+            b.sync(bob, &group).await?;
+            assert_eq!(b.content(&bob.db(), &missing)?.unwrap(), "after key loss");
+            cursor += 3;
+        }
         if epoch == 3 {
             assert!(b.sync(bob, &group).await.is_err());
             assert!(b.content(&bob.db(), &id)?.is_none());

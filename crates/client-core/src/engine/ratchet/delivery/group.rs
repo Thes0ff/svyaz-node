@@ -3,7 +3,7 @@ use crypto::SendingGroup;
 use messeger_crypto::SecretVec;
 use vodozemac::megolm::{InboundGroupSession, MegolmMessage};
 
-fn slot(chat: &str, typing: bool) -> String {
+pub(super) fn slot(chat: &str, typing: bool) -> String {
     format!("{typing}/{chat}")
 }
 
@@ -159,6 +159,13 @@ impl Vault {
             };
             let mut e = s.envelope(&p);
             let key = room.export();
+            if !typing {
+                s.put(
+                    "repair-key",
+                    chat,
+                    &(p.epoch, room.session_id(), now(), key.as_slice()),
+                )?;
+            }
             let mut body = Zeroizing::new(Vec::with_capacity(key.as_slice().len() + 1));
             body.push(u8::from(typing));
             body.extend_from_slice(key.as_slice());

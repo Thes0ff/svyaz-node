@@ -4557,11 +4557,11 @@ impl Db {
             .map_err(|_| DbError::Invalid("invalid_crypto_packet".into()))?;
         let olm = matches!(envelope.payload, messeger_shared::ratchet::Payload::Olm(_));
         if hash != messeger_shared::ratchet::commit::roster_hash(&roster)
-            || olm != (kind == "direct" || class == "room-key")
+            || olm != (kind == "direct" || matches!(class, "room-key" | "key-control"))
             || (channel
                 && !matches!(
                     (class, role.as_str()),
-                    ("publish", "admin") | ("room-key" | "feedback", _)
+                    ("publish", "admin") | ("room-key" | "key-control" | "feedback", _)
                 )
                 && !(class == "comment" && comments))
             || (!channel && matches!(class, "publish" | "comment"))
@@ -4574,11 +4574,24 @@ impl Db {
             .ok_or_else(|| DbError::Invalid("invalid_sender".into()))?
             .0
             .address;
-        let recipients = roster
+        let mut recipients = roster
             .iter()
             .filter(|(c, _)| &c.address != source)
             .map(|(c, _)| c.address.clone())
             .collect::<Vec<_>>();
+        if class == "key-control" {
+            let messeger_shared::ratchet::Payload::Olm(parts) = &envelope.payload else {
+                return Err(DbError::Invalid("expected_olm".into()));
+            };
+            if parts.len() != 1 || kind != "group" || packet.len() > 8192 {
+                return Err(DbError::Invalid("invalid_control".into()));
+            }
+            let count:i64=tx.query_row("SELECT count(*) FROM crypto_events WHERE chat_id=? AND sender=? AND class='key-control' AND created_at>?",params![chat_id,sender,now.saturating_sub(60000) as i64],|r|r.get(0))?;
+            if count >= 20 {
+                return Err(DbError::Invalid("ratchet_claim_limit".into()));
+            }
+            recipients.retain(|a| a == &parts[0].to);
+        }
         let peers = route
             .peers
             .iter()
