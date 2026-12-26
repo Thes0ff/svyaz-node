@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "../bridge";
 import QRCode from "qrcode";
+import { recoveryWarning } from "../ratchet";
 import type {
   AccountSnapshotData,
   BackupCodesResponse,
@@ -1309,6 +1310,7 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
       </div>}
 
       {page === "recovery" && <div className="card">
+        <p className="muted small">{recoveryWarning}</p>
         {error && <div className="login-error">{error}</div>}
         <p className="muted small">
           {strict

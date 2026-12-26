@@ -1,3 +1,5 @@
+import { RatchetPanel, SecureComposer, useRatchet } from './RatchetPanel';
+import { ratchetLabels } from '../ratchet';
 import {
   Fragment,
   memo,
@@ -368,6 +370,8 @@ export default function ChatView({
   const isGroup = chat.kind === "group";
   const isSaved = chat.kind === "saved";
   const isChannel = chat.is_channel;
+  const eligible = !isSaved && !isChannel && !chat.is_official && chat.request_state === "none";
+  const secure = useRatchet(chat.id, eligible);
   const canEditAvatar = isGroup && chat.role === "admin";
   const canPin = !isGroup || chat.role === "admin";
   // A downloaded attachment is not “saved” again: the menu row uses the same
@@ -1050,10 +1054,13 @@ export default function ChatView({
               !isGroup && !typingLabel && peerStatus ? `presence-${peerStatus}` : ""
             }`}
           >
-            {subtitle}
+            {secure.protected ? ratchetLabels[secure.view.status] : subtitle}
           </span>
         </button>
         <div className="chat-head-actions">
+          {eligible && (
+            <button className="icon" title="Сквозное шифрование v3" onClick={() => secure.show(true)}>v3</button>
+          )}
           <button
             className={`icon search-head-btn ${search.open ? "active" : ""}`}
             title="Поиск по сообщениям"
@@ -1288,7 +1295,7 @@ export default function ChatView({
 
       <div className="messages-wrap">
         <div className="messages" ref={listRef} onScroll={onScroll}>
-          {feedReady && visibleMessages.length === 0 && (
+          {feedReady && visibleMessages.length === 0 && !secure.view.rows?.length && (
             <div className="messages-empty muted">
               {isChannel
                 ? chat.role === "admin"
@@ -1324,6 +1331,13 @@ export default function ChatView({
             onOpenComments={feedOpenComments}
             contentRef={contentRef}
           />
+          {secure.view.rows?.map(row => (
+            <div key={row.id} style={{ padding: "6px 14px", textAlign: row.mine ? "right" : "left", overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>
+              <small className="muted">
+                {row.mine ? "Вы" : isGroup ? `Устройство ${row.sender.slice(0, 8)}` : "Собеседник"} · v3
+              </small><br />{row.body}
+            </div>
+          ))}
         </div>
         {showJump && (
           <button
@@ -1374,6 +1388,8 @@ export default function ChatView({
             </button>
           </div>
         </div>
+      ) : secure.protected ? (
+        <SecureComposer key={chat.id} controls={secure} home={home} onError={onError} />
       ) : isChannel && chat.role !== "admin" ? (
         <div className="channel-subscribe-bar">
           <button
@@ -1416,6 +1432,7 @@ export default function ChatView({
         </>
       )}
 
+      {eligible && secure.open && <RatchetPanel key={chat.id} controls={secure} />}
       {actionTarget && (
         <MessageActionMenu
           target={actionTarget}

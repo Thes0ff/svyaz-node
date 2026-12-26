@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "../bridge";
+import { recoveryWarning } from "../ratchet";
 import type { RecoveryResultUi } from "../types";
 import { useCooldown, waitLabel } from "./LoginScreen";
 import Icon from "./Icon";
@@ -149,6 +150,7 @@ export default function ForgotPasswordModal({
           )}
         </div>
 
+        <p className="muted small">{recoveryWarning}</p>
         {step === "choose" && (
           <>
             <p className="muted small">
