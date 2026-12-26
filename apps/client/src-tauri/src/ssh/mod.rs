@@ -15,6 +15,124 @@ const TIMEOUT: &str = "Время ожидания истекло. Провер�
 const INTERRUPTED: &str = "Соединение прервано. Проверьте состояние установки на VPS.";
 const INVALID: &str = "Проверьте хост, порт (1–65535), имя пользователя и домен или IPv4 узла.";
 const INSTALL: &str = include_str!("../../../../../install.sh");
+const STDERR_LIMIT: usize = 4096;
+const DETAIL_LIMIT: usize = 1200;
+
+fn push_tail(buffer: &mut Vec<u8>, data: &[u8]) {
+    if data.len() >= STDERR_LIMIT {
+        buffer.clear();
+        buffer.extend_from_slice(&data[data.len() - STDERR_LIMIT..]);
+        return;
+    }
+    let excess = (buffer.len() + data.len()).saturating_sub(STDERR_LIMIT);
+    if excess > 0 {
+        buffer.drain(..excess);
+    }
+    buffer.extend_from_slice(data);
+}
+
+fn mask_secrets(text: &str) -> String {
+    const SETUP: &str = "svyaz-node://setup?";
+    const TOKEN: &str = "token=";
+    let mut masked = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let setup = rest.find(SETUP);
+        let token = rest.find(TOKEN);
+        let (index, is_setup) = match (setup, token) {
+            (Some(s), Some(t)) if t < s => (t, false),
+            (Some(s), _) => (s, true),
+            (None, Some(t)) => (t, false),
+            (None, None) => {
+                masked.push_str(rest);
+                break;
+            }
+        };
+        masked.push_str(&rest[..index]);
+        if is_setup {
+            masked.push_str("[setup-ссылка скрыта]");
+            let after = &rest[index..];
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            rest = &after[end..];
+        } else {
+            masked.push_str("token=[скрыт]");
+            let after = &rest[index + TOKEN.len()..];
+            let end = after
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
+                .unwrap_or(after.len());
+            rest = &after[end..];
+        }
+    }
+    masked
+}
+
+fn sanitize_detail(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut clean = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => clean.push('\n'),
+            '\r' => {}
+            '\t' => clean.push(' '),
+            ch if ch.is_control() => {}
+            ch => clean.push(ch),
+        }
+    }
+    let masked = mask_secrets(&clean);
+    let trimmed = masked.trim();
+    let count = trimmed.chars().count();
+    if count > DETAIL_LIMIT {
+        let tail: String = trimmed.chars().skip(count - DETAIL_LIMIT).collect();
+        format!("…{}", tail.trim_start())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn connect_error(error: &russh::Error) -> String {
+    use russh::Error as E;
+    use std::io::ErrorKind;
+    let reason = match error {
+        E::IO(err) => match err.kind() {
+            ErrorKind::ConnectionRefused => {
+                "порт закрыт или SSH-служба не запущена (connection refused)".to_string()
+            }
+            ErrorKind::TimedOut => "истекло время ожидания TCP-соединения".to_string(),
+            ErrorKind::PermissionDenied => "соединение запрещено (permission denied)".to_string(),
+            ErrorKind::NetworkUnreachable => "сеть недоступна (network unreachable)".to_string(),
+            ErrorKind::HostUnreachable => "хост недоступен (host unreachable)".to_string(),
+            ErrorKind::AddrNotAvailable => "адрес недоступен (address not available)".to_string(),
+            _ => format!("сетевая ошибка: {err}"),
+        },
+        E::NoCommonAlgo { kind, .. } => format!("нет общего SSH-алгоритма ({kind:?})"),
+        E::UnknownKey => "сервер прислал неизвестный ключ".to_string(),
+        E::WrongServerSig => "неверная подпись ключа сервера".to_string(),
+        E::ConnectionTimeout => "таймаут SSH-соединения".to_string(),
+        E::HUP | E::Disconnect => "сервер закрыл SSH-соединение".to_string(),
+        E::Keys(_) => "ошибка ключа или подписи SSH".to_string(),
+        E::InvalidConfig(_) => "некорректная конфигурация SSH-клиента".to_string(),
+        _ => format!("ошибка SSH: {error}"),
+    };
+    format!("{NETWORK} Причина: {}.", sanitize_detail(reason.as_bytes()))
+}
+
+fn install_error(status: Option<u32>, signal: Option<&str>, stderr: &str) -> String {
+    let mut message = String::from(
+        "Установка не завершена. Проверьте релиз на GitHub, DNS, порты 80/443 и выпуск HTTPS-сертификата.",
+    );
+    match status {
+        Some(code) => message.push_str(&format!(" Код выхода: {code}.")),
+        None => message.push_str(" Код выхода не получен."),
+    }
+    if let Some(signal) = signal.filter(|value| !value.is_empty()) {
+        message.push_str(&format!(" Сигнал: {}.", sanitize_detail(signal.as_bytes())));
+    }
+    let stderr = sanitize_detail(stderr.as_bytes());
+    if !stderr.is_empty() {
+        message.push_str(&format!(" Ошибка установщика:\n{stderr}"));
+    }
+    message
+}
 
 #[derive(serde::Deserialize)]
 pub struct Target {
@@ -108,7 +226,7 @@ async fn connect(target: &Target, key: HostKey) -> Result<client::Handle<HostKey
     )
     .await
     .map_err(|_| TIMEOUT)?
-    .map_err(|_| NETWORK.into())
+    .map_err(|error| connect_error(&error))
 }
 
 #[tauri::command]
@@ -241,16 +359,35 @@ wait "$pid"'"#,
         .await
         .map_err(|_| INTERRUPTED)?;
     let mut output = protocol::Output::default();
+    let mut stderr = Vec::new();
     let mut status = None;
+    let mut signal = None;
     while let Some(msg) = channel.wait().await {
         match msg {
             ChannelMsg::Data { data } => output.push(&data, address, &report),
+            ChannelMsg::ExtendedData { data, ext: 1 } => {
+                push_tail(&mut stderr, &data);
+            }
             ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            ChannelMsg::ExitSignal {
+                signal_name,
+                error_message,
+                ..
+            } => {
+                let name = format!("{signal_name:?}");
+                let detail = sanitize_detail(error_message.as_bytes());
+                signal = Some(if detail.is_empty() {
+                    name
+                } else {
+                    format!("{name}: {detail}")
+                });
+            }
             _ => (),
         }
     }
-    if status != Some(0) {
-        return Err("Установка не завершена. Проверьте релиз на GitHub, DNS, порты 80/443 и выпуск HTTPS-сертификата.".into());
+    let stderr = sanitize_detail(&stderr);
+    if status != Some(0) || signal.is_some() {
+        return Err(install_error(status, signal.as_deref(), &stderr));
     }
     output.link.ok_or_else(|| "Нет ссылки для этого адреса. Проверьте узел и выполните svyaz-server --print-setup на VPS.".into())
 }
@@ -315,5 +452,49 @@ mod tests {
         handler.expected = Some(observed.clone());
         assert!(handler.check_server_key(&key(1)).await.unwrap());
         assert!(!handler.check_server_key(&key(2)).await.unwrap());
+    }
+
+    #[test]
+    fn stderr_tail_is_bounded_and_secrets_are_masked() {
+        let mut tail = Vec::new();
+        push_tail(&mut tail, &vec![b'a'; STDERR_LIMIT + 10]);
+        assert_eq!(tail.len(), STDERR_LIMIT);
+        assert!(tail.iter().all(|byte| *byte == b'a'));
+        push_tail(&mut tail, b"tail");
+        assert_eq!(tail.len(), STDERR_LIMIT);
+        assert!(tail.ends_with(b"tail"));
+
+        let raw = "\x1b[31mboom\x07\r\n token=secret123 &x=1\nСсылка: svyaz-node://setup?url=https%3A%2F%2Fnode.example&node_id=svyaz1abc&token=secret456\nlast\n";
+        let clean = sanitize_detail(raw.as_bytes());
+        assert!(!clean.contains("secret123"));
+        assert!(!clean.contains("secret456"));
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x07'));
+        assert!(clean.contains("boom"));
+        assert!(clean.contains("token=[скрыт]"));
+        assert!(clean.contains("[setup-ссылка скрыта]"));
+        assert!(clean.contains("last"));
+    }
+
+    #[test]
+    fn install_error_reports_status_signal_and_sanitized_stderr() {
+        let message = install_error(Some(1), Some("SIGTERM"), "token=secret\nline");
+        assert!(message.contains("Код выхода: 1"));
+        assert!(message.contains("Сигнал: SIGTERM"));
+        assert!(message.contains("line"));
+        assert!(!message.contains("secret"));
+        assert!(install_error(Some(0), None, "warning").contains("Код выхода: 0"));
+    }
+
+    #[test]
+    fn connect_error_is_brief_and_never_a_bare_network_message() {
+        let refused = russh::Error::IO(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ));
+        let message = connect_error(&refused);
+        assert!(message.starts_with(NETWORK));
+        assert!(message.contains("connection refused"));
+        assert!(!message.contains("password"));
     }
 }

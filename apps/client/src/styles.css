@@ -1225,6 +1225,12 @@ button.danger:hover:not(:disabled) {
   margin-top: 18px;
 }
 
+.node-connect-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .login-form button {
   background: var(--accent);
   border-color: var(--accent);

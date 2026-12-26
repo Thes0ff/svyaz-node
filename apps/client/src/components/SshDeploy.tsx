@@ -7,13 +7,13 @@ import { parseSetupLink, type SetupLink } from "../nodeSetup";
 import { copyToClipboard } from "../logExport";
 import "./sshDeploy.css";
 
-type Props = { onSetup: (link: SetupLink) => void };
+type Props = { onSetup: (link: SetupLink) => void; disabled?: boolean };
 
-export default function SshDeploy({ onSetup }: Props) {
+export default function SshDeploy({ onSetup, disabled = false }: Props) {
   const [open, setOpen] = useState(false);
   if (!isTauri() || isIos()) return <ManualInstall />;
   return <>
-    <button type="button" className="ghost small-btn" onClick={() => setOpen(true)}>
+    <button type="button" className="ghost small-btn" disabled={disabled} onClick={() => setOpen(true)}>
       Развернуть на своём VPS по SSH
     </button>
     {open && createPortal(<Wizard onSetup={onSetup} close={() => setOpen(false)} />, document.body)}
@@ -62,7 +62,7 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
     });
     return () => {
       el.close();
-      void stop.then(fn => fn());
+      void stop.then(fn => fn()).catch(() => {});
       const id = active.current;
       active.current = null;
       if (id) void invoke("ssh_cancel", { id });
@@ -102,7 +102,7 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
   }
 
   return <dialog ref={dialog} className="modal ssh-dialog" onCancel={close} aria-label="Установка на VPS">
-    <form autoComplete="off" onSubmit={e => { e.preventDefault(); void submit(); }}>
+    <form autoComplete="off" onSubmit={e => { e.preventDefault(); e.stopPropagation(); void submit(); }}>
       <div className="modal-head"><h3>Установка на VPS</h3>
         <span className="muted small">{result || (fingerprint && stage) ? 3 : fingerprint ? 2 : 1} из 3</span>
       </div>

@@ -297,81 +297,83 @@ export default function NodeConnectScreen({
           onServerChanged={onLocalServerChanged}
         />
         {!result && (
-          <form
-            className="login-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void check();
-            }}
-          >
-            <label className="field">
-              <span className="muted small">Адрес или ссылка настройки</span>
-              <input
-                value={input}
-                onChange={(event) => {
-                  setInput(event.target.value);
-                  pendingSetup.current = null;
-                  setRetry(null);
-                  setError(null);
-                  setBrowserOpenUrl(null);
-                }}
-                disabled={busy}
-                placeholder="192.168.0.188 или node.example.ru"
-                spellCheck={false}
-                autoCapitalize="none"
-                autoCorrect="off"
-                autoComplete="off"
-              />
-            </label>
+          <div className="login-form">
+            <form
+              className="node-connect-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void check();
+              }}
+            >
+              <label className="field">
+                <span className="muted small">Адрес или ссылка настройки</span>
+                <input
+                  value={input}
+                  onChange={(event) => {
+                    setInput(event.target.value);
+                    pendingSetup.current = null;
+                    setRetry(null);
+                    setError(null);
+                    setBrowserOpenUrl(null);
+                  }}
+                  disabled={busy}
+                  placeholder="192.168.0.188 или node.example.ru"
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  autoComplete="off"
+                />
+              </label>
 
-            <div className="node-connect-actions">
-              <button type="submit" className="primary" disabled={busy}>
-                {busy ? "Проверяем узел…" : "Проверить узел"}
-              </button>
-              <button
-                type="button"
-                className="ghost"
-                disabled={busy || scanning}
-                onClick={() => void startScan()}
-              >
-                Сканировать QR
-              </button>
-            </div>
-
-            {scanning && (
-              <div className="node-scan">
-                <video ref={videoRef} muted playsInline />
-                <p className="muted small">
-                  Наведите камеру на QR-код узла.
-                </p>
-                <button type="button" className="ghost small-btn" onClick={stopScan}>
-                  Остановить камеру
+              <div className="node-connect-actions">
+                <button type="submit" className="primary" disabled={busy}>
+                  {busy ? "Проверяем узел…" : "Проверить узел"}
+                </button>
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={busy || scanning}
+                  onClick={() => void startScan()}
+                >
+                  Сканировать QR
                 </button>
               </div>
-            )}
 
-            {scanError && <div className="login-error">{scanError}</div>}
-            {error && <div className="login-error">{error}</div>}
-            {retry && <button type="button" className="ghost" disabled={busy} onClick={() => {
-              setInput(retry);
-              const setup = pendingSetup.current;
-              void check(setup ? buildSetupLink({ ...setup, url: retry }) : retry);
-            }}>Попробовать по HTTP (локальная сеть)</button>}
-            {browserOpenUrl && !result && (
-              <button
-                type="button"
-                className="primary"
-                onClick={openWebVersion}
-              >
-                Открыть веб-версию этого узла
-              </button>
-            )}
+              {scanning && (
+                <div className="node-scan">
+                  <video ref={videoRef} muted playsInline />
+                  <p className="muted small">
+                    Наведите камеру на QR-код узла.
+                  </p>
+                  <button type="button" className="ghost small-btn" onClick={stopScan}>
+                    Остановить камеру
+                  </button>
+                </div>
+              )}
 
-            {!busy && <SshDeploy onSetup={link => void check(buildSetupLink(link))} />}
+              {scanError && <div className="login-error">{scanError}</div>}
+              {error && <div className="login-error">{error}</div>}
+              {retry && <button type="button" className="ghost" disabled={busy} onClick={() => {
+                setInput(retry);
+                const setup = pendingSetup.current;
+                void check(setup ? buildSetupLink({ ...setup, url: retry }) : retry);
+              }}>Попробовать по HTTP (локальная сеть)</button>}
+              {browserOpenUrl && !result && (
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={openWebVersion}
+                >
+                  Открыть веб-версию этого узла
+                </button>
+              )}
+            </form>
+
+            <SshDeploy disabled={busy} onSetup={link => void check(buildSetupLink(link))} />
             <button type="button" className="ghost login-help" onClick={onClose}>
               Назад
             </button>
-          </form>
+          </div>
         )}
 
         {result && (
