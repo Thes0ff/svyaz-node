@@ -272,7 +272,11 @@ impl Harness {
     }
 
     fn join(&self, session: &str, user: &str) {
-        self.join_with_admission(session, user, messeger_media_sfu::sfu::Admission::Compatible);
+        self.join_with_admission(
+            session,
+            user,
+            messeger_media_sfu::sfu::Admission::Compatible,
+        );
     }
 
     fn join_protected(&self, session: &str, user: &str) {
@@ -319,6 +323,13 @@ impl Harness {
                     ..
                 } => match kind {
                     SdpKind::Offer => {
+                        if self.sfu.room(CHAT).is_some_and(|room| room.protected) {
+                            let lower = sdp.to_ascii_lowercase();
+                            assert!(lower.contains("opus/48000") && lower.contains("vp8/90000"));
+                            for codec in ["vp9/", "h264/", "h265/", "av1/", "red/"] {
+                                assert!(!lower.contains(codec), "unexpected codec {codec}");
+                            }
+                        }
                         let client = self
                             .clients
                             .get_mut(session_id.as_str())
@@ -506,14 +517,14 @@ fn audio_and_video_are_forwarded_between_two_peers_without_echo() {
 /// tag). These are transport fixtures, not plaintext or decryptable test media.
 /// Opus keeps its one-byte TOC clear; VP8 keeps its three-byte inter-frame tag.
 const PROTECTED_OPUS_FRAME: &[u8] = &[
-    0xf8, 1, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0x31, 0x9a, 0x07, 0xc2,
-    0x55, 0x81, 0x14, 0x66, 0xa0, 0x0d, 0xf1, 0x3b, 0x72, 0x89, 0x4e, 0x10, 0xac, 0x33,
-    0x58, 0x91, 0xdf, 0x20, 0x44, 0x6a, 0x8b, 0x2d, 0xe7, 0x05, 0x3f, 0x99, 0x61, 0xb4,
+    0xf8, 1, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0x31, 0x9a, 0x07, 0xc2, 0x55, 0x81,
+    0x14, 0x66, 0xa0, 0x0d, 0xf1, 0x3b, 0x72, 0x89, 0x4e, 0x10, 0xac, 0x33, 0x58, 0x91, 0xdf, 0x20,
+    0x44, 0x6a, 0x8b, 0x2d, 0xe7, 0x05, 0x3f, 0x99, 0x61, 0xb4,
 ];
 const PROTECTED_VP8_FRAME: &[u8] = &[
-    0x01, 0x00, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 10, 0x8d, 0x26,
-    0x73, 0x4c, 0xa1, 0x09, 0xee, 0x51, 0x37, 0xc0, 0x62, 0x9b, 0x15, 0x84, 0x2a, 0x6f,
-    0x90, 0x3d, 0x11, 0xe5, 0x7b, 0x48, 0xc3, 0x0a, 0x5e, 0x99, 0x24, 0xd7, 0x60, 0x1f,
+    0x01, 0x00, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 10, 0x8d, 0x26, 0x73, 0x4c,
+    0xa1, 0x09, 0xee, 0x51, 0x37, 0xc0, 0x62, 0x9b, 0x15, 0x84, 0x2a, 0x6f, 0x90, 0x3d, 0x11, 0xe5,
+    0x7b, 0x48, 0xc3, 0x0a, 0x5e, 0x99, 0x24, 0xd7, 0x60, 0x1f,
 ];
 
 #[test]
@@ -540,29 +551,22 @@ fn protected_mode_forwards_opaque_opus_and_vp8_wire_frames_byte_for_byte() {
         }
         thread::sleep(STEP);
     }
-    assert!(audio_ok, "protected Opus wire bytes were not forwarded intact");
-    assert!(video_ok, "protected VP8 wire bytes were not forwarded intact");
+    assert!(
+        audio_ok,
+        "protected Opus wire bytes were not forwarded intact"
+    );
+    assert!(
+        video_ok,
+        "protected VP8 wire bytes were not forwarded intact"
+    );
 
-    // The protected profile must offer exactly the codecs with an ADR wire
-    // profile; unsupported codecs must not be negotiated.
-    for session in ["a", "b"] {
-        let client = harness.clients.get(session).expect("test client");
-        let codecs: Vec<_> = client
-            .rtc
-            .codec_config()
-            .map(|params| params.spec().codec)
-            .collect();
-        assert!(codecs.contains(&Codec::Opus), "protected audio must negotiate Opus");
-        assert!(codecs.contains(&Codec::Vp8), "protected video must negotiate VP8");
-        assert_eq!(
-            codecs.len(),
-            2,
-            "protected mode must not negotiate codecs without a frame profile"
-        );
-    }
+    assert!(harness.sfu.guest_instance(CHAT).is_none());
 
     let a = harness.clients.get("a").expect("source client");
-    assert!(a.received.is_empty(), "protected frames echoed to their source");
+    assert!(
+        a.received.is_empty(),
+        "protected frames echoed to their source"
+    );
 }
 
 #[test]
