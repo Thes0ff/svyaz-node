@@ -24,20 +24,62 @@ fn news_default() -> bool {
     true
 }
 
-impl Policies {
-    pub(crate) fn valid(&self) -> bool {
-        matches!(
-            self.registration_mode.as_str(),
-            "open" | "invite_only" | "closed"
-        ) && matches!(
-            self.federation_policy.as_str(),
-            "disabled" | "open" | "allowlist" | "blocklist"
-        ) && (1..=MAX_MEDIA_BYTES >> 20).contains(&u64::from(self.max_upload_mb))
-            && self.max_users != Some(0)
-            && self
-                .media_retention_days
-                .is_none_or(|days| (1..=3650).contains(&days))
+// Validate before deserializing unsigned fields so negative, fractional and
+// overflowing JSON numbers get the same field-specific response.
+pub(crate) fn validate_limits(
+    data: &serde_json::Value,
+    fields: &[(&str, u64, &str)],
+) -> Result<(), String> {
+    for &(key, max, message) in fields {
+        if let Some(value) = data.get(key) {
+            if value.is_null() && key != "max_upload_mb" {
+                continue;
+            }
+            if !value.as_u64().is_some_and(|n| (1..=max).contains(&n)) {
+                return Err(message.to_owned());
+            }
+        }
     }
+    Ok(())
+}
+
+pub(crate) fn validate_patch(data: &serde_json::Value) -> Result<(), String> {
+    use messeger_shared::MAX_UPLOAD_MIB;
+    validate_limits(
+        data,
+        &[
+            (
+                "max_upload_mb",
+                u64::from(MAX_UPLOAD_MIB),
+                &format!("Макс. загрузка: целое число от 1 до {MAX_UPLOAD_MIB} МиБ"),
+            ),
+            (
+                "media_retention_days",
+                3650,
+                "Срок хранения медиа: от 1 до 3650 целых дней или пустое поле",
+            ),
+            (
+                "max_users",
+                u64::from(u32::MAX),
+                "Максимум пользователей: целое число от 1 до 4294967295 или пустое поле",
+            ),
+        ],
+    )?;
+    if data
+        .get("registration_mode")
+        .is_some_and(|v| !matches!(v.as_str(), Some("open" | "invite_only" | "closed")))
+    {
+        return Err("Регистрация: выберите open, invite_only или closed".into());
+    }
+    if data.get("federation_policy").is_some_and(|v| {
+        !matches!(
+            v.as_str(),
+            Some("disabled" | "open" | "allowlist" | "blocklist")
+        )
+    }) {
+        return Err("Федерация: выберите disabled, open, allowlist или blocklist".into());
+    }
+    Ok(())
 }
 
 #[derive(Default, Serialize, Deserialize)]

@@ -59,6 +59,7 @@ import SshDeploy from "./SshDeploy";
 import {
   DEFAULT_BRANDING,
   DEFAULT_LEGAL,
+  MAX_UPLOAD_MIB,
   PACK_PRESETS,
   applyPackPreset,
   normalizePack,
@@ -615,7 +616,7 @@ function DirectoryNodeCard() {
 }
 
 /** Stage 2D: node-side media retention policy and BlobStore usage. */
-function MediaStorageCard() {
+function MediaStorageCard({ uploadMiB }: { uploadMiB: number }) {
   const [settings, setSettings] = useState<NodeSettings | null>(null);
   const [stats, setStats] = useState<AdminStorageStats | null>(null);
   const [mode, setMode] = useState("max_disk_gb");
@@ -657,6 +658,12 @@ function MediaStorageCard() {
     setError(null);
     setNotice(null);
     try {
+      if (!Number.isInteger(maxDiskGb) || maxDiskGb < 1 || maxDiskGb > 1_000_000) {
+        throw new Error("Максимум хранилища: целое число от 1 до 1000000 ГБ");
+      }
+      if (!Number.isInteger(ttlDays) || ttlDays < 1 || ttlDays > 3650) {
+        throw new Error("Срок хранения: от 1 до 3650 целых дней");
+      }
       const next = await invoke<NodeSettings>("admin_set_media_retention", {
         mode,
         maxDiskGb,
@@ -759,8 +766,14 @@ function MediaStorageCard() {
             type="number"
             min={1}
             value={maxDiskGb}
-            onChange={(event) => setMaxDiskGb(Math.max(1, Number(event.target.value) || 1))}
+            max={1_000_000}
+            onChange={(event) => setMaxDiskGb(Number(event.target.value))}
           />
+          {settings && uploadMiB > maxDiskGb * 1024 && (
+            <span className="small danger-text" role="status">
+              Лимит загрузки превышает квоту ({maxDiskGb * 1024} МиБ). Файл больше квоты может быть удалён при ближайшей очистке.
+            </span>
+          )}
         </label>
       )}
       {mode === "ttl_days" && (
@@ -770,7 +783,8 @@ function MediaStorageCard() {
             type="number"
             min={1}
             value={ttlDays}
-            onChange={(event) => setTtlDays(Math.max(1, Number(event.target.value) || 1))}
+            max={3650}
+            onChange={(event) => setTtlDays(Number(event.target.value))}
           />
         </label>
       )}
@@ -1756,7 +1770,7 @@ function AdminNodePack({
                 <input
                   type="number"
                   min="1"
-                  max="200"
+                  max={MAX_UPLOAD_MIB}
                   value={pack.policies.max_upload_mb}
                   onChange={(event) =>
                     setPack((current) => ({
@@ -1765,6 +1779,10 @@ function AdminNodePack({
                     }))
                   }
                 />
+                <span className="muted small" style={{ overflowWrap: "anywhere" }}>
+                  1–{MAX_UPLOAD_MIB} МиБ с учётом шифрования. Согласуйте размер запроса с client_max_body_size в Nginx.
+                  Даже при передаче по частям клиент шифрует файл целиком: нужны запас RAM и место на диске.
+                </span>
               </label>
               <label className="field compact">
                 <span className="muted small">Срок хранения медиа, дней (пусто — без срока)</span>
@@ -1796,7 +1814,7 @@ function AdminNodePack({
           </button>
         </div>
       )}
-      {view === "storage" && <MediaStorageCard />}
+      {view === "storage" && <MediaStorageCard uploadMiB={pack.policies.max_upload_mb} />}
       {tab === "audit" && view === "updates" && (
         <div className="card">
           <div className="setting-title">Обновления узла</div>

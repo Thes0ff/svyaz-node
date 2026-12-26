@@ -1,3 +1,6 @@
+// Matches messeger_shared::MAX_UPLOAD_MIB (whole encrypted container).
+export const MAX_UPLOAD_MIB = 32768;
+
 export interface Branding {
   display_name: string;
   description: string;
@@ -116,7 +119,7 @@ export function normalizePack(value: unknown): Pack {
       registration_mode: registration,
       official_news_enabled: p.official_news_enabled !== false,
       guest_calls_enabled: p.guest_calls_enabled === undefined ? DEFAULT_POLICIES.guest_calls_enabled : p.guest_calls_enabled === true,
-      max_upload_mb: typeof p.max_upload_mb === "number" && Number.isFinite(p.max_upload_mb) ? Math.max(1, Math.min(200, p.max_upload_mb)) : DEFAULT_POLICIES.max_upload_mb,
+      max_upload_mb: typeof p.max_upload_mb === "number" && Number.isFinite(p.max_upload_mb) ? Math.max(1, Math.min(MAX_UPLOAD_MIB, p.max_upload_mb)) : DEFAULT_POLICIES.max_upload_mb,
       federation_policy: federation,
       media_retention_days: p.media_retention_days === null ? null : typeof p.media_retention_days === "number" && Number.isFinite(p.media_retention_days) ? Math.max(1, Math.min(3650, p.media_retention_days)) : DEFAULT_POLICIES.media_retention_days,
       max_users: p.max_users === null ? null : typeof p.max_users === "number" && Number.isFinite(p.max_users) ? Math.max(1, Math.min(1000000, p.max_users)) : DEFAULT_POLICIES.max_users,

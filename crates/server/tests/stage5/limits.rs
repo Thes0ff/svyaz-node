@@ -32,6 +32,77 @@ async fn set_policies(client: &Client, base: &str, token: &str, policies: Value)
 }
 
 #[tokio::test]
+async fn storage_limits_round_trip_and_reject_invalid_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, task, _) = spawn_test_server_with_state(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let client = Client::new();
+    let base = format!("http://{addr}");
+    let token = admin(&client, &base).await;
+    let settings = "node/settings";
+    let policies = "policies";
+    for limit in [1, 32768, 20000] {
+        set_policies(
+            &client,
+            &base,
+            &token,
+            json!({"max_upload_mb":limit,"media_retention_days":3650}),
+        )
+        .await;
+        let saved: Value = client
+            .get(format!("{base}/api/admin/policies"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(saved["max_upload_mb"], limit);
+    }
+    let upload = "Макс. загрузка: целое число от 1 до 32768 МиБ";
+    for (route, patch, message) in [
+        (policies, json!({"max_upload_mb":0}), upload),
+        (policies, json!({"max_upload_mb":-1}), upload),
+        (policies, json!({"max_upload_mb":1.5}), upload),
+        (policies, json!({"max_upload_mb":32769}), upload),
+        (policies, json!({"max_upload_mb":u64::MAX}), upload),
+        (
+            policies,
+            json!({"media_retention_days":3651}),
+            "Срок хранения медиа: от 1 до 3650 целых дней или пустое поле",
+        ),
+        (
+            settings,
+            json!({"media_max_disk_gb":-1}),
+            "Максимум хранилища: целое число от 1 до 1000000 ГБ",
+        ),
+        (
+            settings,
+            json!({"media_max_disk_gb":1000001}),
+            "Максимум хранилища: целое число от 1 до 1000000 ГБ",
+        ),
+        (
+            settings,
+            json!({"media_ttl_days":0}),
+            "Срок хранения: от 1 до 3650 целых дней",
+        ),
+    ] {
+        let response = client
+            .patch(format!("{base}/api/admin/{route}"))
+            .bearer_auth(&token)
+            .json(&patch)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.json::<Value>().await.unwrap()["message"], message);
+    }
+    task.abort();
+}
+
+#[tokio::test]
 async fn closed_registration_and_atomic_user_cap_are_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let (addr, task, state) = spawn_test_server_with_state(default_test_config(dir.path()))

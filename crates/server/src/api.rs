@@ -6228,34 +6228,54 @@ async fn admin_node_settings(
 async fn update_admin_node_settings(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<UpdateNodeSettingsRequest>,
+    Json(data): Json<serde_json::Value>,
 ) -> Result<Json<NodeSettings>, ApiError> {
     let me = require_user(&state, &headers)?;
     require_server_admin(&me)?;
+    policies::validate_limits(
+        &data,
+        &[
+            (
+                "media_max_disk_gb",
+                1_000_000,
+                "Максимум хранилища: целое число от 1 до 1000000 ГБ",
+            ),
+            (
+                "media_ttl_days",
+                3650,
+                "Срок хранения: от 1 до 3650 целых дней",
+            ),
+        ],
+    )
+    .map_err(ApiError::bad_request)?;
+    let req: UpdateNodeSettingsRequest = serde_json::from_value(data)
+        .map_err(|_| ApiError::bad_request("Некорректные настройки хранилища"))?;
+    let mode = req
+        .media_retention_mode
+        .as_deref()
+        .map(|raw| {
+            RetentionMode::parse(raw).ok_or_else(|| {
+                ApiError::bad_request("Режим хранения: выберите max_disk_gb, ttl_days или forever")
+            })
+        })
+        .transpose()?;
     let now = now_ms();
     if let Some(value) = req.directory_public {
         state
             .db
             .set_node_setting("directory_public", if value { "1" } else { "0" }, now)?;
     }
-    if let Some(raw) = req.media_retention_mode.as_deref() {
-        let mode = RetentionMode::parse(raw).ok_or_else(|| {
-            ApiError::bad_request(
-                "неизвестный режим хранения медиа: ожидается max_disk_gb, ttl_days или forever",
-            )
-        })?;
+    if let Some(mode) = mode {
         state
             .db
             .set_node_setting("media_retention_mode", mode.as_str(), now)?;
     }
     if let Some(value) = req.media_max_disk_gb {
-        let value = value.clamp(1, 1_000_000);
         state
             .db
             .set_node_setting("media_max_disk_gb", &value.to_string(), now)?;
     }
     if let Some(value) = req.media_ttl_days {
-        let value = value.clamp(1, 3_650);
         state
             .db
             .set_node_setting("media_ttl_days", &value.to_string(), now)?;
@@ -12315,7 +12335,9 @@ async fn upload_media(
     mut multipart: Multipart,
 ) -> Result<Json<MessageDto>, ApiError> {
     let (me, session_id) = require_auth(&state, &headers)?;
-    let upload_limit = policies::load(&state.db, &state.config)?.max_upload_mb as u64 * 1024 * 1024;
+    // Multipart buffers the entire field; larger containers use uploads/init.
+    let upload_limit = (u64::from(policies::load(&state.db, &state.config)?.max_upload_mb) << 20)
+        .min(MAX_MEDIA_BYTES);
     let sender_device_id = state
         .db
         .session_device(&session_id)?
@@ -12607,6 +12629,11 @@ async fn media_upload_init(
     }
     if req.size_bytes <= 0 || req.chunk_count == 0 {
         return Err(ApiError::bad_request("пустой файл"));
+    }
+    // Bound the status/missing-index lists even for an inconsistent declaration.
+    // SVYZCH01 has at most four full frames per MiB plus a final fragment.
+    if req.chunk_count > messeger_shared::MAX_UPLOAD_MIB * 4 + 1 {
+        return Err(ApiError::bad_request("Слишком много фрагментов файла"));
     }
     if req.size_bytes as u64 > upload_limit {
         return Err(ApiError::new(

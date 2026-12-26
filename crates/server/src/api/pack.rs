@@ -85,11 +85,9 @@ async fn get_policies(State(s): State<Shared>, h: HeaderMap) -> Reply {
 }
 async fn edit_policies(State(s): State<Shared>, h: HeaderMap, Json(data): Json<Value>) -> Reply {
     let actor = admin(&s, &h)?;
+    policies::validate_patch(&data).map_err(ApiError::bad_request)?;
     change(&s, &actor, "policies.update", "node", |conn| {
         let p = merge(policies::current(conn, &s.config)?, data)?;
-        if !p.valid() {
-            return Err(ApiError::bad_request("Некорректные политики узла"));
-        }
         policies::save(conn, "policies", &p)?;
         Ok(json!(p))
     })
@@ -363,11 +361,13 @@ async fn export(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Pack>, Api
         federation_rules: policies::rules(&conn)?,
     }))
 }
-async fn import(State(s): State<Shared>, h: HeaderMap, Json(mut pack): Json<Pack>) -> Reply {
+async fn import(State(s): State<Shared>, h: HeaderMap, Json(data): Json<Value>) -> Reply {
     let actor = admin(&s, &h)?;
+    policies::validate_patch(&data["policies"]).map_err(ApiError::bad_request)?;
+    let mut pack: Pack = serde_json::from_value(data)
+        .map_err(|_| ApiError::bad_request("Некорректный профиль узла"))?;
     let mut targets = std::collections::HashSet::new();
-    if !pack.policies.valid()
-        || !pack.branding.valid()
+    if !pack.branding.valid()
         || pack.legal.as_ref().is_some_and(|legal| !legal.valid())
         || pack
             .federation_rules

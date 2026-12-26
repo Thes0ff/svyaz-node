@@ -48,7 +48,7 @@ test("normalizes every full policy field and preserves unlimited values", () => 
     federation_policy: "blocklist", media_retention_days: null, max_users: null,
   } });
   assert.deepEqual(pack.policies, {
-    registration_mode: "closed", guest_calls_enabled: false, official_news_enabled: true, max_upload_mb: 200,
+    registration_mode: "closed", guest_calls_enabled: false, official_news_enabled: true, max_upload_mb: 32768,
     federation_policy: "blocklist", media_retention_days: null, max_users: null,
   });
 });

@@ -20,7 +20,8 @@
   на SFU, SFrame-ключа нет. Прямые звонки 1-на-1 не имеют SFU-комнаты.
 * `GET/PATCH /api/admin/policies`: `node_settings.policies` — JSON с
   `registration_mode` (`open/invite_only/closed`), `guest_calls_enabled`
-  (по умолчанию true), `max_upload_mb` (1–200 МиБ), `max_users?`,
+  (по умолчанию true), `max_upload_mb` (1–32768 МиБ на шифртекст,
+  по умолчанию 200; свыше 200 — только по частям на локальном узле), `max_users?`,
   `media_retention_days?` (GC удаляет байты, оставляет отметку об истечении)
   и `federation_policy` (`disabled/open/allowlist/blocklist`). До первой
   настройки действуют параметры запуска. `GET/POST/DELETE /api/admin/federation/rules`

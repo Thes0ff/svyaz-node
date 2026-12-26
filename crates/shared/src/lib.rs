@@ -70,8 +70,11 @@ pub const CALL_RING_TIMEOUT_SECS: u64 = 45;
 /// How often the relay garbage collector sweeps.
 pub const RELAY_GC_INTERVAL_SECS: u64 = 60;
 
-/// Hard cap for a single relayed blob (protects the relay disk).
+/// Default upload policy and cap for buffered multipart and federation.
 pub const MAX_MEDIA_BYTES: u64 = 200 * 1024 * 1024;
+/// Administrative ceiling for a complete encrypted upload, in MiB.
+/// Convert to u64 before scaling; never allocate a request buffer this large.
+pub const MAX_UPLOAD_MIB: u32 = 32 * 1024;
 
 /// Photo files are downscaled to this longest edge before upload (must match
 /// `messeger-media-sanitize::DEFAULT_MAX_DIMENSION`).
