@@ -9,7 +9,7 @@
 ; The app can be running while hidden in the Windows cold tray, so there is no
 ; visible window the user could close. Stop the current process before the
 ; installer replaces the exe, otherwise NSIS fails with a “file in use” error.
-; Only the program binary is terminated: the user profile (%APPDATA% and
+; The client and its installed sidecar can both lock files. The profile (%APPDATA% and
 ; %LOCALAPPDATA%: SQLite history, E2E keys, search_index, cached media) lives
 ; outside the install directory and is never removed during an upgrade.
 
@@ -92,6 +92,41 @@ FunctionEnd
   nsExec::Exec 'taskkill /IM svyaz-node.exe /F'
   Pop $0
   Sleep 700
+
+  ; A manual upgrade can leave the child running after taskkill. Never kill
+  ; a standalone node by name. Pass the path as data, outside PowerShell code.
+  ${If} ${FileExists} "$INSTDIR\svyaz-server.exe"
+    System::Call 'kernel32::SetEnvironmentVariableW(w "SVYAZ_INSTALL_SIDECAR", w "$INSTDIR\svyaz-server.exe") i.r0'
+    ${If} $0 == 0
+      Abort "Не удалось определить путь локального узла."
+    ${EndIf}
+    ; A 32-bit process cannot inspect MainModule of a 64-bit server.
+    StrCpy $0 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+    ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+      StrCpy $0 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    ${EndIf}
+    nsExec::Exec /TIMEOUT=15000 `"$0" -NoLogo -NoProfile -NonInteractive -Command "\
+      $$ErrorActionPreference = 'Stop'; \
+      foreach ($$p in [Diagnostics.Process]::GetProcessesByName('svyaz-server')) { \
+        try { $$null = $$p.Handle; $$path = $$p.MainModule.FileName } catch { continue }; \
+        if ([string]::Equals($$path, $$env:SVYAZ_INSTALL_SIDECAR, [StringComparison]::OrdinalIgnoreCase)) { \
+          try { $$p.Kill() } catch { if (-not $$p.HasExited) { exit 1 } }; \
+          if (-not $$p.WaitForExit(5000)) { exit 1 } \
+        } \
+      }; exit 0"`
+    Pop $0
+    System::Call 'kernel32::SetEnvironmentVariableW(w "SVYAZ_INSTALL_SIDECAR", p 0)'
+    ${If} $0 != 0
+      Abort "Не удалось остановить локальный узел. Закройте $INSTDIR\svyaz-server.exe и повторите установку."
+    ${EndIf}
+    ; A process we could not inspect must never be killed. Check write access
+    ; before replacing the client (GENERIC_WRITE, share all, OPEN_EXISTING).
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\svyaz-server.exe", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p.r0'
+    ${If} $0 == -1
+      Abort "Файл $INSTDIR\svyaz-server.exe занят или недоступен для записи. Установка прервана."
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r0)'
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
