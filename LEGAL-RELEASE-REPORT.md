@@ -4,7 +4,7 @@
 
 ## Лицензии
 
-В исходном дереве отсутствовал корневой LICENSE. Добавлен MIT согласно `workspace.package.license`, наследуемому собственными крейтами, и отдельному `crypto-wasm`. В приватный `apps/client/package.json` добавлен MIT. Коллективная строка copyright требует подтверждения правообладателями, особенно в отношении истории форка.
+Лицензия проекта — MIT, `Copyright (c) 2026 Thes0ff` в [LICENSE](LICENSE). Уведомления сторонних авторов сохранены отдельно в [комплекте лицензий](LICENSES/README.md). Перед выпуском проверьте права на код из истории форка и состав каждого артефакта.
 
 Проверены `cargo metadata --offline` для workspace и WASM и `pnpm licenses list` для клиентских и сборочных зависимостей. [Версии, лицензии и обязанности](THIRD_PARTY_NOTICES.md): vodozemac и cpal — Apache-2.0; str0m, локальный str0m-rust-crypto, RustCrypto, Tauri и wasm-bindgen — варианты MIT/Apache-2.0; dalek и unsafe-libopus — BSD-3-Clause; ring — Apache-2.0 AND ISC; rustls — Apache-2.0/ISC/MIT; axum, tokio, rusqlite, React, React DOM, qrcode и Vite — MIT; TypeScript — Apache-2.0. В npm production также есть ISC. Учтены MPL-2.0, Unicode-3.0 и CDLA-Permissive-2.0. Явной несовместимости с собственным MIT-кодом по проверенным метаданным не выявлено. Для MPL требуется доступ к соответствующим исходникам распространяемых файлов. Сводка не заменяет комплект лицензий конкретной сборки.
 

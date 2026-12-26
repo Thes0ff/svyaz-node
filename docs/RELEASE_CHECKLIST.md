@@ -17,6 +17,8 @@
 - [ ] `apps/client/src/web/engine.ts` (`APP_VERSION`)
 - [ ] версии в тестах `crates/server/tests/*`
 
+- [ ] Сверить лицензии, NOTICE и авторство для каждой платформы. Приложить к бинарникам и APK архив с `LICENSE`, `THIRD_PARTY_NOTICES.md` и [LICENSES/](../LICENSES/README.md). Проверить доступность исходников MPL именно этих версий; при изменениях опубликовать изменённые исходники под MPL и обновить ссылки.
+
 ## 2. Гейты (обязательно чисто)
 
 ```powershell

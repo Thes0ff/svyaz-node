@@ -4,6 +4,8 @@ Svyaz is licensed under the MIT License; see [`LICENSE`](LICENSE). Its Rust
 workspace and frontend use third-party dependencies. This notice covers those
 dependencies, not the Svyaz project license.
 
+See the [license bundle and versioned MPL source downloads](LICENSES/README.md).
+
 ## Dependency license inventory
 
 Selected resolved versions (workspace, separate `crates/crypto-wasm` graph
