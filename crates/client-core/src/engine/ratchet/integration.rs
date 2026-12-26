@@ -138,6 +138,21 @@ async fn ratchet_federated_round_trip() -> Result<()> {
         })
         .await??;
     }
+    let (client, v, _, _) = &nodes[0];
+    let peer = &nodes[1].2.node;
+    let key = peer.public_key_b64();
+    let mut caps = directory::fetch_capabilities(
+        &client.http,
+        &nodes[1].0.server_url(),
+        &peer.node_id(),
+        &key,
+    )
+    .await?;
+    caps.flags.retain(|flag| flag != "fed3");
+    caps.signature = peer.sign_bytes(&caps.signing_payload());
+    v.remember_node(&client.db(), &key, &caps)?;
+    assert!(v.queue(client, &chat, &text("downgrade")).await.is_err());
+    assert!(client.send_text(&chat, "legacy", None).await.is_err());
     Ok(())
 }
 
@@ -158,7 +173,7 @@ async fn ratchet_end_to_end() -> Result<()> {
         if i % 2 == 0 {
             engine.register(user, "password-123", None, None).await?;
         } else {
-            let (primary, _): &(Engine, Vault) = &clients[i - 1];
+            let (primary, _): &(Engine, std::sync::Arc<Vault>) = &clients[i - 1];
             engine.login(user, "password-123").await?;
             engine.install_identity_root(primary.identity_root())?;
         }
@@ -168,7 +183,12 @@ async fn ratchet_end_to_end() -> Result<()> {
             device_id: engine.device_id(),
             generation: 1,
         };
-        let vault = Vault::unlock(&engine.db(), "test", address, b"local passphrase")?;
+        let vault = std::sync::Arc::new(Vault::unlock(
+            &engine.db(),
+            "test",
+            address,
+            b"local passphrase",
+        )?);
         let cert = vault.publish(&engine).await?;
         roster.push((cert, "member".to_string()));
         clients.push((engine, vault));
@@ -200,7 +220,28 @@ async fn ratchet_end_to_end() -> Result<()> {
     }
     let (alice, v) = &clients[0];
     assert!(alice.send_text(&chat, "legacy", None).await.is_err());
+    assert!(alice
+        .send_ble(
+            &chat,
+            "legacy",
+            alice.generation.load(std::sync::atomic::Ordering::SeqCst)
+        )
+        .is_err());
+    *alice.db().ratchet.lock().unwrap() = std::sync::Arc::downgrade(v);
     let id = v.queue(alice, &chat, &text("secret hello")).await?;
+    // Interrupt encryption after advancing all working sessions, before outbox insert.
+    let revision = || {
+        alice.db().conn().query_row(
+            "SELECT sum(revision) FROM crypto_state WHERE kind='olm'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    let old = revision()?;
+    alice.db().conn().execute_batch("CREATE TEMP TRIGGER fail_queue BEFORE INSERT ON crypto_outbox BEGIN SELECT RAISE(ABORT,'power loss'); END;")?;
+    assert!(v.queue(alice, &chat, &text("interrupted")).await.is_err());
+    alice.db().conn().execute_batch("DROP TRIGGER fail_queue")?;
+    assert_eq!(revision()?, old);
     let backup = alice
         .authed(alice.http.get(alice.url("/api/account/identity-backup")))?
         .send()
@@ -211,7 +252,27 @@ async fn ratchet_end_to_end() -> Result<()> {
         escrow["device_id"] == alice.device_id()
             && escrow["identity_secret"] == alice.identity().secret_b64()
     );
-    let snapshot = serde_json::to_value(alice.build_account_snapshot().await?)?;
+    let exported = alice
+        .export_account_snapshot("local-only-test-pass")
+        .await?;
+    let imported = messeger_crypto::decrypt_account_snapshot(&exported, "local-only-test-pass")?;
+    let trust = imported.ratchet_trust.as_ref().unwrap();
+    assert_eq!(trust.boundaries[0].0, chat);
+    let restored = Db::profile(&dir.path().join("restore.sqlite"))?;
+    restored.retire_ratchet(&imported.device_id, Some(trust))?;
+    assert!(restored.ensure_legacy(&chat).is_err());
+    assert!(Vault::unlock(&restored, "test", v.address.clone(), b"local passphrase").is_err());
+    let mut next = v.address.clone();
+    next.generation += 1;
+    let replacement = Vault::unlock(&restored, "test", next, b"local passphrase")?;
+    replacement.import_trust(&restored, trust)?;
+    assert_eq!(
+        directory::load_pins(&replacement, &restored)?.devices.len(),
+        3
+    );
+    assert!(directory::load_account(&replacement, &restored).is_err());
+    assert!(replacement.event(&restored, &id)?.is_none());
+    let snapshot = serde_json::to_value(imported)?;
     for field in ["pickle", "crypto_state", "otk", "olm", "megolm", "outbox"] {
         assert!(snapshot.get(field).is_none());
     }
@@ -229,6 +290,20 @@ async fn ratchet_end_to_end() -> Result<()> {
     )?;
     assert_eq!(before, v.pending(&alice.db(), &chat)?);
     v.flush(alice, &chat).await?;
+    let (bob, b) = &clients[2];
+    // Both endpoints have sent a PreKey before either has opened the other's.
+    let simultaneous = b.queue(bob, &chat, &text("simultaneous")).await?;
+    b.flush(bob, &chat).await?;
+    let remaining = || directory::load_account(b, &bob.db()).map(|a| a.stored_one_time_key_count());
+    let otk = remaining()?;
+    bob.db().conn().execute_batch("CREATE TEMP TRIGGER fail_open BEFORE UPDATE OF status ON crypto_inbox WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT,'power loss'); END;")?;
+    assert!(b.sync(bob, &chat).await.is_err());
+    assert_eq!(remaining()?, otk);
+    assert!(b.event(&bob.db(), &id)?.is_none());
+    bob.db().conn().execute_batch("DROP TRIGGER fail_open")?;
+    let reopened = Db::profile(&bob.history().dir.join("client.db"))?;
+    b.retry_inbox(&reopened, &chat)?;
+    assert_eq!(remaining()?, otk - 1);
     for (engine, vault) in &clients {
         vault.sync(engine, &chat).await?;
         vault.sync(engine, &chat).await?;
@@ -237,13 +312,53 @@ async fn ratchet_end_to_end() -> Result<()> {
             "secret hello"
         );
     }
-    let (bob, b) = &clients[2];
-    let reopened = Db::profile(&bob.history().dir.join("client.db"))?;
     assert_eq!(b.event(&reopened, &id)?.unwrap().data, "secret hello");
+    assert_eq!(
+        v.content(&alice.db(), &simultaneous)?.unwrap(),
+        "simultaneous"
+    );
     let reply = b.queue(bob, &chat, &text("reply")).await?;
     b.flush(bob, &chat).await?;
     v.sync(alice, &chat).await?;
     assert_eq!(v.event(&alice.db(), &reply)?.unwrap().data, "reply");
+    let first = v.queue(alice, &chat, &text("out of order one")).await?;
+    let second = v.queue(alice, &chat, &text("out of order two")).await?;
+    let mut packets = v.pending(&alice.db(), &chat)?;
+    let mut damaged: serde_json::Value = serde_json::from_slice(&packets[0])?;
+    let mut inner: serde_json::Value = serde_json::from_str(damaged["packet"].as_str().unwrap())?;
+    let part = inner["payload"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["to"]["device_id"] == bob.device_id())
+        .unwrap();
+    part["ciphertext"] = "AA".into();
+    damaged["packet"] = serde_json::to_string(&inner)?.into();
+    assert!(b
+        .write(&bob.db(), |s| s.receive(
+            &chat,
+            3,
+            &serde_json::from_value(damaged)?
+        ))
+        .is_err());
+    packets.reverse();
+    for raw in packets {
+        let response = alice
+            .authed(
+                alice
+                    .http
+                    .post(alice.url(&format!("/api/chats/{chat}/crypto-events"))),
+            )?
+            .header("content-type", "application/json")
+            .body(raw)
+            .send()
+            .await?;
+        assert!(response.status().is_success());
+    }
+    v.flush(alice, &chat).await?;
+    b.sync(bob, &chat).await?;
+    assert_eq!(b.content(&bob.db(), &first)?.unwrap(), "out of order one");
+    assert_eq!(b.content(&bob.db(), &second)?.unwrap(), "out of order two");
     let packet = v.typing_packet(alice, &chat, true).await?;
     b.sync(bob, &chat).await?;
     assert!(!packet.contains("typing"));
@@ -338,6 +453,18 @@ async fn ratchet_end_to_end() -> Result<()> {
         if epoch == 3 {
             assert!(b.sync(bob, &group).await.is_err());
             assert!(b.content(&bob.db(), &id)?.is_none());
+            let raw: Vec<u8> = alice.db().conn().query_row(
+                "SELECT packet FROM crypto_outbox WHERE event_id=?",
+                [&id],
+                |r| r.get(0),
+            )?;
+            assert!(b
+                .write(&bob.db(), |s| s.receive(
+                    &group,
+                    cursor as i64,
+                    &serde_json::from_slice(&raw)?
+                ))
+                .is_err());
             for _ in 1..100 {
                 v.queue(alice, &group, &text("limit")).await?;
             }
@@ -347,5 +474,17 @@ async fn ratchet_end_to_end() -> Result<()> {
             assert_eq!(keys, 2);
         }
     }
+    let mut address = v.address.clone();
+    address.generation += 1;
+    let fresh = Vault::unlock(&alice.db(), "test", address, b"local passphrase")?;
+    let cert = fresh.publish(alice).await?;
+    assert_ne!(cert.curve25519, p.roster[0].0.curve25519);
+    assert_eq!(
+        directory::load_account(&fresh, &alice.db())?.stored_one_time_key_count(),
+        50
+    );
+    assert!(v.pending(&alice.db(), &chat).is_err());
+    assert!(b.queue(bob, &chat, &text("old roster")).await.is_ok());
+    assert!(b.flush(bob, &chat).await.is_err());
     Ok(())
 }

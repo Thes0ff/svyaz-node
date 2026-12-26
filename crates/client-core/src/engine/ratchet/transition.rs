@@ -80,9 +80,10 @@ impl State<'_> {
         let mut nodes = HashSet::new();
         let pins = self.pins()?;
         for (c, _) in roster {
-            if !["prekeys1", "ratchet3"]
-                .iter()
-                .all(|flag| c.capabilities.iter().any(|x| x == flag))
+            if c.expires_at <= now()
+                || !["prekeys1", "ratchet3"]
+                    .iter()
+                    .all(|flag| c.capabilities.iter().any(|x| x == flag))
             {
                 return Ok(false);
             }

@@ -10,7 +10,7 @@ mod events;
 mod group;
 
 #[derive(Serialize, Deserialize)]
-struct Packet {
+pub(super) struct Packet {
     event_id: String,
     epoch: u64,
     class: String,
@@ -213,7 +213,7 @@ impl State<'_> {
             payload: Payload::Olm(vec![]),
         }
     }
-    fn receive(&self, chat: &str, seq: i64, packet: &Packet) -> Result<()> {
+    pub(super) fn receive(&self, chat: &str, seq: i64, packet: &Packet) -> Result<()> {
         let Ok(WireEnvelope::Ratchet(e)) = WireEnvelope::parse(&packet.packet) else {
             anyhow::bail!("invalid packet")
         };
@@ -228,6 +228,11 @@ impl State<'_> {
             p.hash() == e.roster_hash && seq > p.cutover as i64,
             "invalid event epoch"
         );
+        if let Some(next) =
+            self.get::<Proposal>("epoch", &serde_json::to_string(&(chat, e.epoch + 1))?)?
+        {
+            ensure!(seq <= next.cutover as i64, "event beyond epoch boundary");
+        }
         let (sender, _) = p
             .roster
             .iter()
@@ -398,28 +403,35 @@ impl Vault {
     }
     pub async fn flush(&self, engine: &Engine, chat: &str) -> Result<()> {
         let (base, token, h) = engine.session_parts()?;
-        for bytes in self.pending(&h.db, chat)? {
-            let packet: Packet = serde_json::from_slice(&bytes)?;
-            let response = engine
-                .http
-                .post(format!("{base}/api/chats/{chat}/crypto-events"))
-                .bearer_auth(&token)
-                .header("content-type", "application/json")
-                .body(bytes)
-                .send()
-                .await?;
-            let ack: serde_json::Value = directory::require_success(response).await?;
-            ensure!(
-                ack["event_id"] == packet.event_id && ack["seq"].as_i64().is_some_and(|x| x > 0),
-                "invalid ACK"
-            );
-            self.write(&h.db,|s|{
+        loop {
+            let batch = self.pending(&h.db, chat)?;
+            let full = batch.len() == 100;
+            for bytes in batch {
+                let packet: Packet = serde_json::from_slice(&bytes)?;
+                let response = engine
+                    .http
+                    .post(format!("{base}/api/chats/{chat}/crypto-events"))
+                    .bearer_auth(&token)
+                    .header("content-type", "application/json")
+                    .body(bytes)
+                    .send()
+                    .await?;
+                let ack: serde_json::Value = directory::require_success(response).await?;
+                ensure!(
+                    ack["event_id"] == packet.event_id
+                        && ack["seq"].as_i64().is_some_and(|x| x > 0),
+                    "invalid ACK"
+                );
+                self.write(&h.db,|s|{
                 s.tx.execute("UPDATE crypto_outbox SET status='sent' WHERE scope=? AND event_id=? AND status='pending'",params![s.scope,packet.event_id])?;
                 if packet.class=="room-key" {s.confirm_room(chat,&packet)?;}
                 Ok(())
             })?;
+            }
+            if !full {
+                return Ok(());
+            }
         }
-        Ok(())
     }
     pub async fn sync(&self, engine: &Engine, chat: &str) -> Result<()> {
         let (base, token, h) = engine.session_parts()?;
@@ -449,33 +461,39 @@ impl Vault {
                 let cursor=s.get::<i64>("downloaded",chat)?.unwrap_or_default();
                 s.put("downloaded",chat,&last.max(cursor))
             })?;
-            self.retry_inbox(&h.db, chat)?;
             if !page.has_more {
                 break;
             }
         }
-        Ok(())
+        self.retry_inbox(&h.db, chat)
     }
-    fn retry_inbox(&self, db: &Db, chat: &str) -> Result<()> {
-        let rows=self.write(db,|s|{
-            let mut stmt=s.tx.prepare("SELECT seq,packet FROM crypto_inbox WHERE scope=? AND chat=? AND status='pending' ORDER BY seq LIMIT 256")?;
-            let rows=stmt.query_map(params![s.scope,chat],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?)))?;
+    pub(super) fn retry_inbox(&self, db: &Db, chat: &str) -> Result<()> {
+        let mut error = None;
+        let mut after = 0;
+        loop {
+            let rows=self.write(db,|s|{
+            let mut stmt=s.tx.prepare("SELECT seq,packet FROM crypto_inbox WHERE scope=? AND chat=? AND status='pending' AND seq>? ORDER BY seq LIMIT 32")?;
+            let rows=stmt.query_map(params![s.scope,chat,after],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-        let mut error = None;
-        for (seq, bytes) in rows {
-            if let Err(e) = self.write(db, |s| {
-                let pending: bool = s.tx.query_row(
+            if rows.is_empty() {
+                break;
+            }
+            for (seq, bytes) in rows {
+                after = seq;
+                if let Err(e) = self.write(db, |s| {
+                    let pending: bool = s.tx.query_row(
                     "SELECT status='pending' FROM crypto_inbox WHERE scope=? AND chat=? AND seq=?",
                     params![s.scope, chat, seq],
                     |r| r.get(0),
                 )?;
-                if pending {
-                    s.receive(chat, seq, &serde_json::from_slice(&bytes)?)?;
+                    if pending {
+                        s.receive(chat, seq, &serde_json::from_slice(&bytes)?)?;
+                    }
+                    Ok(())
+                }) {
+                    error = Some(e);
                 }
-                Ok(())
-            }) {
-                error = Some(e);
             }
         }
         if let Some(e) = error {
