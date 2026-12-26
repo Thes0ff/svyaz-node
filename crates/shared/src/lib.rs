@@ -1458,6 +1458,8 @@ pub struct SnapshotGroup {
 /// the device; the server never sees any of these fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct AccountSnapshotData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratchet_trust: Option<ratchet::PortableTrust>,
     #[serde(default = "default_migration_version")]
     pub version: u32,
     #[serde(default)]

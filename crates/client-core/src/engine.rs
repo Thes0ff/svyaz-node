@@ -1287,6 +1287,10 @@ impl Engine {
         }
         self.check_generation(generation)?;
         let snapshot = AccountSnapshotData {
+            ratchet_trust: self
+                .db()
+                .ratchet_snapshot(&device_id)
+                .map_err(|e| EngineError::Other(e.to_string()))?,
             version: 1,
             identity_pubkey: root.public_b64(),
             identity_root_secret: root.secret_b64(),
@@ -1370,6 +1374,9 @@ impl Engine {
             let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
             self.check_generation(generation)?;
             if let Some(key) = device {
+                self.db()
+                    .retire_ratchet(&snapshot.device_id, snapshot.ratchet_trust.as_ref())
+                    .map_err(|e| EngineError::Other(e.to_string()))?;
                 self.install_identity(&snapshot.device_id, key)?;
             }
             self.install_identity_root(root)?;
@@ -2543,6 +2550,9 @@ impl Engine {
         {
             let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
             self.check_generation(generation)?;
+            self.db()
+                .retire_ratchet(&backup.device_id, None)
+                .map_err(|e| EngineError::Other(e.to_string()))?;
             self.install_identity(&backup.device_id, identity)?;
         }
         self.sync_restored_device(generation).await?;

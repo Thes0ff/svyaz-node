@@ -5,6 +5,9 @@ CREATE TABLE IF NOT EXISTS crypto_vault (
 CREATE TABLE IF NOT EXISTS crypto_floor (
     chat TEXT PRIMARY KEY, epoch INTEGER NOT NULL, hash TEXT NOT NULL, cutover INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS crypto_generation (
+    device TEXT PRIMARY KEY, minimum INTEGER NOT NULL, scope TEXT
+);
 CREATE TABLE IF NOT EXISTS crypto_state (
     scope TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
     revision INTEGER NOT NULL, sealed BLOB NOT NULL, PRIMARY KEY(scope,kind,id)

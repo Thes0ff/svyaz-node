@@ -113,13 +113,12 @@ pub async fn available_one_time_keys(
     base_url: &str,
     token: &str,
 ) -> Result<usize> {
-    let response: PoolStatus = http
+    let response = http
         .get(endpoint(base_url, POOL_PATH))
         .bearer_auth(token)
         .send()
-        .await?
-        .json()
         .await?;
+    let response: PoolStatus = require_success(response).await?;
     Ok(response.available)
 }
 
@@ -267,12 +266,11 @@ pub async fn fetch_capabilities(
     node_id: &str,
     node_public_key: &str,
 ) -> Result<E2eeCapabilities> {
-    let capabilities: E2eeCapabilities = http
+    let response = http
         .get(endpoint(base_url, "/api/e2ee/capabilities"))
         .send()
-        .await?
-        .json()
         .await?;
+    let capabilities: E2eeCapabilities = require_success(response).await?;
     verify_capabilities(node_public_key, node_id, &capabilities, super::now())?;
     Ok(capabilities)
 }
@@ -294,13 +292,12 @@ pub async fn fetch_certificate(
         encode_component(&address.device_id),
         address.generation
     );
-    let bundle: KeyBundle = http
+    let response = http
         .get(endpoint(base_url, &path))
         .bearer_auth(token)
         .send()
-        .await?
-        .json()
         .await?;
+    let bundle: KeyBundle = require_success(response).await?;
     if bundle.cert.address != *address {
         bail!("server returned a certificate for a different device address");
     }
@@ -322,7 +319,7 @@ pub async fn claim_one_time_key(
     if request_id.is_empty() || request_id.len() > 128 {
         bail!("invalid OTK claim request ID");
     }
-    let claimed: SignedPreKey = http
+    let response = http
         .post(endpoint(base_url, "/api/e2ee/claim"))
         .query(&[("chat_id", chat_id)])
         .bearer_auth(token)
@@ -331,9 +328,8 @@ pub async fn claim_one_time_key(
             request_id: request_id.to_owned(),
         })
         .send()
-        .await?
-        .json()
         .await?;
+    let claimed: SignedPreKey = require_success(response).await?;
     let bundle = KeyBundle {
         cert: pinned_certificate,
         keys: vec![claimed.clone()],
@@ -368,7 +364,14 @@ pub async fn publish_account(
             Some(pickle) => Account::from_pickle(pickle),
             None => Account::new(),
         };
-        let cert = match state.get::<DeviceCertificate>(PENDING_KIND, LOCAL_CERT_ID)? {
+        let local = state.get::<DeviceCertificate>(PENDING_KIND, LOCAL_CERT_ID)?;
+        // A fresh generation must never count its predecessor's public keys.
+        let server_available_otks = if local.is_some() {
+            server_available_otks
+        } else {
+            0
+        };
+        let cert = match local {
             Some(cert) => {
                 if cert.address != address {
                     anyhow::bail!(
@@ -428,14 +431,13 @@ pub async fn publish_account(
     let Some((bundle, batch)) = staged else {
         return Ok(false);
     };
-    let ack: PublishAck = http
+    let response = http
         .put(endpoint(base_url, "/api/e2ee/bundle"))
         .bearer_auth(token)
         .json(&bundle)
         .send()
-        .await?
-        .json()
         .await?;
+    let ack: PublishAck = require_success(response).await?;
     if !ack.stored {
         bail!("server did not acknowledge the OTK publication");
     }
@@ -496,7 +498,7 @@ fn encode_component(value: &str) -> String {
     encoded
 }
 
-fn device_key(address: &DeviceAddress) -> String {
+pub(super) fn device_key(address: &DeviceAddress) -> String {
     format!(
         "{}/{}/{}",
         address.node_id, address.identity_id, address.device_id

@@ -45,9 +45,7 @@ async fn pool(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !state.config.e2ee_ratchet_enabled {
-        return Err(ApiError::not_found("ratchet_disabled"));
-    }
+    // Pool status is part of prekeys1, available before a v3 cutover.
     let (user, _, device_id) = require_auth_device(&state, &headers)?;
     if !state.db.device_belongs_to(&user.id, &device_id)? {
         return Err(ApiError::unauthorized("active_device_required"));
@@ -113,6 +111,9 @@ fn default_event_limit() -> i64 {
 
 fn require_ratchet_member(state: &AppState, user_id: &str, chat_id: &str) -> Result<(), ApiError> {
     if state.db.chat_member_role(chat_id, user_id)?.is_some() {
+        if state.db.request_state(chat_id, user_id)?.as_deref() != Some("none") {
+            return Err(ApiError::forbidden("request_pending"));
+        }
         Ok(())
     } else {
         Err(ApiError::not_found("chat_not_found"))
@@ -309,15 +310,18 @@ fn apply_commit(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         blake3::hash(request.commit_blob.as_bytes()).as_bytes(),
     );
-    let created = state.db.commit_ratchet_mode(
-        chat_id,
-        request.epoch,
-        &request.commit_blob,
-        request.cutover,
-        &hash,
-        now,
-        route,
-    )?;
+    let created = state
+        .db
+        .commit_ratchet_mode(
+            chat_id,
+            request.epoch,
+            &request.commit_blob,
+            request.cutover,
+            &hash,
+            now,
+            route,
+        )
+        .map_err(map_catalog_error)?;
     Ok(Json(
         serde_json::json!({"mode":"ratchet3","epoch":request.epoch,"commit_hash":hash,"cutover":request.cutover,"created":created}),
     ))
@@ -387,16 +391,19 @@ fn append(
     if packet.sender_device != device_id {
         return Err(ApiError::forbidden("crypto_sender_mismatch"));
     }
-    let (seq, created) = state.db.append_crypto_event(
-        &chat_id,
-        &request.event_id,
-        &format!("{user_id}/{device_id}"),
-        request.epoch,
-        &request.class,
-        &request.packet,
-        messeger_shared::now_ms().max(0) as u64,
-        route,
-    )?;
+    let (seq, created) = state
+        .db
+        .append_crypto_event(
+            &chat_id,
+            &request.event_id,
+            &format!("{user_id}/{device_id}"),
+            request.epoch,
+            &request.class,
+            &request.packet,
+            messeger_shared::now_ms().max(0) as u64,
+            route,
+        )
+        .map_err(map_catalog_error)?;
     if created {
         let members = state.db.chat_member_ids(&chat_id)?;
         state

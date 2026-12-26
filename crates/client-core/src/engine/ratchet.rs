@@ -15,6 +15,7 @@ mod delivery;
 pub mod directory;
 #[cfg(test)]
 mod integration;
+mod portable;
 mod transition;
 use messeger_crypto::ratchet::Account;
 use messeger_shared::ratchet::{DeviceCertificate, KeyBundle};
@@ -112,6 +113,21 @@ impl Vault {
                         if tokio::time::Instant::now() >= next_pool {
                             next_pool = tokio::time::Instant::now() + Duration::from_secs(120);
                             v.publish(&client).await?;
+                            let peers=v.write(&db,|s|{
+                                let mut stmt=s.tx.prepare("SELECT id FROM crypto_state WHERE scope=? AND kind='caps' AND id<>?")?;
+                                let ids=stmt.query_map(params![s.scope,s.address.node_id],|r|r.get::<_,String>(0))?;
+                                let mut peers=Vec::new();
+                                for id in ids {
+                                    let id=id?;
+                                    let (key,_)=s.get::<(String,messeger_shared::ratchet::E2eeCapabilities)>("caps",&id)?.context("missing peer pin")?;
+                                    peers.push((id,key));
+                                }
+                                Ok(peers)
+                            })?;
+                            for (node,key) in peers {
+                                client.check_generation(generation)?;
+                                v.refresh_peer(&client,&node,&key).await?;
+                            }
                         }
                         let chats = v.write(&db, |s| {
                             let mut stmt = s.tx.prepare(
@@ -179,6 +195,7 @@ impl Vault {
                 zeroize::Zeroizing::new(open_pickle::<[u8; 32]>(kek.as_bytes(), &ctx, &wrapped)?);
             key.as_mut_bytes().copy_from_slice(&*bytes);
             db.exclusive(|tx| {
+                portable::claim_generation(tx, &address, &scope)?;
                 ensure!(
                     tx.execute(
                         "UPDATE crypto_vault SET fence=? WHERE scope=? AND wrapped=?",
@@ -192,6 +209,7 @@ impl Vault {
             OsRng.fill_bytes(key.as_mut_bytes());
             let wrapped = seal_pickle(kek.as_bytes(), &ctx, key.as_bytes())?;
             db.exclusive(|tx| {
+                portable::claim_generation(tx, &address, &scope)?;
                 tx.execute(
                     "INSERT INTO crypto_vault(scope,salt,wrapped,fence) VALUES(?,?,?,?)",
                     params![scope, salt, wrapped, fence],

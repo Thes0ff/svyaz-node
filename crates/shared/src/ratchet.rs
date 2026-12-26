@@ -6,6 +6,17 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 pub const E2E_VERSION_RATCHET: u32 = 3;
+/// Allow-list for the encrypted portable snapshot only. Never serialize a
+/// database row, mutable ratchet, unpublished key or outbox into this type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableTrust {
+    pub version: u32,
+    pub device_generation: u64,
+    pub devices: Vec<(String, DeviceCertificate)>,
+    pub revoked: Vec<DeviceAddress>,
+    pub boundaries: Vec<(String, u64, String, u64)>,
+}
 pub mod commit;
 pub const MAX_PACKET: usize = 1 << 20;
 

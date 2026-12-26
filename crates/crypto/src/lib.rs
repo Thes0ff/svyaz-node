@@ -477,8 +477,10 @@ fn encrypt_snapshot_with_key(
 ) -> CryptoResult<String> {
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
-    let plaintext = serde_json::to_vec(snapshot)
-        .map_err(|e| CryptoError::Format(format!("snapshot payload: {e}")))?;
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(snapshot)
+            .map_err(|e| CryptoError::Format(format!("snapshot payload: {e}")))?,
+    );
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_bytes())
         .map_err(|e| CryptoError::Format(format!("snapshot key: {e}")))?;
     let ciphertext = cipher
