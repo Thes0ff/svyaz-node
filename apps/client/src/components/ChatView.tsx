@@ -257,6 +257,7 @@ export default function ChatView({
   onOpenInfo,
   onSendText,
   onSendMedia,
+  uploadMiB,
   onTyping,
   onOpenPhoto,
   onError,
@@ -322,6 +323,7 @@ export default function ChatView({
   onOpenInfo: () => void;
   onSendText: (body: string) => Promise<boolean>;
   onSendMedia: (items: PendingMedia[], caption: string) => Promise<boolean>;
+  uploadMiB?: number;
   onTyping: () => void;
   onOpenPhoto: (item: LightboxItem) => void;
   onError: (message: string) => void;
@@ -1410,6 +1412,9 @@ export default function ChatView({
           </div>
         )}
         <Composer
+          key={chat.id}
+          allowDrop={chat.request_state !== "outgoing_request"}
+          uploadMiB={uploadMiB}
           busy={busy}
           replyTo={replyTo}
           placeholder={isChannel ? "Опубликовать пост…" : undefined}

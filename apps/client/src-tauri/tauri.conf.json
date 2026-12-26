@@ -15,6 +15,7 @@
       {
         "label": "main",
         "create": false,
+        "dragDropEnabled": false,
         "title": "Связь",
         "width": 1200,
         "height": 800,

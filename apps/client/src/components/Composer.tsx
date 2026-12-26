@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import ChatDrop from "./ChatDrop";
 import { attachSurface, mediaKindForFile, readAttachEnv } from "../attach";
 import { isTauri } from "../bridge";
 import { extensionForMime, pickAudioMime, WavVoiceRecorder } from "../media";
@@ -121,6 +122,8 @@ function stopRecorder(recorder: MediaRecorder, chunks: Blob[]): Promise<Blob> {
 }
 
 export default function Composer({
+  allowDrop,
+  uploadMiB,
   busy,
   replyTo,
   replyAuthor,
@@ -134,6 +137,8 @@ export default function Composer({
   onSaveDraft,
   placeholder = "Сообщение",
 }: {
+  allowDrop: boolean;
+  uploadMiB?: number;
   busy: boolean;
   replyTo: MessageView | null;
   replyAuthor?: string;
@@ -159,7 +164,8 @@ export default function Composer({
 
   const [text, setText] = useState(draft);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
-  const [dragging, setDragging] = useState(false);
+  const attachmentsRef = useRef<Attachment[]>([]);
+  useEffect(() => { attachmentsRef.current = attachments; }, [attachments]);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -833,10 +839,7 @@ export default function Composer({
       if (audioPreviewRef.current) audioPreviewRef.current.pause();
       if (voicePreviewUrlRef.current) URL.revokeObjectURL(voicePreviewUrlRef.current);
       voicePreviewUrlRef.current = null;
-      setAttachments((current) => {
-        current.forEach((item) => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
-        return current;
-      });
+      attachmentsRef.current.forEach(item => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -848,22 +851,17 @@ export default function Composer({
     el.click();
   }
 
-  function addFiles(files: File[]) {
+  const addFiles = useCallback((files: File[], originals = false) => {
     if (files.length === 0) return;
-    setAttachments((current) => {
-      const next = [...current];
-      for (const file of files) {
-        const kind = mediaKindForFile(file);
-        next.push({
-          id: newId(),
-          kind,
-          file,
-          previewUrl: kind === "photo" ? URL.createObjectURL(file) : undefined,
-        });
-      }
-      return next;
+    const added = files.map((file): Attachment => {
+      const kind = originals ? "file" : mediaKindForFile(file);
+      return {
+        id: newId(), kind, file,
+        previewUrl: kind === "photo" ? URL.createObjectURL(file) : undefined,
+      };
     });
-  }
+    setAttachments(current => [...current, ...added]);
+  }, []);
 
   function removeAttachment(id: string) {
     setAttachments((current) => {
@@ -893,13 +891,6 @@ export default function Composer({
     event.target.value = "";
     if (files.length === 0) return;
     addFiles(files);
-  }
-
-  function onDrop(event: React.DragEvent) {
-    event.preventDefault();
-    setDragging(false);
-    const files = Array.from(event.dataTransfer?.files ?? []);
-    if (files.length > 0) addFiles(files);
   }
 
   function onPaste(event: React.ClipboardEvent) {
@@ -1093,18 +1084,14 @@ export default function Composer({
   }
 
   return (
+    <>
+    {allowDrop && !busy && voicePhase === "idle" && !voiceStarting && !noteOpen && !cameraOpen && (
+      <ChatDrop uploadMiB={uploadMiB} onAttach={addFiles} />
+    )}
     <form
       ref={formRef}
-      className={`composer ${dragging ? "dragging" : ""}${recordingVoice ? " is-recording" : ""}`}
+      className={`composer${recordingVoice ? " is-recording" : ""}`}
       onSubmit={submit}
-      onDragOver={(event) => {
-        event.preventDefault();
-        setDragging(true);
-      }}
-      onDragLeave={(event) => {
-        if (event.currentTarget === event.target) setDragging(false);
-      }}
-      onDrop={onDrop}
       onPaste={onPaste}
     >
       {replyTo && (
@@ -1423,7 +1410,7 @@ export default function Composer({
       {/* iOS only: no `accept`, so Safari shows the whole system sheet. */}
       <input ref={iosRef} type="file" multiple hidden onChange={onIosPicked} />
 
-      {dragging && <div className="drop-hint">Отпустите файлы, чтобы прикрепить</div>}
     </form>
+    </>
   );
 }

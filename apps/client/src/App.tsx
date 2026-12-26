@@ -189,6 +189,18 @@ function upsert(list: MessageView[], message: MessageView): MessageView[] {
 }
 
 export default function App() {
+  useEffect(() => {
+    // A missed drop must never navigate the WebView away from the app.
+    function preventNavigation(event: DragEvent) {
+      if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+    }
+    window.addEventListener("dragover", preventNavigation);
+    window.addEventListener("drop", preventNavigation);
+    return () => {
+      window.removeEventListener("dragover", preventNavigation);
+      window.removeEventListener("drop", preventNavigation);
+    };
+  }, []);
   const [info, setInfo] = useState<ProfileInfo | null>(null);
   const [me, setMe] = useState<UserDto | null>(null);
   const [chats, setChats] = useState<Chat[]>([]);
@@ -3587,6 +3599,7 @@ export default function App() {
             <>
               <ChatView
               chat={activeChat}
+              uploadMiB={pinnedNode?.policies?.max_upload_mb}
               migrationNotice={
                 migrationNotice?.chatId === activeChat.id
                   ? migrationNotice.newNodeName

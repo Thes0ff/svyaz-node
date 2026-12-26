@@ -4144,6 +4144,8 @@ fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWin
     std::fs::create_dir_all(&webview_dir)?;
 
     let mut builder = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
+        // Let the chat receive DOM File objects and CSS coordinates, also after tray wake.
+        .disable_drag_drop_handler()
         .title(format!("Связь — профиль {profile}"))
         .min_inner_size(940.0, 620.0)
         .resizable(true)
