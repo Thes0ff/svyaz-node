@@ -12,6 +12,90 @@ fn text(s: &str) -> EventV1 {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires dev:web on 5198 and Python Playwright"]
+async fn ratchet_browser_interop() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+    };
+    let dir = tempfile::tempdir()?;
+    let mut cfg = messeger_server::api::default_test_config(dir.path());
+    cfg.e2ee_ratchet_enabled = true;
+    let (addr, _handle, state) = messeger_server::spawn_test_server_with_state(cfg).await?;
+    let url = format!("http://{addr}");
+    let engine = Engine::new(EngineConfig {
+        profile: "native".into(),
+        profile_dir: dir.path().join("client"),
+        server_url: url.clone(),
+    })?;
+    engine
+        .register("nativepeer", "password-123", None, None)
+        .await?;
+    let v = Vault::unlock(
+        &engine.db(),
+        "native",
+        DeviceAddress {
+            node_id: state.node.node_id(),
+            identity_id: engine.identity_root_id(),
+            device_id: engine.device_id(),
+            generation: 1,
+        },
+        b"local passphrase",
+    )?;
+    v.publish(&engine).await?;
+    let mut child = Command::new("python")
+        .arg("../../apps/client/tests/ratchet_live.py")
+        .env("SVYAZ_MIXED_TEST_NODE", url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut input = child.stdin.take().unwrap();
+    ensure!(
+        output.next().transpose()?.as_deref() == Some("ready"),
+        "browser registration failed"
+    );
+    let chat = engine.create_chat("browserpeer").await?.id;
+    engine.sync_all().await?;
+    let preview = v.vote(&engine, &chat, None).await?;
+    v.vote(&engine, &chat, preview["challenge"].as_str())
+        .await?;
+    writeln!(input, "{chat}")?;
+    ensure!(
+        output.next().transpose()?.as_deref() == Some("sent"),
+        "browser send failed"
+    );
+    engine.sync_all().await?;
+    assert!(engine.protected_chat(&chat));
+    v.sync(&engine, &chat).await?;
+    assert_eq!(v.view(&engine, &chat)?["rows"][0]["body"], "from browser");
+    v.send_body(&engine, &chat, "from native").await?;
+    writeln!(input, "sent")?;
+    let peer = output
+        .next()
+        .transpose()?
+        .context("browser identity missing")?;
+    let group = state.db.create_group_chat("mixed")?;
+    state.db.add_chat_member(&group, &engine.require_me()?.id)?;
+    state.db.add_chat_member(&group, &peer)?;
+    engine.sync_all().await?;
+    let preview = v.vote(&engine, &group, None).await?;
+    v.vote(&engine, &group, preview["challenge"].as_str())
+        .await?;
+    writeln!(input, "{group}")?;
+    ensure!(
+        output.next().transpose()?.as_deref() == Some("group"),
+        "browser group send failed"
+    );
+    v.sync(&engine, &group).await?;
+    assert_eq!(v.view(&engine, &group)?["rows"][0]["body"], "browser group");
+    v.send_body(&engine, &group, "native group").await?;
+    writeln!(input, "sent")?;
+    ensure!(child.wait()?.success(), "browser receive failed");
+    Ok(())
+}
+
 #[tokio::test]
 async fn ratchet_federated_round_trip() -> Result<()> {
     use messeger_server::{
