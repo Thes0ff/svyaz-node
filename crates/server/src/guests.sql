@@ -2,6 +2,7 @@ CREATE TABLE IF NOT EXISTS call_guest_links (
     id TEXT PRIMARY KEY,
     token_hash TEXT NOT NULL UNIQUE,
     room_id TEXT NOT NULL,
+    call_instance TEXT,
     created_by TEXT NOT NULL,
     label TEXT,
     expires_at INTEGER NOT NULL,

@@ -311,7 +311,7 @@ export default function GuestCall({ base, token }: { base: string; token: string
           </article>;
         })}
       </div>
-         <p style={{ marginTop: 26, opacity: .68, fontSize: 13 }}>DTLS-SRTP защищает аудио и видео до SFU узла. Сквозного шифрования между участниками нет.</p>
+         <p role="note" style={{ marginTop: 26, padding: 12, border: "1px solid #ffc85770", borderRadius: 12, background: "#ffc85712", color: "#ffe2a0", fontSize: 13 }}>Гостевой доступ к звонку не обеспечивает сквозное шифрование. DTLS-SRTP защищает аудио и видео только до SFU узла; оператор узла может получить доступ к медиапотоку.</p>
          {legal && <details style={{ marginTop: 8, textAlign: "left", opacity: .8, fontSize: 13 }}>
            <summary style={{ cursor: "pointer", textAlign: "center" }}>Условия использования и политика конфиденциальности{legal.version ? ` (ред. ${legal.version})` : ""}</summary>
            {legal.terms_markdown && <><strong>Условия использования</strong><p style={{ whiteSpace: "pre-wrap" }}>{legal.terms_markdown}</p></>}

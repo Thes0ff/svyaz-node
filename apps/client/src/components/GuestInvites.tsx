@@ -35,6 +35,7 @@ export default function GuestInvites({ roomId, serverUrl }: { roomId: string; se
   }
 
   return <section className="guest-invites">
+    <p role="note">Гости смогут слышать и видеть участников звонка. DTLS-SRTP защищает медиапоток только до SFU узла; сквозного шифрования между участниками нет.</p>
     <button disabled={busy} onClick={() => void update("create")}>
       Пригласить гостя
     </button>

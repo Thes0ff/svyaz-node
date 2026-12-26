@@ -34,7 +34,14 @@ test("GuestCall renders a self-contained guest join screen", async () => {
   assert.match(source, /guest\/calls/);
   assert.match(source, /guest\/rooms/);
   assert.match(source, /guest:/);
+  assert.match(source, /Гостевой доступ к звонку не обеспечивает сквозное шифрование/);
   assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB|web\/engine/);
+});
+
+test("guest invitations warn the inviter that guests can access call media", () => {
+  const source = readFileSync(join(client, "src/components/GuestInvites.tsx"), "utf8");
+  assert.match(source, /Гости смогут слышать и видеть участников/);
+  assert.match(source, /DTLS-SRTP/);
 });
 
 test("guest call surfaces never persist diagnostic logs to localStorage", () => {

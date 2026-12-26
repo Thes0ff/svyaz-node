@@ -39,6 +39,7 @@ const GUEST_USER_PREFIX: &str = "guest:";
 struct GuestClaims {
     role: String,
     room_id: String,
+    call_instance: String,
     guest_id: String,
     exp: i64,
     display_name: String,
@@ -150,6 +151,14 @@ fn active_local_group(state: &AppState, room_id: &str) -> bool {
         .is_some_and(|r| r.is_active())
 }
 
+fn guest_instance(state: &AppState, room_id: &str) -> Option<String> {
+    state
+        .media
+        .as_ref()
+        .and_then(|media| media.sfu())
+        .and_then(|sfu| sfu.guest_instance(room_id))
+}
+
 fn user_and_session(
     state: &AppState,
     headers: &axum::http::HeaderMap,
@@ -238,6 +247,9 @@ async fn create_link(
         Ok(_) => return forbidden(),
         Err(e) => return db_error(e),
     }
+    let Some(call_instance) = guest_instance(&state, &room_id) else {
+        return forbidden();
+    };
     if !active_local_group(&state, &room_id) || !can_manage_room(&state, &room_id, &user) {
         return forbidden();
     }
@@ -270,8 +282,8 @@ async fn create_link(
     let expires_at = now_ms().saturating_add(req.ttl_minutes.saturating_mul(60_000));
     let db = state.db.conn();
     let result = db.execute(
-        "INSERT INTO call_guest_links(id,room_id,token_hash,label,created_by,created_at,expires_at,max_uses,use_count,revoked_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,NULL)",
-        rusqlite::params![id, room_id, digest, label, user.id, now_ms(), expires_at, req.max_uses],
+        "INSERT INTO call_guest_links(id,room_id,call_instance,token_hash,label,created_by,created_at,expires_at,max_uses,use_count,revoked_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0,NULL)",
+        rusqlite::params![id, room_id, call_instance, digest, label, user.id, now_ms(), expires_at, req.max_uses],
     );
     drop(db);
     if let Err(e) = result {
@@ -304,9 +316,12 @@ async fn list_links(
     if !can_manage_room(&state, &room_id, &user) {
         return forbidden();
     }
+    let Some(call_instance) = guest_instance(&state, &room_id) else {
+        return forbidden();
+    };
     let db = state.db.conn();
-    let mut stmt = match db.prepare("SELECT id,label,use_count,max_uses,expires_at FROM call_guest_links WHERE room_id=?1 AND revoked_at IS NULL AND expires_at>?2 AND (max_uses IS NULL OR use_count<max_uses) ORDER BY created_at DESC") { Ok(s) => s, Err(e) => return db_error(e) };
-    let rows = stmt.query_map(rusqlite::params![room_id, now_ms()], |r| {
+    let mut stmt = match db.prepare("SELECT id,label,use_count,max_uses,expires_at FROM call_guest_links WHERE room_id=?1 AND call_instance=?2 AND revoked_at IS NULL AND expires_at>?3 AND (max_uses IS NULL OR use_count<max_uses) ORDER BY created_at DESC") { Ok(s) => s, Err(e) => return db_error(e) };
+    let rows = stmt.query_map(rusqlite::params![room_id, call_instance, now_ms()], |r| {
         Ok(GuestLinkMetadata {
             id: r.get(0)?,
             label: r.get(1)?,
@@ -369,15 +384,18 @@ async fn guest_info(
         Err(e) => return db_error(e),
     };
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
-    let found = state.db.conn().query_row("SELECT room_id,expires_at,max_uses,use_count,revoked_at FROM call_guest_links WHERE token_hash=?1", [&digest], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,i64>(3)?,r.get::<_,Option<i64>>(4)?))).ok();
-    let Some((room_id, expires, max, uses, revoked)) = found else {
+    let found = state.db.conn().query_row("SELECT room_id,call_instance,expires_at,max_uses,use_count,revoked_at FROM call_guest_links WHERE token_hash=?1", [&digest], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<i64>>(5)?))).ok();
+    let Some((room_id, stored_instance, expires, max, uses, revoked)) = found else {
         return forbidden();
     };
     let active = enabled
         && expires > now_ms()
         && revoked.is_none()
         && max.is_none_or(|m| uses < m)
-        && active_local_group(&state, &room_id);
+        && active_local_group(&state, &room_id)
+        && stored_instance
+            .as_deref()
+            .is_some_and(|instance| guest_instance(&state, &room_id).as_deref() == Some(instance));
     Json(GuestCallInfo {
         node_name: state.config.node_name.clone(),
         active,
@@ -412,11 +430,16 @@ async fn join_guest(
     }
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
     let room = state.db.conn().query_row(
-        "SELECT room_id FROM call_guest_links WHERE token_hash=?1",
+        "SELECT room_id,call_instance FROM call_guest_links WHERE token_hash=?1",
         [&digest],
-        |row| row.get::<_, String>(0),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
     );
-    if !room.is_ok_and(|room| active_local_group(&state, &room)) {
+    let Ok((room_id, Some(call_instance))) = room else {
+        return forbidden();
+    };
+    if !active_local_group(&state, &room_id)
+        || guest_instance(&state, &room_id).as_deref() != Some(call_instance.as_str())
+    {
         return forbidden();
     }
     // A single conditional UPDATE serializes concurrent claims: no caller can
@@ -424,14 +447,16 @@ async fn join_guest(
     let claimed = {
         let db = state.db.conn();
         db.query_row(
-            "UPDATE call_guest_links SET use_count=use_count+1 WHERE token_hash=?1 AND revoked_at IS NULL AND expires_at>?2 AND (max_uses IS NULL OR use_count<max_uses) RETURNING room_id",
-            rusqlite::params![digest,now_ms()], |r| r.get::<_,String>(0),
+            "UPDATE call_guest_links SET use_count=use_count+1 WHERE token_hash=?1 AND call_instance=?2 AND revoked_at IS NULL AND expires_at>?3 AND (max_uses IS NULL OR use_count<max_uses) RETURNING room_id",
+            rusqlite::params![digest,call_instance,now_ms()], |r| r.get::<_,String>(0),
         ).ok()
     };
     let Some(room_id) = claimed else {
         return forbidden();
     };
-    if !active_local_group(&state, &room_id) {
+    if !active_local_group(&state, &room_id)
+        || guest_instance(&state, &room_id).as_deref() != Some(call_instance.as_str())
+    {
         return forbidden();
     }
     let guest_id = uuid::Uuid::new_v4().to_string();
@@ -439,6 +464,7 @@ async fn join_guest(
     let claims = GuestClaims {
         role: "guest".into(),
         room_id: room_id.clone(),
+        call_instance,
         guest_id: guest_id.clone(),
         exp,
         display_name: display_name.into(),
@@ -487,6 +513,7 @@ fn decode_jwt(state: &AppState, token: &str) -> Option<GuestClaims> {
     (claims.role == "guest"
         && claims.exp > now_ms() / 1000
         && !claims.room_id.is_empty()
+        && !claims.call_instance.is_empty()
         && !claims.guest_id.is_empty())
     .then_some(claims)
 }
@@ -512,7 +539,10 @@ async fn guest_ice(
         Ok(_) => return forbidden(),
         Err(e) => return db_error(e),
     }
-    if claims.room_id != room_id || !active_local_group(&state, &room_id) {
+    if claims.room_id != room_id
+        || !active_local_group(&state, &room_id)
+        || guest_instance(&state, &room_id).as_deref() != Some(claims.call_instance.as_str())
+    {
         return forbidden();
     }
     let ice_servers = state
@@ -647,7 +677,10 @@ async fn guest_socket(state: std::sync::Arc<AppState>, room_id: String, mut sock
         let _ = socket.close().await;
         return;
     }
-    if claims.room_id != room_id || !active_local_group(&state, &room_id) {
+    if claims.room_id != room_id
+        || !active_local_group(&state, &room_id)
+        || guest_instance(&state, &room_id).as_deref() != Some(claims.call_instance.as_str())
+    {
         let _ = socket.close().await;
         return;
     }
@@ -688,7 +721,7 @@ async fn guest_socket(state: std::sync::Arc<AppState>, room_id: String, mut sock
                 Some(Ok(Message::Text(text))) => {
                     let Ok(event)=serde_json::from_str::<ClientEvent>(&text) else { let _=send_error(&mut socket,"guest_forbidden").await; break; };
                     let command=match event {
-                        ClientEvent::GroupCallJoin{chat_id} if chat_id==room_id && !joined => { joined=true; Some(SfuCommand::Join{chat_id:room_id.clone(),session_id:session_id.clone(),user_id:format!("{GUEST_USER_PREFIX}{}",claims.guest_id),device_id:session_id.clone(),display_name:claims.display_name.clone()}) },
+                        ClientEvent::GroupCallJoin{chat_id} if chat_id==room_id && !joined => { joined=true; Some(SfuCommand::Join{chat_id:room_id.clone(),session_id:session_id.clone(),user_id:format!("{GUEST_USER_PREFIX}{}",claims.guest_id),device_id:session_id.clone(),display_name:claims.display_name.clone(),admission:messeger_media_sfu::sfu::Admission::Guest(claims.call_instance.clone())}) },
                         ClientEvent::GroupCallSdp{chat_id,sdp,kind} if chat_id==room_id => SdpKind::parse(&kind).map(|kind|SfuCommand::Sdp{chat_id:room_id.clone(),session_id:session_id.clone(),kind,sdp}),
                         ClientEvent::GroupCallIce{chat_id,candidate} if chat_id==room_id => Some(SfuCommand::Ice{chat_id:room_id.clone(),session_id:session_id.clone(),candidate}),
                         ClientEvent::GroupCallState{chat_id,muted,camera_on,screen_sharing,audio_level} if chat_id==room_id => Some(SfuCommand::State{chat_id:room_id.clone(),session_id:session_id.clone(),muted,camera_on,screen_sharing,audio_level}),
@@ -772,16 +805,17 @@ mod tests {
     fn link_use_limit_is_claimed_atomically() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE call_guest_links(token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, max_uses INTEGER, use_count INTEGER NOT NULL, revoked_at INTEGER, room_id TEXT NOT NULL); INSERT INTO call_guest_links VALUES('digest',9999999999999,1,0,NULL,'room');",
+            "CREATE TABLE call_guest_links(token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, max_uses INTEGER, use_count INTEGER NOT NULL, revoked_at INTEGER, room_id TEXT NOT NULL, call_instance TEXT); INSERT INTO call_guest_links VALUES('digest',9999999999999,1,0,NULL,'room','instance-a');",
         ).unwrap();
-        let claim = || {
+        let claim = |instance: &str| {
             conn.query_row(
-            "UPDATE call_guest_links SET use_count=use_count+1 WHERE token_hash=?1 AND revoked_at IS NULL AND expires_at>?2 AND (max_uses IS NULL OR use_count<max_uses) RETURNING room_id",
-            rusqlite::params!["digest", 1_i64], |r| r.get::<_, String>(0),
+            "UPDATE call_guest_links SET use_count=use_count+1 WHERE token_hash=?1 AND call_instance=?2 AND revoked_at IS NULL AND expires_at>?3 AND (max_uses IS NULL OR use_count<max_uses) RETURNING room_id",
+            rusqlite::params!["digest", instance, 1_i64], |r| r.get::<_, String>(0),
         )
         };
-        assert_eq!(claim().unwrap(), "room");
-        assert!(claim().is_err());
+        assert!(claim("instance-b").is_err());
+        assert_eq!(claim("instance-a").unwrap(), "room");
+        assert!(claim("instance-a").is_err());
         let uses: i64 = conn
             .query_row("SELECT use_count FROM call_guest_links", [], |r| r.get(0))
             .unwrap();

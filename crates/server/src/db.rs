@@ -532,6 +532,9 @@ impl Db {
         // Migrate databases created before E2E existed. `CREATE TABLE IF NOT
         // EXISTS` does not add columns to an existing table, so do it explicitly.
         ensure_column(&conn, "users", "public_key", "TEXT")?;
+        // Guest links are bound to the exact SFU call instance. Legacy rows
+        // remain NULL and are intentionally unusable for a later instance.
+        ensure_column(&conn, "call_guest_links", "call_instance", "TEXT")?;
         ensure_column(&conn, "messages", "e2e_envelope", "TEXT")?;
         // Chunked media stores the ciphertext BLAKE3 root for Range responses.
         ensure_column(&conn, "media_blobs", "blake3", "TEXT")?;

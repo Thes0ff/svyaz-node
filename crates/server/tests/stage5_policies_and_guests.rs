@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use messeger_server::{api::default_test_config, spawn_test_server_with_state};
 use messeger_shared::{ClientEvent, LoginResponse, ServerEvent};
@@ -228,6 +229,16 @@ async fn guest_is_scoped_to_one_live_room() {
         .await
         .unwrap();
     let jwt = session["token"].as_str().unwrap();
+    let claims = jwt.split('.').nth(1).unwrap();
+    let claims: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(claims)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(claims["call_instance"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty()));
     let ice: Value = client
         .get(format!("{base}/api/guest/rooms/{room}/ice"))
         .bearer_auth(jwt)
