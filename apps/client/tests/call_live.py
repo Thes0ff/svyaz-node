@@ -93,8 +93,25 @@ with server() as process, sync_playwright() as pw:
     b.wait_for_function('!!document.querySelector("[role=status]")')
     matrix(b, 'сервер имеет доступ')
     b.evaluate('render(false)')
+    # Hold the joining device's first ACK with the real PC already sending
+    # into the transform. No RTP payload may be published before release.
+    b.evaluate('''()=>{
+      const post=e.api.post.bind(e.api);
+      e.api.post=async(path,body,...rest)=>{
+        if(path.endsWith('/crypto-call') && body.phase===2 && !window.released){
+          await new Promise(resolve=>window.releaseAck=()=>{window.released=true;resolve()});
+        }
+        return post(path,body,...rest);
+      };
+    }''')
     for p in pages:
         p.evaluate('ctl.join(chat)')
+        if p is b:
+            wait(b, 'window.releaseAck && pc.connectionState==="connected"')
+            b.wait_for_function('async()=>[...(await pc.getStats()).values()].some(s=>s.type==="media-source" && s.kind==="audio" && s.totalSamplesDuration>0.25)', timeout=3500)
+            assert b.evaluate('async()=>[...(await pc.getStats()).values()].filter(s=>s.type==="outbound-rtp").every(s=>!s.bytesSent)')
+            b.evaluate('releaseAck()')
+            print('ACK barrier: live microphone, zero RTP payload bytes OK')
         wait(p, 'ctl.security.startsWith("Сквозное") && ctl.state==="active"')
         assert p.evaluate('''async()=>e.api.post(`/api/calls/${chat}/guest-links`, {ttl_minutes:10})
                              .then(()=>false,err=>err.status===403)''')
