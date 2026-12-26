@@ -38,7 +38,7 @@ import {
   startScreenCards,
   vpnNetworkName,
 } from "../src/localServerModel.ts";
-import { BOOSTY_URL } from "../src/projectLinks.ts";
+import { BOOSTY_URL, showBoostySidebar } from "../src/projectLinks.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = join(here, "..", "src");
@@ -595,10 +595,17 @@ test("BOOSTY_URL is defined once and imported everywhere else", () => {
   assert.deepEqual(offenders, ["projectLinks.ts"], "the donation link has a single source");
 });
 
-test("sidebar Boosty is opt-in at build time and support links suppress referrers", () => {
+test("sidebar Boosty defaults to visible and only explicit false hides it", () => {
+  assert.equal(showBoostySidebar(undefined), true);
+  assert.equal(showBoostySidebar("true"), true);
+  assert.equal(showBoostySidebar(""), true);
+  assert.equal(showBoostySidebar("false"), false);
+});
+
+test("sidebar uses the build flag and support links suppress referrers", () => {
   const sidebar = readFileSync(join(srcDir, "components/Sidebar.tsx"), "utf8");
   const support = readFileSync(join(srcDir, "components/SupportProject.tsx"), "utf8");
-  assert.match(sidebar, /import\.meta\.env\.VITE_SHOW_BOOSTY_SIDEBAR === "true"/);
+  assert.match(sidebar, /showSidebarSupport = showBoostySidebar\(import\.meta\.env\.VITE_SHOW_BOOSTY_SIDEBAR\)/);
   assert.match(sidebar, /\{showSidebarSupport && \(/);
   assert.match(support, /target="_blank"\s+rel="noopener noreferrer"/);
 });
