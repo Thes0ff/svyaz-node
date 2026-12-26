@@ -11,7 +11,10 @@ use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
+mod delivery;
 pub mod directory;
+#[cfg(test)]
+mod integration;
 mod transition;
 use messeger_crypto::ratchet::Account;
 use messeger_shared::ratchet::{DeviceCertificate, KeyBundle};

@@ -2341,6 +2341,7 @@ impl Engine {
 
     fn reset_session(&self) -> Result<(), EngineError> {
         if self.current_user().is_some() {
+            self.db().invalidate_ratchet()?;
             for key in ["identity_secret", "identity_public", "device_id"] {
                 self.signed_out.db.delete_setting(key)?;
             }

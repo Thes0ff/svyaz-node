@@ -362,6 +362,10 @@ pub async fn publish_account(
 ) -> Result<bool> {
     let server_available_otks = available_one_time_keys(http, base_url, token).await?;
     let staged = vault.write(db, |state| {
+        anyhow::ensure!(
+            &address == state.address && address.identity_id == root.identity_id(),
+            "wrong device"
+        );
         // First account creation and first pickle write are in one Vault
         // transaction. Existing pickles are never replaced through an API.
         let mut account = match state.get::<AccountPickle>(ACCOUNT_KIND, ACCOUNT_ID)? {
@@ -392,13 +396,18 @@ pub async fn publish_account(
             }
         };
         let pending = state.get::<PendingPublication>(PENDING_KIND, PENDING_ID)?;
+        if pending.is_none()
+            && server_available_otks >= 50.min(account.max_number_of_one_time_keys()).div_ceil(2)
+        {
+            return Ok(None);
+        }
         let pending = match pending {
             Some(pending) if pending.cert == cert => pending,
             Some(_) => anyhow::bail!("pending OTK batch belongs to another device certificate"),
             _ => {
                 let pending = PendingPublication {
                     cert: cert.clone(),
-                    otk_expires_at: now_ms.saturating_add(OTK_TTL_MS),
+                    otk_expires_at: now_ms.saturating_add(OTK_TTL_MS).min(cert.expires_at),
                 };
                 state.put(PENDING_KIND, PENDING_ID, &pending)?;
                 pending
@@ -415,10 +424,14 @@ pub async fn publish_account(
         )?;
         let batch = messeger_crypto::ratchet::begin_one_time_key_batch(&account);
         state.put(ACCOUNT_KIND, ACCOUNT_ID, &account.pickle())?;
-        Ok((bundle, batch))
+        if batch.is_none() {
+            state.remove(PENDING_KIND, PENDING_ID)?;
+        }
+        Ok(batch.map(|batch| (bundle, batch)))
     })?;
-    let (bundle, batch) = staged;
-    let Some(batch) = batch else { return Ok(false) };
+    let Some((bundle, batch)) = staged else {
+        return Ok(false);
+    };
     let ack: PublishAck = http
         .put(endpoint(base_url, "/api/e2ee/bundle"))
         .bearer_auth(token)
@@ -462,11 +475,7 @@ pub async fn require_success<T: serde::de::DeserializeOwned>(
 ) -> Result<T> {
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        bail!(
-            "directory HTTP {status}: {}",
-            body.chars().take(512).collect::<String>()
-        );
+        bail!("E2EE HTTP {status}");
     }
     response
         .json()

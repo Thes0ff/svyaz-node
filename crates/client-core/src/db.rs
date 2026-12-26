@@ -850,6 +850,12 @@ impl ClientDb {
         Ok(())
     }
 
+    pub(crate) fn invalidate_ratchet(&self) -> ClientDbResult<()> {
+        self.conn()
+            .execute("UPDATE crypto_vault SET fence=''", [])?;
+        Ok(())
+    }
+
     fn require_legacy(conn: &Connection, chat: &str) -> ClientDbResult<()> {
         if conn.query_row("SELECT EXISTS(SELECT 1 FROM crypto_floor WHERE chat=?1 UNION ALL SELECT 1 FROM chats WHERE id=?1 AND crypto_mode<>'legacy')",[chat],|r|r.get::<_,bool>(0))? {
             return Err(ClientDbError::Invalid("Чат E2EE v3: требуется защищённое соединение. BleCapsule v1, LAN и отправка v1/v2 отключены".into()));

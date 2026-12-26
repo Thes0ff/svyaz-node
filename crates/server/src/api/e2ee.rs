@@ -670,8 +670,7 @@ mod tests {
     async fn real_api_put_get_claim_replay_and_strict_escrow_guard() {
         use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
         let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::api::default_test_config(dir.path());
-        config.e2ee_ratchet_enabled = true;
+        let config = crate::api::default_test_config(dir.path());
         let (addr, server, state) = crate::spawn_test_server_with_state(config).await.unwrap();
         let client = reqwest::Client::new();
         let base = format!("http://{addr}");

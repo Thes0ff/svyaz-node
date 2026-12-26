@@ -1,0 +1,453 @@
+use super::super::Engine;
+use super::*;
+use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine as _};
+use messeger_crypto::ratchet::{self as crypto, OlmMessage, Session, SignedContext};
+use messeger_shared::ratchet::{EventV1, OlmPart, Payload, RatchetEnvelope, WireEnvelope};
+use serde::Deserialize;
+use std::collections::HashMap;
+use zeroize::Zeroizing;
+
+#[derive(Serialize, Deserialize)]
+struct Packet {
+    event_id: String,
+    epoch: u64,
+    class: String,
+    packet: String,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    events: Vec<Row>,
+    has_more: bool,
+}
+#[derive(Deserialize)]
+struct Row {
+    seq: i64,
+    #[serde(flatten)]
+    packet: Packet,
+}
+
+fn context(e: &RatchetEnvelope, to: Option<DeviceAddress>, domain: &str) -> SignedContext {
+    SignedContext {
+        e2e_version: 3,
+        roster_hash: e.roster_hash.clone(),
+        to,
+        event_id: e.event_id.clone(),
+        chat_id: e.chat_id.clone(),
+        sender_device: e.sender_device.clone(),
+        generation: e.generation,
+        epoch: e.epoch,
+        suite: e.suite.clone(),
+        domain: domain.into(),
+        body_sha256: String::new(),
+        signature: String::new(),
+    }
+}
+
+fn peer_id(addr: &DeviceAddress) -> Result<String> {
+    Ok(serde_json::to_string(addr)?)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Chain {
+    id: String,
+    confirmed: bool,
+    created: u64,
+}
+
+impl State<'_> {
+    fn preferred(&self, peer: &str) -> Result<Option<String>> {
+        let chains: Vec<Chain> = self.get("chains", peer)?.unwrap_or_default();
+        Ok(chains
+            .into_iter()
+            .filter(|c| c.confirmed || now().saturating_sub(c.created) < 86_400_000)
+            .min_by_key(|c| (!c.confirmed, c.id.clone()))
+            .map(|c| c.id))
+    }
+    fn remember(&self, peer: &str, session: &Session, confirmed: bool) -> Result<()> {
+        let mut chains: Vec<Chain> = self.get("chains", peer)?.unwrap_or_default();
+        let id = session.session_id();
+        if let Some(c) = chains.iter_mut().find(|c| c.id == id) {
+            c.confirmed |= confirmed;
+        } else {
+            ensure!(
+                chains.len() < 16,
+                "Слишком много сессий: требуется повторная проверка устройства"
+            );
+            chains.push(Chain {
+                id: id.clone(),
+                confirmed,
+                created: now(),
+            });
+        }
+        self.put("chains", peer, &chains)?;
+        self.put("olm", &format!("{peer}/{id}"), &session.pickle())
+    }
+    fn fanout(
+        &self,
+        p: &Proposal,
+        e: &mut RatchetEnvelope,
+        domain: &str,
+        body: &[u8],
+        claims: &HashMap<DeviceAddress, KeyBundle>,
+    ) -> Result<()> {
+        let account = self.account()?;
+        let pins = self.pins()?;
+        let mut parts = Vec::new();
+        for (c, _) in &p.roster {
+            let to = &c.address;
+            if to == self.address {
+                continue;
+            }
+            let peer = peer_id(to)?;
+            let mut session = if let Some(id) = self.preferred(&peer)? {
+                Session::from_pickle(
+                    self.get("olm", &format!("{peer}/{id}"))?
+                        .context("Сессия утрачена, требуется повторная проверка")?,
+                )
+            } else {
+                let bundle = claims
+                    .get(to)
+                    .context("Нет одноразового ключа, отправка приостановлена")?;
+                ensure!(bundle.cert == *c, "device changed during claim");
+                let root = pins.roots.get(&to.identity_id).context("unpinned device")?;
+                self.remove("claim", &peer)?;
+                crypto::outbound(&account, root, bundle, now())?
+            };
+            let signed = crypto::sign_contextual_plaintext(
+                &account,
+                context(e, Some(to.clone()), domain),
+                body,
+            )?;
+            let (ty, ct) = crypto::olm_encrypt(&mut session, signed.as_slice())?.to_parts();
+            parts.push(OlmPart {
+                to: to.clone(),
+                session_id: session.session_id(),
+                message_type: ty.try_into()?,
+                ciphertext: B64.encode(ct),
+            });
+            self.remember(&peer, &session, false)?;
+        }
+        e.payload = Payload::Olm(parts);
+        Ok(())
+    }
+    fn open_olm(
+        &self,
+        p: &Proposal,
+        e: &RatchetEnvelope,
+        parts: &[OlmPart],
+        sender: &DeviceCertificate,
+        domain: &str,
+    ) -> Result<messeger_crypto::SecretVec> {
+        ensure!(
+            parts.len() + 1 == p.roster.len()
+                && parts.iter().all(|part| part.to != sender.address
+                    && p.roster.iter().any(|(c, _)| c.address == part.to)),
+            "partial fanout"
+        );
+        let part = parts
+            .iter()
+            .find(|part| part.to == *self.address)
+            .context("not addressed to this device")?;
+        let peer = peer_id(&sender.address)?;
+        let msg = OlmMessage::from_parts(part.message_type.into(), &B64.decode(&part.ciphertext)?)?;
+        let (session, plain) =
+            if let Some(pickle) = self.get("olm", &format!("{peer}/{}", part.session_id))? {
+                let mut session = Session::from_pickle(pickle);
+                let body = crypto::olm_decrypt(&mut session, &msg)?;
+                (session, body)
+            } else {
+                let mut account = self.account()?;
+                let pins = self.pins()?;
+                let root = pins
+                    .roots
+                    .get(&sender.address.identity_id)
+                    .context("unknown sender")?;
+                let bundle = KeyBundle {
+                    cert: sender.clone(),
+                    keys: vec![],
+                };
+                let result = crypto::inbound(&mut account, root, &bundle, &msg, now())?;
+                self.put("account", "self", &account.pickle())?;
+                result
+            };
+        ensure!(session.session_id() == part.session_id, "wrong session");
+        let body = crypto::verify_contextual_plaintext(
+            &sender.ed25519,
+            &context(e, Some(self.address.clone()), domain),
+            plain.as_slice(),
+        )?;
+        self.remember(&peer, &session, true)?;
+        Ok(body)
+    }
+    fn enqueue(&self, e: &RatchetEnvelope, class: &str) -> Result<()> {
+        let packet = serde_json::to_string(e)?;
+        ensure!(
+            e.valid() && packet.len() <= messeger_shared::ratchet::MAX_PACKET,
+            "invalid or oversized packet"
+        );
+        let bytes = serde_json::to_vec(&Packet {
+            event_id: e.event_id.clone(),
+            epoch: e.epoch,
+            class: class.into(),
+            packet,
+        })?;
+        self.tx.execute(
+            "INSERT INTO crypto_outbox(scope,chat,event_id,epoch,packet) VALUES(?,?,?,?,?)",
+            params![self.scope, e.chat_id, e.event_id, e.epoch as i64, bytes],
+        )?;
+        Ok(())
+    }
+    fn envelope(&self, p: &Proposal) -> RatchetEnvelope {
+        RatchetEnvelope {
+            e2e_version: 3,
+            suite: "olm1".into(),
+            event_id: Uuid::new_v4().to_string(),
+            chat_id: p.chat_id.clone(),
+            sender_device: self.address.device_id.clone(),
+            generation: self.address.generation,
+            epoch: p.epoch,
+            roster_hash: p.hash(),
+            payload: Payload::Olm(vec![]),
+        }
+    }
+    fn receive(&self, chat: &str, seq: i64, packet: &Packet) -> Result<()> {
+        let Ok(WireEnvelope::Ratchet(e)) = WireEnvelope::parse(&packet.packet) else {
+            anyhow::bail!("invalid packet")
+        };
+        ensure!(
+            e.chat_id == chat && e.event_id == packet.event_id && e.epoch == packet.epoch,
+            "outer event mismatch"
+        );
+        let p: Proposal = self
+            .get("epoch", &serde_json::to_string(&(chat, e.epoch))?)?
+            .context("missing commit")?;
+        ensure!(
+            p.hash() == e.roster_hash && seq > p.cutover as i64,
+            "invalid event epoch"
+        );
+        let (sender, _) = p
+            .roster
+            .iter()
+            .find(|(c, _)| {
+                c.address.device_id == e.sender_device && c.address.generation == e.generation
+            })
+            .context("untrusted sender")?;
+        if &sender.address == self.address {
+            let local: Vec<u8> = self.tx.query_row(
+                "SELECT packet FROM crypto_outbox WHERE scope=? AND event_id=?",
+                params![self.scope, e.event_id],
+                |r| r.get(0),
+            )?;
+            ensure!(local == serde_json::to_vec(packet)?, "own echo mismatch");
+        } else {
+            let Payload::Olm(parts) = &e.payload else {
+                anyhow::bail!("unexpected group")
+            };
+            let body = self.open_olm(&p, &e, parts, sender, "chat")?;
+            let event: EventV1 = serde_json::from_slice(body.as_slice())?;
+            self.put("event", &e.event_id, &event)?;
+        }
+        self.tx.execute(
+            "UPDATE crypto_inbox SET status='done' WHERE scope=? AND event_id=?",
+            params![self.scope, e.event_id],
+        )?;
+        self.put("processed", chat, &seq)
+    }
+}
+
+impl Vault {
+    pub async fn publish(&self, engine: &Engine) -> Result<DeviceCertificate> {
+        let (base, token, h) = engine.session_parts()?;
+        let key = engine.verified_key().await?;
+        let caps =
+            directory::fetch_capabilities(&engine.http, &base, &self.address.node_id, &key, now())
+                .await?;
+        self.remember_node(&h.db, &key, &caps)?;
+        ensure!(caps.supports_ratchet(false), "Узел не поддерживает E2EE v3");
+        let root = engine.identity_root();
+        ensure!(
+            engine.device_id() == self.address.device_id
+                && root.identity_id() == self.address.identity_id,
+            "wrong device"
+        );
+        directory::publish_account(
+            self,
+            &h.db,
+            &engine.http,
+            &base,
+            &token,
+            &root,
+            self.address.clone(),
+            now(),
+        )
+        .await?;
+        self.write(&h.db, |s| {
+            s.get("directory", "local-certificate")?
+                .context("missing certificate")
+        })
+    }
+    async fn claims(
+        &self,
+        engine: &Engine,
+        chat: &str,
+    ) -> Result<HashMap<DeviceAddress, KeyBundle>> {
+        let (base, token, h) = engine.session_parts()?;
+        let missing = self.write(&h.db, |s| {
+            let p = s.current(chat)?;
+            let pins = s.pins()?;
+            let mut missing = Vec::new();
+            for (c, _) in p.roster {
+                let addr = &c.address;
+                if addr == s.address {
+                    continue;
+                }
+                let peer = peer_id(addr)?;
+                if s.preferred(&peer)?.is_none() {
+                    let request: String = s
+                        .get("claim", &peer)?
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    s.put("claim", &peer, &request)?;
+                    let root = pins
+                        .roots
+                        .get(&addr.identity_id)
+                        .context("missing pin")?
+                        .clone();
+                    missing.push((root, c, request));
+                }
+            }
+            Ok(missing)
+        })?;
+        let mut claims = HashMap::new();
+        for (root, cert, request) in missing {
+            let key = directory::claim_one_time_key(
+                &engine.http,
+                &base,
+                &token,
+                &root,
+                cert.clone(),
+                cert.address.clone(),
+                &request,
+                now(),
+            )
+            .await?;
+            claims.insert(
+                cert.address.clone(),
+                KeyBundle {
+                    cert,
+                    keys: vec![key],
+                },
+            );
+        }
+        Ok(claims)
+    }
+    pub async fn queue(&self, engine: &Engine, chat: &str, event: &EventV1) -> Result<String> {
+        let claims = self.claims(engine, chat).await?;
+        let body = Zeroizing::new(serde_json::to_vec(event)?);
+        self.write(&engine.db(), |s| {
+            let p = s.current(chat)?;
+            let mut e = s.envelope(&p);
+            s.fanout(&p, &mut e, "chat", &body, &claims)?;
+            s.enqueue(&e, "chat")?;
+            s.put("event", &e.event_id, event)?;
+            Ok(e.event_id)
+        })
+    }
+    pub fn event(&self, db: &Db, id: &str) -> Result<Option<EventV1>> {
+        self.write(db, |s| s.get("event", id))
+    }
+    pub fn pending(&self, db: &Db, chat: &str) -> Result<Vec<Vec<u8>>> {
+        self.write(db,|s|{
+            let p=s.current(chat)?;
+            let mut stmt=s.tx.prepare("SELECT packet FROM crypto_outbox WHERE scope=? AND chat=? AND epoch=? AND status='pending' ORDER BY rowid LIMIT 100")?;
+            let rows=stmt.query_map(params![s.scope,chat,p.epoch as i64],|r|r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+    pub async fn flush(&self, engine: &Engine, chat: &str) -> Result<()> {
+        let (base, token, h) = engine.session_parts()?;
+        for bytes in self.pending(&h.db, chat)? {
+            let packet: Packet = serde_json::from_slice(&bytes)?;
+            let response = engine
+                .http
+                .post(format!("{base}/api/chats/{chat}/crypto-events"))
+                .bearer_auth(&token)
+                .header("content-type", "application/json")
+                .body(bytes)
+                .send()
+                .await?;
+            let ack: serde_json::Value = directory::require_success(response).await?;
+            ensure!(
+                ack["event_id"] == packet.event_id && ack["seq"].as_i64().is_some_and(|x| x > 0),
+                "invalid ACK"
+            );
+            self.write(&h.db,|s|{
+                s.tx.execute("UPDATE crypto_outbox SET status='sent' WHERE scope=? AND event_id=? AND status='pending'",params![s.scope,packet.event_id])?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+    pub async fn sync(&self, engine: &Engine, chat: &str) -> Result<()> {
+        let (base, token, h) = engine.session_parts()?;
+        loop {
+            let after = self.write(&h.db, |s| {
+                Ok(s.get::<i64>("downloaded", chat)?.unwrap_or_default())
+            })?;
+            let resp = engine
+                .http
+                .get(format!(
+                    "{base}/api/chats/{chat}/crypto-events?after_seq={after}&limit=32"
+                ))
+                .bearer_auth(&token)
+                .send()
+                .await?;
+            let page: Page = directory::require_success(resp).await?;
+            ensure!(!page.has_more || !page.events.is_empty(), "empty page");
+            self.write(&h.db,|s|{
+                let mut last=after;
+                for row in &page.events {
+                    ensure!(row.seq>last,"invalid cursor");
+                    last=row.seq;
+                    let bytes=serde_json::to_vec(&row.packet)?;
+                    let updated=s.tx.execute("INSERT INTO crypto_inbox(scope,chat,event_id,seq,packet) VALUES(?,?,?,?,?) ON CONFLICT(scope,event_id) DO UPDATE SET packet=excluded.packet WHERE packet=excluded.packet AND seq=excluded.seq AND chat=excluded.chat",params![s.scope,chat,row.packet.event_id,row.seq,bytes])?;
+                    ensure!(updated==1,"event ID collision");
+                }
+                let cursor=s.get::<i64>("downloaded",chat)?.unwrap_or_default();
+                s.put("downloaded",chat,&last.max(cursor))
+            })?;
+            self.retry_inbox(&h.db, chat)?;
+            if !page.has_more {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn retry_inbox(&self, db: &Db, chat: &str) -> Result<()> {
+        let rows=self.write(db,|s|{
+            let mut stmt=s.tx.prepare("SELECT seq,packet FROM crypto_inbox WHERE scope=? AND chat=? AND status='pending' ORDER BY seq LIMIT 256")?;
+            let rows=stmt.query_map(params![s.scope,chat],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let mut error = None;
+        for (seq, bytes) in rows {
+            if let Err(e) = self.write(db, |s| {
+                let pending: bool = s.tx.query_row(
+                    "SELECT status='pending' FROM crypto_inbox WHERE scope=? AND chat=? AND seq=?",
+                    params![s.scope, chat, seq],
+                    |r| r.get(0),
+                )?;
+                if pending {
+                    s.receive(chat, seq, &serde_json::from_slice(&bytes)?)?;
+                }
+                Ok(())
+            }) {
+                error = Some(e);
+            }
+        }
+        if let Some(e) = error {
+            return Err(e.context("Не удалось открыть пакет E2EE, сохранён для повтора"));
+        }
+        Ok(())
+    }
+}
