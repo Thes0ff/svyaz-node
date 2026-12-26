@@ -9,6 +9,7 @@ with sync_playwright() as pw:
         ctx = browser.new_context()
         if fallback:
             ctx.add_init_script("Object.defineProperty(navigator,'locks',{value:undefined})")
+            ctx.add_init_script("Object.defineProperty(window,'BroadcastChannel',{value:undefined})")
         a, b = ctx.new_page(), ctx.new_page()
         for page in (a, b):
             page.goto(base + '/src/web/ratchetStore.ts')
@@ -26,8 +27,12 @@ with sync_playwright() as pw:
         assert a.evaluate('!!navigator.locks') != fallback
         a.evaluate('unlock()')
         a.evaluate('Promise.all([change(),change()])')
+        assert b.evaluate('v.unlock("wrong-password",{}).then(()=>false,()=>true)')
+        a.evaluate('v.assertOwner()')
         b.evaluate('unlock()')
-        a.wait_for_function('window.lost', timeout=5000)
+        if not fallback:
+            a.wait_for_function('window.lost', timeout=5000)
+        assert a.evaluate('v.assertOwner().then(()=>false,()=>true)')
         assert a.evaluate('change().then(()=>false,()=>true)')
         assert b.evaluate('''async()=>{let n; await v.commit({op:'check'},m=>n=m.count);return n}''') == 2
         assert not b.evaluate('JSON.stringify(localStorage).includes("test-local-only")')

@@ -126,6 +126,8 @@ function openExternal(url: string): void {
 /** Answer one `invoke(name, args)` call. */
 export async function dispatch(command: string, args: Args = {}): Promise<unknown> {
   switch (command) {
+    case 'ratchet_action':
+      return engine.ratchetAction(str(args,'action'),str(args,'chatId'),str(args,'value'));
     // -- lifecycle / profile ------------------------------------------------
     case "engine_info":
       await engine.init();

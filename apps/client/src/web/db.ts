@@ -177,7 +177,7 @@ export class WebStore {
   }
 
   private scoped(key: string): boolean {
-    return /^(hidden_chat:|history_cursor:|deleted_cursor:|escrow_|user$|identity_secret$|identity_public$|device_id$)/.test(key);
+    return /^(v3:|hidden_chat:|history_cursor:|deleted_cursor:|escrow_|user$|identity_secret$|identity_public$|device_id$)/.test(key);
   }
 
   private async loadSettings(db: IDBDatabase): Promise<void> {
@@ -195,6 +195,14 @@ export class WebStore {
 
   getSetting(key: string): string | null {
     return this.settings.get(key) ?? null;
+  }
+
+  // Another tab can have signed a cutover since this tab loaded its settings.
+  async hasRatchetFloor(chatId: string): Promise<boolean> {
+    const key = `v3:${chatId}`;
+    const stored = await request(this.db.transaction(STORE_KV).objectStore(STORE_KV).get(key));
+    if (stored === "1") this.settings.set(key, stored);
+    return stored === "1";
   }
 
   async legacyDevice(): Promise<[string | null, string | null, string | null]> {

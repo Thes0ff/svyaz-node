@@ -3115,7 +3115,8 @@ impl Engine {
 
     pub async fn sync_all(&self) -> Result<(), EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let db = self.db();
+        let (base, token, history) = self.session_parts()?;
+        let db = &history.db;
         let me = self.require_me()?;
         let resp = self
             .authed(self.http.get(self.url("/api/chats")))?
@@ -3129,6 +3130,7 @@ impl Engine {
                 let _ = self.apply_cleared_before_seq(&chat.id, chat.cleared_before_seq);
             }
         }
+        discover_locked_chats(&self.http, &base, &token, db).await;
         self.emit_chats();
 
         for chat in &chats {
@@ -8031,6 +8033,42 @@ async fn fetch_chat_after(
     Ok(total)
 }
 
+// An unsigned hint can only disable legacy delivery. Only the unlocked vault
+// may install a transition after checking every signature and pinned device.
+async fn discover_locked_chats(http: &HttpClient, base: &str, token: &str, db: &ClientDb) {
+    db.ratchet_sync.notify_one();
+    if db
+        .ratchet
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .upgrade()
+        .is_some()
+    {
+        return;
+    }
+    let Ok(response) = http
+        .get(format!("{}/api/e2ee/heads", base.trim_end_matches('/')))
+        .bearer_auth(token)
+        .send()
+        .await
+    else {
+        return;
+    };
+    if !response.status().is_success() {
+        return;
+    }
+    let Ok(heads) = response
+        .json::<std::collections::BTreeMap<String, String>>()
+        .await
+    else {
+        return;
+    };
+    let conn = db.conn();
+    for chat in heads.keys() {
+        let _=conn.execute("UPDATE chats SET crypto_mode='ratchet3' WHERE id=? AND kind IN ('direct','group') AND is_official=0 AND is_channel=0",[chat]);
+    }
+}
+
 /// Reconnect catch-up: refresh the chat list and pull every message the relay
 /// stored while the socket was down. `NewMessage` frames are fire-and-forget;
 /// without this pass anything sent during a blip (or while a phone slept) only
@@ -8073,6 +8111,7 @@ async fn catch_up_all(
             }
         }
     }
+    discover_locked_chats(http, base, token, db).await;
     let mut fetched = 0usize;
     for chat in &chats {
         match fetch_deletions(http, base, token, db, cache, me_id, &chat.id, None).await {

@@ -1,4 +1,4 @@
-import init, { RatchetVault } from './wasm/messeger_crypto.js';
+import init, { RatchetVault } from "./wasm/messeger_crypto.js";
 
 let vault: RatchetVault | undefined;
 const ready = init();

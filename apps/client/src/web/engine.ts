@@ -241,6 +241,58 @@ export class WebEngine {
   readonly store = new WebStore();
   private readonly lifetime = new AbortController();
   private nodeKey = "";
+  private ratchet?: import("./ratchet").WebRatchet;
+  private floor(id: string) {
+    return this.store.getSetting(`v3:${id}`) === "1";
+  }
+  private async refreshRatchet() {
+    if (this.ratchet && !this.ratchet.lostOwnership) return this.ratchet.sync();
+    const heads = await this.api.get<Record<string, string>>("/api/e2ee/heads").catch(() => ({}));
+    for (const id of Object.keys(heads)) await this.store.setSetting(`v3:${id}`, "1");
+  }
+  private lockRatchet() {
+    this.ratchet?.close();
+    this.ratchet = undefined;
+  }
+  async ratchetAction(action: string, chat: string, value: string) {
+    const user = this.requireMe();
+    if (action === "lock") this.lockRatchet();
+    if (action === "unlock") {
+      this.lockRatchet();
+      const { WebRatchet } = await import("./ratchet");
+      const vault = new WebRatchet(
+        this.api, this.nodeKey,
+        id => this.store.setSetting(`v3:${id}`, "1"),
+        id => this.store.chat(id)?.kind === "group",
+      );
+      this.ratchet = vault;
+      try {
+        if (!this.identityRoot || user.id !== this.me?.id) throw Error();
+        await vault.unlock(value, user.id, this.deviceId, this.identityRoot);
+        if (this.ratchet !== vault || user.id !== this.me?.id) throw Error();
+      } catch {
+        vault.close();
+        if (this.ratchet === vault) this.ratchet = undefined;
+        throw Error("Проверьте локальный пароль, ключ узла и поддержку v3.");
+      }
+    }
+    const v = this.ratchet;
+    if (["status", "lock", "unlock"].includes(action)) {
+      await v?.checkOwner();
+      const view = v?.status(chat);
+      if (this.floor(chat) && view?.status === "available") return { status: "trust" };
+      if (!this.floor(chat) && view?.status === "lost") return { status: "legacy" };
+      return view ?? { status: this.floor(chat) ? "locked" : "legacy" };
+    }
+    if (!v) throw Error("Разблокируйте хранилище v3");
+    try {
+      if (action === "send") return await v.send(chat, value);
+      if (action === "preview" || (action === "approve" && value)) return await v.vote(chat, value || undefined);
+    } catch {
+      if (v.status(chat).status === "lost") throw Error("Право записи перешло в другую вкладку.");
+    }
+    throw Error("Проверьте ключи устройств, цепочку переходов и поддержку v3/fed3.");
+  }
 
   private identity: Identity | null = null;
   private importedDevice = false;
@@ -664,6 +716,7 @@ export class WebEngine {
 
   private async clearSession(): Promise<void> {
     this.currentCall = null;
+    this.lockRatchet();
     this.api.token = null;
     this.me = null;
     await this.store.setSetting("session_v1", null);
@@ -687,6 +740,7 @@ export class WebEngine {
         this.setPresence("online");
         // The relay does not replay frames sent while we were away.
         if (reconnect) this.catchUp("reconnect");
+        else void this.refreshRatchet().catch(()=>{});
       },
       onClose: async () => {
         const checkId = ++this.compatibilityCheckId;
@@ -743,6 +797,7 @@ export class WebEngine {
     const data = asRecord(raw.data);
     try {
       switch (type) {
+        case 'ratchet_wake': await this.refreshRatchet(); break;
         case "ready": {
           const user = data.user as UserDto | undefined;
           if (user) {
@@ -1113,6 +1168,7 @@ export class WebEngine {
   /** Returns the number of messages fetched from the relay. */
   async syncAll(): Promise<number> {
     this.requireMe();
+    await this.refreshRatchet();
     const chats = await this.api.get<ChatDto[]>("/api/chats");
     for (const chat of chats) {
       const before = this.store.chat(chat.id)?.cleared_before_seq ?? 0;
@@ -1973,6 +2029,9 @@ export class WebEngine {
   }
 
   private async recipientsFor(chatId: string): Promise<crypto.Recipient[]> {
+    if (this.floor(chatId) || await this.store.hasRatchetFloor(chatId)) {
+      throw Error("Для этого чата требуется E2EE v3");
+    }
     const me = this.requireMe();
     const identity = this.requireIdentity();
     const keys = await this.api.get<ChatMemberKeyDto[]>(
@@ -3055,6 +3114,7 @@ export class WebEngine {
   }
 
   markChatRead(chatId: string): void {
+    if(this.floor(chatId))return;
     if (!this.me?.read_receipts_enabled) return;
     const seq = this.store.lastSeq(chatId);
     if (seq > 0) {
@@ -3063,6 +3123,7 @@ export class WebEngine {
   }
 
   sendTyping(chatId: string, isTyping: boolean): void {
+    if(this.floor(chatId))return;
     this.sendClientEvent("typing", { chat_id: chatId, is_typing: isTyping });
   }
 
@@ -3155,6 +3216,7 @@ export class WebEngine {
     const existing = this.store.message(messageId);
     if (!existing) throw new Error("сообщение не найдено");
     if (forEveryone) {
+      if(this.floor(existing.chat_id))throw Error('Для этого чата требуется E2EE v3');
       await this.api.delete(`/api/messages/${encodeURIComponent(messageId)}`);
     }
     // A group admin may wipe someone else's unread message: the badge must drop
@@ -3170,11 +3232,12 @@ export class WebEngine {
   }
 
   async toggleReaction(messageId: string, emoji: string): Promise<ReactionDto[]> {
+    const existing = this.store.message(messageId);
+    if(existing&&this.floor(existing.chat_id))throw Error('Для этого чата требуется E2EE v3');
     const reactions = await this.api.post<ReactionDto[]>(
       `/api/messages/${encodeURIComponent(messageId)}/reactions`,
       { emoji },
     );
-    const existing = this.store.message(messageId);
     if (existing) {
       await this.store.upsertMessage({ ...existing, reactions });
       this.emitMessage(this.store.message(messageId) ?? existing);
@@ -3846,6 +3909,7 @@ export class WebEngine {
     }
     if (this.me || recovering) await this.store.saveKeyPair(secretB64, publicB64, deviceId);
     else this.importedDevice = true;
+    this.lockRatchet();
     this.identity = { secret_b64: secretB64, public_b64: publicB64 };
     this.deviceId = deviceId;
     if (root) {
