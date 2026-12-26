@@ -48,7 +48,14 @@ async function selfTest(): Promise<void> {
 
 self.addEventListener('message', async (event: MessageEvent) => {
   const message = event.data;
-  if (message?.type === 'selftest') {
+  if (message?.type === 'ping') {
+    self.postMessage({ type: 'pong' });
+    if (!paused && !closed) {
+      for (const [slot, list] of keys) {
+        if (slot === 'self:audio' && keyExpired(list[0])) requestRekey(slot, list[0]);
+      }
+    }
+  } else if (message?.type === 'selftest') {
     void selfTest().then(() => self.postMessage({ type: 'ready' }), () => self.postMessage({ type: 'error', id: 0 }));
   } else if (message?.type === 'install') {
     wipeKeys();

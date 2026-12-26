@@ -13,6 +13,8 @@ export class FrameSession {
   private initialized = false;
   private closed = false;
   private paused = true;
+  private heartbeat?: ReturnType<typeof globalThis.setInterval>;
+  private lastPong = 0;
   private readonly slots = new Set<string>();
   private readonly keys = new Map<string, FrameKey>();
   private readonly pending = new Map<number, { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof globalThis.setTimeout> }>();
@@ -57,6 +59,15 @@ export class FrameSession {
       worker.postMessage({ type: 'selftest' });
     });
     this.initialized = true;
+    this.lastPong = performance.now();
+    this.heartbeat = globalThis.setInterval(() => {
+      if (this.closed) return;
+      if (performance.now() - this.lastPong > ACK_TIMEOUT_MS) {
+        this.onWorkerFailure();
+        return;
+      }
+      this.worker?.postMessage({ type: 'ping' });
+    }, 1000);
   }
 
   attach(senderOrReceiver: Endpoint, slot: string): void {
@@ -129,6 +140,7 @@ export class FrameSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    globalThis.clearInterval(this.heartbeat);
     for (const key of this.keys.values()) key.secret.fill(0);
     this.keys.clear();
     this.slots.clear();
@@ -148,7 +160,8 @@ export class FrameSession {
 
   private readonly onWorkerMessage = (event: MessageEvent) => {
     const message = event.data;
-    if (message?.type === 'ready') this.resolvePending(0);
+    if (message?.type === 'pong') this.lastPong = performance.now();
+    else if (message?.type === 'ready') this.resolvePending(0);
     else if (message?.type === 'ack' && Number.isInteger(message.id)) this.resolvePending(message.id);
     else if (message?.type === 'error') {
       this.rejectPending(Number.isInteger(message.id) ? message.id : -1, new Error('Frame worker operation failed'));
@@ -162,6 +175,7 @@ export class FrameSession {
 
   private readonly onWorkerFailure = () => {
     if (this.closed) return;
+    globalThis.clearInterval(this.heartbeat);
     for (const request of this.pending.values()) {
       globalThis.clearTimeout(request.timer);
       request.reject(new Error('Frame worker failed'));

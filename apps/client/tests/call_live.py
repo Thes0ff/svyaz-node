@@ -63,6 +63,8 @@ with server() as process, sync_playwright() as pw:
           const ws=window.WebSocket;
           const PC=window.RTCPeerConnection;
           window.RTCPeerConnection=class extends PC {constructor(...args){super(...args);window.pc=this}};
+          const WorkerImpl=window.Worker;
+          window.Worker=class extends WorkerImpl {constructor(url,opts){super(url,opts);if(opts?.name==='svyaz-frame-1')window.mediaWorker=this}};
           window.WebSocket=class extends ws {constructor(url,protocols){super(String(url).replace(location.host,new URL(node).host),protocols)}};
           const {webEngine}=await import('/src/bridge.ts');window.e=await webEngine();
           window.connect=e.startWs.bind(e);e.startWs=()=>{};
@@ -115,7 +117,10 @@ with server() as process, sync_playwright() as pw:
     b.wait_for_function('ctl.state==="idle"')
     assert b.evaluate('''async()=>e.api.post(`/api/chats/${chat}/crypto-call`, {hash:""})
                          .then(()=>false,err=>err.status===404)''')
-    a.evaluate('ctl.leave()')
+    a.evaluate('mediaWorker.terminate()')
+    a.wait_for_function('ctl.state==="idle" && pc.connectionState==="closed"',timeout=9000)
+    matrix(a, 'Медиа приостановлено')
+    print('Silent Worker termination closed the protected PC OK')
     print('Leave, rejoin, eviction rekey and revoked mailbox access OK')
     # A separate, explicitly accepted legacy instance is required for guests.
     legacy = a.evaluate('async id=>(await e.createGroupChat("Guest",null,[id])).id', b.evaluate('me.id'))
