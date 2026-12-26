@@ -195,27 +195,18 @@ async fn ratchet_end_to_end() -> Result<()> {
     }
     let chat = clients[0].0.create_chat("bob").await?.id;
     let p = Proposal::new(&chat, 1, 0, None, roster);
-    let mut approvals = Vec::new();
     for (engine, vault) in &clients {
         engine.sync_all().await?;
-        for ((peer, _), (cert, _)) in clients.iter().zip(&p.roster) {
-            let root = peer.identity_root_public_key();
-            let bundle = KeyBundle {
-                cert: cert.clone(),
-                keys: vec![],
-            };
-            directory::accept_first_use(
-                vault,
-                &engine.db(),
-                &root,
-                &bundle,
-                &messeger_crypto::fingerprint(&root),
-                now(),
-            )?;
-        }
-        approvals.push(vault.approve(&engine.db(), &p)?);
+        let preview = vault.vote(engine, &chat, None).await?;
+        assert_eq!(preview["devices"], 4);
+        assert!(vault
+            .vote(engine, &chat, Some("substituted"))
+            .await
+            .is_err());
+        vault
+            .vote(engine, &chat, preview["challenge"].as_str())
+            .await?;
     }
-    clients[0].1.commit(&clients[0].0, &p, &approvals).await?;
     let mut broken: serde_json::Value =
         serde_json::from_str(&p_test_blob(&clients[0].0, &chat).await?)?;
     broken["cutover"] = 1.into();
@@ -223,7 +214,7 @@ async fn ratchet_end_to_end() -> Result<()> {
         messeger_crypto::ratchet::verify_transition(&chat, &broken.to_string(), &p.roster)
             .is_none()
     );
-    for (engine, vault) in &clients[1..] {
+    for (engine, vault) in &clients {
         assert!(vault.discover(engine).await?.contains(&chat));
         vault.refresh_chain(engine, &chat).await?;
     }

@@ -36,6 +36,10 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         )
         .route("/api/e2ee/heads", get(heads))
         .route(
+            "/api/chats/{chat_id}/crypto-proposal",
+            get(proposal).post(vote),
+        )
+        .route(
             "/api/chats/{chat_id}/crypto-commit",
             get(chain).post(commit_chat),
         )
@@ -43,6 +47,102 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             "/api/chats/{chat_id}/crypto-events",
             get(catch_up).post(submit_event),
         )
+}
+
+// First cutover is explicit and unanimous. A vote binds the precise legacy
+// boundary and roster. Later messages invalidate all earlier votes.
+fn local_proposal(state: &AppState, user: &str, chat: &str) -> Result<serde_json::Value, ApiError> {
+    if !state.config.e2ee_ratchet_enabled {
+        return Err(ApiError::not_found("ratchet_disabled"));
+    }
+    require_ratchet_member(state, user, chat)?;
+    if !group_remote_nodes(state, chat)?.is_empty() {
+        return Err(ApiError::conflict("federated_approval_required"));
+    }
+    let conn = state.db.conn();
+    let (cutover,barrier):(i64,i64)=conn.query_row("SELECT COALESCE((SELECT MAX(seq) FROM messages WHERE chat_id=c.id),0),c.key_epoch FROM chats c WHERE c.id=? AND c.crypto_mode='legacy' AND c.kind IN ('direct','group') AND c.is_official=0 AND c.is_channel=0",[chat],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|ApiError::conflict("transition_unavailable"))?;
+    let roster = crate::db::Db::checked_roster(&conn, chat, now_ms() as u64, &Default::default())
+        .map_err(map_catalog_error)?;
+    if roster.len() < 2 {
+        return Err(ApiError::conflict("incomplete_roster"));
+    }
+    let mut roots = std::collections::BTreeMap::new();
+    for (c, _) in &roster {
+        let root:String=conn.query_row("SELECT u.identity_pubkey FROM users u JOIN user_devices d ON u.id=d.user_id WHERE d.device_id=?",[&c.address.device_id],|r|r.get(0)).map_err(|_|ApiError::conflict("missing_root"))?;
+        roots.insert(c.address.identity_id.clone(), root);
+    }
+    let hash = messeger_shared::ratchet::commit::roster_hash(&roster);
+    Ok(
+        serde_json::json!({"chat_id":chat,"roster":roster,"roots":roots,"roster_hash":hash,"epoch":barrier.max(1).saturating_add(cutover),"cutover":cutover,"previous_commit_hash":null}),
+    )
+}
+async fn proposal(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (user, _, _) = require_auth_device(&state, &headers)?;
+    local_proposal(&state, &user.id, &chat).map(Json)
+}
+async fn vote(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat): Path<String>,
+    Json(value): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (user, _, device) = require_auth_device(&state, &headers)?;
+    let p = local_proposal(&state, &user.id, &chat)?;
+    let approval: CommitApproval =
+        serde_json::from_value(value.clone()).map_err(|_| ApiError::bad_request("approval"))?;
+    if approval.device_id != device
+        || !state.db.device_belongs_to(&user.id, &device)?
+        || approval.signature.len() > 128
+    {
+        return Err(ApiError::forbidden("wrong_device"));
+    }
+    let epoch = p["epoch"].as_u64().unwrap();
+    let cutover = p["cutover"].as_u64().unwrap();
+    let key = format!("{epoch}/{cutover}/{}", p["roster_hash"]);
+    let approvals = {
+        let conn = state.db.conn();
+        conn.execute("INSERT OR REPLACE INTO crypto_approvals(chat,device,proposal,approval) VALUES(?,?,?,?)",rusqlite::params![chat,device,key,value.to_string()]).map_err(crate::db::DbError::from)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT approval FROM crypto_approvals WHERE chat=? AND proposal=? ORDER BY device",
+            )
+            .map_err(crate::db::DbError::from)?;
+        let rows = stmt
+            .query_map(rusqlite::params![chat, key], |r| r.get::<_, String>(0))
+            .map_err(crate::db::DbError::from)?;
+        let mut votes = Vec::new();
+        for row in rows {
+            votes.push(
+                serde_json::from_str::<serde_json::Value>(&row.map_err(crate::db::DbError::from)?)
+                    .map_err(|_| ApiError::conflict("bad_vote"))?,
+            );
+        }
+        votes
+    };
+    if approvals.len() != p["roster"].as_array().unwrap().len() {
+        return Ok(Json(serde_json::json!({"pending":true})));
+    }
+    let commit_blob=serde_json::json!({"v":1,"chat_id":chat,"epoch":epoch,"cutover":cutover,"previous_commit_hash":null,"roster_hash":p["roster_hash"],"approvals":approvals}).to_string();
+    let result = apply_commit(
+        &state,
+        &chat,
+        &CommitRequest {
+            epoch,
+            cutover,
+            commit_blob,
+        },
+        &Default::default(),
+    )?;
+    state.hub.broadcast_except(
+        &state.db.chat_member_ids(&chat)?,
+        None,
+        &ServerEvent::RatchetWake,
+    );
+    Ok(result)
 }
 
 async fn heads(

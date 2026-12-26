@@ -111,6 +111,7 @@ mod local_server {
 
 struct AppState {
     engine: Arc<Engine>,
+    ratchet: Arc<std::sync::Mutex<Option<Arc<messeger_client_core::engine::ratchet::Vault>>>>,
 }
 
 /// A `svyaz-node://` link delivered by the Windows protocol handler or the
@@ -1150,6 +1151,11 @@ fn take_pending_deep_link(state: tauri::State<'_, DeepLinkState>) -> Option<Stri
 
 #[tauri::command]
 async fn logout(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state
+        .ratchet
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     let engine = state.engine.clone();
     #[cfg(target_os = "android")]
     unified_push::forget(&app).await;
@@ -1910,6 +1916,40 @@ async fn cancel_group_invite(
 async fn create_saved_chat(state: tauri::State<'_, AppState>) -> Result<ChatView, String> {
     let engine = state.engine.clone();
     engine.create_saved_chat().await.map_err(err)
+}
+
+#[tauri::command]
+async fn ratchet_action(
+    state: tauri::State<'_, AppState>,
+    action: String,
+    chat_id: String,
+    value: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let engine = state.engine.clone();
+    let slot = state.ratchet.clone();
+    let value = zeroize::Zeroizing::new(value.unwrap_or_default());
+    blocking(move || tauri::async_runtime::block_on(async move {
+        use serde_json::json;
+        let failed=||"Не удалось проверить ключи или цепочку переходов. Проверьте соединение и поддержку v3/fed3.".to_string();
+        if action=="unlock" {
+            let v=engine.unlock_ratchet(&value).await.map_err(|_|"Проверьте локальный пароль и поддержку v3 на узле".to_string())?;
+            *slot.lock().unwrap_or_else(|e|e.into_inner())=Some(v);
+            return Ok(json!({"status":"available"}));
+        }
+        if action=="lock" {slot.lock().unwrap_or_else(|e|e.into_inner()).take();engine.lock_ratchet().map_err(|_|failed())?;return Ok(json!({"status":"locked"}));}
+        let active=slot.lock().unwrap_or_else(|e|e.into_inner()).clone();
+        let Some(v)=active else{return Ok(json!({"status":if engine.protected_chat(&chat_id){"locked"}else{"legacy"}}))};
+        match action.as_str(){
+            "preview"|"approve"=>return v.vote(&engine,&chat_id,(action=="approve").then_some(value.as_str())).await.map_err(|_|failed()),
+            "send"=>{
+                if engine.connection_route()=="lan_fallback" || (engine.ble_enabled() && engine.connection_route()=="offline"){return Err("Офлайн-маршрут BLE/LAN недоступен для чатов с обновлённым шифрованием".into());}
+                v.send_body(&engine,&chat_id,&value).await.map_err(|_|failed())?;
+            }
+            "status"=>{},
+            _=>return Err(failed()),
+        }
+        v.view(&engine,&chat_id).map_err(|_|"Сессия устарела. Разблокируйте хранилище и проверьте ключи устройств.".to_string())
+    })).await
 }
 
 #[tauri::command]
@@ -4915,6 +4955,7 @@ pub fn run() {
             let engine = Arc::new(engine);
             app.manage(AppState {
                 engine: engine.clone(),
+                ratchet: Default::default(),
             });
             #[cfg(desktop)]
             app.manage(ShellSettings::load(&engine));
@@ -5153,6 +5194,7 @@ pub fn run() {
             setup_claim,
             take_pending_deep_link,
             logout,
+            ratchet_action,
             export_identity_backup,
             import_identity_backup,
             portable_identity_root,

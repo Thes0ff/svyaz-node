@@ -17,6 +17,7 @@ pub mod directory;
 mod integration;
 mod portable;
 mod transition;
+mod ui;
 use messeger_crypto::ratchet::Account;
 use messeger_shared::ratchet::{DeviceCertificate, KeyBundle};
 pub use transition::{Approval, Proposal};

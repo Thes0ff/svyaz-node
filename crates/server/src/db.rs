@@ -991,6 +991,11 @@ impl Db {
                  created_at INTEGER NOT NULL,
                  PRIMARY KEY(chat_id, epoch)
              );
+             CREATE TABLE IF NOT EXISTS crypto_approvals (
+                 chat TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                 device TEXT NOT NULL, proposal TEXT NOT NULL, approval TEXT NOT NULL,
+                 PRIMARY KEY(chat,device)
+             );
              CREATE TABLE IF NOT EXISTS crypto_events (
                  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
                  seq INTEGER NOT NULL,
@@ -4407,7 +4412,7 @@ impl Db {
     }
 
     /// Re-read membership and device generations under the same write lock as submit/commit.
-    fn checked_roster(
+    pub(crate) fn checked_roster(
         tx: &Connection,
         chat: &str,
         now: u64,
