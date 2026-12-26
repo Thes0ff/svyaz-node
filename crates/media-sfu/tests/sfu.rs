@@ -273,6 +273,7 @@ impl Harness {
 
     fn join(&self, session: &str, user: &str) {
         let sent = self.sfu.send(SfuCommand::Join {
+            admission: messeger_media_sfu::sfu::Admission::Compatible,
             chat_id: CHAT.to_string(),
             session_id: session.to_string(),
             user_id: user.to_string(),

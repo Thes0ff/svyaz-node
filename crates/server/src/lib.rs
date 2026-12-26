@@ -681,6 +681,7 @@ pub struct AppState {
     /// Embedded STUN/TURN relay + WebRTC SFU; `None` when both are off or could
     /// not bind a listener.
     pub media: Option<Arc<media::MediaState>>,
+    pub(crate) call_keys: api::call_keys::Exchanges,
     /// S2S HTTP client and the replay-nonce memory.
     pub federation: federation::FederationState,
     /// Stage 3B: sessions and participant mirrors of federated group calls
@@ -801,6 +802,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
         call_notes_rx: std::sync::Mutex::new(Some(notes_rx)),
         dpi,
         media,
+        call_keys: Default::default(),
         federation,
         federated_calls: fed_calls::FederatedCallState::default(),
         network: network::NetworkState::initial(&config),

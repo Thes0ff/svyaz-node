@@ -155,10 +155,28 @@ impl SdpKind {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum Admission {
+    Compatible,
+    Protected(String), // fresh challenge of the joining device
+    Guest(String),     // instance from validated JWT
+}
+
+impl Admission {
+    fn allowed(&self, live: Option<(&str, bool)>) -> bool {
+        match self {
+            Self::Guest(id) => live == Some((id.as_str(), false)),
+            Self::Protected(_) => live.is_none_or(|(_, encrypted)| encrypted),
+            Self::Compatible => live.is_none_or(|(_, encrypted)| !encrypted),
+        }
+    }
+}
+
 /// Commands the server pushes into the SFU worker.
 #[derive(Debug, Clone)]
 pub enum SfuCommand {
     Join {
+        admission: Admission,
         chat_id: String,
         session_id: String,
         user_id: String,
@@ -235,6 +253,9 @@ pub enum SfuEvent {
 /// round trip to the worker thread.
 #[derive(Debug, Clone, Default)]
 pub struct RoomSnapshot {
+    pub instance: String,
+    pub protected: bool,
+    pub challenges: Vec<String>,
     pub participants: Vec<GroupCallParticipant>,
     pub sessions: Vec<String>,
 }
@@ -275,6 +296,12 @@ impl std::fmt::Debug for SfuHandle {
 }
 
 impl SfuHandle {
+    pub fn guest_instance(&self, chat_id: &str) -> Option<String> {
+        self.room(chat_id)
+            .filter(|r| !r.protected)
+            .map(|r| r.instance)
+    }
+
     /// Bind the UDP socket and generate the ephemeral DTLS certificate. No
     /// thread is started yet.
     pub fn prepare(
@@ -544,6 +571,8 @@ struct TrackOut {
 
 /// One browser device.
 struct Peer {
+    instance: String,
+    challenge: Option<String>,
     id: PeerId,
     chat_id: String,
     session_id: String,
@@ -567,6 +596,8 @@ impl Peer {
     fn new(
         worker: &mut Worker,
         id: PeerId,
+        instance: String,
+        challenge: Option<String>,
         chat_id: String,
         session_id: String,
         user_id: String,
@@ -574,7 +605,11 @@ impl Peer {
         display_name: String,
     ) -> Result<Self, SfuError> {
         let cert = worker.current_dtls_cert();
-        let mut rtc = Rtc::builder()
+        let mut builder = Rtc::builder();
+        if challenge.is_some() {
+            builder = builder.clear_codecs().enable_opus(true, false).enable_vp8(true);
+        }
+        let mut rtc = builder
             .set_ice_lite(true)
             .set_dtls_cert(cert)
             .build(Instant::now());
@@ -586,6 +621,8 @@ impl Peer {
         let _ = rtc.add_local_candidate(host);
         Ok(Self {
             id,
+            instance,
+            challenge,
             chat_id,
             session_id,
             user_id,
@@ -1318,13 +1355,21 @@ fn handle_command(
 ) {
     match command {
         SfuCommand::Join {
+            admission,
             chat_id,
             session_id,
             user_id,
             device_id,
             display_name,
         } => {
-            if !worker.access.authorize(&chat_id, &user_id) {
+            let live = peers.iter().find(|p| p.chat_id == chat_id);
+            if !admission.allowed(live.map(|p| (p.instance.as_str(), p.challenge.is_some())))
+                || (matches!(admission, Admission::Protected(_))
+                    && peers
+                        .iter()
+                        .any(|p| p.chat_id == chat_id && p.device_id == device_id))
+                || !worker.access.authorize(&chat_id, &user_id)
+            {
                 warn!("[sfu] join rejected for {user_id} in {chat_id}");
                 let _ = worker.outbound.try_send(SfuEvent::SessionEnded {
                     chat_id,
@@ -1332,6 +1377,13 @@ fn handle_command(
                 });
                 return;
             }
+            let instance = live
+                .map(|p| p.instance.clone())
+                .unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>()));
+            let challenge = match admission {
+                Admission::Protected(nonce) => Some(nonce),
+                _ => None,
+            };
             // A rejoin of the same socket replaces the old peer.
             if let Some(existing) = peers
                 .iter()
@@ -1383,6 +1435,8 @@ fn handle_command(
             let mut peer = match Peer::new(
                 worker,
                 id,
+                instance,
+                challenge,
                 chat_id.clone(),
                 session_id,
                 user_id,
@@ -1490,7 +1544,9 @@ fn handle_command(
                 peer.screen_sharing = value;
             }
             if let Some(value) = audio_level {
-                peer.audio_level = value.clamp(0.0, 1.0);
+                if peer.challenge.is_none() {
+                    peer.audio_level = value.clamp(0.0, 1.0);
+                }
             }
             dirty.insert(chat_id);
         }
@@ -1572,6 +1628,9 @@ fn publish(worker: &Worker, peers: &[Peer], chat_id: &str) {
             rooms.insert(
                 chat_id.to_string(),
                 RoomSnapshot {
+                    instance: members[0].instance.clone(),
+                    protected: members[0].challenge.is_some(),
+                    challenges: members.iter().filter_map(|p| p.challenge.clone()).collect(),
                     participants: participants.clone(),
                     sessions: sessions.clone(),
                 },
@@ -1599,6 +1658,17 @@ fn publish(worker: &Worker, peers: &[Peer], chat_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_is_bound_to_the_live_instance() {
+        let guest = Admission::Guest("first".into());
+        assert!(!guest.allowed(None));
+        assert!(guest.allowed(Some(("first", false))));
+        assert!(!guest.allowed(Some(("second", false))));
+        assert!(!guest.allowed(Some(("first", true))));
+        assert!(!Admission::Compatible.allowed(Some(("first", true))));
+        assert!(!Admission::Protected("nonce".into()).allowed(Some(("first", false))));
+    }
 
     #[test]
     fn sdp_kind_round_trips_and_rejects_junk() {

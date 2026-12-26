@@ -28,7 +28,7 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router};
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
-use messeger_media_sfu::sfu::{SdpKind, SfuCommand, SfuHandle};
+use messeger_media_sfu::sfu::{Admission, SdpKind, SfuCommand, SfuHandle};
 use messeger_shared::{
     now_ms, AddMemberRequest, AdminRecoveryCodeResponse, AdminUserDto, ApiErrorBody,
     AvatarUploadResponse, BackupCodesResponse, BindIdentityRequest, BlockedUserDto, CallKind,
@@ -75,6 +75,7 @@ use tokio_util::io::ReaderStream;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::info;
 
+pub(crate) mod call_keys;
 mod e2ee;
 pub(crate) mod guests;
 mod lan;
@@ -3608,6 +3609,9 @@ fn group_call_handle_join(
         .and_then(|media| media.sfu())
         .expect("checked");
     let session = federation::fed_session_id(&sender.node_id, &payload.device_id);
+    if state.db.chat_crypto_mode(&payload.chat_id)?.as_deref() != Some("legacy") {
+        return Err(ApiError::conflict("protected_call_required"));
+    }
     state.federated_calls.register_remote(
         &payload.chat_id,
         &shadow.id,
@@ -3623,6 +3627,7 @@ fn group_call_handle_join(
         payload.display_name.clone()
     };
     sfu.send(SfuCommand::Join {
+        admission: Admission::Compatible,
         chat_id: payload.chat_id.clone(),
         session_id: session,
         user_id: shadow.id.clone(),
@@ -9583,6 +9588,7 @@ async fn group_call_info(
             }
         };
         return Ok(Json(GroupCallInfo {
+            requires_frame_e2ee: false,
             chat_id,
             active: !participants.is_empty(),
             max_participants,
@@ -9608,6 +9614,7 @@ async fn group_call_info(
         None => (None, None),
     };
     Ok(Json(GroupCallInfo {
+        requires_frame_e2ee: state.db.chat_crypto_mode(&chat_id)?.as_deref() != Some("legacy"),
         chat_id,
         active: !participants.is_empty(),
         max_participants,
@@ -13924,6 +13931,19 @@ async fn ws_session(
                                     }
                                 }
                             }
+                            Ok(ClientEvent::GroupCallSecureJoin { chat_id, challenge }) => {
+                                let allowed = state.config.e2ee_ratchet_enabled
+                                    && uuid::Uuid::try_parse(&challenge).is_ok()
+                                    && state.db.chat_crypto_mode(&chat_id).ok().flatten().as_deref() == Some("ratchet3")
+                                    && foreign_group_owner(&state, &chat_id).is_none()
+                                    && state.db.active_ratchet_certificates(&user.id, now_ms() as u64).is_ok_and(|list| list.iter().any(|c| c.0 == device_id));
+                                match group_call_handle(&state, &chat_id, &user.id) {
+                                    Ok(sfu) if allowed => {
+                                        sfu.send(SfuCommand::Join { admission: Admission::Protected(challenge), chat_id, session_id: session_id.clone(), user_id: user.id.clone(), device_id: device_id.clone(), display_name: user.display_name.clone() });
+                                    }
+                                    _ => { let _ = send_event(&mut socket, &ServerEvent::Error {code: "group_call_unavailable".into(),message:"Не удалось проверить устройство для защищённого звонка".into()}).await; }
+                                }
+                            }
                             Ok(ClientEvent::GroupCallJoin { chat_id }) => {
                                 if let Some(owner) = foreign_group_owner(&state, &chat_id) {
                                     state.federated_calls.register(
@@ -14004,8 +14024,9 @@ async fn ws_session(
                                     }
                                 } else {
                                     match group_call_handle(&state, &chat_id, &user.id) {
-                                        Ok(sfu) => {
+                                        Ok(sfu) if state.db.chat_crypto_mode(&chat_id).ok().flatten().as_deref() == Some("legacy") => {
                                             sfu.send(SfuCommand::Join {
+                                                admission: Admission::Compatible,
                                                 chat_id,
                                                 session_id: session_id.clone(),
                                                 user_id: user.id.clone(),
@@ -14013,6 +14034,7 @@ async fn ws_session(
                                                 display_name: user.display_name.clone(),
                                             });
                                         }
+                                        Ok(_) => { let _ = send_event(&mut socket, &ServerEvent::Error {code: "group_call_unavailable".into(),message:"Требуется клиент с покадровым шифрованием и подтверждённым устройством v3".into()}).await; }
                                         Err((code, message)) => {
                                             let _ = send_event(&mut socket, &ServerEvent::Error {
                                                 code,

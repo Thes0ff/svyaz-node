@@ -308,6 +308,7 @@ pub fn spawn_events(state: Arc<AppState>) {
                     }
                 }
                 SfuEvent::Ended { chat_id, sessions } => {
+                    state.call_keys.end(&chat_id);
                     let event = ServerEvent::GroupCallEnded {
                         chat_id: chat_id.clone(),
                     };

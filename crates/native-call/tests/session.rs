@@ -232,6 +232,7 @@ fn e2e_sfu_audio() {
             session.set_muted(true);
         }
         let joined = sfu.send(SfuCommand::Join {
+            admission: messeger_media_sfu::sfu::Admission::Compatible,
             chat_id: CHAT.to_owned(),
             session_id: session_id.to_owned(),
             user_id: format!("user-{session_id}"),

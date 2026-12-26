@@ -19,6 +19,10 @@ static CLAIM_LIMITER: std::sync::OnceLock<crate::auth::RateLimiter> = std::sync:
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route(
+            "/api/chats/{chat_id}/crypto-call",
+            post(call_keys::exchange).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/e2ee/capabilities", get(capabilities))
         .route("/api/e2ee/pool", get(pool))
         .route("/api/e2ee/capabilities/{node_id}", get(peer_capabilities))
@@ -264,7 +268,11 @@ fn default_event_limit() -> i64 {
     100
 }
 
-fn require_ratchet_member(state: &AppState, user_id: &str, chat_id: &str) -> Result<(), ApiError> {
+pub(super) fn require_ratchet_member(
+    state: &AppState,
+    user_id: &str,
+    chat_id: &str,
+) -> Result<(), ApiError> {
     if state.db.chat_member_role(chat_id, user_id)?.is_some() {
         if state.db.request_state(chat_id, user_id)?.as_deref() != Some("none") {
             return Err(ApiError::forbidden("request_pending"));

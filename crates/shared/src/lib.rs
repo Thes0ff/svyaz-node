@@ -2812,6 +2812,8 @@ pub struct GroupCallParticipant {
 /// `GET /api/chats/:id/call` — current SFU room state for a group chat.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GroupCallInfo {
+    #[serde(default)]
+    pub requires_frame_e2ee: bool,
     pub chat_id: String,
     pub active: bool,
     pub max_participants: usize,
@@ -2905,6 +2907,10 @@ pub enum ClientEvent {
     /// identity, so one account can join from several devices.
     GroupCallJoin {
         chat_id: String,
+    },
+    GroupCallSecureJoin {
+        chat_id: String,
+        challenge: String,
     },
     /// SDP offer/answer for the SFU peer connection (`kind` = `offer`/`answer`).
     GroupCallSdp {
