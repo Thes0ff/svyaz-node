@@ -107,9 +107,9 @@ with server() as process, sync_playwright() as pw:
     a.evaluate('ctl.toggleCamera()')
     b.wait_for_function('Array.from(document.querySelectorAll("video")).some(v=>v.videoWidth>0)',timeout=15000)
     print('VP8 decoded after rekey OK', flush=True)
-    b.evaluate('ctl.leave()')
-    wait(a, 'ctl.participants.length===1 && ctl.security.endsWith("1")')
-    b.evaluate('ctl.join(chat)')
+    a.evaluate('ctl.leave()')
+    wait(b, 'ctl.participants.length===1 && ctl.security.endsWith("1")')
+    a.evaluate('ctl.join(chat)')
     for p in pages:
         wait(p, 'ctl.state==="active" && ctl.participants.length===2 && ctl.security.endsWith("2")')
     a.evaluate('async id=>{await e.kickMember(chat,id)}', b.evaluate('me.id'))

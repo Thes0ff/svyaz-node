@@ -200,11 +200,17 @@ export class CallSecurity {
       try { await this.frames.install(keys); }
       finally { for (const k of keys) k.secret.fill(0); }
       for (const offer of this.offers.values()) offer.secret.fill(0);
+    }
+    if ([...this.acks.values()].some(ack => ack !== this.transcript)) throw Error();
+    if (!this.acks.has(me)) {
+      // The earliest live peer leads. Its final ACK commits the signed roster;
+      // losing this peer changes the roster and elects a new leader on rekey.
+      const leader = r.members.reduce((a,b) => a[1] < b[1] ? a : b)[0];
+      if (me === leader && this.acks.size !== r.members.length - 1) return;
       if (!await this.broadcast({hash: r.hash, ack: this.transcript}, r)) return;
       this.acks.set(me, this.transcript);
     }
     if (this.closed || this.rotate || this.expected !== this.observed || this.acks.size !== r.members.length) return;
-    if ([...this.acks.values()].some(ack => ack !== this.transcript)) throw Error();
     this.frames.resume();
     this.active = true;
     this.report(`Сквозное шифрование · устройств: ${r.members.length}`);

@@ -42,7 +42,9 @@ test('no secrets before signed presence, no media before matching ACK; leave rep
   assert.equal(sent[1].packet.offer.secret.length,32);
   await deliver({offer:{ids:['10','11','12'],secret:Array(32).fill(1)}});
   assert.equal(observations.resumed,1);
-  await deliver({ack:sent[2].packet.ack});
+  assert.equal(sent.length, 2, 'initiator waits for the other ACKs before committing');
+  await deliver({ack:ctl.transcript});
+  assert.equal(sent[2].packet.ack,ctl.transcript);
   assert.equal(observations.resumed,2);
   await ctl.accept(await round(['a'],pair));
   assert.deepEqual(installed.map(k=>k.length),[3,6,3]);
