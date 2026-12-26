@@ -73,7 +73,7 @@ function counterBytes(counter: bigint): Uint8Array {
   return bytes;
 }
 
-async function material(key: FrameKey) {
+async function deriveMaterial(key: FrameKey) {
   if (!validKey(key)) throw new Error('Invalid frame key');
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) throw new Error('Web Crypto unavailable');
@@ -84,7 +84,24 @@ async function material(key: FrameKey) {
     info: source(concat(encoder.encode(`svyaz-frame-1/${label}\0`), ctx)),
   }, base, length * 8);
   const [rawKey, rawIv] = await Promise.all([derive('key', 32), derive('iv', 4)]);
-  return { subtle, ctx, aes: await subtle.importKey('raw', rawKey, 'AES-GCM', false, ['encrypt', 'decrypt']), ivPrefix: new Uint8Array(rawIv) };
+  try {
+    const aes = await subtle.importKey('raw', rawKey, 'AES-GCM', false, ['encrypt', 'decrypt']);
+    return { subtle, ctx, aes, ivPrefix: new Uint8Array(rawIv) };
+  } finally { new Uint8Array(rawKey).fill(0); }
+}
+
+const prepared = new WeakMap<FrameKey, Awaited<ReturnType<typeof deriveMaterial>>>();
+
+/** Only called on private worker copies. Bind the non-extractable CryptoKey
+ * to its immutable context before acknowledging installation. */
+export async function prepareFrameKey(key: FrameKey) {
+  Object.freeze(key);
+  try { prepared.set(key, await deriveMaterial(key)); }
+  finally { key.secret.fill(0); }
+}
+
+async function material(key: FrameKey) {
+  return prepared.get(key) ?? deriveMaterial(key);
 }
 
 function concat(...items: Uint8Array[]): Uint8Array {

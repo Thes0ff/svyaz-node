@@ -4,7 +4,6 @@ export type { FrameKey } from './frameCrypto.ts';
 
 type Endpoint = RTCRtpSender | RTCRtpReceiver;
 type TransformEndpoint = Endpoint & { transform?: RTCRtpScriptTransform | null };
-type KeyframeSender = RTCRtpSender & { generateKeyFrame?: () => Promise<void> };
 const ACK_TIMEOUT_MS = 5_000;
 
 export class FrameSession {
@@ -15,7 +14,6 @@ export class FrameSession {
   private closed = false;
   private paused = true;
   private readonly slots = new Set<string>();
-  private readonly endpoints = new Set<Endpoint>();
   private readonly keys = new Map<string, FrameKey>();
   private readonly pending = new Map<number, { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof globalThis.setTimeout> }>();
   private nextRequest = 1;
@@ -73,7 +71,6 @@ export class FrameSession {
       direction: senderOrReceiver instanceof RTCRtpSender ? 'send' : 'receive',
     });
     this.slots.add(slot);
-    this.endpoints.add(senderOrReceiver);
   }
 
   pause(): void {
@@ -127,12 +124,6 @@ export class FrameSession {
     if (!this.paused) return;
     this.paused = false;
     this.worker?.postMessage({ type: 'resume' });
-    for (const endpoint of this.endpoints) {
-      if (endpoint instanceof RTCRtpSender) {
-        const request = (endpoint as KeyframeSender).generateKeyFrame;
-        if (request) void request.call(endpoint).catch(() => undefined);
-      }
-    }
   }
 
   close(): void {
@@ -141,7 +132,6 @@ export class FrameSession {
     for (const key of this.keys.values()) key.secret.fill(0);
     this.keys.clear();
     this.slots.clear();
-    this.endpoints.clear();
     for (const request of this.pending.values()) {
       globalThis.clearTimeout(request.timer);
       request.reject(new Error('FrameSession is closed'));
@@ -200,6 +190,7 @@ export class FrameSession {
   private postKeys(id?: number): void {
     if (!this.worker) return;
     const workerKeys = [...this.keys.values()].map(key => ({ ...key, secret: key.secret.slice() }));
+    for (const key of this.keys.values()) key.secret.fill(0);
     this.worker.postMessage({ type: 'install', id, keys: workerKeys }, workerKeys.map(key => key.secret.buffer));
   }
 }

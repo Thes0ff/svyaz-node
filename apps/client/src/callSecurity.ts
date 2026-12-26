@@ -47,6 +47,7 @@ export class CallSecurity {
   private deadline = 0;
   private lastResponse = 0;
   private timer?: number;
+  private initial?: number;
   private watchdog?: number;
   private attached = new WeakMap<object, string>();
 
@@ -63,6 +64,10 @@ export class CallSecurity {
     if (previous || this.closed) throw Error();
     this.frames.attach(endpoint, slot);
     this.attached.set(endpoint, slot);
+  }
+
+  start() {
+    this.initial = window.setTimeout(() => { if (!this.closed && !this.watchdog) this.fail(); }, 15000);
   }
 
   participants(list: {device_id: string; peer_id: number}[]) {
@@ -103,6 +108,7 @@ export class CallSecurity {
   close() {
     this.closed = true;
     window.clearTimeout(this.timer);
+    window.clearTimeout(this.initial);
     window.clearInterval(this.watchdog);
     this.frames.close();
     this.clear();
@@ -193,6 +199,7 @@ export class CallSecurity {
       }
       try { await this.frames.install(keys); }
       finally { for (const k of keys) k.secret.fill(0); }
+      for (const offer of this.offers.values()) offer.secret.fill(0);
       if (!await this.broadcast({hash: r.hash, ack: this.transcript}, r)) return;
       this.acks.set(me, this.transcript);
     }

@@ -383,7 +383,10 @@ export function useGroupCall(meId: string | null): GroupCallController {
           if (sections.length !== transceivers.length || !SEND_SLOTS.every((slot,i) => slots[i] === slot)) throw Error();
           for (const [i,t] of transceivers.entries()) {
             const section = sections[i];
-            if (/^a=inactive\s*$/m.test(section) || /^(audio|video) 0 /.test(section) && !section.includes('a=bundle-only')) continue;
+            if (/^a=inactive\s*$/m.test(section) || /^(audio|video) 0 /.test(section) && !section.includes('a=bundle-only')) {
+              if (i < 3) throw Error();
+              continue;
+            }
             const audio = section.startsWith('audio ');
             const codecs = RTCRtpSender.getCapabilities(audio ? 'audio' : 'video')?.codecs.filter(c =>
               c.mimeType.toLowerCase() === (audio ? 'audio/opus' : 'video/vp8'));
@@ -494,6 +497,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
         }
       };
 
+      secure.current?.start();
       await invoke("group_call_join", { chatId: target, challenge: secure.current?.challenge });
       if (attempt !== generation.current) return;
       joinedRef.current = true;
@@ -680,8 +684,10 @@ export function useGroupCall(meId: string | null): GroupCallController {
       ownDeviceIdRef.current = null;
       setOwnDeviceId(null);
       setOwnerNodeName(null);
+      let requiresProtection = false;
       try {
         const info = await invoke<GroupCallInfo>('get_group_call', { chatId: target });
+        requiresProtection = !!info.requires_frame_e2ee;
         if (attempt !== generation.current) return;
         if (info.requires_frame_e2ee) {
           if (!FrameSession.supported()) throw Error(unsupported);
@@ -778,7 +784,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
         setError(
           /Permission|NotAllowed|Security/i.test(message)
             ? "Нет доступа к микрофону. Разрешите его в настройках"
-            : unsupported,
+            : requiresProtection ? unsupported : "Не удалось подключиться к групповому звонку. Проверьте соединение и доступ к группе.",
         );
       }
     },

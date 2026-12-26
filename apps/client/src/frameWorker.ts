@@ -1,10 +1,12 @@
-import { decryptFrame, encryptFrame, ReplayWindow, type FrameKey } from './frameCrypto.ts';
+import { decryptFrame, encryptFrame, prepareFrameKey, ReplayWindow, type FrameKey } from './frameCrypto.ts';
 
 interface FrameEventLike extends Event {
   transformer: {
     readable: ReadableStream;
     writable: WritableStream;
     options?: { slot?: string; direction?: 'send' | 'receive' };
+    generateKeyFrame?: () => Promise<unknown>;
+    sendKeyFrameRequest?: () => Promise<unknown>;
   };
 }
 const MAX_COUNTERS = 1n << 20n;
@@ -17,6 +19,7 @@ const replay = new Map<FrameKey, ReplayWindow>();
 const rekeyRequested = new Set<string>();
 const unknownKeyRuns = new Map<string, number>();
 const unknownKeyFailed = new Set<string>();
+const keyframes = new Set<() => void>();
 let paused = true;
 let closed = false;
 let revision = 0;
@@ -43,13 +46,15 @@ async function selfTest(): Promise<void> {
   }
 }
 
-self.addEventListener('message', (event: MessageEvent) => {
+self.addEventListener('message', async (event: MessageEvent) => {
   const message = event.data;
   if (message?.type === 'selftest') {
     void selfTest().then(() => self.postMessage({ type: 'ready' }), () => self.postMessage({ type: 'error', id: 0 }));
   } else if (message?.type === 'install') {
     wipeKeys();
     try {
+      await Promise.all((message.keys as FrameKey[]).map(prepareFrameKey));
+      if (closed) return;
       for (const key of message.keys as FrameKey[]) {
         const list = keys.get(key.slot) ?? [];
         list.push(key);
@@ -67,6 +72,7 @@ self.addEventListener('message', (event: MessageEvent) => {
     revision++;
   } else if (message?.type === 'resume') {
     paused = false;
+    for (const request of keyframes) request();
   } else if (message?.type === 'close') {
     closed = true; paused = true; revision++; wipeKeys();
   }
@@ -104,6 +110,12 @@ self.addEventListener('rtctransform', (raw: Event) => {
   const transformer = (raw as FrameEventLike).transformer;
   const slot = transformer.options?.slot;
   const direction = transformer.options?.direction;
+  const request = () => {
+    if (!slot || slot.endsWith(':audio') || !keys.has(slot)) return;
+    const fn = direction === 'send' ? transformer.generateKeyFrame : transformer.sendKeyFrameRequest;
+    if (fn) void fn.call(transformer).catch(() => undefined);
+  };
+  keyframes.add(request);
   let failed = false;
   const stream = new TransformStream({
     async transform(frame: RTCEncodedAudioFrame | RTCEncodedVideoFrame, controller) {
@@ -149,5 +161,6 @@ self.addEventListener('rtctransform', (raw: Event) => {
       }
     },
   });
-  void transformer.readable.pipeThrough(stream).pipeTo(transformer.writable).catch(() => emit('error', slot));
+  void transformer.readable.pipeThrough(stream).pipeTo(transformer.writable)
+    .catch(() => emit('error', slot)).finally(() => keyframes.delete(request));
 });
