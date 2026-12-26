@@ -21,6 +21,7 @@ use messeger_shared::{AccountSnapshotData, E2eEnvelope, MigrationCert};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroize;
+mod ratchet;
 
 /// Worker startup probe. No key material crosses the JS boundary. A false
 /// result disables the new suite, never silently downgrades a protected chat.

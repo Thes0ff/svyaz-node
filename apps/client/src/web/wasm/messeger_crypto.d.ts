@@ -13,6 +13,18 @@ export class EncryptedMedia {
     readonly nonce_b64: string;
 }
 
+export class RatchetVault {
+    free(): void;
+    [Symbol.dispose](): void;
+    constructor(scope: string, password: string, salt: Uint8Array | number[]);
+    open_local(revision: bigint, raw: string): string;
+    seal_local(revision: bigint, value: string): string;
+    /**
+     * The caller commits this candidate only if its revision and writer fence still match.
+     */
+    step(sealed: string, revision: bigint, request: string, now: bigint): string;
+}
+
 /**
  * Result of one sanitize run, exposed field-by-field so the browser never has
  * to base64-encode a multi-megabyte photo just to move it back into WASM.
@@ -117,6 +129,20 @@ export function open_sealed_history(secret_b64: string, sealed: string): string;
 
 export function public_fingerprint(public_b64: string): string;
 
+export function ratchet_capabilities(key: string, node: string, raw: string, now: bigint, federated: boolean): boolean;
+
+/**
+ * Worker startup probe. No key material crosses the JS boundary. A false
+ * result disables the new suite, never silently downgrades a protected chat.
+ */
+export function ratchet_self_test(): boolean;
+
+/**
+ * Verify public material against a caller-pinned root. No private state is
+ * returned to JavaScript or accepted as part of this strict DTO.
+ */
+export function ratchet_verify_bundle(root: string, json: string, now_ms: bigint): boolean;
+
 export function recovery_verifier(recovery_key: string): string;
 
 /**
@@ -150,6 +176,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_encryptedmedia_free: (a: number, b: number) => void;
+    readonly __wbg_ratchetvault_free: (a: number, b: number) => void;
     readonly __wbg_sanitizedimagejs_free: (a: number, b: number) => void;
     readonly blake3_hex: (a: number, b: number) => [number, number];
     readonly chunk_frame_ranges_json: (a: number, b: number) => [number, number, number, number];
@@ -183,6 +210,13 @@ export interface InitOutput {
     readonly new_recovery_key: () => [number, number];
     readonly open_sealed_history: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly public_fingerprint: (a: number, b: number) => [number, number];
+    readonly ratchet_capabilities: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint, h: number) => number;
+    readonly ratchet_self_test: () => number;
+    readonly ratchet_verify_bundle: (a: number, b: number, c: number, d: number, e: bigint) => number;
+    readonly ratchetvault_new: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly ratchetvault_open_local: (a: number, b: bigint, c: number, d: number) => [number, number, number, number];
+    readonly ratchetvault_seal_local: (a: number, b: bigint, c: number, d: number) => [number, number, number, number];
+    readonly ratchetvault_step: (a: number, b: number, c: number, d: bigint, e: number, f: number, g: bigint) => [number, number, number, number];
     readonly recovery_verifier: (a: number, b: number) => [number, number, number, number];
     readonly sanitize_avatar: (a: number, b: number) => [number, number, number];
     readonly sanitize_image: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];

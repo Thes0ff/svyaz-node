@@ -73,7 +73,18 @@
 
 * Отключаем `libolm-compat` и `precomputed-tables` (проверить обмен размера на скорость, включая повторное включение таблиц через dalek в общем графе). Не включаем `low-level-api`, `experimental-session-config`, `insecure-pk-encryption`. Отдельных фич `wasm`, `serde`, `base64` нет. Serde, base64 0.23, prost, rand 0.10 входят в граф; у обёртки уже есть base64 0.22. Не передавать типы разных версий через границу; кодировать через публичный API библиотеки.
 * `wasm_js` включать только для wasm32: он подключает `getrandom 0.4/wasm_js`. Старый `rand 0.8` требует своего `getrandom 0.2/js`, DTO — `uuid/js`. Сохранить оба backend, проверить Web Crypto в Worker, отсутствие энтропии — ошибка запуска. [Обёртка](../../crates/crypto-wasm/src/lib.rs) вне workspace, `cdylib/rlib`, JSON и байтовые буферы, `opt-level=s`, LTO, `strip=debuginfo`. CLI wasm-bindgen должен совпасть с crate.
-* Локальный `apps/client/src/web/wasm/messeger_crypto_bg.wasm` — **1 485 269 байт** до изменений, без JS и сжатия. Прирост неизвестен. В 3B собрать обе ревизии одинаковым toolchain, сравнить raw/gzip/Brotli WASM+glue, холодный старт и память на телефоне. Рост сжатого комплекта свыше 20% требует отдельного решения до включения. Не создавать второй экземпляр WASM на каждую сессию.
+* 3B-2b: `node crates/crypto-wasm/tests/size.mjs <каталог>` суммирует два отдельно сжатых файла (Node 26, gzip 9, Brotli 11). Размеры в байтах:
+
+| Сборка | WASM | JS | Сумма | gzip | Brotli |
+|---|---:|---:|---:|---:|---:|
+| Старая из ADR | 1 485 269 | 52 775 | 1 538 044 | 466 626 | 365 483 |
+| Базовая пересборка | 1 488 116 | 52 775 | 1 540 891 | 468 218 | 366 439 |
+| v3 s + LTO | 2 549 117 | 60 262 | 2 609 379 | 698 200 | 516 714 |
+| v3 z + LTO | 2 932 106 | 60 262 | 2 992 368 | 726 733 | 533 954 |
+| v3 s + LTO + Oz | 1 502 714 | 60 262 | 1 562 976 | 616 820 | 476 122 |
+| v3 z + LTO + Oz | 1 467 879 | 60 262 | 1 528 141 | 607 966 | 473 682 |
+
+Выбран последний вариант: −0,83% raw, +29,85% gzip и +29,27% Brotli к пересборке. Рост Brotli выше 25%; бюджет не повышаем и сборку не блокируем. До включения по умолчанию проверить холодный старт и память на телефоне, вынести v3 в отдельный модуль с загрузкой по требованию при разблокировке, один Worker на профиль. Сейчас модуль общий. После `wasm-bindgen 0.2.130 --target web` использован Binaryen 134 `wasm-opt --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types -Oz`. `--all-features` даёт несовместимые импорты в Node. Проверка: `node crates/crypto-wasm/tests/worker.mjs apps/client/src/web/wasm`.
 
 ## 4. Этап 3B: сообщения и ключи
 

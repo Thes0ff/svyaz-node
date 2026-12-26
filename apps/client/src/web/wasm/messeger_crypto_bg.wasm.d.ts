@@ -2,6 +2,7 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const __wbg_encryptedmedia_free: (a: number, b: number) => void;
+export const __wbg_ratchetvault_free: (a: number, b: number) => void;
 export const __wbg_sanitizedimagejs_free: (a: number, b: number) => void;
 export const blake3_hex: (a: number, b: number) => [number, number];
 export const chunk_frame_ranges_json: (a: number, b: number) => [number, number, number, number];
@@ -35,6 +36,13 @@ export const is_chunked_media: (a: number, b: number) => number;
 export const new_recovery_key: () => [number, number];
 export const open_sealed_history: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const public_fingerprint: (a: number, b: number) => [number, number];
+export const ratchet_capabilities: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint, h: number) => number;
+export const ratchet_self_test: () => number;
+export const ratchet_verify_bundle: (a: number, b: number, c: number, d: number, e: bigint) => number;
+export const ratchetvault_new: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+export const ratchetvault_open_local: (a: number, b: bigint, c: number, d: number) => [number, number, number, number];
+export const ratchetvault_seal_local: (a: number, b: bigint, c: number, d: number) => [number, number, number, number];
+export const ratchetvault_step: (a: number, b: number, c: number, d: bigint, e: number, f: number, g: bigint) => [number, number, number, number];
 export const recovery_verifier: (a: number, b: number) => [number, number, number, number];
 export const sanitize_avatar: (a: number, b: number) => [number, number, number];
 export const sanitize_image: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];

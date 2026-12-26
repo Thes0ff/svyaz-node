@@ -62,6 +62,139 @@ export class EncryptedMedia {
 }
 if (Symbol.dispose) EncryptedMedia.prototype[Symbol.dispose] = EncryptedMedia.prototype.free;
 
+export class RatchetVault {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        RatchetVaultFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_ratchetvault_free(ptr, 0);
+    }
+    /**
+     * @param {string} scope
+     * @param {string} password
+     * @param {Uint8Array | number[]} salt
+     */
+    constructor(scope, password, salt) {
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(scope, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(password, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passArray8ToWasm0(salt, wasm.__wbindgen_malloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.ratchetvault_new(ptr0, len0, ptr1, len1, ptr2, len2);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        RatchetVaultFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {bigint} revision
+     * @param {string} raw
+     * @returns {string}
+     */
+    open_local(revision, raw) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const val2 = BigInt.asIntN(64, revision);
+            const ptr0 = passStringToWasm0(raw, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.ratchetvault_open_local(this.__wbg_ptr, val2, ptr0, len0);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * @param {bigint} revision
+     * @param {string} value
+     * @returns {string}
+     */
+    seal_local(revision, value) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const val2 = BigInt.asIntN(64, revision);
+            const ptr0 = passStringToWasm0(value, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.ratchetvault_seal_local(this.__wbg_ptr, val2, ptr0, len0);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * The caller commits this candidate only if its revision and writer fence still match.
+     * @param {string} sealed
+     * @param {bigint} revision
+     * @param {string} request
+     * @param {bigint} now
+     * @returns {string}
+     */
+    step(sealed, revision, request, now) {
+        let deferred6_0;
+        let deferred6_1;
+        try {
+            const val3 = BigInt.asIntN(64, revision);
+            const val4 = BigInt.asIntN(64, now);
+            let ptr0, len0, ptr1, len1;
+            try {
+                ptr0 = passStringToWasm0(sealed, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = passStringToWasm0(request, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len1 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            const ret = wasm.ratchetvault_step(this.__wbg_ptr, ptr0, len0, val3, ptr1, len1, val4);
+            var ptr5 = ret[0];
+            var len5 = ret[1];
+            if (ret[3]) {
+                ptr5 = 0; len5 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred6_0 = ptr5;
+            deferred6_1 = len5;
+            return getStringFromWasm0(ptr5, len5);
+        } finally {
+            wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+        }
+    }
+}
+if (Symbol.dispose) RatchetVault.prototype[Symbol.dispose] = RatchetVault.prototype.free;
+
 /**
  * Result of one sanitize run, exposed field-by-field so the browser never has
  * to base64-encode a multi-megabyte photo just to move it back into WASM.
@@ -979,6 +1112,70 @@ export function public_fingerprint(public_b64) {
 }
 
 /**
+ * @param {string} key
+ * @param {string} node
+ * @param {string} raw
+ * @param {bigint} now
+ * @param {boolean} federated
+ * @returns {boolean}
+ */
+export function ratchet_capabilities(key, node, raw, now, federated) {
+    const val4 = BigInt.asIntN(64, now);
+    const val5 = +federated;
+    let ptr0, len0, ptr1, len1, ptr2, len2;
+    try {
+        ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(node, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passStringToWasm0(raw, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len2 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.ratchet_capabilities(ptr0, len0, ptr1, len1, ptr2, len2, val4, val5);
+    return ret !== 0;
+}
+
+/**
+ * Worker startup probe. No key material crosses the JS boundary. A false
+ * result disables the new suite, never silently downgrades a protected chat.
+ * @returns {boolean}
+ */
+export function ratchet_self_test() {
+    const ret = wasm.ratchet_self_test();
+    return ret !== 0;
+}
+
+/**
+ * Verify public material against a caller-pinned root. No private state is
+ * returned to JavaScript or accepted as part of this strict DTO.
+ * @param {string} root
+ * @param {string} json
+ * @param {bigint} now_ms
+ * @returns {boolean}
+ */
+export function ratchet_verify_bundle(root, json, now_ms) {
+    const val3 = BigInt.asIntN(64, now_ms);
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passStringToWasm0(root, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.ratchet_verify_bundle(ptr0, len0, ptr1, len1, val3);
+    return ret !== 0;
+}
+
+/**
  * @param {string} recovery_key
  * @returns {string}
  */
@@ -1279,6 +1476,9 @@ function __wbg_get_imports() {
             const ret = arg0.crypto;
             return ret;
         },
+        __wbg_getRandomValues_8b6f1f663e6f188d: function() { return handleError(function (arg0, arg1) {
+            globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
+        }, arguments); },
         __wbg_getRandomValues_d2908e0b99612b91: function() { return handleError(function (arg0, arg1) {
             arg0.getRandomValues(arg1);
         }, arguments); },
@@ -1364,6 +1564,9 @@ function __wbg_get_imports() {
 const EncryptedMediaFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_encryptedmedia_free(ptr, 1));
+const RatchetVaultFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_ratchetvault_free(ptr, 1));
 const SanitizedImageJsFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_sanitizedimagejs_free(ptr, 1));
