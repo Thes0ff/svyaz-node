@@ -34,11 +34,66 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             "/api/e2ee/claim",
             post(claim).layer(DefaultBodyLimit::max(4096)),
         )
-        .route("/api/chats/{chat_id}/crypto-commit", post(commit_chat))
+        .route("/api/e2ee/heads", get(heads))
+        .route(
+            "/api/chats/{chat_id}/crypto-commit",
+            get(chain).post(commit_chat),
+        )
         .route(
             "/api/chats/{chat_id}/crypto-events",
             get(catch_up).post(submit_event),
         )
+}
+
+async fn heads(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<std::collections::BTreeMap<String, String>>, ApiError> {
+    if !state.config.e2ee_ratchet_enabled {
+        return Err(ApiError::not_found("ratchet_disabled"));
+    }
+    let (user, _, _) = require_auth_device(&state, &headers)?;
+    let conn = state.db.conn();
+    let mut stmt=conn.prepare("SELECT c.id,c.crypto_commit_hash FROM chats c JOIN chat_members m ON c.id=m.chat_id WHERE m.user_id=? AND m.request_state='none' AND c.crypto_mode='ratchet3'").map_err(crate::db::DbError::from)?;
+    let rows = stmt
+        .query_map([user.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(crate::db::DbError::from)?;
+    Ok(Json(
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(crate::db::DbError::from)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ChainQuery {
+    #[serde(default)]
+    after: i64,
+}
+async fn chain(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<ChainQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.config.e2ee_ratchet_enabled {
+        return Err(ApiError::not_found("ratchet_disabled"));
+    }
+    let (user, _, _) = require_auth_device(&state, &headers)?;
+    require_ratchet_member(&state, &user.id, &chat)?;
+    let conn = state.db.conn();
+    let head:Option<String>=conn.query_row("SELECT c.crypto_commit_hash FROM chats c JOIN chat_members m ON m.chat_id=c.id WHERE c.id=? AND m.user_id=? AND m.request_state='none'",rusqlite::params![chat,user.id],|r|r.get(0)).map_err(|_|ApiError::not_found("chat_not_found"))?;
+    let mut stmt=conn.prepare("SELECT commit_blob,roster FROM crypto_commits WHERE chat_id=? AND epoch>? ORDER BY epoch LIMIT 16").map_err(crate::db::DbError::from)?;
+    let rows = stmt
+        .query_map(rusqlite::params![chat, q.after], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .map_err(crate::db::DbError::from)?;
+    let mut links = Vec::new();
+    for row in rows {
+        let (blob, roster) = row.map_err(crate::db::DbError::from)?;
+        links.push(serde_json::json!({"blob":blob,"roster":roster}));
+    }
+    Ok(Json(serde_json::json!({"head":head,"links":links})))
 }
 
 async fn pool(

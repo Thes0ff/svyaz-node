@@ -215,8 +215,17 @@ async fn ratchet_end_to_end() -> Result<()> {
         }
         approvals.push(vault.approve(&engine.db(), &p)?);
     }
-    for (engine, vault) in &clients {
-        vault.commit(engine, &p, &approvals).await?;
+    clients[0].1.commit(&clients[0].0, &p, &approvals).await?;
+    let mut broken: serde_json::Value =
+        serde_json::from_str(&p_test_blob(&clients[0].0, &chat).await?)?;
+    broken["cutover"] = 1.into();
+    assert!(
+        messeger_crypto::ratchet::verify_transition(&chat, &broken.to_string(), &p.roster)
+            .is_none()
+    );
+    for (engine, vault) in &clients[1..] {
+        assert!(vault.discover(engine).await?.contains(&chat));
+        vault.refresh_chain(engine, &chat).await?;
     }
     let (alice, v) = &clients[0];
     assert!(alice.send_text(&chat, "legacy", None).await.is_err());
@@ -440,9 +449,7 @@ async fn ratchet_end_to_end() -> Result<()> {
             engine.sync_all().await?;
             approvals.push(vault.approve(&engine.db(), &proposal)?);
         }
-        for (engine, vault) in &clients[..n] {
-            previous = Some(vault.commit(engine, &proposal, &approvals).await?);
-        }
+        previous = Some(v.commit(alice, &proposal, &approvals).await?);
         let id = v.queue(alice, &group, &text("group secret")).await?;
         v.flush(alice, &group).await?;
         cursor += 2;
@@ -487,4 +494,17 @@ async fn ratchet_end_to_end() -> Result<()> {
     assert!(b.queue(bob, &chat, &text("old roster")).await.is_ok());
     assert!(b.flush(bob, &chat).await.is_err());
     Ok(())
+}
+
+async fn p_test_blob(engine: &Engine, chat: &str) -> Result<String> {
+    let resp = engine
+        .authed(
+            engine
+                .http
+                .get(engine.url(&format!("/api/chats/{chat}/crypto-commit"))),
+        )?
+        .send()
+        .await?;
+    let page: serde_json::Value = directory::require_success(resp).await?;
+    Ok(page["links"][0]["blob"].as_str().unwrap().into())
 }

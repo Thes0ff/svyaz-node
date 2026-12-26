@@ -361,6 +361,7 @@ impl Vault {
         Ok(claims)
     }
     pub async fn queue(&self, engine: &Engine, chat: &str, event: &EventV1) -> Result<String> {
+        self.refresh_chain(engine, chat).await?;
         if event.kind == "read" {
             ensure!(
                 engine.require_me()?.read_receipts_enabled,
@@ -402,6 +403,7 @@ impl Vault {
         })
     }
     pub async fn flush(&self, engine: &Engine, chat: &str) -> Result<()> {
+        self.refresh_chain(engine, chat).await?;
         let (base, token, h) = engine.session_parts()?;
         loop {
             let batch = self.pending(&h.db, chat)?;
@@ -434,6 +436,7 @@ impl Vault {
         }
     }
     pub async fn sync(&self, engine: &Engine, chat: &str) -> Result<()> {
+        self.refresh_chain(engine, chat).await?;
         let (base, token, h) = engine.session_parts()?;
         loop {
             let after = self.write(&h.db, |s| {

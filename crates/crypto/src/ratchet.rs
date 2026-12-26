@@ -20,6 +20,69 @@ use vodozemac::{megolm, olm};
 use vodozemac::{Curve25519PublicKey, Ed25519PublicKey, Ed25519Signature};
 use zeroize::{Zeroize, Zeroizing};
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transition {
+    v: u32,
+    pub chat_id: String,
+    pub epoch: u64,
+    pub cutover: u64,
+    pub previous_commit_hash: Option<String>,
+    roster_hash: String,
+    approvals: Vec<Approval>,
+}
+#[derive(serde::Deserialize)]
+struct Approval {
+    #[serde(flatten)]
+    address: DeviceAddress,
+    signature: String,
+}
+
+/// Verify wire bytes against an independently trusted roster. Callers must
+/// pin the previous hash and the certificate roots before installing a link.
+pub fn verify_transition(
+    chat: &str,
+    blob: &str,
+    roster: &[(DeviceCertificate, String)],
+) -> Option<(Transition, String)> {
+    use messeger_shared::ratchet::commit;
+    let t: Transition = serde_json::from_str(blob).ok()?;
+    if t.v != 1
+        || t.chat_id != chat
+        || t.epoch == 0
+        || t.epoch > i64::MAX as u64
+        || t.cutover > i64::MAX as u64
+        || !(2..=256).contains(&roster.len())
+        || t.approvals.len() != roster.len()
+        || t.roster_hash != commit::roster_hash(roster)
+    {
+        return None;
+    }
+    let payload = commit::signing_payload(
+        chat,
+        &t.roster_hash,
+        t.previous_commit_hash.as_deref().unwrap_or(""),
+        t.epoch,
+        t.cutover,
+    );
+    let mut seen = std::collections::HashSet::new();
+    for a in &t.approvals {
+        if !seen.insert(&a.address.device_id) {
+            return None;
+        }
+        let (cert, _) = roster.iter().find(|(c, _)| c.address == a.address)?;
+        Ed25519PublicKey::from_base64(&cert.ed25519)
+            .ok()?
+            .verify(&payload, &Ed25519Signature::from_base64(&a.signature).ok()?)
+            .ok()?;
+    }
+    Some((
+        t,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(blake3::hash(blob.as_bytes()).as_bytes()),
+    ))
+}
+
 /// Verify root → device → one-time-key trust chain. Empty key lists are valid
 /// when the caller only needs to validate the device certificate.
 pub fn verify_bundle(root_b64: &str, bundle: &KeyBundle, now: u64) -> CryptoResult<()> {

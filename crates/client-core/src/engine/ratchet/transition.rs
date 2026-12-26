@@ -169,6 +169,116 @@ impl State<'_> {
 }
 
 impl Vault {
+    pub async fn discover(&self, engine: &super::super::Engine) -> Result<Vec<String>> {
+        let (base, token, h) = engine.session_parts()?;
+        let res = engine
+            .http
+            .get(format!("{base}/api/e2ee/heads"))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        let heads: std::collections::BTreeMap<String, String> =
+            directory::require_success(res).await?;
+        self.write(&h.db, |s| {
+            for chat in heads.keys() {
+                s.tx.execute("UPDATE chats SET crypto_mode='ratchet3' WHERE id=?", [chat])?;
+            }
+            let mut chats: HashSet<_> = heads.into_keys().collect();
+            let mut stmt = s.tx.prepare("SELECT chat FROM crypto_floor")?;
+            for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                chats.insert(id?);
+            }
+            Ok(chats.into_iter().collect())
+        })
+    }
+
+    pub async fn refresh_chain(&self, engine: &super::super::Engine, chat: &str) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Page {
+            head: String,
+            links: Vec<Link>,
+        }
+        #[derive(Deserialize)]
+        struct Link {
+            blob: String,
+            roster: Option<String>,
+        }
+        let (base, token, h) = engine.session_parts()?;
+        let (mut after, mut hash) = self.write(&h.db, |s| {
+            let floor: Option<(i64, String)> =
+                s.tx.query_row(
+                    "SELECT epoch,hash FROM crypto_floor WHERE chat=?",
+                    [chat],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let installed = s.get::<(Proposal, String)>("commit", chat)?;
+            if s.load("pending-commit", chat)?.is_some() {
+                return Ok((floor.context("missing floor")?.0 - 1, None));
+            }
+            Ok(match floor {
+                Some((epoch, key)) => (epoch, installed.filter(|(_, k)| k == &key).map(|(_, k)| k)),
+                None => (0, None),
+            })
+        })?;
+        let mut pages = Vec::new();
+        let mut expected = None;
+        for _ in 0..64 {
+            let res = engine
+                .http
+                .get(format!(
+                    "{base}/api/chats/{chat}/crypto-commit?after={after}"
+                ))
+                .bearer_auth(&token)
+                .send()
+                .await?;
+            let page: Page = directory::require_success(res).await?;
+            ensure!(
+                expected.get_or_insert(page.head.clone()) == &page.head && page.links.len() <= 16,
+                "inconsistent head"
+            );
+            let full = page.links.len() == 16;
+            for link in page.links {
+                let roster: Vec<(DeviceCertificate, String)> =
+                    serde_json::from_str(&link.roster.context("missing roster")?)?;
+                let (t, key) =
+                    messeger_crypto::ratchet::verify_transition(chat, &link.blob, &roster)
+                        .context("invalid signatures")?;
+                ensure!(t.epoch as i64 > after, "unordered chain");
+                after = t.epoch as i64;
+                hash = Some(key.clone());
+                pages.push((
+                    Proposal::new(chat, t.epoch, t.cutover, t.previous_commit_hash, roster),
+                    key,
+                    link.blob,
+                ));
+            }
+            if hash.as_ref() == Some(&page.head) {
+                break;
+            }
+            ensure!(full, "incomplete chain");
+        }
+        ensure!(hash.is_some() && hash == expected, "missing head");
+        self.write(&h.db,|s|{
+            for (p,key,blob) in pages {
+                if let Some(pending)=s.get::<String>("pending-commit",chat)? {
+                    ensure!(pending==blob && s.supports(&p.roster)?,"pending commit mismatch");
+                    s.remove("pending-commit",chat)?;
+                }else {
+                    s.check(&p)?;
+                    s.tx.execute("INSERT OR REPLACE INTO crypto_floor VALUES(?,?,?,?)",params![chat,p.epoch as i64,key,p.cutover as i64])?;
+                }
+                s.tx.execute("UPDATE chats SET crypto_mode='ratchet3',crypto_commit_hash=?,crypto_cutover=? WHERE id=?",params![key,p.cutover as i64,chat])?;
+                s.tx.execute("UPDATE crypto_outbox SET status='quarantined' WHERE chat=? AND epoch<>? AND status='pending'",params![chat,p.epoch as i64])?;
+                s.put("epoch",&serde_json::to_string(&(chat,p.epoch))?,&p)?;
+                s.put("commit",chat,&(p,key))?;
+            }
+            let (_,key):(Proposal,String)=s.get("commit",chat)?.context("missing commit")?;
+            ensure!(Some(key)==hash,"stale head");
+            s.current(chat)?;
+            Ok(())
+        })
+    }
     /// Fetch the original peer document through the authenticated home relay.
     /// `key` must come from the trusted peer registry or an explicit TOFU decision.
     pub async fn refresh_peer(

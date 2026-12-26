@@ -129,18 +129,11 @@ impl Vault {
                                 v.refresh_peer(&client,&node,&key).await?;
                             }
                         }
-                        let chats = v.write(&db, |s| {
-                            let mut stmt = s.tx.prepare(
-                                "SELECT id FROM crypto_state WHERE scope=? AND kind='commit'",
-                            )?;
-                            let ids = stmt.query_map([s.scope], |r| r.get::<_, String>(0))?;
-                            Ok(ids.collect::<rusqlite::Result<Vec<_>>>()?)
-                        })?;
+                        let chats = v.discover(&client).await?;
                         let mut failed = false;
                         for chat in chats {
                             client.check_generation(generation)?;
-                            failed |= v.sync(&client, &chat).await.is_err();
-                            failed |= v.flush(&client, &chat).await.is_err();
+                            if v.sync(&client, &chat).await.is_err(){failed=true;}else{failed |= v.flush(&client, &chat).await.is_err();}
                         }
                         ensure!(!failed, "E2EE sync paused");
                         Ok(())

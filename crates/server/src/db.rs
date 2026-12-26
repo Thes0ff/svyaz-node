@@ -1016,6 +1016,7 @@ impl Db {
                  PRIMARY KEY(recipient, generation, event_id)
              );",
         )?;
+        ensure_column(&conn, "crypto_commits", "roster", "TEXT")?;
         // New-column indexes are created only after the additive migration.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_device_otk_available
@@ -4394,8 +4395,8 @@ impl Db {
             return Err(DbError::Invalid("invalid_crypto_transition".into()));
         }
         tx.execute(
-            "INSERT INTO crypto_commits(chat_id,epoch,commit_blob,cutover,commit_hash,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![chat_id, epoch as i64, commit_blob, cutover as i64, commit_hash, now as i64],
+            "INSERT INTO crypto_commits(chat_id,epoch,commit_blob,cutover,commit_hash,created_at,roster) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![chat_id, epoch as i64, commit_blob, cutover as i64, commit_hash, now as i64,serde_json::to_string(&roster).map_err(|_|DbError::Invalid("roster".into()))?],
         )?;
         tx.execute(
             "UPDATE chats SET crypto_mode='ratchet3',crypto_commit_hash=?2,crypto_cutover=?3,key_epoch=?4 WHERE id=?1",
