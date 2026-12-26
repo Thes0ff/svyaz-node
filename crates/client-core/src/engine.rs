@@ -2262,9 +2262,7 @@ impl Engine {
             .await?;
         let (status, bytes) = read_json_bytes(resp).await?;
         if !status.is_success() {
-            let message = serde_json::from_slice::<ApiErrorBody>(&bytes)
-                .map(|body| body.message)
-                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).chars().take(300).collect());
+            let message = api_error_from(bytes, status).to_string();
             return Err(EngineError::SetupClaim {
                 status: status.as_u16(),
                 message,
@@ -4431,11 +4429,7 @@ impl Engine {
                 .await?;
             let status = resp.status();
             if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
-                return Err(EngineError::Api {
-                    code: status.as_u16().to_string(),
-                    message: text.chars().take(300).collect(),
-                });
+                return Err(response_error(resp).await);
             }
         }
         self.cache().remove_for_message(message_id)?;
@@ -6155,6 +6149,7 @@ impl Engine {
                 self.emit_upload(&message_id, chat_id, "failed", 0, total);
                 self.db().set_message_status(&message_id, "failed")?;
                 self.emit_message(&message_id);
+                self.emit_chats();
                 Err(e)
             }
         }
@@ -6522,11 +6517,7 @@ impl Engine {
                     let retryable = status.is_server_error()
                         || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
                     if !retryable || attempt >= 2 {
-                        let text = resp.text().await.unwrap_or_default();
-                        return Err(EngineError::Api {
-                            code: status.as_u16().to_string(),
-                            message: text.chars().take(200).collect(),
-                        });
+                        return Err(response_error(resp).await);
                     }
                 }
                 Err(e) => {
@@ -6620,6 +6611,7 @@ impl Engine {
                         row.attempts + 1,
                     )?;
                     self.emit_message(&row.message_id);
+                    self.emit_chats();
                 }
                 Err(e)
             }
@@ -6986,16 +6978,7 @@ impl Engine {
             .send()
             .await?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let message = resp.text().await.unwrap_or_default();
-            return Err(EngineError::Api {
-                code: status.as_u16().to_string(),
-                message: if message.is_empty() {
-                    "не удалось закрепить сообщение".into()
-                } else {
-                    message
-                },
-            });
+            return Err(response_error(resp).await);
         }
         self.db().set_pinned_message(chat_id, Some(message_id))?;
         self.emit_chats();
@@ -7011,16 +6994,7 @@ impl Engine {
             .send()
             .await?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let message = resp.text().await.unwrap_or_default();
-            return Err(EngineError::Api {
-                code: status.as_u16().to_string(),
-                message: if message.is_empty() {
-                    "не удалось открепить сообщение".into()
-                } else {
-                    message
-                },
-            });
+            return Err(response_error(resp).await);
         }
         self.db().set_pinned_message(chat_id, None)?;
         self.emit_chats();
@@ -7637,18 +7611,22 @@ async fn read_json_bytes(
 
 /// Build an `EngineError::Api` from an already-read body.
 fn api_error_from(bytes: Vec<u8>, status: reqwest::StatusCode) -> EngineError {
-    if let Ok(err) = serde_json::from_slice::<ApiErrorBody>(&bytes) {
-        EngineError::Api {
-            code: err.code,
-            message: err.message,
-        }
-    } else {
-        let text = String::from_utf8_lossy(&bytes);
-        EngineError::Api {
-            code: status.as_u16().to_string(),
-            message: text.chars().take(300).collect(),
-        }
+    let body = serde_json::from_slice::<ApiErrorBody>(&bytes).ok();
+    let code = status.as_u16();
+    // The UI localizes the HTTP marker. Never forward a proxy response body.
+    let message = body
+        .as_ref()
+        .filter(|err| !matches!(code, 413 | 502..=504) && !err.message.contains('<'))
+        .map_or_else(|| format!("HTTP {code}"), |err| err.message.clone());
+    EngineError::Api {
+        code: body.map_or_else(|| code.to_string(), |err| err.code),
+        message,
     }
+}
+
+async fn response_error(resp: crate::http::Response) -> EngineError {
+    let status = resp.status();
+    api_error_from(resp.bytes().await.unwrap_or_default().to_vec(), status)
 }
 
 async fn parse_json<T: serde::de::DeserializeOwned>(
@@ -7658,18 +7636,7 @@ async fn parse_json<T: serde::de::DeserializeOwned>(
     if status.is_success() {
         return Ok(resp.json::<T>().await?);
     }
-    let text = resp.text().await.unwrap_or_default();
-    if let Ok(err) = serde_json::from_str::<ApiErrorBody>(&text) {
-        Err(EngineError::Api {
-            code: err.code,
-            message: err.message,
-        })
-    } else {
-        Err(EngineError::Api {
-            code: status.as_u16().to_string(),
-            message: text.chars().take(300).collect(),
-        })
-    }
+    Err(response_error(resp).await)
 }
 
 /// Minimal path-segment encoder (chat/avatar ids are UUIDs in practice).
@@ -8672,11 +8639,7 @@ async fn download_blob_resumable(
             let _ = std::fs::remove_file(&part);
             return Ok(Some(bytes));
         }
-        let text = resp.text().await.unwrap_or_default();
-        return Err(EngineError::Api {
-            code: status.as_u16().to_string(),
-            message: text.chars().take(200).collect(),
-        });
+        return Err(response_error(resp).await);
     }
 }
 
@@ -10429,6 +10392,16 @@ pub fn default_server_url() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proxy_html_is_not_an_api_message() {
+        for code in [413, 422, 502, 503, 504] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            let err = super::api_error_from(b"<html><title>nginx</title></html>".to_vec(), status);
+            assert!(err.to_string().contains(&format!("HTTP {code}")));
+            assert!(!err.to_string().contains('<'));
+        }
+    }
+
     #[tokio::test]
     async fn ws_probe_falls_back_to_public_health_without_credentials() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

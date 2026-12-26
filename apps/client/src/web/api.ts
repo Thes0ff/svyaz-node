@@ -23,6 +23,7 @@ import type {
 } from "../types";
 import type { E2eEnvelope } from "./envelope";
 import { diag, sanitizeUrl } from "../diagnostics";
+import { uploadHttpFailure } from "../uploadHttpFailure";
 
 /** JSON calls that hang (frozen radio, captive portal) fail instead of spinning. */
 const REQUEST_TIMEOUT_MS = 20_000;
@@ -38,12 +39,14 @@ export interface UploadHandle<T> {
 }
 
 function failureFromBody(status: number, text: string): ApiFailure {
+  const uploadFailure = uploadHttpFailure(status);
+  if (uploadFailure) return new ApiFailure(status, uploadFailure.code, uploadFailure.message);
   let code = String(status);
-  let message = `ошибка ${status}`;
+  let message = `Ошибка запроса (HTTP ${status}).`;
   try {
     const body = JSON.parse(text) as { code?: string; message?: string };
     if (body.code) code = body.code;
-    if (body.message) message = body.message;
+    if (typeof body.message === "string" && !body.message.includes("<")) message = body.message;
   } catch {
     /* non-JSON error */
   }

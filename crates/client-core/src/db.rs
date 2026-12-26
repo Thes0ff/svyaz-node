@@ -1041,6 +1041,7 @@ impl ClientDb {
             "SELECT c.id, c.title, c.peer_id, c.last_message_at, c.unread, c.last_seq, c.kind,
                     c.role, c.peer_online, c.peer_last_seen_at,
                     (SELECT CASE
+                        WHEN m.status = 'failed' THEN 'Не отправлено'
                         WHEN m.decrypt_error IS NOT NULL THEN '⚠ не расшифровано'
                         WHEN m.kind = 'call' THEN '📞 Звонок'
                         WHEN m.body IS NOT NULL AND m.body <> '' THEN m.body

@@ -221,6 +221,7 @@ export default function App() {
   // Every new error restarts the banner's auto-hide countdown, even when the
   // text repeats.
   const setError = useCallback((value: string | null) => {
+    if (value) value = errorMessage(value);
     setErrorState(value);
     if (value) {
       setErrorRevision((n) => n + 1);
@@ -407,6 +408,7 @@ export default function App() {
     });
   }
   const chatsRef = useRef<Chat[]>([]);
+  const pendingAttachment = useRef<{ chatId: string; item: PendingMedia; messageId?: string } | null>(null);
   const messagesRef = useRef<MessageView[]>([]);
   // The feed on screen holds a jump/history slice rather than the chat tail.
   // While true the “down” button reloads the newest page (scrolling inside the
@@ -847,7 +849,7 @@ export default function App() {
           diag.info("engine", event.data.message);
           break;
         case "warning":
-          setWarning(event.data.message);
+          setWarning(errorMessage(event.data.message));
           break;
         case "integrity_error":
           setError(`Проверка целостности не пройдена: ${event.data.message}`);
@@ -1110,9 +1112,20 @@ export default function App() {
             sent,
             total,
             state,
+            error,
             chunks_done,
             chunks_total,
           } = event.data;
+          // Both engines announce encryption first; the retry record is ready
+          // only when the same message starts uploading. Ignore other retries.
+          const pending = pendingAttachment.current;
+          if (pending && pending.chatId === event.data.chat_id) {
+            if (stage === "encrypting") pending.messageId ??= message_id;
+            if (stage === "uploading" && pending.messageId === message_id) {
+              pendingAttachment.current = null;
+              pending.item.onQueued?.();
+            }
+          }
           setUploads((current) => {
             const next = { ...current };
             if (stage === "done" || stage === "cancelled") {
@@ -1124,6 +1137,7 @@ export default function App() {
                 sent,
                 total,
                 state: "failed",
+                error: error ? errorMessage(error) : null,
                 chunksDone: chunks_done,
                 chunksTotal: chunks_total,
               };
@@ -2475,7 +2489,13 @@ export default function App() {
     try {
       let first = true;
       for (const item of items) {
+        // The signed node profile may be stale; photos can also shrink locally.
+        const limit = pinnedNode?.policies?.max_upload_mb;
+        if (limit && item.kind === "file" && item.file.size >= limit * 1024 ** 2) {
+          setWarning(`Файл с учётом шифрования больше последнего известного лимита узла (${limit} МиБ). Узел может отклонить загрузку.`);
+        }
         const data = await fileToBase64(item.file);
+        pendingAttachment.current = { chatId, item };
         await invoke<MessageView>("send_media", {
           chatId,
           kind: item.kind,
@@ -2485,6 +2505,8 @@ export default function App() {
           durationMs: item.durationMs ?? null,
           caption: first && caption ? caption : null,
         });
+        if (pendingAttachment.current?.item === item) item.onQueued?.();
+        pendingAttachment.current = null;
         first = false;
       }
       setReplyTo(null);
@@ -2498,6 +2520,7 @@ export default function App() {
       if (!errorMessage(err).includes("загрузка отменена")) setError(errorMessage(err));
       return false;
     } finally {
+      pendingAttachment.current = null;
       setBusy(false);
     }
   }
@@ -3703,9 +3726,9 @@ export default function App() {
             </div>
           )}
 
-          {warning && (
+          {warning && !error && (
             <div className="toast notice" onClick={() => setWarning(null)}>
-              {warning}
+              {errorMessage(warning)}
             </div>
           )}
 

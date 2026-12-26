@@ -59,6 +59,7 @@ export interface FileUploadInput {
   state?: string;
   sent?: number;
   total?: number;
+  error?: string | null;
 }
 
 export interface FileDownloadInput {
@@ -188,7 +189,7 @@ function uploadView(input: FileTransferInput): FileTransferView | null {
       received: sent,
       total,
       progress: null,
-      status: `Не удалось отправить • ${mb(sent)} / ${mb(total)} МБ`,
+      status: `Не удалось отправить · ${mb(sent)} / ${mb(total)} МБ`,
       primary: {
         action: "resume_upload",
         label: "Повторить",
@@ -196,7 +197,7 @@ function uploadView(input: FileTransferInput): FileTransferView | null {
       },
       secondary: null,
       savedName: null,
-      error: null,
+      error: upload.error ?? null,
     };
   }
   if (stage === "encrypting" || stage === "uploading" || state === "paused") {

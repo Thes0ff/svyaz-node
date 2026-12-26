@@ -778,6 +778,7 @@ export type EngineEvent =
         chunks_done?: number;
         chunks_total?: number;
         state?: "uploading" | "paused" | "failed" | "done";
+        error?: string | null;
       };
     }
   | {
@@ -868,6 +869,7 @@ export interface UploadState {
   stage: UploadStage;
   sent: number;
   total: number;
+  error?: string | null;
   state?: "uploading" | "paused" | "failed" | "done";
   chunksDone?: number;
   chunksTotal?: number;

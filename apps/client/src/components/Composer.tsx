@@ -42,6 +42,7 @@ import VideoNoteRecorder, {
 } from "./VideoNoteRecorder";
 
 export interface PendingMedia {
+  onQueued?: () => void;
   kind: MediaKind;
   file: File;
   durationMs?: number;
@@ -921,20 +922,17 @@ export default function Composer({
     const caption = text.trim();
     if (attachments.length > 0) {
       const sending = attachments;
-      const sentIds = new Set(sending.map((item) => item.id));
-      const items: PendingMedia[] = sending.map(({ kind, file, durationMs }) => ({
+      const items: PendingMedia[] = sending.map(({ id, kind, file, durationMs, previewUrl }, index) => ({
         kind,
         file,
         durationMs,
+        onQueued() {
+          if (previewUrl) URL.revokeObjectURL(previewUrl);
+          setAttachments((current) => current.filter((item) => item.id !== id));
+          if (index === 0) setText((current) => current === text ? "" : current);
+        },
       }));
-      const ok = await onSendMedia(items, caption);
-      if (ok) {
-        sending.forEach((item) => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
-        // A file can be picked while the previous batch is still uploading.
-        // Drop only what was actually sent, never the newcomer.
-        setAttachments((current) => current.filter((item) => !sentIds.has(item.id)));
-        setText("");
-      }
+      await onSendMedia(items, caption);
       return;
     }
     if (!caption) return;

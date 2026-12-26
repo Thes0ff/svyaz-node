@@ -7018,12 +7018,12 @@ button.icon:hover:not(:disabled) {
 .toast.notice {
   position: fixed;
   left: 50%;
-  /* Keep the banner below the Windows titlebar, otherwise it covers the
-     window controls. The variable is 0px on the web, Android and iOS. */
-  top: calc(var(--titlebar-height) + var(--safe-top, 0px) + 12px);
+  /* Leave room for both the window controls and the chat header. */
+  top: calc(var(--titlebar-height, 0px) + var(--safe-top, 0px) + 84px);
   bottom: auto;
   transform: translateX(-50%);
   z-index: 1000;
+  width: max-content;
   max-width: min(520px, calc(100vw - 24px));
   border-radius: 14px;
   padding: 11px 14px;
@@ -13138,6 +13138,7 @@ button.danger:hover:not(:disabled) {
 }
 
 .file-card .file-error {
+  overflow-wrap: anywhere;
   display: flex;
   align-items: flex-start;
   gap: 6px;

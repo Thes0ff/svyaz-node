@@ -2564,6 +2564,7 @@ export class WebEngine {
       const failed: StoredMessage = { ...(this.store.message(messageId) ?? local), status: "failed" };
       await this.store.upsertMessage(failed);
       this.emitMessage(failed);
+      this.emitChats();
       throw new Error(errorText(error));
     }
   }
@@ -2778,7 +2779,10 @@ export class WebEngine {
         this.emitStorage();
         throw new Error("загрузка отменена");
       }
-      this.emitUploadFull(messageId, chatId, "failed", 0, total, 0, chunksTotal, "failed");
+      // Stop sibling PUTs before publishing the failed state. Late progress
+      // must not replace the retry button after the first rejected frame.
+      controller.abort();
+      this.emitUploadFull(messageId, chatId, "failed", 0, total, 0, chunksTotal, "failed", errorText(error));
       const latest = (await this.store.getUpload(messageId)) ?? record;
       await this.store.putUpload({ ...latest, state: "failed", attempts: latest.attempts + 1 });
       const failed: StoredMessage = {
@@ -2787,6 +2791,7 @@ export class WebEngine {
       };
       await this.store.upsertMessage(failed);
       this.emitMessage(failed);
+      this.emitChats();
       throw new Error(errorText(error));
     }
   }
@@ -2894,6 +2899,7 @@ export class WebEngine {
             if (signal.aborted) throw new ApiFailure(0, "cancelled", "загрузка отменена");
           }
         }
+        if (signal.aborted) return;
         chunksDone += 1;
         bytesSent += range.end - range.start;
         this.emitUploadFull(
@@ -2923,6 +2929,7 @@ export class WebEngine {
     chunksDone: number,
     chunksTotal: number,
     state: string,
+    error?: string,
   ): void {
     this.emit({
       type: "upload_progress",
@@ -2937,6 +2944,7 @@ export class WebEngine {
         chunks_done: chunksDone,
         chunks_total: chunksTotal,
         state,
+        error,
       },
     });
   }

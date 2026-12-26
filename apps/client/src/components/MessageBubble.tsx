@@ -437,7 +437,7 @@ export function FileCard({
           </div>
           <div className="file-sub">
             <span>{transfer.status}</span>
-            {m.media_size ? (
+            {m.media_size && transfer.phase !== "uploading" && transfer.phase !== "upload_failed" ? (
               <span className="file-size"> · {formatBytes(m.media_size)}</span>
             ) : null}
           </div>

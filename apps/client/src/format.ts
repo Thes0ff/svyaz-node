@@ -2,9 +2,9 @@ export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 МБ";
   const kb = 1024;
   if (bytes < kb) return `${bytes} Б`;
-  if (bytes < kb * kb) return `${(bytes / kb).toFixed(1)} КБ`;
-  if (bytes < kb * kb * kb) return `${(bytes / (kb * kb)).toFixed(1)} МБ`;
-  return `${(bytes / (kb * kb * kb)).toFixed(2)} ГБ`;
+  if (bytes < kb * kb) return `${(bytes / kb).toFixed(1).replace(".", ",")} КБ`;
+  if (bytes < kb * kb * kb) return `${(bytes / (kb * kb)).toFixed(1).replace(".", ",")} МБ`;
+  return `${(bytes / (kb * kb * kb)).toFixed(2).replace(".", ",")} ГБ`;
 }
 
 export function formatTime(ms: number): string {

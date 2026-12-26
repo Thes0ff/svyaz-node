@@ -131,6 +131,7 @@ function openDatabase(name: string): Promise<IDBDatabase> {
 /** Preview line shown in the chat list, mirroring the native SQL CASE. */
 export function previewOf(message: StoredMessage | undefined): string | null {
   if (!message || message.deleted) return null;
+  if (message.status === "failed") return "Не отправлено";
   if (message.decrypt_error) return "⚠ не расшифровано";
   if (message.kind === "call") return "📞 Звонок";
   if (message.body && message.body !== "") return message.body;
