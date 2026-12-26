@@ -57,8 +57,7 @@ export default function GuestCall({ base, token }: { base: string; token: string
   const request = async <T,>(path: string, init?: RequestInit): Promise<T> => {
     const response = await fetch(endpoint(path), { ...init, redirect: "error" });
     if (!response.ok) {
-      const body = await response.json().catch(() => null) as { message?: string; error?: string } | null;
-      throw new Error(body?.message ?? body?.error ?? `Ошибка сервера (${response.status})`);
+      throw new Error('Гостевой доступ недоступен');
     }
     return response.json() as Promise<T>;
   };
@@ -68,8 +67,8 @@ export default function GuestCall({ base, token }: { base: string; token: string
     void request<RoomInfo>(`/api/guest/calls/${encodeURIComponent(token)}`).then((info) => {
       if (disposed) return;
       setRoom(info);
-    }).catch((reason: unknown) => {
-      if (!disposed) setError(reason instanceof Error ? reason.message : "Не удалось загрузить звонок");
+    }).catch(() => {
+      if (!disposed) setError("Не удалось загрузить звонок. Проверьте приглашение и соединение.");
     });
     void request<{ branding?: { logo_url?: string | null } }>("/api/node/info").then((node) => {
       if (disposed) return;
@@ -146,7 +145,7 @@ export default function GuestCall({ base, token }: { base: string; token: string
       setCameraOn(stream.getVideoTracks().length > 0);
     } catch (reason) {
       const reported = isAccessError(reason);
-      if (!reported) setError(reason instanceof Error ? reason.message : "Не удалось получить доступ к микрофону или камере");
+      if (!reported) setError("Не удалось получить доступ к микрофону или камере");
     }
   };
 
@@ -232,10 +231,10 @@ export default function GuestCall({ base, token }: { base: string; token: string
           const candidate = data.candidate;
           void queue.run(() => pc.addIceCandidate({ candidate, sdpMLineIndex: 0 })).catch(() => undefined);
         } else if (event.type === "group_call_ended" || event.type === "group_call_error") {
-          setError(event.type === "group_call_ended" ? "Звонок завершён" : String(data.message ?? "Не удалось войти в звонок"));
+          setError(event.type === "group_call_ended" ? "Звонок завершён" : "Не удалось войти в звонок");
           cleanup(false);
         } else if (event.type === "error") {
-          setError(String(data.message ?? "Гостевой доступ к звонку отклонён"));
+          setError("Гостевой доступ к звонку отклонён");
           cleanup(false);
         }
       };
@@ -243,7 +242,7 @@ export default function GuestCall({ base, token }: { base: string; token: string
       ws.onclose = () => { if (wsRef.current === ws) { cleanup(false); setError("Соединение с узлом закрыто"); } };
     } catch (reason) {
       cleanup(false);
-      if (!isAccessError(reason)) setError(reason instanceof Error ? reason.message : "Не удалось подключиться к звонку");
+      if (!isAccessError(reason)) setError("Не удалось подключиться к звонку. Проверьте приглашение и соединение.");
     }
   };
 
@@ -282,6 +281,7 @@ export default function GuestCall({ base, token }: { base: string; token: string
     <section style={{ width: "min(100%, 720px)", textAlign: "center" }}>
       {logoUrl && <img src={logoUrl} alt="" onError={() => setLogoUrl("")} style={{ width: 64, height: 64, objectFit: "contain", borderRadius: 16 }} />}
       <h1 style={{ margin: "16px 0 4px" }}>Гостевой звонок</h1><p style={{ opacity: .75, marginTop: 0 }}>{title}</p>
+      <p role="note" style={{ padding: 12, border: "1px solid #ffc85770", borderRadius: 12, background: "#ffc85712", color: "#ffe2a0", fontSize: 13 }}>Гостевой доступ к звонку не обеспечивает сквозное шифрование. Сервер имеет доступ к аудио и видео.</p>
       {error && <p role="alert" style={{ color: "#ffb4ab" }}>{error}</p>}
       {!room ? <p>Проверяем приглашение…</p> : !room.guest_calls_enabled ? <p>Гостевые звонки отключены на этом узле.</p> : !room.active ? <p>Это приглашение больше не действует.</p> : <>
         <div style={{ position: "relative", minHeight: 240, display: "grid", placeItems: "center", borderRadius: 24, background: "#070d18", overflow: "hidden", margin: "24px 0" }}>
@@ -311,7 +311,6 @@ export default function GuestCall({ base, token }: { base: string; token: string
           </article>;
         })}
       </div>
-         <p role="note" style={{ marginTop: 26, padding: 12, border: "1px solid #ffc85770", borderRadius: 12, background: "#ffc85712", color: "#ffe2a0", fontSize: 13 }}>Гостевой доступ к звонку не обеспечивает сквозное шифрование. DTLS-SRTP защищает аудио и видео только до SFU узла; оператор узла может получить доступ к медиапотоку.</p>
          {legal && <details style={{ marginTop: 8, textAlign: "left", opacity: .8, fontSize: 13 }}>
            <summary style={{ cursor: "pointer", textAlign: "center" }}>Условия использования и политика конфиденциальности{legal.version ? ` (ред. ${legal.version})` : ""}</summary>
            {legal.terms_markdown && <><strong>Условия использования</strong><p style={{ whiteSpace: "pre-wrap" }}>{legal.terms_markdown}</p></>}

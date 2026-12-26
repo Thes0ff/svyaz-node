@@ -34,7 +34,7 @@ test("GuestCall renders a self-contained guest join screen", async () => {
   assert.match(source, /guest\/calls/);
   assert.match(source, /guest\/rooms/);
   assert.match(source, /guest:/);
-  assert.match(source, /Гостевой доступ к звонку не обеспечивает сквозное шифрование/);
+  assert.match(html, /Гостевой доступ к звонку не обеспечивает сквозное шифрование/);
   assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB|web\/engine/);
 });
 
