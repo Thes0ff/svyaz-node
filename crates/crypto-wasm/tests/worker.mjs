@@ -64,6 +64,14 @@ async function roundTrip(wasm,repair=false) {
   assert.ok(!dm.packet.includes('secret'));
   assert.deepEqual(b.step('receive',dm),event);
   assert.throws(()=>b.step('receive',dm));
+  const media={hash:'call-epoch',secret:'memory-only-test-secret'};
+  const call=a.step('call',{target:'bob',id:crypto.randomUUID(),event:media});
+  assert.ok(!call.packet.includes(media.secret));
+  assert.equal(JSON.parse(call.packet).payload.length,1);
+  assert.throws(()=>b.step('receive',call));
+  assert.deepEqual(b.step('receive',{...call,class:'call-key'}),media);
+  assert.throws(()=>b.step('receive',{...call,class:'call-key'}));
+  assert.throws(()=>a.step('call',{target:'outsider',id:crypto.randomUUID(),event:media}));
   const key=send('distribute',true);
   if(!repair)b.step('receive',{...key,class:'room-key'});
   assert.throws(()=>send('send',true));

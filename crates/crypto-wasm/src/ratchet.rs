@@ -264,7 +264,7 @@ impl RatchetVault {
                         .contains_key(&serde_json::to_string(&c.address).unwrap()))
                 .map(|(c, _)| &c.address)
                 .collect::<Vec<_>>()),
-            "send" | "distribute" | "distributed" | "request" | "answer" => {
+            "call" | "send" | "distribute" | "distributed" | "request" | "answer" => {
                 let h = d.heads.get(&chat)?;
                 let id = field(&q, "id")?.to_string();
                 let mut e = RatchetEnvelope {
@@ -280,14 +280,15 @@ impl RatchetVault {
                 };
                 let group = q["group"] == true;
                 let control = matches!(field(&q, "op")?, "request" | "answer");
+                let call = q["op"] == "call";
                 if h.roster.iter().any(|(c, _)| c.expires_at <= now)
-                    || (!group && q["op"] != "send" && !control)
-                    || (group && control)
+                    || (!group && q["op"] != "send" && !control && !call)
+                    || (group && (control || call))
                 {
                     return None;
                 }
                 let mut body = Zeroizing::new(serde_json::to_vec(&q["event"]).ok()?);
-                let mut domain = "chat";
+                let mut domain = if call { "call-key" } else { "chat" };
                 if control {
                     let target = field(&q, "target")?;
                     let (peer, _) = h
@@ -403,7 +404,8 @@ impl RatchetVault {
                                 return None;
                             }
                             if &c.address == me
-                                || (control && field(&q, "target")? != c.address.device_id)
+                                || ((control || call)
+                                    && field(&q, "target")? != c.address.device_id)
                             {
                                 continue;
                             }
@@ -480,8 +482,9 @@ impl RatchetVault {
                 let peer = serde_json::to_string(&sender.address).ok()?;
                 let room_id = |sid: &str| format!("{chat}/{}/{peer}/{sid}", h.epoch);
                 let control = q["class"] == "key-control";
+                let call = q["class"] == "call-key";
                 let is_key = q["class"] == "room-key" || control;
-                if control
+                if (control || call)
                     && (!matches!(&e.payload,Payload::Olm(p) if p.len()==1)
                         || sender.expires_at <= now
                         || d.cert.expires_at <= now)
@@ -524,7 +527,13 @@ impl RatchetVault {
                             context(
                                 &e,
                                 Some(me.clone()),
-                                if is_key { "room-key" } else { "chat" },
+                                if call {
+                                    "call-key"
+                                } else if is_key {
+                                    "room-key"
+                                } else {
+                                    "chat"
+                                },
                             ),
                         )
                     }
