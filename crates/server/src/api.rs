@@ -13754,6 +13754,15 @@ async fn ws_session(
                                     }
                                 }
                             }
+                            Ok(ClientEvent::RatchetEphemeral{packet})=>{
+                                static LIMIT:std::sync::OnceLock<crate::auth::RateLimiter>=std::sync::OnceLock::new();
+                                if !state.config.e2ee_ratchet_enabled || packet.len()>8192 || LIMIT.get_or_init(||crate::auth::RateLimiter::new(60,60)).hit(&device_id,now_ms()).is_some(){continue;}
+                                let Ok(messeger_shared::ratchet::WireEnvelope::Ratchet(e))=messeger_shared::ratchet::WireEnvelope::parse(&packet) else {continue};
+                                if state.db.allow_ephemeral(&user.id,&device_id,&e).unwrap_or(false){
+                                    let members=state.db.chat_member_ids(&e.chat_id).unwrap_or_default();
+                                    state.hub.broadcast_except(&members,Some(&user.id),&ServerEvent::RatchetEphemeral{packet,user_id:user.id.clone()});
+                                }
+                            }
                             Ok(ClientEvent::Typing { chat_id, is_typing }) => {
                                 if !matches!(state.db.chat_crypto_mode(&chat_id),Ok(Some(mode)) if mode=="legacy") {continue;}
                                 touch_presence(&state, &user.id);

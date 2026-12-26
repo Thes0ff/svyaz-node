@@ -11,6 +11,7 @@ use messeger_shared::{
     UserSearchResult, SESSION_TTL_MS, SYNC_BUNDLE_TTL_MS,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+type CryptoEventRow = (i64, String, String, i64, String, String, i64);
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -4408,6 +4409,10 @@ impl Db {
         chat: &str,
         now: u64,
     ) -> DbResult<Vec<(messeger_shared::ratchet::DeviceCertificate, String)>> {
+        let blocked:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM blocked_users b JOIN chat_members a ON a.user_id=b.blocker_id JOIN chat_members z ON z.user_id=b.blocked_id AND a.chat_id=z.chat_id JOIN chats c ON c.id=a.chat_id WHERE c.kind='direct' AND c.id=?)",[chat],|r|r.get(0))?;
+        if blocked {
+            return Err(DbError::Invalid("blocked".into()));
+        }
         let mut stmt=tx.prepare("SELECT m.role,m.request_state,d.device_id,b.cert FROM chat_members m
             LEFT JOIN user_devices d ON d.user_id=m.user_id
             LEFT JOIN device_bundles b ON b.user_id=m.user_id AND b.device_id=d.device_id AND b.revoked_at IS NULL AND b.expires_at>?2
@@ -4429,6 +4434,26 @@ impl Db {
             roster.push((cert, row.get(0)?));
         }
         Ok(roster)
+    }
+
+    pub(crate) fn allow_ephemeral(
+        &self,
+        user: &str,
+        device: &str,
+        e: &messeger_shared::ratchet::RatchetEnvelope,
+    ) -> DbResult<bool> {
+        let conn = self.conn();
+        let active:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM chats c JOIN crypto_commits k ON k.commit_hash=c.crypto_commit_hash AND k.chat_id=c.id AND k.epoch=c.key_epoch JOIN chat_members m ON m.chat_id=c.id JOIN user_devices d ON d.user_id=m.user_id WHERE c.id=? AND k.epoch=? AND m.user_id=? AND d.device_id=? AND json_extract(k.commit_blob,'$.roster_hash')=?)",params![e.chat_id,e.epoch as i64,user,device,e.roster_hash],|r|r.get(0))?;
+        if !active {
+            return Ok(false);
+        }
+        let roster = Self::checked_roster(&conn, &e.chat_id, now_ms() as u64)?;
+        Ok(e.suite == "megolm1"
+            && e.sender_device == device
+            && roster.iter().any(|(c, _)| {
+                c.address.device_id == device && c.address.generation == e.generation
+            })
+            && messeger_shared::ratchet::commit::roster_hash(&roster) == e.roster_hash)
     }
 
     /// Append an opaque protected event, allocating a durable per-chat cursor.
@@ -4540,7 +4565,7 @@ impl Db {
         chat_id: &str,
         after_seq: i64,
         limit: i64,
-    ) -> DbResult<Vec<(i64, String, String, i64, String, String, i64)>> {
+    ) -> DbResult<Vec<CryptoEventRow>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT seq,event_id,sender,epoch,class,packet,created_at FROM crypto_events WHERE chat_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",

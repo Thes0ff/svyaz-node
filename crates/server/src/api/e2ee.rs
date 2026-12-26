@@ -328,6 +328,17 @@ async fn submit_event(
         &request.packet,
         messeger_shared::now_ms().max(0) as u64,
     )?;
+    if created {
+        let members = state.db.chat_member_ids(&chat_id)?;
+        state
+            .hub
+            .broadcast_except(&members, None, &ServerEvent::RatchetWake);
+        if !matches!(request.class.as_str(), "room-key" | "feedback") {
+            for member in members.into_iter().filter(|id| id != &user.id) {
+                push_web_offline(&state, &member, "message", &chat_id);
+            }
+        }
+    }
     Ok(Json(
         serde_json::json!({"seq":seq,"event_id":request.event_id,"created":created}),
     ))

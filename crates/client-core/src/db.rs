@@ -332,6 +332,8 @@ type SearchMeta = (String, String, String, i64, Option<String>, Option<String>);
 pub const CAS_SAVED_BYTES_KEY: &str = "cas_saved_bytes";
 
 pub struct ClientDb {
+    pub(crate) ratchet: Mutex<std::sync::Weak<crate::engine::ratchet::Vault>>,
+    pub(crate) ratchet_sync: tokio::sync::Notify,
     profile: Option<Arc<ClientDb>>,
     conn: Mutex<Connection>,
     path: PathBuf,
@@ -372,6 +374,8 @@ impl ClientDb {
         conn.pragma_update(None, "mmap_size", 201_326_592)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut db = Self {
+            ratchet: Mutex::default(),
+            ratchet_sync: tokio::sync::Notify::new(),
             profile: None,
             conn: Mutex::new(conn),
             path: path.clone(),
@@ -851,6 +855,8 @@ impl ClientDb {
     }
 
     pub(crate) fn invalidate_ratchet(&self) -> ClientDbResult<()> {
+        *self.ratchet.lock().unwrap_or_else(|p| p.into_inner()) = std::sync::Weak::new();
+        self.ratchet_sync.notify_waiters();
         self.conn()
             .execute("UPDATE crypto_vault SET fence=''", [])?;
         Ok(())

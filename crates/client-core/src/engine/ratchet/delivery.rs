@@ -261,7 +261,7 @@ impl State<'_> {
                     _,
                 ) => {
                     ensure!(self.group_chat(chat)?, "unexpected group event");
-                    Some(self.open_room(&e, sender, session_id, ciphertext)?)
+                    Some(self.open_room(&e, sender, session_id, ciphertext, false)?)
                 }
             };
             if let Some(body) = body {
@@ -287,7 +287,7 @@ impl Vault {
         let (base, token, h) = engine.session_parts()?;
         let key = engine.verified_key().await?;
         let caps =
-            directory::fetch_capabilities(&engine.http, &base, &self.address.node_id, &key, now())
+            directory::fetch_capabilities(&engine.http, &base, &self.address.node_id, &key)
                 .await?;
         self.remember_node(&h.db, &key, &caps)?;
         ensure!(caps.supports_ratchet(false), "Узел не поддерживает E2EE v3");
@@ -297,17 +297,7 @@ impl Vault {
                 && root.identity_id() == self.address.identity_id,
             "wrong device"
         );
-        directory::publish_account(
-            self,
-            &h.db,
-            &engine.http,
-            &base,
-            &token,
-            &root,
-            self.address.clone(),
-            now(),
-        )
-        .await?;
+        directory::publish_account(self, &h.db, &engine.http, &base, &token, &root, now()).await?;
         self.write(&h.db, |s| {
             s.get("directory", "local-certificate")?
                 .context("missing certificate")
@@ -352,7 +342,6 @@ impl Vault {
                 &token,
                 &root,
                 cert.clone(),
-                cert.address.clone(),
                 &request,
                 now(),
             )
@@ -376,7 +365,7 @@ impl Vault {
         }
         let group = self.write(&engine.db(), |s| s.group_chat(chat))?;
         let claims = if group {
-            self.distribute(engine, chat).await?;
+            self.distribute(engine, chat, false).await?;
             HashMap::new()
         } else {
             self.claims(engine, chat).await?
@@ -388,7 +377,7 @@ impl Vault {
             ensure!(group == s.group_chat(chat)?, "chat changed");
             let class = s.event_class(chat, event)?;
             if group {
-                s.seal_room(&mut e, &body)?;
+                s.seal_room(&mut e, &body, false)?;
             } else {
                 s.fanout(&p, &mut e, "chat", &body, &claims)?;
             }

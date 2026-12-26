@@ -115,6 +115,11 @@ async fn ratchet_end_to_end() -> Result<()> {
     b.flush(bob, &chat).await?;
     v.sync(alice, &chat).await?;
     assert_eq!(v.event(&alice.db(), &reply)?.unwrap().data, "reply");
+    let packet = v.typing_packet(alice, &chat, true).await?;
+    b.sync(bob, &chat).await?;
+    assert!(!packet.contains("typing"));
+    assert_eq!(b.open_typing(&bob.db(), &packet)?, (chat.clone(), true));
+    assert!(b.open_typing(&bob.db(), &packet).is_err());
     for (revision, (kind, data)) in [
         ("edit", "replacement"),
         ("reaction.set", "🔥"),

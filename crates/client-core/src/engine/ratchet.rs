@@ -69,6 +69,76 @@ impl ExclusiveStore for Db {
 }
 
 impl Vault {
+    /// Opt in after login/unlock. The worker holds neither the password nor a
+    /// strong reference to the engine between syncs. Dropping the vault locks it.
+    pub async fn activate(
+        self: &std::sync::Arc<Self>,
+        engine: &std::sync::Arc<super::Engine>,
+    ) -> Result<DeviceCertificate> {
+        use std::{
+            sync::{atomic::Ordering, Arc},
+            time::Duration,
+        };
+        let generation = engine.generation.load(Ordering::SeqCst);
+        let db = engine.db();
+        let cert = self.publish(engine).await?;
+        engine.check_generation(generation)?;
+        let vault = Arc::downgrade(self);
+        {
+            let mut active = db.ratchet.lock().unwrap_or_else(|p| p.into_inner());
+            if active.ptr_eq(&vault) {
+                return Ok(cert);
+            }
+            *active = vault.clone();
+        }
+        let engine = Arc::downgrade(engine);
+        tokio::spawn(async move {
+            let mut next_pool = tokio::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                {
+                    let (Some(v), Some(client)) = (vault.upgrade(), engine.upgrade()) else {
+                        break;
+                    };
+                    if client.check_generation(generation).is_err()
+                        || !db
+                            .ratchet
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .ptr_eq(&vault)
+                    {
+                        break;
+                    }
+                    let result: Result<()> = async {
+                        if tokio::time::Instant::now() >= next_pool {
+                            next_pool = tokio::time::Instant::now() + Duration::from_secs(120);
+                            v.publish(&client).await?;
+                        }
+                        let chats = v.write(&db, |s| {
+                            let mut stmt = s.tx.prepare(
+                                "SELECT id FROM crypto_state WHERE scope=? AND kind='commit'",
+                            )?;
+                            let ids = stmt.query_map([s.scope], |r| r.get::<_, String>(0))?;
+                            Ok(ids.collect::<rusqlite::Result<Vec<_>>>()?)
+                        })?;
+                        let mut failed = false;
+                        for chat in chats {
+                            client.check_generation(generation)?;
+                            failed |= v.sync(&client, &chat).await.is_err();
+                            failed |= v.flush(&client, &chat).await.is_err();
+                        }
+                        ensure!(!failed, "E2EE sync paused");
+                        Ok(())
+                    }
+                    .await;
+                    if result.is_err() && client.check_generation(generation).is_ok() {
+                        client.emit(super::EngineEvent::Warning{message:"Синхронизация E2EE v3 приостановлена. Проверьте сеть, ключи и состав чата.".into()});
+                    }
+                }
+                tokio::select! {_=db.ratchet_sync.notified()=>{},_=tokio::time::sleep_until(next_pool)=>{}}
+            }
+        });
+        Ok(cert)
+    }
     /// Run on a blocking worker. Each successful unlock fences earlier writers.
     pub fn unlock(db: &Db, profile: &str, address: DeviceAddress, password: &[u8]) -> Result<Self> {
         ensure!(

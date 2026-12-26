@@ -9587,6 +9587,7 @@ impl WsWorker {
                 authenticated = true;
                 self.set_state(ConnectionState::Connected);
                 let _ = self.events.send(EngineEvent::Connection { online: true });
+                self.db.ratchet_sync.notify_one();
                 self.spawn_catch_up();
             }
             match event {
@@ -9944,6 +9945,24 @@ impl WsWorker {
                     });
                     if let Ok(chats) = self.db.list_chats() {
                         let _ = self.events.send(EngineEvent::Chats(chats));
+                    }
+                }
+                ServerEvent::RatchetWake => self.db.ratchet_sync.notify_one(),
+                ServerEvent::RatchetEphemeral { packet, user_id } => {
+                    let active = self
+                        .db
+                        .ratchet
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .upgrade();
+                    if let Some(vault) = active {
+                        if let Ok((chat_id, is_typing)) = vault.open_typing(&self.db, &packet) {
+                            let _ = self.events.send(EngineEvent::Typing {
+                                chat_id,
+                                user_id,
+                                is_typing,
+                            });
+                        }
                     }
                 }
                 ServerEvent::Typing {

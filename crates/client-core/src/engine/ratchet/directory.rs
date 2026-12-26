@@ -266,7 +266,6 @@ pub async fn fetch_capabilities(
     base_url: &str,
     node_id: &str,
     node_public_key: &str,
-    now_ms: u64,
 ) -> Result<E2eeCapabilities> {
     let capabilities: E2eeCapabilities = http
         .get(endpoint(base_url, "/api/e2ee/capabilities"))
@@ -274,7 +273,7 @@ pub async fn fetch_capabilities(
         .await?
         .json()
         .await?;
-    verify_capabilities(node_public_key, node_id, &capabilities, now_ms)?;
+    verify_capabilities(node_public_key, node_id, &capabilities, super::now())?;
     Ok(capabilities)
 }
 
@@ -317,7 +316,6 @@ pub async fn claim_one_time_key(
     token: &str,
     root_public_key: &str,
     pinned_certificate: DeviceCertificate,
-    address: DeviceAddress,
     request_id: &str,
     now_ms: u64,
 ) -> Result<SignedPreKey> {
@@ -328,16 +326,13 @@ pub async fn claim_one_time_key(
         .post(endpoint(base_url, "/api/e2ee/claim"))
         .bearer_auth(token)
         .json(&ClaimRequest {
-            target: address.clone(),
+            target: pinned_certificate.address.clone(),
             request_id: request_id.to_owned(),
         })
         .send()
         .await?
         .json()
         .await?;
-    if pinned_certificate.address != address {
-        bail!("pinned certificate does not match claimed device address");
-    }
     let bundle = KeyBundle {
         cert: pinned_certificate,
         keys: vec![claimed.clone()],
@@ -357,9 +352,9 @@ pub async fn publish_account(
     base_url: &str,
     token: &str,
     root: &messeger_crypto::IdentityRootKey,
-    address: DeviceAddress,
     now_ms: u64,
 ) -> Result<bool> {
+    let address = vault.address().clone();
     let server_available_otks = available_one_time_keys(http, base_url, token).await?;
     let staged = vault.write(db, |state| {
         anyhow::ensure!(

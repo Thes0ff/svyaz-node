@@ -2880,6 +2880,9 @@ pub enum ClientEvent {
         chat_id: String,
         is_typing: bool,
     },
+    RatchetEphemeral {
+        packet: String,
+    },
     /// Report how far the user has read a chat. Only applied when the account
     /// keeps `read_receipts_enabled`; never carries message text.
     MarkChatRead {
@@ -3039,6 +3042,11 @@ pub enum ServerEvent {
         user_id: String,
         is_typing: bool,
     },
+    RatchetEphemeral {
+        packet: String,
+        user_id: String,
+    },
+    RatchetWake,
     /// A member advanced their read position (`✓✓` for the sender).
     ReadReceiptUpdated {
         chat_id: String,
