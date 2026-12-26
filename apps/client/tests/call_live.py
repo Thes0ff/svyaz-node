@@ -1,5 +1,6 @@
 """Run from the repo root after cargo build -p messeger-server and dev:web on 5198."""
 import os
+import shutil
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -17,7 +18,8 @@ def server():
     with tempfile.TemporaryDirectory() as profile:
         env = dict(os.environ, SVYAZ_UPNP_ENABLED='0', SVYAZ_REGISTRATION_MODE='open',
                    SVYAZ_E2EE_RATCHET='1', SFU_BIND_ADDR='127.0.0.1:0', SFU_PUBLIC_IP='127.0.0.1', TURN_ENABLED='0')
-        process = subprocess.Popen([exe, '--data-dir', profile, '--bind-host', '127.0.0.1', '--port', '5199'],
+        binary = shutil.copy(exe, profile)
+        process = subprocess.Popen([binary, '--data-dir', profile, '--bind-host', '127.0.0.1', '--port', '5199'],
                                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             yield process
@@ -29,7 +31,7 @@ def server():
 def route(r):
     response = r.fetch(url=r.request.url.replace(BASE, NODE), timeout=8000)
     if response.status >= 400:
-        print(r.request.url.split('?')[0].split('/')[-1], response.status)
+        print('HTTP', response.status)
     r.fulfill(response=response)
 
 
@@ -105,8 +107,16 @@ with server() as process, sync_playwright() as pw:
     print('VP8 decoded after rekey OK', flush=True)
     b.evaluate('ctl.leave()')
     wait(a, 'ctl.participants.length===1 && ctl.security.endsWith("1")')
+    b.evaluate('ctl.join(chat)')
+    for p in pages:
+        wait(p, 'ctl.state==="active" && ctl.participants.length===2 && ctl.security.endsWith("2")')
+    a.evaluate('async id=>{await e.kickMember(chat,id)}', b.evaluate('me.id'))
+    wait(a, 'ctl.participants.length===1 && ctl.security.endsWith("1")')
+    b.wait_for_function('ctl.state==="idle"')
+    assert b.evaluate('''async()=>e.api.post(`/api/chats/${chat}/crypto-call`, {hash:""})
+                         .then(()=>false,err=>err.status===404)''')
     a.evaluate('ctl.leave()')
-    print('Leave rekey OK')
+    print('Leave, rejoin, eviction rekey and revoked mailbox access OK')
     # A separate, explicitly accepted legacy instance is required for guests.
     legacy = a.evaluate('async id=>(await e.createGroupChat("Guest",null,[id])).id', b.evaluate('me.id'))
     a.once('dialog', lambda dialog: dialog.accept())
@@ -119,5 +129,18 @@ with server() as process, sync_playwright() as pw:
     guest.goto(BASE + '/join/' + token)
     guest.get_by_label('Имя для звонка').wait_for(timeout=7000)
     matrix(guest, 'Сервер имеет доступ')
-    print('Guest page before microphone and protected room link denial OK')
+    guest.evaluate('''async()=>{
+      window.join = () => fetch(`/api/guest/calls/${location.pathname.split('/').pop()}/join`,
+        {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({display_name:'guest'})});
+      window.session = await (await join()).json();
+      window.ice = () => fetch(`/api/guest/rooms/${session.room_id}/ice`, {headers:{Authorization:`Bearer ${session.token}`}});
+    }''')
+    assert guest.evaluate('async()=>(await ice()).ok')
+    a.evaluate('ctl.leave()')
+    a.wait_for_function('async id=>!(await e.groupCallInfo(id)).active', arg=legacy)
+    a.once('dialog', lambda dialog: dialog.accept())
+    a.evaluate('id=>ctl.join(id)', legacy)
+    wait(a, 'ctl.state==="active"')
+    assert guest.evaluate('async()=>!(await join()).ok && (await ice()).status===403')
+    print('Guest warning, protected room link denial and stale JWT/link rejection OK')
     browser.close()
