@@ -4664,6 +4664,9 @@ fn handle_group_submit(
             federation::FederationError::GroupOwnerRequired,
         ));
     }
+    if state.db.chat_crypto_mode(&payload.chat_id)?.as_deref() == Some("ratchet3") {
+        return Err(ApiError::conflict("ratchet_event_required"));
+    }
     let handle = format!("{}@{}", payload.sender_username, sender.node_id);
     let member = state.db.find_user_by_username(&handle)?.ok_or_else(|| {
         federation_api_error(federation::FederationError::NotGroupMember(
@@ -5103,6 +5106,9 @@ fn resolve_group_actor(
     node_id: &str,
     username: &str,
 ) -> Result<String, ApiError> {
+    if state.db.chat_crypto_mode(chat_id)?.as_deref() == Some("ratchet3") {
+        return Err(ApiError::conflict("ratchet_event_required"));
+    }
     if node_id == state.node.node_id() {
         let user = state
             .db
@@ -6603,6 +6609,9 @@ fn handle_incoming_dm(
     );
     let chat_id = local_federated_chat_id(state, &canonical_chat_id)?;
     let chat_existed = state.db.chat_kind(&chat_id)?.is_some();
+    if state.db.chat_crypto_mode(&chat_id)?.as_deref() == Some("ratchet3") {
+        return Err(ApiError::conflict("ratchet_event_required"));
+    }
     state
         .db
         .get_or_create_direct_chat_with_id(&chat_id, &shadow.id, &recipient.id)?;
@@ -10889,6 +10898,9 @@ async fn mark_channel_views(
 ) -> Result<Json<ChannelViewsResponse>, ApiError> {
     let me = require_user(&state, &headers)?;
     ensure_chat_member(&state, &chat_id, &me.id)?;
+    if state.db.chat_crypto_mode(&chat_id)?.as_deref() == Some("ratchet3") {
+        return Err(ApiError::conflict("ratchet_event_required"));
+    }
     let Some((is_channel, _, _)) = state.db.chat_channel_flags(&chat_id)? else {
         return Err(ApiError::not_found("chat not found"));
     };
@@ -11682,6 +11694,9 @@ async fn edit_message(
     if !state.db.is_member(&existing.chat_id, &me.id)? {
         return Err(ApiError::not_found("сообщение не найдено"));
     }
+    if state.db.chat_crypto_mode(&existing.chat_id)?.as_deref() == Some("ratchet3") {
+        return Err(ApiError::conflict("ratchet_event_required"));
+    }
     if existing.kind != MessageKind::Text || existing.deleted {
         return Err(ApiError::bad_request("это сообщение нельзя редактировать"));
     }
@@ -11786,6 +11801,9 @@ async fn delete_message(
     if !state.db.is_member(&existing.chat_id, &me.id)? {
         return Err(ApiError::not_found("сообщение не найдено"));
     }
+    if state.db.chat_crypto_mode(&existing.chat_id)?.as_deref() == Some("ratchet3") {
+        return Err(ApiError::conflict("ratchet_event_required"));
+    }
     let kind = state
         .db
         .chat_kind(&existing.chat_id)?
@@ -11872,6 +11890,9 @@ async fn toggle_reaction(
         .ok_or_else(|| ApiError::not_found("сообщение не найдено"))?;
     if !state.db.is_member(&existing.chat_id, &me.id)? {
         return Err(ApiError::not_found("сообщение не найдено"));
+    }
+    if state.db.chat_crypto_mode(&existing.chat_id)?.as_deref() == Some("ratchet3") {
+        return Err(ApiError::conflict("ratchet_event_required"));
     }
     if existing.deleted {
         return Err(ApiError::bad_request("сообщение удалено"));
@@ -12127,6 +12148,9 @@ async fn send_text(
     let (me, session_id) = require_auth(&state, &headers)?;
     if !state.db.is_member(&req.chat_id, &me.id)? {
         return Err(ApiError::not_found("chat not found"));
+    }
+    if state.db.chat_crypto_mode(&req.chat_id)?.as_deref() == Some("ratchet3") {
+        return Err(ApiError::conflict("ratchet_event_required"));
     }
     // A pending message request carries exactly one introduction and nothing
     // else; the recipient may not answer before accepting.
@@ -13731,6 +13755,7 @@ async fn ws_session(
                                 }
                             }
                             Ok(ClientEvent::Typing { chat_id, is_typing }) => {
+                                if !matches!(state.db.chat_crypto_mode(&chat_id),Ok(Some(mode)) if mode=="legacy") {continue;}
                                 touch_presence(&state, &user.id);
                                 if state.db.is_member(&chat_id, &user.id).unwrap_or(false) {
                                     let members = state
@@ -13749,6 +13774,7 @@ async fn ws_session(
                                 }
                             }
                             Ok(ClientEvent::MarkChatRead { chat_id, last_read_seq }) => {
+                                if !matches!(state.db.chat_crypto_mode(&chat_id),Ok(Some(mode)) if mode=="legacy") {continue;}
                                 if last_read_seq > 0
                                     && state.db.is_member(&chat_id, &user.id).unwrap_or(false)
                                     && state.db.read_receipts_enabled(&user.id).unwrap_or(false)
@@ -14296,6 +14322,7 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
         federation_allow_private_net: false,
         federation_outbox_retry_base_ms: 100,
         federation_outbox_max_attempts: 5,
+        e2ee_ratchet_enabled: false,
         // Media persistence is on in tests; suites that exercise eviction
         // override the mode through `node_settings`.
         media_retention: crate::relay::RetentionPolicy {

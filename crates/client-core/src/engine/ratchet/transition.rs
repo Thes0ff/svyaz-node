@@ -1,0 +1,255 @@
+use super::*;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use messeger_shared::ratchet::{commit, E2eeCapabilities};
+use serde::Deserialize;
+use std::collections::HashSet;
+use vodozemac::{Ed25519PublicKey, Ed25519Signature};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Proposal {
+    pub chat_id: String,
+    pub epoch: u64,
+    pub cutover: u64,
+    pub previous_commit_hash: Option<String>,
+    pub roster: Vec<(DeviceCertificate, String)>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Approval {
+    #[serde(flatten)]
+    address: DeviceAddress,
+    signature: String,
+}
+
+impl Proposal {
+    pub fn new(
+        chat: &str,
+        epoch: u64,
+        cutover: u64,
+        previous_commit_hash: Option<String>,
+        roster: Vec<(DeviceCertificate, String)>,
+    ) -> Self {
+        Self {
+            chat_id: chat.into(),
+            epoch,
+            cutover,
+            previous_commit_hash,
+            roster,
+        }
+    }
+    pub fn hash(&self) -> String {
+        commit::roster_hash(&self.roster)
+    }
+    fn bytes(&self) -> Vec<u8> {
+        commit::signing_payload(
+            &self.chat_id,
+            &self.hash(),
+            self.previous_commit_hash.as_deref().unwrap_or(""),
+            self.epoch,
+            self.cutover,
+        )
+    }
+    fn verify(&self, approvals: &[Approval]) -> Result<String> {
+        let mut seen = HashSet::new();
+        let bytes = self.bytes();
+        ensure!(
+            approvals.len() == self.roster.len(),
+            "Не все устройства подтвердили переход"
+        );
+        for a in approvals {
+            ensure!(seen.insert(&a.address), "duplicate approval");
+            let (cert, _) = self
+                .roster
+                .iter()
+                .find(|(c, _)| c.address == a.address)
+                .context("unexpected approval")?;
+            Ed25519PublicKey::from_base64(&cert.ed25519)?
+                .verify(&bytes, &Ed25519Signature::from_base64(&a.signature)?)?;
+        }
+        Ok(serde_json::to_string(
+            &serde_json::json!({"v":1,"chat_id":self.chat_id,"epoch":self.epoch,"cutover":self.cutover,"roster_hash":self.hash(),"previous_commit_hash":self.previous_commit_hash,"approvals":approvals}),
+        )?)
+    }
+}
+
+impl State<'_> {
+    pub(super) fn pins(&self) -> Result<directory::DirectoryPins> {
+        Ok(self.get("directory", "tofu")?.unwrap_or_default())
+    }
+    fn supports(&self, roster: &[(DeviceCertificate, String)]) -> Result<bool> {
+        let mut nodes = HashSet::new();
+        let pins = self.pins()?;
+        for (c, _) in roster {
+            if !["prekeys1", "ratchet3"]
+                .iter()
+                .all(|flag| c.capabilities.iter().any(|x| x == flag))
+            {
+                return Ok(false);
+            }
+            ensure!(
+                pins.devices.values().any(|d| d.certificate == *c)
+                    && !pins.revoked.contains(&c.address),
+                "Устройство не подтверждено или отозвано"
+            );
+            ensure!(c.expires_at > now(), "Сертификат устройства истёк");
+            nodes.insert(&c.address.node_id);
+        }
+        let federated = nodes.len() > 1;
+        for node in nodes {
+            let (key, caps): (String, E2eeCapabilities) = self
+                .get("caps", node)?
+                .context("Нет подписанных возможностей узла")?;
+            directory::verify_capabilities(&key, node, &caps, now())?;
+            if !caps.supports_ratchet(federated) {
+                return Ok(false);
+            }
+        }
+        Ok(!roster.is_empty())
+    }
+    fn check(&self, p: &Proposal) -> Result<()> {
+        ensure!(
+            (2..=256).contains(&p.roster.len())
+                && p.epoch > 0
+                && p.epoch <= i64::MAX as u64
+                && p.cutover <= i64::MAX as u64,
+            "invalid transition"
+        );
+        let mut devices = HashSet::new();
+        ensure!(
+            p.roster
+                .iter()
+                .all(|(c, _)| devices.insert(&c.address.device_id)),
+            "ambiguous device"
+        );
+        let account = self.account()?;
+        ensure!(
+            p.roster.iter().any(|(c, _)| c.address == *self.address
+                && c.ed25519 == account.ed25519_key().to_base64()
+                && c.curve25519 == account.curve25519_key().to_base64()),
+            "missing own device"
+        );
+        ensure!(
+            self.supports(&p.roster)?,
+            "Нужна поддержка E2EE v3 всеми устройствами и узлами"
+        );
+        let prior: Option<(i64, String, i64)> = self
+            .tx
+            .query_row(
+                "SELECT epoch,hash,cutover FROM crypto_floor WHERE chat=?",
+                [&p.chat_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        ensure!(
+            prior.as_ref().map(|x| &x.1) == p.previous_commit_hash.as_ref()
+                && prior
+                    .is_none_or(|(e, _, cursor)| p.epoch > e as u64 && p.cutover >= cursor as u64),
+            "Цепочка переходов E2EE изменилась"
+        );
+        let pending:bool=self.tx.query_row("SELECT EXISTS(SELECT 1 FROM messages m WHERE m.chat_id=?1 AND (EXISTS (SELECT 1 FROM lan_outbox l WHERE l.message_id=m.id) OR EXISTS(SELECT 1 FROM outbox o WHERE o.id=m.id)) UNION ALL SELECT 1 FROM pending_uploads WHERE chat_id=?1)",[&p.chat_id],|r|r.get(0))?;
+        ensure!(!pending, "Дождитесь отправки старой очереди");
+        Ok(())
+    }
+    pub(super) fn current(&self, chat: &str) -> Result<Proposal> {
+        let (p, hash): (Proposal, String) = self
+            .get("commit", chat)?
+            .context("Нет подтверждённого перехода E2EE v3")?;
+        let valid: bool = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM crypto_floor WHERE chat=? AND epoch=? AND hash=?)",
+            params![chat, p.epoch as i64, hash],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            valid && self.supports(&p.roster)?,
+            "Отправка остановлена: требуется повторная проверка E2EE v3"
+        );
+        Ok(p)
+    }
+}
+
+impl Vault {
+    pub fn remember_node(&self, db: &Db, pinned_key: &str, caps: &E2eeCapabilities) -> Result<()> {
+        directory::verify_capabilities(pinned_key, &caps.node_id, caps, now())?;
+        self.write(db, |s| {
+            if let Some((old, seen)) = s.get::<(String, E2eeCapabilities)>("caps", &caps.node_id)? {
+                ensure!(
+                    old == pinned_key && caps.issued_at >= seen.issued_at,
+                    "Смена ключа или откат возможностей узла"
+                );
+            }
+            s.put("caps", &caps.node_id, &(pinned_key, caps))
+        })
+    }
+    pub fn supported(
+        &self,
+        db: &Db,
+        chat: &str,
+        roster: &[(DeviceCertificate, String)],
+    ) -> Result<bool> {
+        let ok = self.write(db, |s| s.supports(roster))?;
+        if !ok {
+            db.ensure_legacy(chat)?;
+        }
+        Ok(ok)
+    }
+    pub fn approve(&self, db: &Db, p: &Proposal) -> Result<Approval> {
+        self.write(db, |s| {
+            s.check(p)?;
+            let id = serde_json::to_string(&(&p.chat_id, p.epoch))?;
+            let bytes = p.bytes();
+            if let Some(prior) = s.get::<Vec<u8>>("approval", &id)? {
+                ensure!(prior == bytes, "conflicting transition");
+            }
+            s.put("approval", &id, &bytes)?;
+            Ok(Approval {
+                address: self.address.clone(),
+                signature: s.account()?.sign(bytes).to_base64(),
+            })
+        })
+    }
+    /// Verify all signatures before posting. Pin the floor before HTTP so a lost
+    /// response cannot accidentally re-enable legacy delivery on this device.
+    pub async fn commit(
+        &self,
+        engine: &super::super::Engine,
+        p: &Proposal,
+        approvals: &[Approval],
+    ) -> Result<String> {
+        let (base, token, h) = engine.session_parts()?;
+        let blob = p.verify(approvals)?;
+        let hash = URL_SAFE_NO_PAD.encode(blake3::hash(blob.as_bytes()).as_bytes());
+        let chat = &p.chat_id;
+        self.write(&h.db,|s|{
+            let same:bool=s.tx.query_row("SELECT EXISTS(SELECT 1 FROM crypto_floor WHERE chat=? AND hash=?)",params![chat,hash],|r|r.get(0))?;
+            if !same {
+                s.check(p)?;
+                s.tx.execute("INSERT OR REPLACE INTO crypto_floor VALUES(?,?,?,?)",params![chat,p.epoch as i64,hash,p.cutover as i64])?;
+                s.tx.execute("UPDATE chats SET crypto_mode='ratchet3',crypto_commit_hash=?,crypto_cutover=? WHERE id=?",params![hash,p.cutover as i64,chat])?;
+                s.tx.execute("UPDATE crypto_outbox SET status='quarantined' WHERE chat=? AND epoch<>? AND status='pending'",params![chat,p.epoch as i64])?;
+            }
+            s.put("pending-commit",chat,&blob)
+        })?;
+        let response = engine
+            .http
+            .post(format!("{base}/api/chats/{chat}/crypto-commit"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"epoch":p.epoch,"cutover":p.cutover,"commit_blob":blob}))
+            .send()
+            .await?;
+        let ack: serde_json::Value = directory::require_success(response).await?;
+        ensure!(
+            ack["commit_hash"] == hash && ack["mode"] == "ratchet3" && ack["epoch"] == p.epoch,
+            "commit not confirmed"
+        );
+        self.write(&h.db, |s| {
+            ensure!(
+                s.get::<String>("pending-commit", chat)?.as_ref() == Some(&blob),
+                "superseded commit"
+            );
+            s.put("commit", chat, &(p, &hash))?;
+            s.put("epoch", &serde_json::to_string(&(chat, p.epoch))?, p)?;
+            s.remove("pending-commit", chat)
+        })?;
+        Ok(hash)
+    }
+}

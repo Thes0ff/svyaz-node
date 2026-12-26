@@ -162,6 +162,9 @@ pub struct ServerConfig {
     pub federation_outbox_retry_base_ms: u64,
     /// Attempts before a queued event is marked `dead`.
     pub federation_outbox_max_attempts: i64,
+    /// Opt-in server-side ratchet delivery and downgrade guards
+    /// (`SVYAZ_E2EE_RATCHET=1`). Off until PR 5/6 integration is enabled.
+    pub e2ee_ratchet_enabled: bool,
     /// Stage 2C: publish this node's discoverable accounts to the cross-node
     /// nickname directory (`SVYAZ_DIRECTORY_PUBLIC`, default off). The runtime
     /// value lives in `node_settings` and can be toggled by an administrator.
@@ -248,6 +251,7 @@ impl Default for ServerConfig {
             federation_allow_private_net: false,
             federation_outbox_retry_base_ms: 5_000,
             federation_outbox_max_attempts: 20,
+            e2ee_ratchet_enabled: false,
             directory_public: false,
             directory_sync_interval_secs: 3_600,
             directory_ttl_secs: 24 * 60 * 60,
@@ -302,6 +306,7 @@ impl ServerConfig {
             }
         }
         cfg.upnp_enabled = env_flag("SVYAZ_UPNP_ENABLED");
+        cfg.e2ee_ratchet_enabled = env_flag("SVYAZ_E2EE_RATCHET");
         cfg.bridge.bridge_enabled = env_flag("SVYAZ_BRIDGE_ENABLED");
         cfg.bridge.bridge_mode =
             std::env::var("SVYAZ_BRIDGE_MODE").unwrap_or_else(|_| "allowlist".into());

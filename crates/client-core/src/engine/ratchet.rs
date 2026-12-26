@@ -12,6 +12,23 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
 pub mod directory;
+mod transition;
+use messeger_crypto::ratchet::Account;
+use messeger_shared::ratchet::{DeviceCertificate, KeyBundle};
+pub use transition::{Approval, Proposal};
+
+fn now() -> u64 {
+    messeger_shared::now_ms().max(0) as u64
+}
+
+impl State<'_> {
+    fn account(&self) -> Result<Account> {
+        Ok(Account::from_pickle(
+            self.get("account", "self")?
+                .context("Сначала опубликуйте ключи устройства")?,
+        ))
+    }
+}
 
 pub struct Vault {
     scope: String,
@@ -194,8 +211,26 @@ impl State<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn ratchet_refuses_incomplete_commit_and_capability_loss() -> Result<()> {
+        let db = Db::profile(std::path::Path::new(":memory:"))?;
+        let address = DeviceAddress {
+            node_id: "node".into(),
+            identity_id: "identity".into(),
+            device_id: "device".into(),
+            generation: 1,
+        };
+        let vault = Vault::unlock(&db, "profile", address, b"local secret")?;
+        let proposal = Proposal::new("chat", 1, 0, None, vec![]);
+        assert!(vault.approve(&db, &proposal).is_err());
+        assert!(!vault.supported(&db, "chat", &[])?);
+        db.conn()
+            .execute("INSERT INTO crypto_floor VALUES('chat',1,'commit',0)", [])?;
+        assert!(vault.supported(&db, "chat", &[]).is_err());
+        Ok(())
+    }
+    #[test]
     fn ratchet_floor_blocks_ble_and_lan_even_after_chat_eviction() -> Result<()> {
-        let db = Db::open(":memory:")?;
+        let db = Db::profile(std::path::Path::new(":memory:"))?;
         db.conn()
             .execute("INSERT INTO chats(id,title) VALUES('dm','DM')", [])?;
         db.ensure_legacy("dm")?;

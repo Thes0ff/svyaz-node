@@ -970,6 +970,51 @@ impl Db {
         )?;
         ensure_column(&conn, "device_otk", "claimed_at", "INTEGER")?;
         ensure_column(&conn, "device_bundles", "session_id", "TEXT")?;
+        ensure_column(
+            &conn,
+            "chats",
+            "crypto_mode",
+            "TEXT NOT NULL DEFAULT 'legacy'",
+        )?;
+        ensure_column(&conn, "chats", "crypto_commit_hash", "TEXT")?;
+        ensure_column(&conn, "chats", "crypto_cutover", "INTEGER")?;
+        // Stage 3B PR5: durable ratchet transition and opaque event journal.
+        // The format stays server-local so old clients need no DTO migration.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS crypto_commits (
+                 chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                 epoch INTEGER NOT NULL,
+                 commit_blob TEXT NOT NULL,
+                 cutover INTEGER NOT NULL,
+                 commit_hash TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY(chat_id, epoch)
+             );
+             CREATE TABLE IF NOT EXISTS crypto_events (
+                 chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                 seq INTEGER NOT NULL,
+                 event_id TEXT NOT NULL,
+                 sender TEXT NOT NULL,
+                 epoch INTEGER NOT NULL,
+                 class TEXT NOT NULL,
+                 packet TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY(chat_id, seq),
+                 UNIQUE(chat_id, event_id)
+             );
+             CREATE TRIGGER IF NOT EXISTS crypto_reject_legacy BEFORE INSERT ON messages
+             WHEN NEW.kind <> 'system' AND EXISTS (SELECT 1 FROM chats WHERE id=NEW.chat_id AND crypto_mode='ratchet3')
+             BEGIN SELECT RAISE(ABORT,'ratchet_event_required'); END;
+             CREATE TABLE IF NOT EXISTS device_mailbox (
+                 recipient TEXT NOT NULL,
+                 generation INTEGER NOT NULL,
+                 event_id TEXT NOT NULL,
+                 packet TEXT NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY(recipient, generation, event_id)
+             );",
+        )?;
         // New-column indexes are created only after the additive migration.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_device_otk_available
@@ -4297,6 +4342,285 @@ impl Db {
         Ok((changed == 1).then_some((key_id, public, sig, expires_at)))
     }
 
+    /// Persist the irreversible per-chat mode boundary. Replays are accepted
+    /// only when the exact commit bytes and boundary already exist.
+    pub(crate) fn commit_ratchet_mode(
+        &self,
+        chat_id: &str,
+        epoch: u64,
+        commit_blob: &str,
+        cutover: u64,
+        commit_hash: &str,
+        now: u64,
+    ) -> DbResult<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, i64, String)> = tx.query_row(
+            "SELECT commit_blob,cutover,commit_hash FROM crypto_commits WHERE chat_id=?1 AND epoch=?2",
+            params![chat_id, epoch as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional()?;
+        if let Some((blob, old_cutover, hash)) = existing {
+            if blob != commit_blob || old_cutover != cutover as i64 || hash != commit_hash {
+                return Err(DbError::Invalid("crypto_commit_conflict".into()));
+            }
+            tx.commit()?;
+            return Ok(false);
+        }
+        let state: Option<(String, Option<String>, Option<i64>)> = tx
+            .query_row(
+                "SELECT crypto_mode,crypto_commit_hash,crypto_cutover FROM chats WHERE id=?1",
+                params![chat_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((mode, prior_hash, prior_cutover)) = state else {
+            return Err(DbError::NotFound(chat_id.into()));
+        };
+        let blob: serde_json::Value = serde_json::from_str(commit_blob)
+            .map_err(|_| DbError::Invalid("invalid_crypto_commit".into()))?;
+        let (current,barrier,last):(i64,i64,i64)=tx.query_row("SELECT COALESCE((SELECT MAX(epoch) FROM crypto_commits WHERE chat_id=?1),0),key_epoch,MAX(COALESCE((SELECT MAX(seq) FROM messages WHERE chat_id=?1),0),COALESCE((SELECT MAX(seq) FROM crypto_events WHERE chat_id=?1),0)) FROM chats WHERE id=?1 AND is_official=0",[chat_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let roster = Self::checked_roster(&tx, chat_id, now)?;
+        if (mode == "legacy") != (prior_hash.is_none() && prior_cutover.is_none())
+            || blob["previous_commit_hash"].as_str() != prior_hash.as_deref()
+            || blob["roster_hash"] != messeger_shared::ratchet::commit::roster_hash(&roster)
+            || epoch as i64 <= current
+            || (epoch as i64) < barrier
+            || cutover as i64 != last
+        {
+            return Err(DbError::Invalid("invalid_crypto_transition".into()));
+        }
+        tx.execute(
+            "INSERT INTO crypto_commits(chat_id,epoch,commit_blob,cutover,commit_hash,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![chat_id, epoch as i64, commit_blob, cutover as i64, commit_hash, now as i64],
+        )?;
+        tx.execute(
+            "UPDATE chats SET crypto_mode='ratchet3',crypto_commit_hash=?2,crypto_cutover=?3,key_epoch=?4 WHERE id=?1",
+            params![chat_id, commit_hash, cutover as i64,epoch as i64],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Re-read membership and device generations under the same write lock as submit/commit.
+    fn checked_roster(
+        tx: &Connection,
+        chat: &str,
+        now: u64,
+    ) -> DbResult<Vec<(messeger_shared::ratchet::DeviceCertificate, String)>> {
+        let mut stmt=tx.prepare("SELECT m.role,m.request_state,d.device_id,b.cert FROM chat_members m
+            LEFT JOIN user_devices d ON d.user_id=m.user_id
+            LEFT JOIN device_bundles b ON b.user_id=m.user_id AND b.device_id=d.device_id AND b.revoked_at IS NULL AND b.expires_at>?2
+            AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=b.session_id AND s.device_id=d.device_id AND s.user_id=m.user_id AND (s.expires_at IS NULL OR s.expires_at>?2))
+            WHERE m.chat_id=?1 LIMIT 257")?;
+        let mut rows = stmt.query(params![chat, now as i64])?;
+        let mut roster = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: Option<String> = row.get(3)?;
+            let cert: messeger_shared::ratchet::DeviceCertificate = raw
+                .and_then(|v| serde_json::from_str(&v).ok())
+                .ok_or_else(|| DbError::Invalid("device_bundle_missing".into()))?;
+            if row.get::<_, String>(1)? != "none"
+                || cert.address.device_id != row.get::<_, String>(2)?
+                || roster.len() >= 256
+            {
+                return Err(DbError::Invalid("invalid_crypto_roster".into()));
+            }
+            roster.push((cert, row.get(0)?));
+        }
+        Ok(roster)
+    }
+
+    /// Append an opaque protected event, allocating a durable per-chat cursor.
+    /// Returns the original sequence for an identical retry.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_crypto_event(
+        &self,
+        chat_id: &str,
+        event_id: &str,
+        sender: &str,
+        epoch: u64,
+        class: &str,
+        packet: &str,
+        now: u64,
+    ) -> DbResult<(i64, bool)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT crypto_mode,crypto_cutover FROM chats WHERE id=?1",
+                params![chat_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((mode, cutover)) = state else {
+            return Err(DbError::NotFound(chat_id.into()));
+        };
+        if mode != "ratchet3" || cutover.is_none() {
+            return Err(DbError::Invalid("crypto_mode_not_committed".into()));
+        }
+        let previous: Option<(i64, String, i64, String, String)> = tx.query_row(
+            "SELECT seq,packet,epoch,class,sender FROM crypto_events WHERE chat_id=?1 AND event_id=?2",
+            params![chat_id, event_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        ).optional()?;
+        if let Some((seq, old_packet, old_epoch, old_class, old_sender)) = previous {
+            if old_packet != packet
+                || old_epoch != epoch as i64
+                || old_class != class
+                || old_sender != sender
+            {
+                return Err(DbError::Invalid("crypto_event_conflict".into()));
+            }
+            tx.commit()?;
+            return Ok((seq, false));
+        }
+        let (user, device) = sender
+            .split_once('/')
+            .ok_or_else(|| DbError::Invalid("invalid_sender".into()))?;
+        let (hash,kind,channel,comments,role):(String,String,bool,bool,String)=tx.query_row("SELECT json_extract(k.commit_blob,'$.roster_hash'),c.kind,c.is_channel,c.comments_enabled,m.role FROM chats c JOIN crypto_commits k ON k.chat_id=c.id AND k.commit_hash=c.crypto_commit_hash AND k.epoch=c.key_epoch JOIN chat_members m ON m.chat_id=c.id JOIN user_devices d ON d.user_id=m.user_id WHERE c.id=?1 AND k.epoch=?2 AND m.user_id=?3 AND d.device_id=?4",params![chat_id,epoch as i64,user,device],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or_else(||DbError::Invalid("stale_crypto_epoch".into()))?;
+        let roster = Self::checked_roster(&tx, chat_id, now)?;
+        let envelope: messeger_shared::ratchet::RatchetEnvelope = serde_json::from_str(packet)
+            .map_err(|_| DbError::Invalid("invalid_crypto_packet".into()))?;
+        let olm = matches!(envelope.payload, messeger_shared::ratchet::Payload::Olm(_));
+        if hash != messeger_shared::ratchet::commit::roster_hash(&roster)
+            || olm != (kind == "direct" || class == "room-key")
+            || (channel
+                && !matches!(
+                    (class, role.as_str()),
+                    ("publish", "admin") | ("room-key" | "feedback", _)
+                )
+                && !(class == "comment" && comments))
+            || (!channel && matches!(class, "publish" | "comment"))
+        {
+            return Err(DbError::Invalid("crypto_roster_or_class_mismatch".into()));
+        }
+        let source = &roster
+            .iter()
+            .find(|(c, _)| c.address.device_id == device)
+            .ok_or_else(|| DbError::Invalid("invalid_sender".into()))?
+            .0
+            .address;
+        let recipients = roster
+            .iter()
+            .filter(|(c, _)| &c.address != source)
+            .map(|(c, _)| c.address.clone())
+            .collect::<Vec<_>>();
+        crate::federation::ratchet_routes(
+            &envelope,
+            &crate::federation::RatchetRoute {
+                local_node: &source.node_id,
+                chat_id,
+                event_id,
+                sender_device: device,
+                generation: source.generation,
+                epoch,
+                roster_hash: &hash,
+                recipients: &recipients,
+                peers: &[],
+            },
+            now,
+        )
+        .map_err(|_| DbError::Invalid("invalid_crypto_route".into()))?;
+        let seq: i64 = tx.query_row(
+            "SELECT MAX(COALESCE((SELECT MAX(seq) FROM messages WHERE chat_id=?1),0),COALESCE((SELECT MAX(seq) FROM crypto_events WHERE chat_id=?1),0))+1",
+            params![chat_id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO crypto_events(chat_id,seq,event_id,sender,epoch,class,packet,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![chat_id, seq, event_id, sender, epoch as i64, class, packet, now as i64],
+        )?;
+        tx.commit()?;
+        Ok((seq, true))
+    }
+
+    pub(crate) fn crypto_events_after(
+        &self,
+        chat_id: &str,
+        after_seq: i64,
+        limit: i64,
+    ) -> DbResult<Vec<(i64, String, String, i64, String, String, i64)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT seq,event_id,sender,epoch,class,packet,created_at FROM crypto_events WHERE chat_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![chat_id, after_seq, limit], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn chat_crypto_mode(&self, chat_id: &str) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT crypto_mode FROM chats WHERE id=?1",
+                params![chat_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn active_ratchet_certificates(
+        &self,
+        user_id: &str,
+        now: u64,
+    ) -> DbResult<Vec<(String, String, String, u64)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT b.device_id,b.generation,b.cert,u.identity_pubkey FROM device_bundles b
+             JOIN users u ON u.id=b.user_id
+             JOIN sessions s ON s.id=b.session_id AND s.user_id=b.user_id AND s.device_id=b.device_id
+             WHERE b.user_id=?1 AND b.revoked_at IS NULL AND b.expires_at>?2
+               AND (s.expires_at IS NULL OR s.expires_at>?2)
+             ORDER BY b.device_id,b.generation",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id, now as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<Vec<(String, i64, String, Option<String>)>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(device, generation, cert, root)| {
+                root.map(|root| (device, root, cert, generation as u64))
+            })
+            .collect())
+    }
+
+    pub(crate) fn ratchet_pool_available(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        now: u64,
+    ) -> DbResult<usize> {
+        let conn = self.conn();
+        let count = conn.query_row(
+            "SELECT COUNT(*) FROM device_otk o
+             JOIN device_bundles b ON b.device_id=o.device_id AND b.generation=o.generation
+             JOIN sessions s ON s.id=b.session_id AND s.user_id=b.user_id AND s.device_id=b.device_id
+             WHERE b.user_id=?1 AND b.device_id=?2 AND b.revoked_at IS NULL AND b.expires_at>?3
+               AND (s.expires_at IS NULL OR s.expires_at>?3)
+               AND b.generation=(SELECT MAX(b2.generation) FROM device_bundles b2
+                 WHERE b2.user_id=b.user_id AND b2.device_id=b.device_id)
+               AND o.claimed_by IS NULL AND o.expires_at>?3",
+            params![user_id, device_id, now as i64],
+            |r| r.get::<_, i64>(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     pub fn ratchet_bundle_owner(
         &self,
         identity_id: &str,
@@ -5285,7 +5609,7 @@ impl Db {
         thread_root_id: Option<&str>,
     ) -> DbResult<i64> {
         let next_seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE chat_id = ?1",
+            "SELECT MAX(COALESCE((SELECT MAX(seq) FROM messages WHERE chat_id=?1),0),COALESCE((SELECT MAX(seq) FROM crypto_events WHERE chat_id=?1),0))+1",
             params![chat_id],
             |r| r.get(0),
         )?;
@@ -5544,7 +5868,7 @@ impl Db {
         let next_seq = match canonical_seq {
             Some(seq) => seq,
             None => tx.query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE chat_id = ?1",
+                "SELECT MAX(COALESCE((SELECT MAX(seq) FROM messages WHERE chat_id=?1),0),COALESCE((SELECT MAX(seq) FROM crypto_events WHERE chat_id=?1),0))+1",
                 [chat_id],
                 |r| r.get(0),
             )?,
