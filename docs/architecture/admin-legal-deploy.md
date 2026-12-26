@@ -52,6 +52,7 @@
 
 * **Правовые документы узла.** `node_settings.legal` (через
   `policies::LEGAL_KEY`) хранит `terms_markdown`, `privacy_markdown`,
+  `processing_markdown` (необязательный отдельный текст согласия на обработку данных),
   `contact`, `require_acceptance`, `version`. `version` принадлежит серверу:
   PATCH игнорирует присланную версию и увеличивает её только при изменении
   тела (`next_legal_version`). RU-шаблоны разделяют ответственность оператора
@@ -66,12 +67,17 @@
   Правовые документы входят в `GET /api/admin/pack/export` / `import`
   (`Pack.legal` — `Option<Legal>`: экспорт stage 5 не затирает документы
   шаблонами), импорт транзакционный и аудируется.
-* **Согласие.** `users.legal_accepted_version` / `legal_accepted_at`
-  (аддитивная миграция, `UserDto`). При `require_acceptance=true`
-  `POST /api/auth/register` требует `accepted_legal_version`, равный текущей
-  версии, иначе `400 legal_acceptance_required`; `POST
-  /api/account/accept-legal { version }` принимает только текущую версию
-  (`409 legal_version_mismatch`).
+* **Согласия (3D).** При `require_acceptance=true` `POST /api/auth/register`
+  требует `accepted_legal_version` и `checks` с `true` отдельно для каждого
+  опубликованного документа (`terms`, `privacy`, `processing`), иначе
+  `400 legal_acceptance_required`. Пропущенный флаг равен `false`. Непустой
+  `processing_markdown` требует политики и добавляет `has_processing: true`
+  в подписанную сводку. `POST /api/account/accept-legal { version, checks }`
+  использует те же подтверждения (`409 legal_version_mismatch` при устаревании).
+  `users.legal_accepted_version` / `legal_accepted_at` остаются в `UserDto`.
+  `legal_consents` хранит первое серверное время в мс по пользователю, виду
+  документа и общей редакции; старые значения не разворачиваются в отдельные
+  согласия. Перед включением обновить клиенты. [Шаблоны](../legal/operator.md).
 * **Проверка обновлений узла.** `GET /api/admin/update-check` — только по
   действию админа, фоновых запросов нет. `ServerConfig.update_feed_url`
   (env `SVYAZ_UPDATE_FEED_URL`) по умолчанию
@@ -134,7 +140,8 @@
    Boosty», карточка `SupportProjectCard` и `BoostyPerksCard` («Связь на
    Boosty») берут URL из `projectLinks.ts`, тексты из `support.ts`.
 3. `apps/client/src/components/Sidebar.tsx` — кнопка-пилюля «Наш Boosty»
-   внизу списка чатов (открывает модалку, наружу не ходит).
+   внизу списка чатов только при сборке с `VITE_SHOW_BOOSTY_SIDEBAR=true`
+   (открывает модалку, наружу не ходит). [Сетевые вызовы](../network-audit.md).
 4. `apps/client/src/components/SettingsScreen.tsx` — монтирует
    `<SupportProjectCard />` и `<BoostyPerksCard />` в разделе настроек
    (девлоги, ранние беты, темы, Админ-пак).
