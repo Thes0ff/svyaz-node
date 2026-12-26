@@ -25,6 +25,7 @@ import SupportProjectModal from "./SupportProject";
 import { useChatMenuGesture } from "./useChatMenuGesture";
 import { useEvent } from "../useEvent";
 import { SUPPORT_TITLE } from "../support";
+import { showBoostySidebar } from "../projectLinks";
 
 function useNavigatorOnline(): boolean {
   const [value, setValue] = useState(() =>
@@ -424,7 +425,7 @@ export default function Sidebar({
       ? "обновите приложение"
       : home ? "на связи · дома по Wi-Fi" : online ? "на связи" : networkUp ? "подключение…" : "нет сети";
   const savedPreview = previewOf(savedChat?.last_message ?? null);
-  const showSidebarSupport = import.meta.env.VITE_SHOW_BOOSTY_SIDEBAR === "true";
+  const showSidebarSupport = showBoostySidebar(import.meta.env.VITE_SHOW_BOOSTY_SIDEBAR);
 
   // One shared renderer: the official channel sits above “Избранное”, the rest
   // of the list below it, and all rows must look identical.

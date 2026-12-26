@@ -41,8 +41,8 @@ dependency data (`gen/`, `target/`, `node_modules/`, lockfiles) were not opened.
 `SupportProjectLink` uses `openSupportProject` → `openExternal` with the fixed
 `BOOSTY_URL` and no internal parameters. PWA uses `noopener,noreferrer`;
 Tauri invokes the system browser. The anchor also sets `rel="noopener noreferrer"`.
-The sidebar support entry is now opt-in via the Vite build variable
-`VITE_SHOW_BOOSTY_SIDEBAR=true`; it is absent unless explicitly enabled.
+The sidebar support entry is visible by default. To hide it, build with
+`VITE_SHOW_BOOSTY_SIDEBAR=false`.
 The flag applies to the client build, across nodes. Settings, installation
 help and `/download` retain separate links. Opening the sidebar modal makes
 no Boosty request. Following a link exposes the browser IP and potentially

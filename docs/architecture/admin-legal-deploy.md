@@ -140,8 +140,8 @@
    Boosty», карточка `SupportProjectCard` и `BoostyPerksCard` («Связь на
    Boosty») берут URL из `projectLinks.ts`, тексты из `support.ts`.
 3. `apps/client/src/components/Sidebar.tsx` — кнопка-пилюля «Наш Boosty»
-   внизу списка чатов только при сборке с `VITE_SHOW_BOOSTY_SIDEBAR=true`
-   (открывает модалку, наружу не ходит). [Сетевые вызовы](../network-audit.md).
+   внизу списка чатов видна по умолчанию и открывает модалку без сетевого запроса.
+   Скрыть при сборке: `VITE_SHOW_BOOSTY_SIDEBAR=false`. [Сетевые вызовы](../network-audit.md).
 4. `apps/client/src/components/SettingsScreen.tsx` — монтирует
    `<SupportProjectCard />` и `<BoostyPerksCard />` в разделе настроек
    (девлоги, ранние беты, темы, Админ-пак).

@@ -7,6 +7,10 @@ export const PROJECT_BRANCH = "main";
 /** Single source of truth for the project support / donation page. */
 export const BOOSTY_URL = "https://boosty.to/svyaznode";
 
+export function showBoostySidebar(flag: string | undefined): boolean {
+  return flag !== "false";
+}
+
 /** Raw URL of the one-shot installer on the project branch. */
 export const INSTALL_SCRIPT_URL =
   `${PROJECT_REPO_URL.replace("https://github.com/", "https://raw.githubusercontent.com/")}` +
