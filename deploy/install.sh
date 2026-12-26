@@ -895,6 +895,11 @@ server {
     ssl_certificate /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
 
+    # 200 MiB * 4/3 (possible base64) + ~13 MiB for E2EE/multipart.
+    # Binary chunks also inherit this via / (including /bridge/).
+    client_max_body_size 280M;
+    proxy_request_buffering off;
+
     access_log /var/log/nginx/svyaz-node.access.log combined if=\$${map_name};
 
     location /join/ {
@@ -950,6 +955,12 @@ server {
     listen 80;
     listen [::]:80;
     server_name ${DOMAIN};
+
+    # 200 MiB * 4/3 (possible base64) + ~13 MiB for E2EE/multipart.
+    # Binary chunks also inherit this via / (including /bridge/).
+    client_max_body_size 280M;
+    proxy_request_buffering off;
+    proxy_read_timeout 3600s;
 
     access_log /var/log/nginx/svyaz-node.access.log combined if=\$${map_name};
 
