@@ -1473,6 +1473,72 @@ pub struct RatchetPeer<'a> {
     pub capabilities: Option<&'a E2eeCapabilities>,
 }
 
+/// Fresh, authenticated responses gathered before the SQLite writer starts.
+#[derive(Default)]
+pub(crate) struct CryptoRoute {
+    pub local: String,
+    pub owner: String,
+    pub peers: Vec<(FederationPeer, E2eeCapabilities)>,
+    pub remote: std::collections::HashMap<String, Vec<messeger_shared::ratchet::DeviceCertificate>>,
+    pub incoming: Option<(String, String)>,
+    pub assigned: Option<i64>,
+}
+
+pub(crate) async fn ratchet_rpc(
+    state: &AppState,
+    peer: &FederationPeer,
+    kind: &str,
+    payload: Value,
+) -> Result<Value, FederationError> {
+    enforce_outbound_policy(state, peer)?;
+    let envelope = FederationEventEnvelope {
+        event_id: uuid::Uuid::new_v4().to_string(),
+        event_type: kind.into(),
+        created_at: now_ms(),
+        payload,
+    };
+    let body =
+        serde_json::to_vec(&envelope).map_err(|_| FederationError::BadHeader("ratchet request"))?;
+    let url = Url::parse(&format!(
+        "{}{EVENTS_PATH}",
+        peer.base_url.trim_end_matches('/')
+    ))
+    .map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
+    ensure_public_address(&url, state.config.federation_allow_private_net).await?;
+    let headers = sign_s2s_request(
+        &state.node,
+        "POST",
+        EVENTS_PATH,
+        &body,
+        &state.advertised_url(),
+    );
+    let mut response = headers
+        .apply(state.federation.http.post(url))
+        .body(body)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|_| FederationError::RemoteUnreachable(peer.base_url.clone()))?;
+    if !response.status().is_success() {
+        return Err(FederationError::BadStatus {
+            base_url: peer.base_url.clone(),
+            status: response.status().as_u16(),
+        });
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| FederationError::BadHeader("ratchet response"))?
+    {
+        if bytes.len() + chunk.len() > 512 * 1024 {
+            return Err(FederationError::BadHeader("oversized ratchet response"));
+        }
+        bytes.extend(chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| FederationError::BadHeader("ratchet response"))
+}
+
 impl RatchetPeer<'_> {
     fn verify(&self, now: u64) -> Result<(), FederationError> {
         let caps = self
@@ -1739,9 +1805,13 @@ pub async fn deliver_outbox_event(
         .federation_peer_by_node_id(&row.target_node_id)?
         .ok_or_else(|| FederationError::PeerNotFound(row.target_node_id.clone()))?;
     enforce_outbound_policy(state, &peer)?;
-    // This binary has no committed v3 chat log yet. Do not drain a newer
-    // binary's protected outbox through the untyped legacy transport on rollback.
-    if row.event_type.starts_with("e2ee.") {
+    if row.event_type.starts_with("e2ee.")
+        && (!state.config.e2ee_ratchet_enabled
+            || !matches!(row.event_type.as_str(), "e2ee.fanout" | "e2ee.to_device")
+            || !fetch_e2ee_capabilities(state, &peer)
+                .await?
+                .supports_ratchet(true))
+    {
         return Err(FederationError::UnsupportedEvent(row.event_type.clone()));
     }
     if peer.trust_state == TRUST_BLOCKED {

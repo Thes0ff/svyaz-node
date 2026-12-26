@@ -13,6 +13,135 @@ fn text(s: &str) -> EventV1 {
 }
 
 #[tokio::test]
+async fn ratchet_federated_round_trip() -> Result<()> {
+    use messeger_server::{
+        db::FederationPeer,
+        federation::{self, FederationMode},
+    };
+    let dir = tempfile::tempdir()?;
+    let mut nodes = Vec::new();
+    let mut roster = Vec::new();
+    for name in ["alicefed", "bobfed"] {
+        let mut cfg = messeger_server::api::default_test_config(dir.path().join(name));
+        cfg.port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        cfg.public_url = format!("http://127.0.0.1:{}", cfg.port);
+        cfg.e2ee_ratchet_enabled = true;
+        cfg.federation_mode = FederationMode::Allowlist;
+        cfg.federation_allow_private_net = true;
+        let (addr, handle, state) = messeger_server::spawn_test_server_with_state(cfg).await?;
+        let engine = Engine::new(EngineConfig {
+            profile: name.into(),
+            profile_dir: dir.path().join(format!("client-{name}")),
+            server_url: format!("http://{addr}"),
+        })?;
+        engine.register(name, "password-123", None, None).await?;
+        let address = DeviceAddress {
+            node_id: state.node.node_id(),
+            identity_id: engine.identity_root_id(),
+            device_id: engine.device_id(),
+            generation: 1,
+        };
+        let vault = Vault::unlock(&engine.db(), name, address, b"test secret")?;
+        roster.push((vault.publish(&engine).await?, "member".to_string()));
+        nodes.push((engine, vault, state, handle));
+    }
+    let chat = federation::federated_chat_id(
+        &format!("alicefed@{}", nodes[0].2.node.node_id()),
+        &format!("bobfed@{}", nodes[1].2.node.node_id()),
+    );
+    let proposal = Proposal::new(&chat, 1, 0, None, roster);
+    let mut approvals = Vec::new();
+    for (i, (client, _, state, _)) in nodes.iter().enumerate() {
+        let (peer, _, other, _) = &nodes[1 - i];
+        let node = other.node.node_id();
+        let url = peer.server_url();
+        let time = now() as i64;
+        state.db.upsert_federation_peer(&FederationPeer {
+            node_id: node.clone(),
+            public_key: other.node.public_key_b64(),
+            fingerprint: other.node.fingerprint(),
+            base_url: url.clone(),
+            node_name: "peer".into(),
+            trust_state: federation::TRUST_ALLOWED.into(),
+            created_at: time,
+            updated_at: time,
+            last_seen_at: Some(time),
+            last_error: None,
+        })?;
+        let shadow = state.db.ensure_remote_user_with_identity(
+            &node,
+            &peer.require_me()?.username,
+            "remote",
+            None,
+            "peer",
+            &url,
+            time,
+            Some(&peer.identity_root_public_key()),
+            0,
+        )?;
+        state.db.upsert_remote_device(
+            &shadow.id,
+            &node,
+            &peer.device_id(),
+            "phone",
+            &peer.identity_public_key(),
+        )?;
+        state
+            .db
+            .get_or_create_direct_chat_with_id(&chat, &client.require_me()?.id, &shadow.id)?;
+    }
+    for (i, (client, v, _, _)) in nodes.iter().enumerate() {
+        client.sync_all().await?;
+        let other = &nodes[1 - i].2;
+        v.refresh_peer(client, &other.node.node_id(), &other.node.public_key_b64())
+            .await?;
+        for ((peer, _, _, _), (cert, _)) in nodes.iter().zip(&proposal.roster) {
+            let root = peer.identity_root_public_key();
+            directory::accept_first_use(
+                v,
+                &client.db(),
+                &root,
+                &KeyBundle {
+                    cert: cert.clone(),
+                    keys: vec![],
+                },
+                &messeger_crypto::fingerprint(&root),
+                now(),
+            )?;
+        }
+        approvals.push(v.approve(&client.db(), &proposal)?);
+    }
+    for (client, v, _, _) in &nodes {
+        v.commit(client, &proposal, &approvals)
+            .await
+            .context("federated commit")?;
+    }
+    for (i, (client, v, _, _)) in nodes.iter().enumerate() {
+        let id = v
+            .queue(client, &chat, &text("fed ciphertext"))
+            .await
+            .context("remote claim")?;
+        v.flush(client, &chat).await.context("federated submit")?;
+        let (peer, b, _, _) = &nodes[1 - i];
+        tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            loop {
+                b.sync(peer, &chat).await?;
+                if let Some(value) = b.content(&peer.db(), &id)? {
+                    assert_eq!(value, "fed ciphertext");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn ratchet_end_to_end() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut cfg = messeger_server::api::default_test_config(dir.path());

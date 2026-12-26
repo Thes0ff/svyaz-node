@@ -4345,6 +4345,7 @@ impl Db {
 
     /// Persist the irreversible per-chat mode boundary. Replays are accepted
     /// only when the exact commit bytes and boundary already exist.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_ratchet_mode(
         &self,
         chat_id: &str,
@@ -4353,6 +4354,7 @@ impl Db {
         cutover: u64,
         commit_hash: &str,
         now: u64,
+        route: &crate::federation::CryptoRoute,
     ) -> DbResult<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4381,7 +4383,7 @@ impl Db {
         let blob: serde_json::Value = serde_json::from_str(commit_blob)
             .map_err(|_| DbError::Invalid("invalid_crypto_commit".into()))?;
         let (current,barrier,last):(i64,i64,i64)=tx.query_row("SELECT COALESCE((SELECT MAX(epoch) FROM crypto_commits WHERE chat_id=?1),0),key_epoch,MAX(COALESCE((SELECT MAX(seq) FROM messages WHERE chat_id=?1),0),COALESCE((SELECT MAX(seq) FROM crypto_events WHERE chat_id=?1),0)) FROM chats WHERE id=?1 AND is_official=0",[chat_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        let roster = Self::checked_roster(&tx, chat_id, now)?;
+        let roster = Self::checked_roster(&tx, chat_id, now, route)?;
         if (mode == "legacy") != (prior_hash.is_none() && prior_cutover.is_none())
             || blob["previous_commit_hash"].as_str() != prior_hash.as_deref()
             || blob["roster_hash"] != messeger_shared::ratchet::commit::roster_hash(&roster)
@@ -4408,19 +4410,42 @@ impl Db {
         tx: &Connection,
         chat: &str,
         now: u64,
+        route: &crate::federation::CryptoRoute,
     ) -> DbResult<Vec<(messeger_shared::ratchet::DeviceCertificate, String)>> {
         let blocked:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM blocked_users b JOIN chat_members a ON a.user_id=b.blocker_id JOIN chat_members z ON z.user_id=b.blocked_id AND a.chat_id=z.chat_id JOIN chats c ON c.id=a.chat_id WHERE c.kind='direct' AND c.id=?)",[chat],|r|r.get(0))?;
         if blocked {
             return Err(DbError::Invalid("blocked".into()));
         }
-        let mut stmt=tx.prepare("SELECT m.role,m.request_state,d.device_id,b.cert FROM chat_members m
-            LEFT JOIN user_devices d ON d.user_id=m.user_id
+        let mut stmt=tx.prepare("SELECT m.role,m.request_state,d.device_id,b.cert,m.user_id,u.remote_node_id,r.identity_pubkey FROM chat_members m JOIN users u ON u.id=m.user_id LEFT JOIN remote_users r ON r.user_id=m.user_id
+            LEFT JOIN user_devices d ON d.user_id=m.user_id AND u.remote_node_id IS NULL
             LEFT JOIN device_bundles b ON b.user_id=m.user_id AND b.device_id=d.device_id AND b.revoked_at IS NULL AND b.expires_at>?2
             AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=b.session_id AND s.device_id=d.device_id AND s.user_id=m.user_id AND (s.expires_at IS NULL OR s.expires_at>?2))
             WHERE m.chat_id=?1 LIMIT 257")?;
         let mut rows = stmt.query(params![chat, now as i64])?;
         let mut roster = Vec::new();
         while let Some(row) = rows.next()? {
+            if let Some(node) = row.get::<_, Option<String>>(5)? {
+                let id: String = row.get(4)?;
+                let certs = route
+                    .remote
+                    .get(&id)
+                    .ok_or_else(|| DbError::Invalid("remote_roster_missing".into()))?;
+                let root: String = row.get(6)?;
+                if certs.is_empty() || row.get::<_, String>(1)? != "none" {
+                    return Err(DbError::Invalid("remote_member_unavailable".into()));
+                }
+                for c in certs {
+                    if c.address.node_id != node
+                        || messeger_crypto::identity_id_for_public(&root).as_deref()
+                            != Some(&c.address.identity_id)
+                        || c.expires_at <= now
+                    {
+                        return Err(DbError::Invalid("remote_identity_changed".into()));
+                    }
+                    roster.push((c.clone(), row.get(0)?));
+                }
+                continue;
+            }
             let raw: Option<String> = row.get(3)?;
             let cert: messeger_shared::ratchet::DeviceCertificate = raw
                 .and_then(|v| serde_json::from_str(&v).ok())
@@ -4432,6 +4457,10 @@ impl Db {
                 return Err(DbError::Invalid("invalid_crypto_roster".into()));
             }
             roster.push((cert, row.get(0)?));
+        }
+        let mut ids = std::collections::HashSet::new();
+        if roster.len() > 256 || !roster.iter().all(|(c, _)| ids.insert(&c.address.device_id)) {
+            return Err(DbError::Invalid("ambiguous_crypto_roster".into()));
         }
         Ok(roster)
     }
@@ -4447,7 +4476,7 @@ impl Db {
         if !active {
             return Ok(false);
         }
-        let roster = Self::checked_roster(&conn, &e.chat_id, now_ms() as u64)?;
+        let roster = Self::checked_roster(&conn, &e.chat_id, now_ms() as u64, &Default::default())?;
         Ok(e.suite == "megolm1"
             && e.sender_device == device
             && roster.iter().any(|(c, _)| {
@@ -4468,6 +4497,7 @@ impl Db {
         class: &str,
         packet: &str,
         now: u64,
+        route: &crate::federation::CryptoRoute,
     ) -> DbResult<(i64, bool)> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4494,6 +4524,7 @@ impl Db {
                 || old_epoch != epoch as i64
                 || old_class != class
                 || old_sender != sender
+                || route.assigned.is_some_and(|assigned| assigned != seq)
             {
                 return Err(DbError::Invalid("crypto_event_conflict".into()));
             }
@@ -4503,8 +4534,24 @@ impl Db {
         let (user, device) = sender
             .split_once('/')
             .ok_or_else(|| DbError::Invalid("invalid_sender".into()))?;
-        let (hash,kind,channel,comments,role):(String,String,bool,bool,String)=tx.query_row("SELECT json_extract(k.commit_blob,'$.roster_hash'),c.kind,c.is_channel,c.comments_enabled,m.role FROM chats c JOIN crypto_commits k ON k.chat_id=c.id AND k.commit_hash=c.crypto_commit_hash AND k.epoch=c.key_epoch JOIN chat_members m ON m.chat_id=c.id JOIN user_devices d ON d.user_id=m.user_id WHERE c.id=?1 AND k.epoch=?2 AND m.user_id=?3 AND d.device_id=?4",params![chat_id,epoch as i64,user,device],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or_else(||DbError::Invalid("stale_crypto_epoch".into()))?;
-        let roster = Self::checked_roster(&tx, chat_id, now)?;
+        let (hash,kind,channel,comments,role):(String,String,bool,bool,String)=tx.query_row(
+            "SELECT json_extract(k.commit_blob,'$.roster_hash'),c.kind,c.is_channel,c.comments_enabled,m.role
+             FROM chats c JOIN crypto_commits k ON k.chat_id=c.id AND k.commit_hash=c.crypto_commit_hash AND k.epoch=c.key_epoch
+             JOIN chat_members m ON m.chat_id=c.id WHERE c.id=?1 AND k.epoch=?2 AND m.user_id=?3",
+             params![chat_id,epoch as i64,user],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or_else(||DbError::Invalid("stale_crypto_epoch".into()))?;
+        let owns = if let Some(certs) = route.remote.get(user) {
+            certs.iter().any(|c| c.address.device_id == device)
+        } else {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM user_devices WHERE user_id=? AND device_id=?)",
+                params![user, device],
+                |r| r.get(0),
+            )?
+        };
+        if !owns {
+            return Err(DbError::Invalid("crypto_sender_mismatch".into()));
+        }
+        let roster = Self::checked_roster(&tx, chat_id, now, route)?;
         let envelope: messeger_shared::ratchet::RatchetEnvelope = serde_json::from_str(packet)
             .map_err(|_| DbError::Invalid("invalid_crypto_packet".into()))?;
         let olm = matches!(envelope.payload, messeger_shared::ratchet::Payload::Olm(_));
@@ -4531,10 +4578,19 @@ impl Db {
             .filter(|(c, _)| &c.address != source)
             .map(|(c, _)| c.address.clone())
             .collect::<Vec<_>>();
+        let peers = route
+            .peers
+            .iter()
+            .map(|(p, caps)| crate::federation::RatchetPeer {
+                node_id: &p.node_id,
+                public_key: &p.public_key,
+                capabilities: Some(caps),
+            })
+            .collect::<Vec<_>>();
         crate::federation::ratchet_routes(
             &envelope,
             &crate::federation::RatchetRoute {
-                local_node: &source.node_id,
+                local_node: &route.local,
                 chat_id,
                 event_id,
                 sender_device: device,
@@ -4542,7 +4598,7 @@ impl Db {
                 epoch,
                 roster_hash: &hash,
                 recipients: &recipients,
-                peers: &[],
+                peers: &peers,
             },
             now,
         )
@@ -4552,6 +4608,26 @@ impl Db {
             params![chat_id],
             |r| r.get(0),
         )?;
+        if route.assigned.is_some_and(|assigned| assigned != seq) {
+            return Err(DbError::Invalid("crypto_sequence_gap".into()));
+        }
+        let username:String=tx.query_row("SELECT COALESCE(r.username,u.username) FROM users u LEFT JOIN remote_users r ON r.user_id=u.id WHERE u.id=?",[user],|r|r.get(0))?;
+        let payload=serde_json::json!({"chat_id":chat_id,"origin":source.node_id,"username":username,"seq":seq,"request":{"class":class,"packet":packet,"event_id":event_id,"epoch":epoch}}).to_string();
+        if let Some((node, kind)) = &route.incoming {
+            Self::insert_federation_event_tx(
+                &tx, node, event_id, kind, now as i64, &payload, now as i64,
+            )?;
+        }
+        if route.local == route.owner {
+            let kind = if class == "room-key" {
+                "e2ee.to_device"
+            } else {
+                "e2ee.fanout"
+            };
+            for peer in peers {
+                tx.execute("INSERT INTO federation_outbox(event_id,target_node_id,event_type,payload_json,next_retry_at,created_at) VALUES(?,?,?,?,?5,?5)",params![event_id,peer.node_id,kind,payload,now as i64])?;
+            }
+        }
         tx.execute(
             "INSERT INTO crypto_events(chat_id,seq,event_id,sender,epoch,class,packet,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![chat_id, seq, event_id, sender, epoch as i64, class, packet, now as i64],

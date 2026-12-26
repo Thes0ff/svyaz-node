@@ -1,4 +1,5 @@
 use super::*;
+mod relay;
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
     routing::{get, post, put},
@@ -7,6 +8,7 @@ use axum::{
 use messeger_shared::ratchet::{
     ClaimRequest, DeviceAddress, E2eeCapabilities, KeyBundle, SignedPreKey,
 };
+pub(super) use relay::incoming;
 
 const MAX_OTK_BATCH: usize = 50;
 const MAX_BUNDLE_BYTES: usize = 64 * 1024;
@@ -58,7 +60,7 @@ async fn pool(
     Ok(Json(serde_json::json!({"available": available})))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct CommitRequest {
     epoch: u64,
@@ -88,7 +90,7 @@ struct CommitBlob {
     approvals: Vec<CommitApproval>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct EventRequest {
     event_id: String,
@@ -128,6 +130,30 @@ async fn commit_chat(
     }
     let (user, _, _) = require_auth_device(&state, &headers)?;
     require_ratchet_member(&state, &user.id, &chat_id)?;
+    let route = relay::route(&state, &chat_id, false).await?;
+    let ack = apply_commit(&state, &chat_id, &request, &route)?;
+    for (peer, _) in &route.peers {
+        let response = federation::ratchet_rpc(
+            &state,
+            peer,
+            "e2ee.commit",
+            serde_json::json!({"chat_id":chat_id,"request":request}),
+        )
+        .await
+        .map_err(federation_api_error)?;
+        if response["commit_hash"] != ack.0["commit_hash"] {
+            return Err(ApiError::conflict("peer_commit_mismatch"));
+        }
+    }
+    Ok(ack)
+}
+
+fn apply_commit(
+    state: &AppState,
+    chat_id: &str,
+    request: &CommitRequest,
+    route: &federation::CryptoRoute,
+) -> Result<Json<serde_json::Value>, ApiError> {
     if request.epoch == 0
         || request.epoch > i64::MAX as u64
         || request.cutover > i64::MAX as u64
@@ -155,9 +181,21 @@ async fn commit_chat(
         messeger_shared::ratchet::DeviceCertificate,
         String,
     )>::new();
-    for member_id in state.db.chat_member_ids(&chat_id)? {
-        if state.db.remote_node_id_for_user(&member_id)?.is_some() {
-            return Err(ApiError::conflict("federated_commit_requires_fed3"));
+    for member_id in state.db.chat_member_ids(chat_id)? {
+        if let Some(certs) = route.remote.get(&member_id) {
+            let role = state
+                .db
+                .chat_member_role(chat_id, &member_id)?
+                .ok_or_else(|| ApiError::conflict("membership_changed"))?;
+            for c in certs {
+                expected.push((
+                    c.address.clone(),
+                    c.ed25519.clone(),
+                    c.clone(),
+                    role.as_str().to_string(),
+                ));
+            }
+            continue;
         }
         let root = state
             .db
@@ -173,7 +211,7 @@ async fn commit_chat(
         }
         let role = state
             .db
-            .chat_member_role(&chat_id, &member_id)?
+            .chat_member_role(chat_id, &member_id)?
             .ok_or_else(|| ApiError::not_found("chat_not_found"))?
             .as_str()
             .to_string();
@@ -272,12 +310,13 @@ async fn commit_chat(
         blake3::hash(request.commit_blob.as_bytes()).as_bytes(),
     );
     let created = state.db.commit_ratchet_mode(
-        &chat_id,
+        chat_id,
         request.epoch,
         &request.commit_blob,
         request.cutover,
         &hash,
         now,
+        route,
     )?;
     Ok(Json(
         serde_json::json!({"mode":"ratchet3","epoch":request.epoch,"commit_hash":hash,"cutover":request.cutover,"created":created}),
@@ -295,6 +334,35 @@ async fn submit_event(
     }
     let (user, _, device_id) = require_auth_device(&state, &headers)?;
     require_ratchet_member(&state, &user.id, &chat_id)?;
+    let route = relay::route(&state, &chat_id, true).await?;
+    if route.owner != route.local {
+        let owner = route
+            .peers
+            .iter()
+            .find(|(peer, _)| peer.node_id == route.owner)
+            .ok_or_else(|| ApiError::conflict("missing_owner"))?;
+        let payload = serde_json::json!({"chat_id":chat_id,"origin":route.local,"username":user.username,"request":request,"seq":null});
+        let raw: messeger_shared::ratchet::RatchetEnvelope = serde_json::from_str(&request.packet)
+            .map_err(|_| ApiError::bad_request("invalid_crypto_packet"))?;
+        if raw.sender_device != device_id || !raw.valid() {
+            return Err(ApiError::forbidden("crypto_sender_mismatch"));
+        }
+        return federation::ratchet_rpc(&state, &owner.0, "e2ee.submit", payload)
+            .await
+            .map(Json)
+            .map_err(federation_api_error);
+    }
+    append(&state, chat_id, user.id, device_id, request, &route)
+}
+
+fn append(
+    state: &Arc<AppState>,
+    chat_id: String,
+    user_id: String,
+    device_id: String,
+    request: EventRequest,
+    route: &federation::CryptoRoute,
+) -> Result<Json<serde_json::Value>, ApiError> {
     if request.epoch == 0
         || request.event_id.len() > 128
         || request.class.len() > 32
@@ -322,11 +390,12 @@ async fn submit_event(
     let (seq, created) = state.db.append_crypto_event(
         &chat_id,
         &request.event_id,
-        &format!("{}/{}", user.id, device_id),
+        &format!("{user_id}/{device_id}"),
         request.epoch,
         &request.class,
         &request.packet,
         messeger_shared::now_ms().max(0) as u64,
+        route,
     )?;
     if created {
         let members = state.db.chat_member_ids(&chat_id)?;
@@ -334,8 +403,8 @@ async fn submit_event(
             .hub
             .broadcast_except(&members, None, &ServerEvent::RatchetWake);
         if !matches!(request.class.as_str(), "room-key" | "feedback") {
-            for member in members.into_iter().filter(|id| id != &user.id) {
-                push_web_offline(&state, &member, "message", &chat_id);
+            for member in members.into_iter().filter(|id| id != &user_id) {
+                push_web_offline(state, &member, "message", &chat_id);
             }
         }
     }
@@ -408,7 +477,8 @@ async fn capabilities(
     };
     if state.config.e2ee_ratchet_enabled {
         caps.versions.push(3);
-        caps.flags.extend(["ratchet3".into(), "events3".into()]);
+        caps.flags
+            .extend(["ratchet3".into(), "events3".into(), "fed3".into()]);
     }
     caps.signature = state.node.sign_bytes(&caps.signing_payload());
     Ok(Json(caps))
@@ -537,10 +607,16 @@ async fn get_bundle(
     }))
 }
 
+#[derive(Deserialize)]
+struct ClaimScope {
+    chat_id: Option<String>,
+}
+
 async fn claim(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Extension(ip): Extension<ClientIp>,
+    axum::extract::Query(scope): axum::extract::Query<ClaimScope>,
     Json(request): Json<ClaimRequest>,
 ) -> Result<Json<SignedPreKey>, ApiError> {
     let (user, _session_id, caller_device) = require_auth_device(&state, &headers)?;
@@ -548,6 +624,19 @@ async fn claim(
         return Err(ApiError::unauthorized("active_device_required"));
     }
     let now = messeger_shared::now_ms().max(0) as u64;
+    if state.config.e2ee_ratchet_enabled && request.target.node_id != state.node.node_id() {
+        return relay::claim_remote(
+            &state,
+            scope
+                .chat_id
+                .as_deref()
+                .ok_or_else(|| ApiError::bad_request("missing_chat"))?,
+            &user,
+            &caller_device,
+            &request,
+        )
+        .await;
+    }
     if !request.target.valid()
         || request.target.node_id != state.node.node_id()
         || request.target.identity_id.trim().is_empty()

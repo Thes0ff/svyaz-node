@@ -168,6 +168,29 @@ impl State<'_> {
 }
 
 impl Vault {
+    /// Fetch the original peer document through the authenticated home relay.
+    /// `key` must come from the trusted peer registry or an explicit TOFU decision.
+    pub async fn refresh_peer(
+        &self,
+        engine: &super::super::Engine,
+        node: &str,
+        key: &str,
+    ) -> Result<()> {
+        let (base, token, h) = engine.session_parts()?;
+        ensure!(
+            node.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "invalid node"
+        );
+        let response = engine
+            .http
+            .get(format!("{base}/api/e2ee/capabilities/{node}"))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        let caps: E2eeCapabilities = directory::require_success(response).await?;
+        ensure!(caps.node_id == node, "peer mismatch");
+        self.remember_node(&h.db, key, &caps)
+    }
     /// Explicit out-of-band checkpoint for a newly invited device. The owner
     /// supplies this hash over a previously verified channel. No historic keys.
     pub fn trust_join_checkpoint(

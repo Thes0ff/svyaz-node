@@ -1385,6 +1385,9 @@ async fn federation_events(
         }
     }
     match envelope.event_type.as_str() {
+        kind if kind.starts_with("e2ee.") => {
+            e2ee::incoming(&state, &sender.node_id, &envelope).await
+        }
         "federation.ping" | "federation.echo" => {
             let inserted = federation::accept_event(&state, &sender.node_id, &envelope, now_ms())
                 .map_err(federation_api_error)?;

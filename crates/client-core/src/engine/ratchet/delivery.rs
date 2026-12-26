@@ -287,8 +287,7 @@ impl Vault {
         let (base, token, h) = engine.session_parts()?;
         let key = engine.verified_key().await?;
         let caps =
-            directory::fetch_capabilities(&engine.http, &base, &self.address.node_id, &key)
-                .await?;
+            directory::fetch_capabilities(&engine.http, &base, &self.address.node_id, &key).await?;
         self.remember_node(&h.db, &key, &caps)?;
         ensure!(caps.supports_ratchet(false), "Узел не поддерживает E2EE v3");
         let root = engine.identity_root();
@@ -343,7 +342,7 @@ impl Vault {
                 &root,
                 cert.clone(),
                 &request,
-                now(),
+                chat,
             )
             .await?;
             claims.insert(

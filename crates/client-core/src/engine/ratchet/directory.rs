@@ -317,13 +317,14 @@ pub async fn claim_one_time_key(
     root_public_key: &str,
     pinned_certificate: DeviceCertificate,
     request_id: &str,
-    now_ms: u64,
+    chat_id: &str,
 ) -> Result<SignedPreKey> {
     if request_id.is_empty() || request_id.len() > 128 {
         bail!("invalid OTK claim request ID");
     }
     let claimed: SignedPreKey = http
         .post(endpoint(base_url, "/api/e2ee/claim"))
+        .query(&[("chat_id", chat_id)])
         .bearer_auth(token)
         .json(&ClaimRequest {
             target: pinned_certificate.address.clone(),
@@ -337,7 +338,7 @@ pub async fn claim_one_time_key(
         cert: pinned_certificate,
         keys: vec![claimed.clone()],
     };
-    messeger_crypto::ratchet::verify_bundle(root_public_key, &bundle, now_ms)
+    messeger_crypto::ratchet::verify_bundle(root_public_key, &bundle, super::now())
         .context("claimed OTK signature verification failed")?;
     Ok(claimed)
 }
