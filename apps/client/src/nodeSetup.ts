@@ -73,6 +73,7 @@ function readLegalSummary(raw: unknown): LegalSummary | undefined {
     require_acceptance: raw.require_acceptance,
     has_terms: raw.has_terms,
     has_privacy: raw.has_privacy,
+    ...(raw.has_processing === true ? { has_processing: true } : {}),
     contact: raw.contact,
   };
 }

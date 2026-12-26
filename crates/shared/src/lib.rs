@@ -1553,11 +1553,29 @@ pub struct RegisterRequest {
     pub accepted_legal_version: Option<u32>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LegalChecks {
+    pub terms: bool,
+    pub privacy: bool,
+    pub processing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Registration {
+    #[serde(flatten)]
+    pub account: RegisterRequest,
+    #[serde(default)]
+    pub checks: LegalChecks,
+}
+
 /// `POST /api/account/accept-legal` — record acceptance of the current node
 /// documents (used by the in-app banner for existing accounts).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcceptLegalRequest {
     pub version: u32,
+    #[serde(default)]
+    pub checks: LegalChecks,
 }
 
 /// Short legal summary published in the signed node profile. It carries no
@@ -1570,6 +1588,8 @@ pub struct LegalSummary {
     pub require_acceptance: bool,
     pub has_terms: bool,
     pub has_privacy: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_processing: bool,
     /// Abuse/legal contact of the operator (empty = not configured).
     #[serde(default)]
     pub contact: String,
@@ -1588,6 +1608,8 @@ pub struct LegalDocuments {
     pub terms_markdown: String,
     #[serde(default)]
     pub privacy_markdown: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub processing_markdown: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

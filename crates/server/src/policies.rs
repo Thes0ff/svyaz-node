@@ -125,14 +125,15 @@ pub const LEGAL_KEY: &str = "legal";
 /// Default Terms of Use template. It is a starting point: the operator must
 /// review it for their jurisdiction before publishing it to users.
 pub const DEFAULT_TERMS_MARKDOWN: &str = "# Условия использования узла\n\n\
+**Черновик. До публичного запуска юрист должен проверить текст для юрисдикции оператора узла.**\n\n\
+Оператор: [наименование, адрес, реквизиты]. Узел: [домен]. Дата: [дата]. \
+Право и порядок рассмотрения споров: [юрисдикция, процедура].\n\n\
 Этот документ описывает правила работы с узлом «Связь». Узел — самостоятельный \
-сервер, который поднимает и обслуживает его оператор. Используя узел, вы \
-соглашаетесь с этими условиями.\n\n\
+сервер, который поднимает и обслуживает его оператор.\n\n\
 ## 1. Кто отвечает за узел\n\n\
 Узел администрирует его оператор: он определяет правила, принимает новых \
 участников, хранит сервер и отвечает за законность своей деятельности. \
-Автор программного обеспечения «Связь» не является оператором этого узла, \
-не имеет доступа к его данным и не управляет им.\n\n\
+Разработка ПО «Связь» сама по себе не даёт прав управления этим узлом.\n\n\
 ## 2. Что видит узел\n\n\
 Переписка по умолчанию защищена сквозным шифрованием: тексты, имена файлов и \
 их содержимое создаются и расшифровываются на устройствах участников. Узел \
@@ -158,13 +159,12 @@ pub const DEFAULT_TERMS_MARKDOWN: &str = "# Условия использова�
 
 /// Default Privacy Policy template.
 pub const DEFAULT_PRIVACY_MARKDOWN: &str = "# Политика конфиденциальности узла\n\n\
-Этот документ объясняет, какие данные обрабатывает узел «Связь» и зачем. \
-Узел обслуживает его оператор; автор программного обеспечения не получает \
-данные узла.\n\n\
+**Черновик. До публичного запуска юрист должен проверить текст для юрисдикции оператора узла.**\n\n\
+Узел «Связь»: [домен]. Оператор: [наименование, адрес, контакты]. Дата: [дата].\n\n\
 ## 1. Сквозное шифрование\n\n\
-Тексты сообщений, содержимое файлов, имена файлов и метаданные вложений \
+В переписке с E2EE тексты, содержимое файлов, имена файлов и метаданные вложений \
 шифруются на устройствах участников. Сервер не хранит их в открытом виде и \
-не может прочитать. Ключи расшифровки остаются на устройствах.\n\n\
+не может прочитать. В гостевых и обычных SFU-звонках без покадрового E2EE сервер имеет доступ к аудио и видео.\n\n\
 ## 2. Какие данные видит узел\n\n\
 - учётные данные: никнейм, хеш пароля, идентификаторы устройств и сессий;\n\
 - служебные метаданные: участники и чаты, время отправки и доставки, \
@@ -174,19 +174,19 @@ pub const DEFAULT_PRIVACY_MARKDOWN: &str = "# Политика конфиден�
 ## 3. Зачем это нужно\n\n\
 Только для работы сервиса: аутентификация, доставка сообщений и файлов, \
 борьба со спамом, диагностика сбоев и выполнение требований оператора узла. \
-Данные не продаются и не передаются третьим лицам, кроме случаев, прямо \
-предусмотренных законом.\n\n\
+Основания по каждой цели: [заполнить]. Получатели и страны обработки: \
+[хостинг, федерация, мост, push, обновления, трансграничная передача].\n\n\
 ## 4. Срок хранения\n\n\
 Оператор задаёт политику хранения: узел может удалять зашифрованные файлы по \
-сроку или при заполнении диска. Служебные записи и журналы хранятся \
-ограниченное время, необходимое для работы и безопасности.\n\n\
+сроку или при заполнении диска. [Указать TTL, квоты, сроки хранения профиля, \
+согласий, сообщений, логов и копий, процедуру уничтожения и исключения.]\n\n\
 ## 5. Ваши действия\n\n\
 Вы можете изменить профиль, выйти со всех устройств, удалить переписку у себя \
 и запросить у оператора удаление учётной записи. Помните, что собеседник \
 хранит свою копию переписки на своём устройстве.\n\n\
 ## 6. Контакт\n\n\
-Вопросы по обработке данных — оператору узла по контакту, указанному в \
-описании узла.\n";
+Запросы на доступ, исправление, удаление и отзыв согласия: [адрес, способ \
+проверки личности, сроки ответа, порядок обжалования].\n";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -195,6 +195,8 @@ pub struct Legal {
     pub terms_markdown: String,
     #[serde(default)]
     pub privacy_markdown: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub processing_markdown: String,
     #[serde(default)]
     pub contact: String,
     /// Monotonic document version, bumped by the server when the body changes.
@@ -209,6 +211,7 @@ impl Default for Legal {
         Self {
             terms_markdown: DEFAULT_TERMS_MARKDOWN.to_string(),
             privacy_markdown: DEFAULT_PRIVACY_MARKDOWN.to_string(),
+            processing_markdown: String::new(),
             contact: String::new(),
             version: 1,
             require_acceptance: false,
@@ -217,6 +220,14 @@ impl Default for Legal {
 }
 
 impl Legal {
+    pub fn required_checks(&self) -> messeger_shared::LegalChecks {
+        messeger_shared::LegalChecks {
+            terms: self.has_terms(),
+            privacy: self.has_privacy(),
+            processing: !self.processing_markdown.trim().is_empty(),
+        }
+    }
+
     pub fn has_terms(&self) -> bool {
         !self.terms_markdown.trim().is_empty()
     }
@@ -232,6 +243,8 @@ impl Legal {
     pub(crate) fn valid(&self) -> bool {
         self.terms_markdown.len() <= 32_768
             && self.privacy_markdown.len() <= 32_768
+            && self.processing_markdown.len() <= 32_768
+            && (self.processing_markdown.trim().is_empty() || self.has_privacy())
             && self.contact.chars().count() <= 256
             && !self.contact.chars().any(char::is_control)
             // Requiring acceptance of nothing would lock every new account out.
@@ -263,6 +276,7 @@ impl Legal {
             require_acceptance: self.require_acceptance,
             has_terms: self.has_terms(),
             has_privacy: self.has_privacy(),
+            has_processing: self.required_checks().processing,
             contact: self.contact.clone(),
         }
     }
@@ -274,6 +288,7 @@ impl Legal {
             contact: self.contact.clone(),
             terms_markdown: self.terms_markdown.clone(),
             privacy_markdown: self.privacy_markdown.clone(),
+            processing_markdown: self.processing_markdown.clone(),
         }
     }
 
@@ -282,6 +297,7 @@ impl Legal {
     pub fn body_changed(&self, other: &Legal) -> bool {
         self.terms_markdown != other.terms_markdown
             || self.privacy_markdown != other.privacy_markdown
+            || self.processing_markdown != other.processing_markdown
     }
 }
 

@@ -166,17 +166,19 @@ async fn legal_documents_are_public_versioned_and_audited() {
 #[tokio::test]
 async fn registration_requires_the_current_legal_version() {
     let dir = tempfile::tempdir().unwrap();
-    let (addr, task, _) = spawn_test_server_with_state(default_test_config(dir.path()))
+    let (addr, task, state) = spawn_test_server_with_state(default_test_config(dir.path()))
         .await
         .unwrap();
     let client = Client::new();
     let base = format!("http://{addr}");
     let admin = register_admin(&client, &base).await;
     let path = format!("{base}/api/admin/legal");
+    let mut docs = legal_patch();
+    docs["processing_markdown"] = json!("Отдельное согласие");
     let saved: Value = client
         .patch(&path)
         .bearer_auth(&admin.token)
-        .json(&legal_patch())
+        .json(&docs)
         .send()
         .await
         .unwrap()
@@ -208,12 +210,22 @@ async fn registration_requires_the_current_legal_version() {
         assert_eq!(body["code"], "legal_acceptance_required");
     }
 
+    let checks = json!({"terms":true,"privacy":true,"processing":true});
+    for missing in ["terms", "privacy", "processing"] {
+        let mut partial = checks.clone();
+        partial[missing] = json!(false);
+        let response = register(json!({"username":"newcomer","password":"password-123",
+            "accepted_legal_version":version,"checks":partial}))
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
     let created: Value = register(json!({
         "username": "newcomer",
         "password": "password-123",
         "device_name": "phone",
         "device_id": "phone",
         "accepted_legal_version": version,
+        "checks": checks,
     }))
     .await
     .json()
@@ -222,6 +234,12 @@ async fn registration_requires_the_current_legal_version() {
     assert_eq!(created["user"]["legal_accepted_version"], version);
     let user_token = created["token"].as_str().unwrap().to_string();
     assert!(created["user"]["legal_accepted_at"].as_i64().unwrap() > 0);
+    let db = rusqlite::Connection::open(state.config.data_dir.join("server.db")).unwrap();
+    let count: i64 = db.query_row(
+        "SELECT COUNT(DISTINCT document) FROM legal_consents WHERE user_id=?1 AND version=?2 AND accepted_at=?3",
+        rusqlite::params![created["user"]["id"].as_str().unwrap(), saved["version"].as_i64().unwrap(), created["user"]["legal_accepted_at"].as_i64().unwrap()],
+        |r| r.get(0)).unwrap();
+    assert_eq!(count, 3);
 
     // A stale accept is refused; the current one is recorded.
     let stale = client
@@ -238,7 +256,7 @@ async fn registration_requires_the_current_legal_version() {
     let accepted: Value = client
         .post(format!("{base}/api/account/accept-legal"))
         .bearer_auth(&user_token)
-        .json(&json!({"version": version}))
+        .json(&json!({"version": version, "checks": checks}))
         .send()
         .await
         .unwrap()

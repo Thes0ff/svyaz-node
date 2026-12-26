@@ -862,6 +862,14 @@ impl Db {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(&conn, "users", "legal_accepted_at", "INTEGER")?;
+        // Legacy aggregate acceptance cannot prove separate choices. Never backfill it.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS legal_consents (
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            document TEXT NOT NULL, version INTEGER NOT NULL, accepted_at INTEGER NOT NULL,
+            PRIMARY KEY(user_id, document, version)
+        );",
+        )?;
         ensure_column(&conn, "users", "perk_tier", "TEXT")?;
         ensure_column(&conn, "users", "perk_expires_at", "INTEGER")?;
         ensure_column(
@@ -1160,7 +1168,7 @@ impl Db {
             public_key,
             invited_by_code,
             None,
-            0,
+            None,
         )
     }
 
@@ -1177,7 +1185,7 @@ impl Db {
         public_key: Option<&str>,
         invited_by_code: Option<&str>,
         max_users: Option<u32>,
-        legal_accepted_version: u32,
+        registration_version: Option<u32>,
     ) -> DbResult<UserDto> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
@@ -1200,6 +1208,16 @@ impl Db {
             return Err(DbError::Invalid("max_users_reached".into()));
         }
         let is_admin = count == 0;
+        // Recheck after password hashing, inside the account transaction. Bootstrap
+        // and internal creation (None) have no registration form.
+        let legal = crate::policies::current_legal(&tx)?.public_view();
+        let legal_accepted_version = registration_version.unwrap_or_default();
+        if registration_version.is_some()
+            && (legal.require_acceptance || legal_accepted_version != 0)
+            && legal.version != legal_accepted_version
+        {
+            return Err(DbError::Invalid("legal_version_mismatch".into()));
+        }
         let now = now_ms();
         let legal_accepted_at = (legal_accepted_version > 0).then_some(now);
         let user = UserDto {
@@ -1243,17 +1261,53 @@ impl Db {
                 legal_accepted_at,
             ],
         )?;
+        if legal_accepted_at.is_some() {
+            Self::record_checks(&tx, &user.id, &legal, now)?;
+        }
         tx.commit()?;
         Ok(user)
+    }
+
+    fn record_checks(
+        conn: &Connection,
+        user_id: &str,
+        legal: &crate::policies::Legal,
+        now: i64,
+    ) -> DbResult<()> {
+        let checks = legal.required_checks();
+        for (document, accepted) in [
+            ("terms", checks.terms),
+            ("privacy", checks.privacy),
+            ("processing", checks.processing),
+        ] {
+            if accepted {
+                conn.execute(
+                    "INSERT INTO legal_consents(user_id, document, version, accepted_at)
+                    VALUES (?1, ?2, ?3, ?4) ON CONFLICT(user_id, document, version) DO NOTHING",
+                    params![user_id, document, legal.version, now],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Record acceptance of the current node legal documents.
     pub fn accept_legal(&self, user_id: &str, version: u32) -> DbResult<bool> {
         let conn = self.conn();
-        let changed = conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        let legal = crate::policies::current_legal(&tx)?.public_view();
+        if legal.version != version || version == 0 {
+            return Ok(false);
+        }
+        let now = now_ms();
+        let changed = tx.execute(
             "UPDATE users SET legal_accepted_version=?1, legal_accepted_at=?2 WHERE id=?3",
-            params![i64::from(version), now_ms(), user_id],
+            params![i64::from(version), now, user_id],
         )?;
+        if changed > 0 {
+            Self::record_checks(&tx, user_id, &legal, now)?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 

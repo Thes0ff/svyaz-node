@@ -100,7 +100,7 @@ export function parseLegalMarkdown(text: string): LegalBlock[] {
 export async function fetchLegalDocs(
   base: string,
   options: { timeoutMs?: number } = {},
-): Promise<{ version: number; require_acceptance: boolean; contact: string; terms_markdown: string; privacy_markdown: string } | null> {
+): Promise<import("./pack").LegalDocs | null> {
   const root = String(base ?? "").trim().replace(/\/+$/, "");
   if (!root) return null;
   try {
@@ -116,8 +116,18 @@ export async function fetchLegalDocs(
       contact: text("contact"),
       terms_markdown: text("terms_markdown").slice(0, LEGAL_MAX_BODY),
       privacy_markdown: text("privacy_markdown").slice(0, LEGAL_MAX_BODY),
+      processing_markdown: text("processing_markdown").slice(0, LEGAL_MAX_BODY),
     };
   } catch {
     return null;
   }
+}
+
+export type LegalChecks = Partial<Record<"terms" | "privacy" | "processing", boolean>>;
+
+export function acceptedAll(legal: import("./pack").LegalSummary | undefined, checks: LegalChecks): boolean {
+  return Boolean(legal && (legal.has_terms || legal.has_privacy)
+    && (!legal.has_terms || checks.terms)
+    && (!legal.has_privacy || checks.privacy)
+    && (!legal.has_processing || checks.processing));
 }

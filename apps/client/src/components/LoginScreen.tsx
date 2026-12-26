@@ -1,6 +1,7 @@
 import BrandLogo from "./BrandLogo";
 import NodePackSummary from "./NodePackSummary";
-import { LegalLinks } from "./LegalDocuments";
+import { LegalChoices, LegalLinks } from "./LegalDocuments";
+import { acceptedAll, type LegalChecks } from "../legalText";
 import type { Branding, LegalSummary, PublicPolicies } from "../pack";
 import { useEffect, useRef, useState } from "react";
 import { isTauri } from "../bridge";
@@ -81,7 +82,7 @@ export default function LoginScreen({
   branding,
   policies,
   legal,
-  legalAccepted = false,
+  checks = {},
   onLegalAccepted,
   registrationClosed = false,
   onChangeNode,
@@ -117,8 +118,8 @@ export default function LoginScreen({
   branding?: Branding;
   policies?: PublicPolicies;
   legal?: LegalSummary;
-  legalAccepted?: boolean;
-  onLegalAccepted?: (value: boolean) => void;
+  checks?: LegalChecks;
+  onLegalAccepted?: (value: LegalChecks) => void;
   registrationClosed?: boolean;
   onChangeNode: () => void;
   onLocalServerChanged?: () => Promise<void> | void;
@@ -357,17 +358,7 @@ export default function LoginScreen({
 
           {registering && legal?.require_acceptance && legal.version > 0 && (
             <>
-              <label className="legal-consent">
-                <input
-                  type="checkbox"
-                  checked={legalAccepted}
-                  onChange={(event) => onLegalAccepted?.(event.target.checked)}
-                />
-                <span>
-                  Я принимаю условия использования и политику конфиденциальности этого узла
-                  {` (редакция ${legal.version})`}.
-                </span>
-              </label>
+              <LegalChoices legal={legal} checks={checks} onChange={(value) => onLegalAccepted?.(value)} />
               <LegalLinks base={nodeUrl} legal={legal} compact />
             </>
           )}
@@ -375,7 +366,7 @@ export default function LoginScreen({
           <button
             type="submit"
             className="primary login-submit"
-            disabled={busy || cooldown > 0 || (registering && Boolean(legal?.require_acceptance) && (legal?.version ?? 0) > 0 && !legalAccepted)}
+            disabled={busy || cooldown > 0 || (registering && Boolean(legal?.require_acceptance) && (legal?.version ?? 0) > 0 && !acceptedAll(legal, checks))}
           >
             {busy
               ? "Подключение…"

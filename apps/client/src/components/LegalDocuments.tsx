@@ -11,6 +11,7 @@ import { openExternal } from "../links";
 import type { LegalDocs, LegalSummary } from "../pack";
 import { fetchLegalDocs, parseLegalInline, parseLegalMarkdown } from "../legalText";
 import type { UserDto } from "../types";
+import { acceptedAll, type LegalChecks } from "../legalText";
 
 function inlineNodes(line: string, keyBase: string): ReactNode[] {
   return parseLegalInline(line).map((part, index) => {
@@ -66,7 +67,24 @@ export function LegalMarkdown({ text }: { text: string }) {
   );
 }
 
-type Tab = "terms" | "privacy";
+type Tab = keyof LegalChecks;
+
+export function LegalChoices({ legal, checks, onChange }: {
+  legal: LegalSummary; checks: LegalChecks; onChange: (value: LegalChecks) => void;
+}) {
+  const choice = (key: Tab, label: string) => (
+    <label className="legal-consent">
+      <input type="checkbox" checked={checks[key] === true}
+        onChange={(event) => onChange({ ...checks, [key]: event.target.checked })} />
+      <span>{label}</span>
+    </label>
+  );
+  return <div>
+    {legal.has_terms && choice("terms", "Принимаю условия использования")}
+    {legal.has_privacy && choice("privacy", "Подтверждаю ознакомление с политикой конфиденциальности")}
+    {legal.has_processing && choice("processing", "Даю согласие на обработку персональных данных")}
+  </div>;
+}
 
 /** Modal with both documents. Fetches the full text once per open. */
 export function LegalDocumentsDialog({
@@ -110,7 +128,7 @@ export function LegalDocumentsDialog({
 
   const hasTerms = docs ? docs.terms_markdown.trim().length > 0 : summary?.has_terms !== false;
   const hasPrivacy = docs ? docs.privacy_markdown.trim().length > 0 : summary?.has_privacy !== false;
-  const body = tab === "terms" ? docs?.terms_markdown ?? "" : docs?.privacy_markdown ?? "";
+  const body = docs?.[`${tab}_markdown`] ?? "";
   const contact = docs?.contact || summary?.contact || "";
   const version = docs?.version ?? summary?.version ?? 0;
 
@@ -125,6 +143,8 @@ export function LegalDocumentsDialog({
             <button type="button" role="tab" aria-selected={tab === "privacy"} className={tab === "privacy" ? "active" : ""} onClick={() => setTab("privacy")}>
               Политика конфиденциальности
             </button>
+            {summary?.has_processing && <button type="button" role="tab" aria-selected={tab === "processing"}
+              className={tab === "processing" ? "active" : ""} onClick={() => setTab("processing")}>Обработка данных</button>}
           </div>
           <button type="button" className="ghost" onClick={onClose}>Закрыть</button>
         </div>
@@ -172,6 +192,7 @@ export function LegalLinks({
           Политика конфиденциальности
         </button>
       )}
+      {legal.has_processing && <button type="button" className="legal-link" onClick={() => setOpen("processing")}>Согласие на обработку данных</button>}
       {legal.version > 0 && <span className="muted small">ред. {legal.version}</span>}
       {open && <LegalDocumentsDialog base={base} summary={legal} initialTab={open} onClose={() => setOpen(null)} />}
     </div>
@@ -198,6 +219,8 @@ export function LegalAcceptanceBanner({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  const [checks, setChecks] = useState<LegalChecks>({});
+  useEffect(() => setChecks({}), [base, legal?.version]);
   if (!legal || !legal.require_acceptance || legal.version === 0) return null;
   if ((acceptedVersion ?? 0) >= legal.version) return null;
 
@@ -205,7 +228,7 @@ export function LegalAcceptanceBanner({
     setBusy(true);
     setError(null);
     try {
-      const user = await invoke<UserDto>("accept_legal", { version: legal?.version ?? 0 });
+      const user = await invoke<UserDto>("accept_legal", { version: legal?.version ?? 0, checks });
       onAccepted(user);
     } catch (err) {
       setError(String(err));
@@ -219,9 +242,10 @@ export function LegalAcceptanceBanner({
       <span>
         Оператор узла обновил правовые документы (редакция {legal.version}). Примите новую редакцию, чтобы продолжить пользоваться узлом.
       </span>
+      <LegalChoices legal={legal} checks={checks} onChange={setChecks} />
       <span className="legal-banner-actions">
         <button type="button" className="ghost small" onClick={() => setOpen(true)}>Открыть</button>
-        <button type="button" className="primary small" disabled={busy} onClick={() => void accept()}>
+        <button type="button" className="primary small" disabled={busy || !acceptedAll(legal, checks)} onClick={() => void accept()}>
           {busy ? "Сохраняем…" : "Принимаю"}
         </button>
         <button type="button" className="ghost small" onClick={onDismiss}>Позже</button>

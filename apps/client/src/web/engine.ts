@@ -535,6 +535,7 @@ export class WebEngine {
     displayName: string | null,
     inviteCode: string | null,
     acceptedLegalVersion: number | null = null,
+    checks: import("../legalText").LegalChecks = {},
   ): Promise<UserDto> {
     await this.init();
     const identity = this.requireIdentity();
@@ -547,6 +548,7 @@ export class WebEngine {
       public_key: identity.public_b64,
       invite_code: inviteCode?.trim() || null,
       accepted_legal_version: acceptedLegalVersion,
+      checks,
       device_name: this.deviceName,
       device_id: this.deviceId,
       ...bind,
@@ -555,8 +557,8 @@ export class WebEngine {
   }
 
   /** `POST /api/account/accept-legal` — bump the accepted document version. */
-  async acceptLegal(version: number): Promise<UserDto> {
-    const user = await this.api.post<UserDto>("/api/account/accept-legal", { version });
+  async acceptLegal(version: number, checks: import("../legalText").LegalChecks): Promise<UserDto> {
+    const user = await this.api.post<UserDto>("/api/account/accept-legal", { version, checks });
     this.me = user;
     return user;
   }

@@ -45,6 +45,7 @@ export interface LegalSummary {
   require_acceptance: boolean;
   has_terms: boolean;
   has_privacy: boolean;
+  has_processing?: boolean;
   contact: string;
 }
 
@@ -55,6 +56,7 @@ export interface LegalDocs {
   contact: string;
   terms_markdown: string;
   privacy_markdown: string;
+  processing_markdown?: string;
 }
 
 export const DEFAULT_LEGAL: LegalDocs = {
@@ -98,6 +100,7 @@ export function normalizeLegal(value: unknown): LegalDocs {
     contact: text(source.contact).slice(0, 256),
     terms_markdown: text(source.terms_markdown).slice(0, 32768),
     privacy_markdown: text(source.privacy_markdown).slice(0, 32768),
+    ...(source.processing_markdown ? { processing_markdown: text(source.processing_markdown).slice(0, 32768) } : {}),
   };
 }
 

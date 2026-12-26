@@ -9,6 +9,7 @@ import test from "node:test";
 
 import {
   LEGAL_MAX_BODY,
+  acceptedAll,
   parseLegalInline,
   parseLegalMarkdown,
 } from "../src/legalText.ts";
@@ -72,10 +73,21 @@ test("documents render through React nodes, not dangerouslySetInnerHTML", () => 
   assert.equal(markdown.includes("dangerouslySetInnerHTML"), false);
 });
 
-test("registration blocks the button until the consent box is checked", () => {
+test("each published document requires its own affirmative choice", () => {
+  const legal = { has_terms: true, has_privacy: true };
+  assert.equal(acceptedAll(legal, {}), false);
+  assert.equal(acceptedAll(legal, { terms: true }), false);
+  assert.equal(acceptedAll(legal, { privacy: true }), false);
+  const pair = { terms: true, privacy: true };
+  assert.equal(acceptedAll(legal, pair), true);
+  assert.equal(acceptedAll({ ...legal, has_processing: true }, pair), false);
+  assert.equal(acceptedAll({ ...legal, has_processing: true }, { ...pair, processing: true }), true);
+});
+
+test("registration blocks the button until all required boxes are checked", () => {
   const login = source("components/LoginScreen.tsx");
-  assert.match(login, /legal-consent/);
-  assert.match(login, /legalAccepted/);
+  assert.match(login, /LegalChoices/);
+  assert.match(login, /acceptedAll\(legal, checks\)/);
   assert.match(login, /registering && Boolean\(legal\?\.require_acceptance\)/);
   const app = source("App.tsx");
   assert.match(app, /acceptedLegalVersion/);

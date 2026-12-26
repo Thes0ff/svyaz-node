@@ -45,6 +45,7 @@ import Sidebar from "./components/Sidebar";
 import WindowTitleBar from "./components/WindowTitleBar";
 import UpdateModal, { isNewerVersion } from "./components/UpdateModal";
 import { LegalAcceptanceBanner } from "./components/LegalDocuments";
+import { acceptedAll, type LegalChecks } from "./legalText";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { errorMessage } from "./errorText";
 import { diag } from "./diagnostics";
@@ -238,9 +239,7 @@ export default function App() {
   const [inviteCode, setInviteCode] = useState("");
   const [inviteCheck, setInviteCheck] = useState<InviteCheck>({ state: "idle" });
   const [authMode, setAuthMode] = useState<AuthMode>("login");
-  // Stage 6: registration consent. The checkbox is required only when the
-  // signed node profile says the operator demands it.
-  const [legalAccepted, setLegalAccepted] = useState(false);
+  const [checks, setChecks] = useState<LegalChecks>({});
   const [legalBannerDismissed, setLegalBannerDismissed] = useState(false);
   const [twoFactorChallenge, setTwoFactorChallenge] = useState<string | null>(null);
   const [twoFactorCode, setTwoFactorCode] = useState("");
@@ -249,6 +248,8 @@ export default function App() {
   const [pinnedNode, setPinnedNode] = useState<PinnedNode | null>(() =>
     loadPinnedNode(localStoragePinStorage()),
   );
+  const legalAccepted = acceptedAll(pinnedNode?.legal, checks);
+  useEffect(() => setChecks({}), [authMode, pinnedNode?.url, pinnedNode?.legal?.version]);
   const [nodeConnectOpen, setNodeConnectOpen] = useState(false);
   const [nodeConnectKey, setNodeConnectKey] = useState(0);
   const [nodeConnectNote, setNodeConnectNote] = useState<string | null>(null);
@@ -2026,7 +2027,7 @@ export default function App() {
         return;
       }
       if (pinnedNode?.legal?.require_acceptance && (pinnedNode.legal.version ?? 0) > 0 && !legalAccepted) {
-        setError("Отметьте согласие с условиями использования и политикой конфиденциальности");
+        setError("Подтвердите каждый документ узла");
         return;
       }
     }
@@ -2039,6 +2040,7 @@ export default function App() {
           password: loginPassword,
           displayName: displayName.trim() || null,
           inviteCode: inviteCode.trim() || null,
+          checks,
           acceptedLegalVersion: legalAccepted
             ? pinnedNode?.legal?.version ?? null
             : null,
@@ -2105,7 +2107,7 @@ export default function App() {
     setConfirmPassword("");
     setInviteCode("");
     setInviteCheck({ state: "idle" });
-    setLegalAccepted(false);
+    setChecks({});
     setLegalBannerDismissed(false);
     await refreshChats();
     await refreshStorage();
@@ -3410,8 +3412,8 @@ export default function App() {
         nodeUrl={pinnedNode?.url}
         policies={pinnedNode?.policies}
         legal={pinnedNode?.legal}
-        legalAccepted={legalAccepted}
-        onLegalAccepted={setLegalAccepted}
+        checks={checks}
+        onLegalAccepted={setChecks}
         registrationClosed={pinnedNode?.policies?.registration_mode === "closed"}
         onChangeNode={() => openNodeConnect(null)}
         onLocalServerChanged={handleLocalServerChanged}

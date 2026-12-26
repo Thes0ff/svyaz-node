@@ -49,18 +49,17 @@ use messeger_shared::{
     PasswordConfirmRequest, PinMessageRequest, PowParamsResponse, PowStamp, PresenceStatus,
     PreviewUploadResponse, PrivacySettings, ProbeMigrationNodeRequest, PublishDeviceKeyRequest,
     PushTokenRequest, RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest,
-    RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult, RegisterRequest,
-    ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest,
-    ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest,
-    SetupClaimRequest, StoragePruneResult, StorageStats, SyncBundleDto, SyncBundleRequest,
-    TotpEnableRequest, TotpEnableResponse, TotpSetupResponse, TransportInfo,
-    UpdateChannelSettingsRequest, UpdateChatRequest, UpdateNodeSettingsRequest,
-    UpdatePrivacyRequest, UpdateProfileRequest, UserDto, UserSearchResult, VapidPublicKeyResponse,
-    WebPushSubscribeRequest, WebPushSubscribeResponse, DM_PRIVACY_CONTACTS_ONLY,
-    DM_PRIVACY_TRUSTED_NODES, FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META,
-    FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS,
-    REQUEST_STATE_INCOMING, REQUEST_STATE_NONE, REQUEST_STATE_OUTGOING, SERVER_VERSION,
-    TURN_TTL_SECS,
+    RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult, Registration, ReleaseInfo,
+    ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
+    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
+    StoragePruneResult, StorageStats, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
+    TotpEnableResponse, TotpSetupResponse, TransportInfo, UpdateChannelSettingsRequest,
+    UpdateChatRequest, UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest,
+    UserDto, UserSearchResult, VapidPublicKeyResponse, WebPushSubscribeRequest,
+    WebPushSubscribeResponse, DM_PRIVACY_CONTACTS_ONLY, DM_PRIVACY_TRUSTED_NODES,
+    FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES,
+    MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS, REQUEST_STATE_INCOMING, REQUEST_STATE_NONE,
+    REQUEST_STATE_OUTGOING, SERVER_VERSION, TURN_TTL_SECS,
 };
 use serde::Deserialize;
 use sha1::Sha1;
@@ -7212,7 +7211,10 @@ fn broadcast_device_keys(state: &AppState, user_id: &str) {
 async fn register(
     State(state): State<Arc<AppState>>,
     Extension(ClientIp(ip)): Extension<ClientIp>,
-    Json(req): Json<RegisterRequest>,
+    Json(Registration {
+        account: req,
+        checks,
+    }): Json<Registration>,
 ) -> Result<Json<LoginResponse>, ApiError> {
     let policies = crate::policies::load(&state.db, &state.config)?;
     if policies.registration_mode == "closed" {
@@ -7227,19 +7229,17 @@ async fn register(
     validate_password(&req.password)
         .ok_or_else(|| ApiError::bad_request("пароль должен содержать минимум 8 символов"))?;
     let legal = crate::policies::legal(&state.db)?;
-    if legal.require_acceptance && req.accepted_legal_version != Some(legal.version) {
+    let accepted = legal.version > 0
+        && req.accepted_legal_version == Some(legal.version)
+        && checks == legal.required_checks();
+    if legal.require_acceptance && !accepted {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "legal_acceptance_required",
-            "нужно принять условия использования и политику конфиденциальности узла",
+            "подтвердите каждый документ текущей редакции узла; при необходимости обновите клиент",
         ));
     }
-    let accepted_legal_version =
-        if legal.version > 0 && req.accepted_legal_version == Some(legal.version) {
-            legal.version
-        } else {
-            0
-        };
+    let accepted_legal_version = if accepted { legal.version } else { 0 };
     precheck_identity_bind(
         &state,
         &username,
@@ -7322,9 +7322,12 @@ async fn register(
             req.public_key.as_deref(),
             redeemed_code.as_deref(),
             policies.max_users,
-            accepted_legal_version,
+            Some(accepted_legal_version),
         )
         .map_err(|e| match e {
+            DbError::Invalid(ref msg) if msg == "legal_version_mismatch" => {
+                ApiError::conflict("обновите документы узла")
+            }
             DbError::Invalid(ref msg) if msg == "username_taken" => {
                 ApiError::conflict("этот никнейм уже занят")
             }
@@ -8576,7 +8579,12 @@ async fn accept_legal(
             "версия документов изменилась, обновите страницу",
         ));
     }
-    state.db.accept_legal(&me.id, legal.version)?;
+    if req.checks != legal.required_checks() {
+        return Err(ApiError::bad_request("подтвердите каждый документ узла"));
+    }
+    if !state.db.accept_legal(&me.id, legal.version)? {
+        return Err(ApiError::conflict("обновите документы узла"));
+    }
     let updated = state.db.find_user_by_username(&me.username)?.unwrap_or(me);
     Ok(Json(updated))
 }

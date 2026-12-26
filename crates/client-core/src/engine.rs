@@ -2181,8 +2181,15 @@ impl Engine {
         display_name: Option<&str>,
         invite_code: Option<&str>,
     ) -> Result<UserDto, EngineError> {
-        self.register_with_legal(username, password, display_name, invite_code, None)
-            .await
+        self.register_with_legal(
+            username,
+            password,
+            display_name,
+            invite_code,
+            None,
+            Default::default(),
+        )
+        .await
     }
 
     /// Register and, when the node requires it, record the accepted legal
@@ -2196,30 +2203,34 @@ impl Engine {
         display_name: Option<&str>,
         invite_code: Option<&str>,
         accepted_legal_version: Option<u32>,
+        checks: messeger_shared::LegalChecks,
     ) -> Result<UserDto, EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
         let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
         let resp = self
             .http
             .post(self.url("/api/auth/register"))
-            .json(&RegisterRequest {
-                accepted_legal_version,
-                identity_pubkey: pubkey,
-                identity_bind_timestamp: timestamp,
-                identity_bind_signature: signature,
-                username: username.to_string(),
-                password: password.to_string(),
-                display_name: display_name
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-                public_key: Some(self.identity().public_b64()),
-                invite_code: invite_code
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-                device_name: Some(self.device_name()),
-                device_id: Some(self.device_id()),
+            .json(&messeger_shared::Registration {
+                checks,
+                account: RegisterRequest {
+                    accepted_legal_version,
+                    identity_pubkey: pubkey,
+                    identity_bind_timestamp: timestamp,
+                    identity_bind_signature: signature,
+                    username: username.to_string(),
+                    password: password.to_string(),
+                    display_name: display_name
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    public_key: Some(self.identity().public_b64()),
+                    invite_code: invite_code
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    device_name: Some(self.device_name()),
+                    device_id: Some(self.device_id()),
+                },
             })
             .send()
             .await?;
@@ -4595,10 +4606,14 @@ impl Engine {
     /// The server compares it with the current `legal_version`, so a stale UI
     /// gets `409 legal_version_mismatch` instead of silently accepting an
     /// outdated text.
-    pub async fn accept_legal(&self, version: u32) -> Result<UserDto, EngineError> {
+    pub async fn accept_legal(
+        &self,
+        version: u32,
+        checks: messeger_shared::LegalChecks,
+    ) -> Result<UserDto, EngineError> {
         let resp = self
             .authed(self.http.post(self.url("/api/account/accept-legal")))?
-            .json(&messeger_shared::AcceptLegalRequest { version })
+            .json(&messeger_shared::AcceptLegalRequest { version, checks })
             .send()
             .await?;
         let user: UserDto = parse_json(resp).await?;

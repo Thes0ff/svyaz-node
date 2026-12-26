@@ -1082,6 +1082,7 @@ async fn register(
     display_name: Option<String>,
     invite_code: Option<String>,
     accepted_legal_version: Option<u32>,
+    checks: messeger_shared::LegalChecks,
 ) -> Result<UserDto, String> {
     let engine = state.engine.clone();
     engine
@@ -1091,15 +1092,20 @@ async fn register(
             display_name.as_deref(),
             invite_code.as_deref(),
             accepted_legal_version,
+            checks,
         )
         .await
         .map_err(err)
 }
 
 #[tauri::command]
-async fn accept_legal(state: tauri::State<'_, AppState>, version: u32) -> Result<UserDto, String> {
+async fn accept_legal(
+    state: tauri::State<'_, AppState>,
+    version: u32,
+    checks: messeger_shared::LegalChecks,
+) -> Result<UserDto, String> {
     let engine = state.engine.clone();
-    engine.accept_legal(version).await.map_err(err)
+    engine.accept_legal(version, checks).await.map_err(err)
 }
 
 /// Reply of `POST /api/setup/claim` for the first-admin wizard. A failure is a

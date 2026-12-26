@@ -1610,6 +1610,12 @@ function AdminNodePack({
               onChange={(event) => updateLegal("contact", event.target.value)}
             />
           </label>
+          <label className="field admin-document-field">
+            <span>Отдельное согласие на обработку персональных данных (152-ФЗ, если применимо)</span>
+            <textarea value={legal.processing_markdown ?? ""} maxLength={32768}
+              onChange={(event) => updateLegal("processing_markdown", event.target.value)} />
+            <span>При обязательном принятии заполненный текст добавит третий флажок. Нужна опубликованная политика. До запуска проверьте документы с юристом своей юрисдикции.</span>
+          </label>
           <label className="node-trust">
             <input
               type="checkbox"
