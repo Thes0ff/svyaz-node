@@ -3548,6 +3548,7 @@ dependencies = [
 name = "messeger-crypto"
 version = "0.8.1"
 dependencies = [
+ "aes-gcm 0.10.3",
  "argon2",
  "base64 0.22.1",
  "blake3",

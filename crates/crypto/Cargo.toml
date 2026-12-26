@@ -30,3 +30,6 @@ vodozemac = { version = "=0.11.2", default-features = false, features = ["wasm_j
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[dev-dependencies]
+aes-gcm = "0.10"

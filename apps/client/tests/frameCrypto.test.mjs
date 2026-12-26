@@ -16,6 +16,11 @@ test('svyaz-frame-1 round trips Opus while preserving its clear TOC', async () =
   assert.deepEqual(await decryptFrame(key, encrypted), plain);
 });
 
+test('RustCrypto and Web Crypto agree on the complete wire bytes', async () => {
+  const wire = await encryptFrame(key, Uint8Array.of(8,42), 17n);
+  assert.equal(Buffer.from(wire).toString('hex'), '080100ffffffffffffffff0000000000000011dc30d46666136c663565649f7d64f4244f');
+});
+
 test('frame counters retain uint64 precision and reject tampering', async () => {
   const plain = new Uint8Array([0x08, 42]);
   const encrypted = await encryptFrame(key, plain, (1n << 53n) + 17n);
