@@ -3855,6 +3855,7 @@ export default function App() {
 
       {groupCallCtl.state !== "idle" && (
         <GroupCallOverlay
+          security={groupCallCtl.security}
           roomId={pinnedNode?.policies?.guest_calls_enabled === false ? null : groupCallCtl.chatId}
           serverUrl={info?.server_url}
           title={

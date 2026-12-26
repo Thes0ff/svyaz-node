@@ -70,7 +70,7 @@ test("wave4b_late_microphone", async () => {
     invoke: async cmd => { calls.push(cmd); return {}; },
     parseManualIce: () => [], mergeIceServers: () => [], resolveIceServers: () => [], normalizeIceServers: () => [],
   };
-  const { useGroupCall } = load("hooks/useGroupCall", mock, { navigator });
+  const { useGroupCall } = load("hooks/useGroupCall", mock, { navigator, window: { confirm: () => true } });
   const group = useGroupCall("alice");
   const joining = group.join("room");
   await new Promise(resolve => setImmediate(resolve));

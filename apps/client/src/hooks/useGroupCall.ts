@@ -18,6 +18,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { captureMedia, isAccessError, requestAccess, reportPermissionError } from "../permissions.ts";
 import { isAndroidShell } from "../androidNative";
 import { invoke, isTauri, listen } from "../bridge";
+import { CallSecurity, guestWarning, paused, unsupported, type Channel } from '../callSecurity';
+import { FrameSession } from '../frameSession';
 import {
   createGroupCallRegistry,
   createSdpQueue,
@@ -49,7 +51,25 @@ import type {
   IceConfigResponse,
 } from "../types";
 
+async function callChannel(chatId: string): Promise<Channel> {
+  if (!isTauri()) return invoke<Channel>('group_call_channel', { chatId });
+  const { device, head, members } = await invoke<{
+    device: string; head: string; members: {device: string; generation: number}[];
+  }>('group_call_crypto', { chatId, action: 'init', data: {} });
+  function run<T>(action: string, data: object): Promise<T> {
+    return invoke<T>('group_call_crypto', { chatId, action, data: { head, ...data } });
+  }
+  return {
+    device,
+    trusted: (id, generation) => members.some(m => m.device === id && m.generation === generation),
+    exchange: request => run('exchange', { request }),
+    open: packet => run('open', { packet }),
+    seal: (target, event) => run('seal', { target, event }),
+  };
+}
+
 export interface GroupCallController {
+  security: string;
   state: GroupCallState;
   /** Chat whose overlay is on screen. */
   chatId: string | null;
@@ -171,6 +191,8 @@ export function useGroupCall(meId: string | null): GroupCallController {
   const [state, setState] = useState<GroupCallState>("idle");
   const [chatId, setChatId] = useState<string | null>(null);
   const [participants, setParticipants] = useState<GroupCallParticipant[]>([]);
+  const secure = useRef<CallSecurity | null>(null);
+  const [security, setSecurity] = useState('Проверяем устройства');
   const [streams, setStreams] = useState<Record<number, MediaStream>>({});
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [micOn, setMicOn] = useState(true);
@@ -256,6 +278,9 @@ export function useGroupCall(meId: string | null): GroupCallController {
   const generation = useRef(0);
   const teardown = useCallback(() => {
     generation.current++;
+    secure.current?.close();
+    secure.current = null;
+    setSecurity('Проверяем устройства');
     stateRef.current = "idle";
     clearOfferTimer();
     clearNativeIceTimer();
@@ -343,10 +368,38 @@ export function useGroupCall(meId: string | null): GroupCallController {
       clearOfferTimer();
       await sdpQueueRef.current.run(async () => {
         if (pcRef.current !== pc) return;
+        const protection = secure.current;
+        if (protection) {
+          sdp = sdp.replace(/^a=extmap:[^\r\n]*ssrc-audio-level[^\r\n]*\r?\n/gm, '');
+          if (/^a=(?:simulcast|rid):/m.test(sdp)) throw Error();
+        }
         await pc.setRemoteDescription({ type: "offer", sdp });
+        if (pcRef.current !== pc) return;
         const slots = parseOfferSlots(sdp);
         slotsRef.current = slots;
         const transceivers = pc.getTransceivers();
+        if (protection) {
+          const sections = sdp.split(/^m=/m).slice(1);
+          if (sections.length !== transceivers.length || !SEND_SLOTS.every((slot,i) => slots[i] === slot)) throw Error();
+          for (const [i,t] of transceivers.entries()) {
+            const section = sections[i];
+            if (/^a=inactive\s*$/m.test(section) || /^(audio|video) 0 /.test(section) && !section.includes('a=bundle-only')) continue;
+            const audio = section.startsWith('audio ');
+            const codecs = RTCRtpSender.getCapabilities(audio ? 'audio' : 'video')?.codecs.filter(c =>
+              c.mimeType.toLowerCase() === (audio ? 'audio/opus' : 'video/vp8'));
+            if (!codecs?.length || !new RegExp(`^a=rtpmap:\\d+ ${audio ? 'opus/48000' : 'VP8/90000'}`, 'im').test(section)) throw Error();
+            t.setCodecPreferences(codecs);
+            if (i < 3) {
+              if (!/^a=recvonly\s*$/m.test(section)) throw Error();
+              protection.attach(t.sender, `self:${slots[i]}`);
+            } else {
+              const source = /^a=msid:svyaz-(\d+) (audio|camera|screen)\s*$/m.exec(section);
+              if (!source || (source[2] === 'audio') !== audio || !/^a=sendonly\s*$/m.test(section)) throw Error();
+              t.direction = 'recvonly';
+              protection.attach(t.receiver, `${source[1]}:${source[2]}`);
+            }
+          }
+        }
         // The SFU offers `recvonly` slots. An answer without an explicit
         // `sendonly` may be rendered as `inactive` by Safari/WebView, which
         // silently stops our RTP — set the direction before createAnswer().
@@ -358,14 +411,15 @@ export function useGroupCall(meId: string | null): GroupCallController {
         const audioTrack = audioTrackRef.current;
         if (audioTrack) {
           const transceiver = transceivers[slotTransceiverIndex(slots, "audio")];
-          if (transceiver) await transceiver.sender.replaceTrack(audioTrack).catch(() => undefined);
+          if (transceiver && transceiver.sender.track !== audioTrack) await transceiver.sender.replaceTrack(audioTrack);
         }
         const cameraTrack = cameraTrackRef.current;
         if (cameraTrack) {
           const transceiver = transceivers[slotTransceiverIndex(slots, "camera")];
-          if (transceiver) await transceiver.sender.replaceTrack(cameraTrack).catch(() => undefined);
+          if (transceiver && transceiver.sender.track !== cameraTrack) await transceiver.sender.replaceTrack(cameraTrack);
         }
         const answer = await pc.createAnswer();
+        if (protection && (!answer.sdp || /a=rtpmap:\d+ (?!opus\/48000|VP8\/90000|rtx\/90000)/i.test(answer.sdp))) throw Error();
         await pc.setLocalDescription(answer);
         await invoke("group_call_sdp", {
           chatId: chat,
@@ -440,7 +494,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
         }
       };
 
-      await invoke("group_call_join", { chatId: target });
+      await invoke("group_call_join", { chatId: target, challenge: secure.current?.challenge });
       if (attempt !== generation.current) return;
       joinedRef.current = true;
       void invoke("set_call_active", { active: true }).catch(() => undefined);
@@ -627,14 +681,24 @@ export function useGroupCall(meId: string | null): GroupCallController {
       setOwnDeviceId(null);
       setOwnerNodeName(null);
       try {
-        // Ask in the join gesture on WebKit, before fetching ICE configuration.
-        if (!isTauri()) {
-          const local = await captureMedia({ audio: true });
-          if (attempt !== generation.current) {
-            local.getTracks().forEach(track => track.stop());
-            return;
-          }
-          localStreamRef.current = local;
+        const info = await invoke<GroupCallInfo>('get_group_call', { chatId: target });
+        if (attempt !== generation.current) return;
+        if (info.requires_frame_e2ee) {
+          if (!FrameSession.supported()) throw Error(unsupported);
+          const channel = await callChannel(target);
+          if (attempt !== generation.current) return;
+          const fail = () => {
+            if (attempt !== generation.current) return;
+            finish(true);
+            setError(paused);
+          };
+          const frames = new FrameSession(fail, () => secure.current?.rekey());
+          secure.current = new CallSecurity(channel, frames, setSecurity, fail);
+          await frames.init();
+          if (attempt !== generation.current) return;
+        } else {
+          if (!window.confirm(`${guestWarning}. Продолжить?`)) { teardown(); setState('idle'); return; }
+          setSecurity(guestWarning);
         }
         let fromServer = [] as IceConfigResponse["ice_servers"];
         try {
@@ -652,15 +716,8 @@ export function useGroupCall(meId: string | null): GroupCallController {
         // ephemeral TURN credentials are not in `ice_config` of this node. Fetch
         // the room from this node (which proxies an S2S `group_call.config`) so
         // the peer connection is built with the right relay the first time.
-        let ownerIce: IceConfigResponse["ice_servers"] = [];
-        try {
-          const info = await invoke<GroupCallInfo>("get_group_call", { chatId: target });
-          if (attempt !== generation.current) return;
-          ownerIce = info.ice_servers ?? [];
-          setOwnerNodeName(info.owner_node_name ?? null);
-        } catch {
-          /* offline or a direct chat: local config still works */
-        }
+        const ownerIce = info.ice_servers ?? [];
+        setOwnerNodeName(info.owner_node_name ?? null);
         if (attempt !== generation.current) return;
         const iceServers = mergeIceServers(
           resolveIceServers(fromServer, manual),
@@ -696,7 +753,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           isLegacyMesh: false,
         });
 
-        if (choice === "native") {
+        if (choice === "native" && !secure.current) {
           if (isAndroidShell()) {
             const permission = await requestAccess("microphone");
             if (attempt !== generation.current) return;
@@ -721,11 +778,11 @@ export function useGroupCall(meId: string | null): GroupCallController {
         setError(
           /Permission|NotAllowed|Security/i.test(message)
             ? "Нет доступа к микрофону. Разрешите его в настройках"
-            : message,
+            : unsupported,
         );
       }
     },
-    [joinNative, joinWebRtc, teardown],
+    [joinNative, joinWebRtc, teardown, finish],
   );
 
   const leave = useCallback(async () => {
@@ -785,6 +842,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
         const cameraTrack = cameraTrackRef.current;
         const transceiver = pc.getTransceivers()[slotTransceiverIndex(slotsRef.current, "camera")];
         if (transceiver) transceiver.direction = "sendonly";
+        secure.current?.rekey();
         await transceiver?.sender.replaceTrack(null).catch(() => undefined);
         cameraTrack.stop();
         cameraTrackRef.current = null;
@@ -811,8 +869,10 @@ export function useGroupCall(meId: string | null): GroupCallController {
       if (transceiver) {
         // Keep the negotiated m-line sending; only the track changes.
         transceiver.direction = "sendonly";
+        secure.current?.rekey();
         await transceiver.sender.replaceTrack(track);
       } else {
+        if (secure.current) { track.stop(); throw Error(); }
         pc.addTrack(track, media);
       }
       publishLocalStream(track);
@@ -871,6 +931,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           const list = e.data.participants;
           registryRef.current.set(target, list);
           if (chatRef.current === target) {
+            secure.current?.participants(list);
             setParticipants((prev) => mergeParticipants(prev, list));
           }
           // A participant that left must not keep its MediaStream (and its
@@ -920,6 +981,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
             return;
           }
           void handleOffer(e.data.chat_id, e.data.sdp).catch(() => {
+            if (secure.current) { finish(true); setError(paused); return; }
             setError("Не удалось обработать предложение сервера");
           });
           break;
@@ -958,7 +1020,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           // timeout report «Сервер не ответил» for a clear server refusal.
           if (stateRef.current === "idle") break;
           const message = e.data.message || "Групповые звонки недоступны в этом чате";
-          setError(message);
+          setError(secure.current || message.includes('<') ? unsupported : message);
           finish(false);
           break;
         }
@@ -980,6 +1042,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
 
   return {
     state,
+    security,
     chatId,
     participants,
     streams,

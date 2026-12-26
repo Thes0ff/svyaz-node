@@ -18,8 +18,10 @@ import type { CallTransport } from "../nativeCall";
 import type { GroupCallParticipant } from "../types";
 import Icon from "./Icon";
 import GuestInvites from "./GuestInvites";
+import { guestWarning } from '../callSecurity';
 
 export interface GroupCallOverlayProps {
+  security: string;
   roomId: string | null;
   serverUrl?: string;
   title: string;
@@ -91,6 +93,7 @@ function hasVideo(stream: MediaStream | undefined): boolean {
 }
 
 export default function GroupCallOverlay({
+  security,
   roomId,
   serverUrl,
   title,
@@ -155,7 +158,7 @@ export default function GroupCallOverlay({
             <span className="call-strip-pulse" />
             <span className="group-call-strip-title">{title}</span>
             <span className="group-call-strip-count">
-              {groupCallCollapsedText(remote.length + 1)}
+              {groupCallCollapsedText(remote.length + 1)} · {security}
             </span>
           </button>
           <button
@@ -182,8 +185,13 @@ export default function GroupCallOverlay({
             <span className="group-call-state">
               {joining
                 ? "Подключение…"
-                : `${remote.length + 1} ${participantsWord(remote.length + 1)} · DTLS-SRTP до SFU, без сквозного шифрования`}
+                : `${remote.length + 1} ${participantsWord(remote.length + 1)}`}
             </span>
+            <span className="group-call-state" role="status">{security}</span>
+            {security.startsWith('Сквозное') && <details className="group-call-state">
+              <summary>Подтверждённые устройства v3</summary>
+              {participants.map(p => <div key={p.peer_id}>{p.display_name} · {p.device_id}</div>)}
+            </details>}
             {ownerNodeName ? (
               <span className="group-call-state" title="Узел, который ведёт медиасервер звонка">
                 SFU: {ownerNodeName}
@@ -202,7 +210,7 @@ export default function GroupCallOverlay({
           </span>
         </header>
 
-        {roomId && !joining && <GuestInvites key={roomId} roomId={roomId} serverUrl={serverUrl} />}
+        {roomId && !joining && security === guestWarning && <GuestInvites key={roomId} roomId={roomId} serverUrl={serverUrl} />}
 
         <div className={`group-call-grid tiles-${Math.min(tiles, 9)}`}>
           <div className={`group-call-tile self${cameraOn && localStream ? " video" : ""}`}>
