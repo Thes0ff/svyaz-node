@@ -1,6 +1,5 @@
 import { useEffect } from "react";
 import type { ReactNode } from "react";
-import { isTauri } from "../bridge";
 import { BOOSTY_URL } from "../projectLinks";
 import {
   BOOSTY_PERKS,
@@ -14,9 +13,8 @@ import Icon from "./Icon";
 import { HeartIcon } from "./icons";
 
 /**
- * External support link. In the browser/PWA the anchor opens a new tab; inside
- * Tauri (Windows, Android APK) the click is intercepted and handed to the
- * system opener, so the WebView never navigates away from the messenger.
+ * The shared opener creates a new tab in PWA and uses the system browser
+ * in Tauri. Keep the safe anchor for copying and context-menu actions.
  */
 export function SupportProjectLink({
   className = "support-cta",
@@ -32,7 +30,6 @@ export function SupportProjectLink({
       target="_blank"
       rel="noopener noreferrer"
       onClick={(event) => {
-        if (!isTauri()) return;
         event.preventDefault();
         openSupportProject();
       }}
