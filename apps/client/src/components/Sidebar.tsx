@@ -424,6 +424,7 @@ export default function Sidebar({
       ? "обновите приложение"
       : home ? "на связи · дома по Wi-Fi" : online ? "на связи" : networkUp ? "подключение…" : "нет сети";
   const savedPreview = previewOf(savedChat?.last_message ?? null);
+  const showSidebarSupport = import.meta.env.VITE_SHOW_BOOSTY_SIDEBAR === "true";
 
   // One shared renderer: the official channel sits above “Избранное”, the rest
   // of the list below it, and all rows must look identical.
@@ -808,21 +809,25 @@ export default function Sidebar({
         </div>
       )}
 
-      <div className="sidebar-support">
-        <button
-          type="button"
-          className="support-pill"
-          onClick={() => setSupportOpen(true)}
-          title={SUPPORT_TITLE}
-        >
-          <span className="support-heart" aria-hidden="true">
-            <Icon name="heart" size={16} />
-          </span>
-          <span className="support-pill-label">{SUPPORT_TITLE}</span>
-        </button>
-      </div>
+      {showSidebarSupport && (
+        <>
+          <div className="sidebar-support">
+            <button
+              type="button"
+              className="support-pill"
+              onClick={() => setSupportOpen(true)}
+              title={SUPPORT_TITLE}
+            >
+              <span className="support-heart" aria-hidden="true">
+                <Icon name="heart" size={16} />
+              </span>
+              <span className="support-pill-label">{SUPPORT_TITLE}</span>
+            </button>
+          </div>
 
-      <SupportProjectModal open={supportOpen} onClose={() => setSupportOpen(false)} />
+          <SupportProjectModal open={supportOpen} onClose={() => setSupportOpen(false)} />
+        </>
+      )}
 
       {menuTarget && (
         <ChatActionMenu target={menuTarget} onClose={closeMenu} onAction={runChatAction} />

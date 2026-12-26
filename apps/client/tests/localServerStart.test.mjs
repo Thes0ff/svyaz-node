@@ -595,6 +595,14 @@ test("BOOSTY_URL is defined once and imported everywhere else", () => {
   assert.deepEqual(offenders, ["projectLinks.ts"], "the donation link has a single source");
 });
 
+test("sidebar Boosty is opt-in at build time and support links suppress referrers", () => {
+  const sidebar = readFileSync(join(srcDir, "components/Sidebar.tsx"), "utf8");
+  const support = readFileSync(join(srcDir, "components/SupportProject.tsx"), "utf8");
+  assert.match(sidebar, /import\.meta\.env\.VITE_SHOW_BOOSTY_SIDEBAR === "true"/);
+  assert.match(sidebar, /\{showSidebarSupport && \(/);
+  assert.match(support, /target="_blank"\s+rel="noopener noreferrer"/);
+});
+
 test("settings consolidate Boosty and keep the local server panel free of promotion", () => {
   const read = (path) => readFileSync(join(srcDir, path), "utf8");
   // Create-server: turnkey setup.
