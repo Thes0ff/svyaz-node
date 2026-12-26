@@ -23,6 +23,24 @@ import {
 
 const SHA = "a".repeat(64);
 
+test("desktop progress includes verification and handles unknown lengths", async () => {
+  const { desktopProgress } = await import("../src/updateFeed.ts");
+  assert.equal(desktopProgress({ phase: "checking" }).step, "checking");
+  assert.equal(desktopProgress({ phase: "downloading", downloaded: 3, total: 4 }).percent, 75);
+  assert.equal(desktopProgress({ phase: "downloading", downloaded: 3 }).percent, null);
+  assert.equal(desktopProgress({ phase: "verifying" }).step, "verifying");
+  assert.equal(desktopProgress({ phase: "restarting" }).step, "installing");
+});
+
+test("reject unsigned desktop assets without losing Android or Linux", () => {
+  const raw = manifest({version: "1.0.0"});
+  raw.platforms["windows-x86_64"].signature = " ";
+  const parsed = parseUpdateManifest(raw);
+  assert.equal(pickManifestAsset(parsed, "desktop", "windows"), null);
+  assert.ok(pickManifestAsset(parsed, "desktop", "linux"));
+  assert.ok(parsed.android && parsed.server);
+});
+
 test("custom PWA feed checks the detached signature and exact latest.json bytes", async () => {
   const shared = readFileSync(new URL("../../../crates/shared/src/lib.rs", import.meta.url), "utf8");
   assert.ok(shared.includes(`SERVER_RELEASE_PUBKEY_B64: &str = "${RELEASE_PUBLIC_KEY}"`));

@@ -99,7 +99,9 @@ test("the update settings have an auto-check switch and a feed source", () => {
   const settings = source("components/SettingsScreen.tsx");
   assert.match(settings, /auto_update_check/);
   assert.match(settings, /check_app_update/);
-  assert.match(settings, /download_app_update/);
+  assert.match(settings, /<UpdatePanel/);
+  assert.doesNotMatch(settings, /download_app_update|"install_update"/);
+  assert.match(source("components/UpdateModal.tsx"), /invoke\("install_desktop_update"/);
   assert.match(settings, /Проверить обновления узла/);
   // No background request when the operator turns auto-check off.
   const app = source("App.tsx");
