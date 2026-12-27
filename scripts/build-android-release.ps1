@@ -200,12 +200,26 @@ function New-SignedApk($Source, $WorkDir) {
     return $signed
 }
 
+function Test-ApkCertificate([string[]]$Lines, [string]$ExpectedCertSha256) {
+    # Recent build-tools report the same signer once per signature scheme.
+    $found = $false
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*Number of signers:\s*(.*)$') {
+            if ($Matches[1].Trim() -ne '1') { return $false }
+        } elseif ($line -match '^\s*(?:Signer #\d+|V\d+(?:\.\d+)? Signer:) certificate SHA-256 digest:\s*(.*)$') {
+            $digest = $Matches[1].Trim()
+            if ($digest -notmatch '^[0-9a-f]{64}$' -or $digest -ine $ExpectedCertSha256) { return $false }
+            $found = $true
+        }
+    }
+    return $found
+}
+
 function Test-ReleaseApk($target) {
 Write-Host "Verifying signature..." -ForegroundColor Cyan
 $certs = @(& $apksigner verify --verbose --print-certs $target)
 if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed (exit $LASTEXITCODE)" }
-$digests = @($certs -match '^Signer #\d+ certificate SHA-256 digest:')
-if ($digests.Count -ne 1 -or $digests[0] -notmatch "^Signer #1 certificate SHA-256 digest:\s*$ExpectedCertSha256\s*$") {
+if (-not (Test-ApkCertificate $certs $ExpectedCertSha256)) {
     throw "Unexpected or missing APK signing certificate. Expected SHA-256: $ExpectedCertSha256. Check -SecretsDir."
 }
 Write-Host "  signing certificate SHA-256: $ExpectedCertSha256"
