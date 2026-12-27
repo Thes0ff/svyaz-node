@@ -19,12 +19,20 @@ pub fn operate(
     action: &str,
     value: &str,
 ) -> Result<Value> {
+    use super::language::label;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = now_ms();
     let n = node.node_id();
     let result = match action {
         "create" => {
-            ensure!(local_url(value), "Укажите локальный http://IPv4:порт");
+            ensure!(
+                local_url(value),
+                "{}",
+                label(
+                    "Укажите локальный http://IPv4:порт",
+                    "Enter a local http://IPv4:port address"
+                )
+            );
             tx.execute(
                 "DELETE FROM lan_pairs WHERE status!='approved' AND expires<=?",
                 [now],
@@ -36,7 +44,11 @@ pub fn operate(
             )?;
             ensure!(
                 count < 8,
-                "Слишком много приглашений, дождитесь истечения срока"
+                "{}",
+                label(
+                    "Слишком много приглашений, дождитесь истечения срока",
+                    "Too many invitations. Wait for them to expire"
+                )
             );
             let mut qr = Offer {
                 v: 1,
@@ -87,7 +99,11 @@ pub fn operate(
             let status = if action == "approve" {
                 ensure!(
                     lan::available(&user, &key),
-                    "Конфликт со статическим списком"
+                    "{}",
+                    label(
+                        "Конфликт со статическим списком",
+                        "Conflict with static list"
+                    )
                 );
                 Status::Approved
             } else {
@@ -98,7 +114,8 @@ pub fn operate(
                     "UPDATE lan_pairs SET status=? WHERE id=? AND expires>?",
                     params![status.label(), value, now_ms()]
                 )? == 1,
-                "Истекло"
+                "{}",
+                label("Истекло", "Expired")
             );
             Value::Null
         }
@@ -108,11 +125,15 @@ pub fn operate(
                     "DELETE FROM lan_pairs WHERE node=? AND id=? AND status='approved'",
                     params![n, value]
                 )? == 1,
-                "Привязка не найдена"
+                "{}",
+                label("Привязка не найдена", "Pairing not found")
             );
             Value::Null
         }
-        _ => anyhow::bail!("Неизвестная операция привязки"),
+        _ => anyhow::bail!(
+            "{}",
+            label("Неизвестная операция привязки", "Unknown pairing operation")
+        ),
     };
     tx.commit()?;
     Ok(result)

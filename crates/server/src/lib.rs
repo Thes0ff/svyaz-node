@@ -214,7 +214,12 @@ impl Default for ServerConfig {
             gc_interval_secs: messeger_shared::RELAY_GC_INTERVAL_SECS,
             call_ring_timeout_secs: messeger_shared::CALL_RING_TIMEOUT_SECS,
             require_invite: true,
-            node_name: DEFAULT_NODE_NAME.to_string(),
+            node_name: if setup::language_is_russian() {
+                DEFAULT_NODE_NAME
+            } else {
+                "Svyaz node"
+            }
+            .to_string(),
             bootstrap_invite: false,
             test_open_bootstrap: false,
             setup_stdin: false,
@@ -602,6 +607,9 @@ impl ServerConfig {
             let raw = raw.trim();
             if !raw.is_empty() {
                 cfg.media_retention.mode = relay::RetentionMode::parse(raw).ok_or_else(|| {
+                    if !setup::language_is_russian() {
+                        return format!("Unknown media retention mode '{raw}': expected max_disk_gb, ttl_days or forever");
+                    }
                     format!(
                         "неизвестный режим хранения медиа '{raw}': ожидается max_disk_gb, ttl_days или forever"
                     )

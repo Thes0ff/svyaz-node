@@ -11414,10 +11414,11 @@ async fn accept_group_invite(
         state.db.chat_channel_flags(&chat_id)?,
         Some((true, _, _) | (_, _, true))
     );
-    let destination = invite_destination(channel);
     let line = if setup::language_is_russian() {
+        let destination = invite_destination(channel);
         format!("{} принял(а) приглашение {}", me.username, destination)
     } else {
+        let destination = if channel { "the channel" } else { "the group" };
         format!(
             "{} joined via an invitation to {}",
             me.username, destination
