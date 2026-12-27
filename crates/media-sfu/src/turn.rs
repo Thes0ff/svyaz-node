@@ -279,13 +279,9 @@ async fn bridge_tcp(stream: TcpStream, target: SocketAddr) -> Option<Arc<UdpSock
     let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let input_socket = Arc::clone(&local);
-    let input_allocated = Arc::clone(&allocated);
     let input_activity = activity_tx.clone();
     let mut input = tokio::task::spawn_local(async move {
         while let Ok(Some(frame)) = read_turn_frame(&mut reader).await {
-            if StunMessage::parse(&frame).is_ok_and(|message| message.typ == ALLOCATE_REQUEST) {
-                input_allocated.store(true, Ordering::SeqCst);
-            }
             if input_socket.send(&frame).await.is_err() {
                 break;
             }
@@ -293,10 +289,16 @@ async fn bridge_tcp(stream: TcpStream, target: SocketAddr) -> Option<Arc<UdpSock
         }
     });
     let output_socket = Arc::clone(&local);
+    let output_allocated = Arc::clone(&allocated);
     let output_activity = activity_tx;
     let mut output = tokio::task::spawn_local(async move {
         let mut buffer = vec![0u8; 65_535];
         while let Ok(length) = output_socket.recv(&mut buffer).await {
+            if StunMessage::parse(&buffer[..length])
+                .is_ok_and(|message| message.typ == ALLOCATE_SUCCESS)
+            {
+                output_allocated.store(true, Ordering::SeqCst);
+            }
             let frame = tcp_frame(&buffer[..length]);
             if tokio::io::AsyncWriteExt::write_all(&mut writer, &frame)
                 .await
