@@ -116,6 +116,7 @@ const ChatRow = memo(
   ) => void;
 }) {
   const isGroup = chat.kind === "group";
+  useSyncExternalStore(observeLanguage, currentLanguage, currentLanguage);
   const peerStatus = chatPresenceStatus(chat);
   const preview = previewOf(chat.last_message);
   const ownPrefix = showsOwnPrefix(chat, meId);
@@ -837,3 +838,5 @@ export default function Sidebar({
     </aside>
   );
 }
+import { useSyncExternalStore } from 'react';
+import { locale as currentLanguage, subscribeLanguage as observeLanguage } from '../i18n.ts';

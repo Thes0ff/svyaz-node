@@ -3,6 +3,13 @@ export type Locale = 'ru' | 'en';
 export type Language = Locale | 'auto';
 export const ru = {
   ...russian,
+  guest_forbidden: 'Недоступно для гостя', account_banned: 'Аккаунт заблокирован',
+  group_call_unavailable: 'Групповые звонки недоступны в этом чате',
+  group_calls_disabled: 'Групповые звонки отключены на сервере',
+  group_call_forbidden: 'Нет доступа к этой группе',
+  remote_node_unreachable: 'Удалённый узел недоступен',
+  media_expired: 'Срок хранения файла на сервере истёк',
+  invalid_bridge_settings: 'Проверьте настройки моста. Укажите внешний HTTPS-адрес VPS без пути.',
   allowed: 'разрешены', disabled: 'отключены',
   count: 'Количество: {{n}}', brand: 'Связь', today: 'Сегодня', yesterday: 'Вчера',
   bytes: 'Б КБ МБ ГБ', automatic: 'Авто', language: 'Язык',
@@ -11,6 +18,13 @@ export const ru = {
 type Key = keyof typeof ru;
 export const en: Record<Key, string> = {
   ...english,
+  guest_forbidden: 'Unavailable to guests', account_banned: 'Account banned',
+  group_call_unavailable: 'Group calls are unavailable in this chat',
+  group_calls_disabled: 'Group calls are disabled on this server',
+  group_call_forbidden: 'You do not have access to this group',
+  remote_node_unreachable: 'Remote node unavailable',
+  media_expired: 'File retention period expired on server',
+  invalid_bridge_settings: 'Check the bridge settings. Enter the public VPS HTTPS address without a path.',
   allowed: 'allowed', disabled: 'disabled',
   count: 'Count: {{n}}', brand: 'Svyaz', today: 'Today', yesterday: 'Yesterday',
   bytes: 'B KB MB GB', automatic: 'Automatic', language: 'Language',
@@ -32,6 +46,13 @@ let choice = readLanguage();
 export const preference = () => choice;
 export const locale = () => resolveLanguage(choice, globalThis.navigator?.language ?? 'en');
 export const plural = (n: number) => new Intl.PluralRules(locale()).select(n);
+const serverCodes = new Set<Key>(['guest_forbidden', 'account_banned', 'group_call_unavailable',
+  'group_calls_disabled', 'group_call_forbidden', 'remote_node_unreachable', 'media_expired', 'invalid_bridge_settings']);
+export function serverMessage(code: string, message: string): string {
+  if (serverCodes.has(code as Key)) return t(code as Key);
+  if (serverCodes.has(message as Key)) return t(message as Key);
+  return message;
+}
 export function t(key: Key, args: Record<string, unknown> = {}): string {
   const text = (locale() === 'ru' ? ru : en)[key];
   return text.replace(/{{(\w+)}}/g, (_, name) => String(args[name]));

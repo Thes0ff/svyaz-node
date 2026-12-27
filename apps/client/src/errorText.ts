@@ -1,4 +1,4 @@
-import { t as tr } from "./i18n.ts";
+import { t as tr, serverMessage } from "./i18n.ts";
 import { uploadHttpFailure } from "./uploadHttpFailure.ts";
 
 // Single user-facing error formatter: never show the raw `Error: ` prefix.
@@ -15,5 +15,6 @@ export function errorMessage(error: unknown): string {
   if (text.includes("invalid_bridge_settings")) {
     return tr("errorText1516");
   }
-  return text.replace(/^Error:\s*/, "") || tr("NodeConnectScreen814");
+  const key = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+  return serverMessage(key, text.replace(/^Error:\s*/, "")) || tr("NodeConnectScreen814");
 }

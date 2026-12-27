@@ -137,6 +137,7 @@ function MessageBubble({
   onCancelUpload?: (m: MessageView) => void;
   onResumeUpload?: (m: MessageView) => void;
 }) {
+  useSyncExternalStore(observeLanguage, currentLanguage, currentLanguage);
   const mine = m.is_mine;
   const channel = Boolean(isChannel);
   const layoutMine = mine && !channel;
@@ -724,3 +725,5 @@ function ClipVideo({ id, url }: { id: string; url: string }) {
 // Rows keep their props between unrelated App renders (typing, drafts, presence),
 // so the memo turns a 300-bubble list into a no-op.
 export default memo(MessageBubble);
+import { useSyncExternalStore } from 'react';
+import { locale as currentLanguage, subscribeLanguage as observeLanguage } from '../i18n.ts';

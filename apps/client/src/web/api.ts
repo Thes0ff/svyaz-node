@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import { t as tr } from "../i18n.ts";
+import { t as tr, locale, serverMessage } from "../i18n.ts";
 // Thin same-origin HTTP client for the browser build.
 //
 // The relay serves both the PWA and `/api/*`, so no CORS handshake is needed in
@@ -51,7 +51,7 @@ function failureFromBody(status: number, text: string): ApiFailure {
   } catch {
     /* non-JSON error */
   }
-  return new ApiFailure(status, code, message);
+  return new ApiFailure(status, code, serverMessage(code, message));
 }
 
 export interface ChatDto {
@@ -204,6 +204,7 @@ export class Api {
 
   private headers(extra?: HeadersInit): Headers {
     const headers = new Headers(extra);
+    headers.set('Accept-Language', locale());
     if (this.token) headers.set("Authorization", `Bearer ${this.token}`);
     return headers;
   }
@@ -337,6 +338,7 @@ export class Api {
     const xhr = new XMLHttpRequest();
     const promise = new Promise<T>((resolve, reject) => {
       xhr.open("POST", `${this.base}${path}`);
+      xhr.setRequestHeader('Accept-Language', locale());
       if (this.token) xhr.setRequestHeader("Authorization", `Bearer ${this.token}`);
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable) onProgress({ sent: event.loaded, total: event.total });
