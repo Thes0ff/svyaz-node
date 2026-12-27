@@ -24,7 +24,7 @@ test("Android patch survives regeneration, preserves existing entries and is ide
   const patch = () => execFileSync(process.execPath, [script, root]);
   patch();
   const snapshot = () =>
-    [manifest, join(pkg, "Permissions.kt"), join(pkg, "Calls.kt"), join(pkg, "Ble.kt"), gradle, join(pkg, "UnifiedPushBridge.kt")].map((path) =>
+    [manifest, join(pkg, "Permissions.kt"), join(pkg, "Calls.kt"), join(pkg, "Ble.kt"), gradle, join(pkg, "UnifiedPushBridge.kt"), join(root, "app/src/main/res/values/strings.xml"), join(root, "app/src/main/res/values-ru/strings.xml")].map((path) =>
       readFileSync(path, "utf8"),
     );
   const first = snapshot();
@@ -81,6 +81,53 @@ test("Android patch survives regeneration, preserves existing entries and is ide
     assert.ok(ble.includes(command), `BLE plugin command ${command}`);
   for (const feature of ["startScan", "connectGatt", "requestMtu", "discoverServices", "writeCharacteristic", "readCharacteristic", "MessageDigest", "Base64"])
     assert.ok(ble.includes(feature), `BLE transport uses ${feature}`);
+});
+
+test("Android user-facing strings live in both locale resources and are copied during generation", () => {
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  const android = join(root, "apps/client/src-tauri/android");
+  const source = ["Calls.kt", "Ble.kt", "UnifiedPushBridge.kt", "Permissions.kt"]
+    .map((file) => readFileSync(join(android, file), "utf8"))
+    .join("\n");
+  assert.doesNotMatch(source, /[А-Яа-яЁё]/, "Kotlin must not contain hard-coded Cyrillic UI strings");
+  assert.doesNotMatch(source, /(?:setContentTitle|setContentText|addAction|setName|text\s*=|invoke\.reject)\([^\n]*"[A-Za-z][A-Za-z ]{2,}"/,
+    "user-facing English strings must use Android resources too");
+
+  const english = readFileSync(join(android, "res/values/strings.xml"), "utf8");
+  const russian = readFileSync(join(android, "res/values-ru/strings.xml"), "utf8");
+  const generator = readFileSync(join(root, "scripts/android-native.mjs"), "utf8");
+  for (const resource of ["call_incoming", "call_answer", "call_decline", "call_active", "ble_channel", "ble_active", "ble_stop", "push_channel", "push_event", "push_message", "push_call", "push_recent", "push_error", "permission_unknown", "permission_unavailable", "call_channel", "call_active_channel", "call_notification_error", "push_call_channel", "push_recent_channel", "push_title"]) {
+    assert.match(english, new RegExp(`<string name="${resource}">`), `English resource ${resource}`);
+    assert.match(russian, new RegExp(`<string name="${resource}">`), `Russian resource ${resource}`);
+  }
+  assert.match(generator, /src-tauri\/android\/res\/\$\{values\}\/strings\.xml/);
+  assert.match(generator, /values-ru/);
+});
+
+test("NSIS exposes English and Russian strings for Tauri and installer hooks", () => {
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  const config = JSON.parse(readFileSync(join(root, "apps/client/src-tauri/tauri.conf.json"), "utf8"));
+  const nsis = config.bundle.windows.nsis;
+  assert.deepEqual(nsis.languages, ["English", "Russian"]);
+  assert.equal(nsis.displayLanguageSelector, true);
+  assert.deepEqual(nsis.customLanguageFiles, {
+    English: "nsis/English.nsh",
+    Russian: "nsis/Russian.nsh",
+  });
+  const hooks = readFileSync(join(root, "apps/client/src-tauri/nsis/hooks.nsh"), "utf8");
+  const nsisDir = join(root, "apps/client/src-tauri");
+  const english = readFileSync(join(nsisDir, nsis.customLanguageFiles.English), "utf8");
+  const russian = readFileSync(join(nsisDir, nsis.customLanguageFiles.Russian), "utf8");
+  assert.equal(english.charCodeAt(0), 0xfeff);
+  assert.equal(russian.charCodeAt(0), 0xfeff);
+  for (const key of ["addOrReinstall", "alreadyInstalled", "alreadyInstalledLong", "appRunning", "noPermissionToCloseApp", "appRunningOkKill", "failedToKillApp", "chooseMaintenanceOption", "chooseHowToInstall", "createDesktop", "dontUninstall", "dontUninstallDowngrade", "installingWebview2", "newerVersionInstalled", "older", "olderOrUnknownVersionInstalled", "silentDowngrades", "unableToUninstall", "uninstallApp", "uninstallBeforeInstalling", "unknown", "webview2AbortError", "webview2DownloadError", "webview2DownloadSuccess", "webview2Downloading", "webview2InstallError", "webview2InstallSuccess", "deleteAppData", "svyazStopServerError", "svyazServerLocked", "svyazAutostartTitle", "svyazAutostartDescription", "svyazAutostartPrompt", "svyazAutostartCheckbox", "svyazAutostartHint", "svyazSetupLink"]) {
+    assert.match(english, new RegExp(`LangString ${key} \\$\\{LANG_ENGLISH\\}`), `English string ${key}`);
+    assert.match(russian, new RegExp(`LangString ${key} \\$\\{LANG_RUSSIAN\\}`), `Russian string ${key}`);
+  }
+  assert.match(hooks, /svyazStopServerError/);
+  assert.match(hooks, /svyazAutostartHint/);
+  assert.match(hooks, /NSIS_HOOK_PREINSTALL[\s\S]*svyazServerLocked/);
+  assert.match(hooks, /\$\{Silent\}[\s\S]*\$PassiveMode/);
 });
 
 test("permission API forwards each kind to the Android host only", async (t) => {

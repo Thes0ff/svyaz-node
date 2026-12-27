@@ -30,15 +30,11 @@ private const val CHANNEL_ID = "svyaz-wake"
 private const val CALL_CHANNEL = "svyaz-wake-call"
 private const val RECENT_CHANNEL = "svyaz-wake-recent"
 
-private enum class WakeNotice(val channel: String, val label: String, val importance: Int, val text: String) {
-    GENERAL(CHANNEL_ID, "Фоновые уведомления", NotificationManager.IMPORTANCE_DEFAULT,
-        "Новое событие — откройте приложение"),
-    MESSAGE(CHANNEL_ID, "Фоновые уведомления", NotificationManager.IMPORTANCE_DEFAULT,
-        "Новое сообщение — откройте, чтобы расшифровать"),
-    CALL(CALL_CHANNEL, "Входящие звонки", NotificationManager.IMPORTANCE_HIGH,
-        "Входящий звонок — откройте приложение"),
-    RECENT(RECENT_CHANNEL, "Недавние звонки", NotificationManager.IMPORTANCE_LOW,
-        "Пропущенный или недавний звонок — откройте приложение")
+private enum class WakeNotice(val channel: String, val label: Int, val importance: Int, val text: Int) {
+    GENERAL(CHANNEL_ID, R.string.push_channel, NotificationManager.IMPORTANCE_DEFAULT, R.string.push_event),
+    MESSAGE(CHANNEL_ID, R.string.push_channel, NotificationManager.IMPORTANCE_DEFAULT, R.string.push_message),
+    CALL(CALL_CHANNEL, R.string.push_call_channel, NotificationManager.IMPORTANCE_HIGH, R.string.push_call),
+    RECENT(RECENT_CHANNEL, R.string.push_recent_channel, NotificationManager.IMPORTANCE_LOW, R.string.push_recent)
 }
 
 private fun wakeNotice(content: ByteArray, now: Long): WakeNotice {
@@ -105,7 +101,7 @@ class PushServiceImpl : PushService() {
         runCatching {
             val manager = getSystemService(NotificationManager::class.java)
             if (!manager.areNotificationsEnabled()) return
-            manager.createNotificationChannel(NotificationChannel(notice.channel, notice.label, notice.importance))
+            manager.createNotificationChannel(NotificationChannel(notice.channel, getString(notice.label), notice.importance))
             val open = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             val tap = PendingIntent.getActivity(this, WAKE_ID, open, PendingIntent.FLAG_IMMUTABLE)
             val id = when (notice) {
@@ -114,8 +110,8 @@ class PushServiceImpl : PushService() {
                 else -> WAKE_ID
             }
             val notification = Notification.Builder(this, notice.channel)
-                .setSmallIcon(R.drawable.ic_stat_svyaz).setContentTitle("Связь")
-                .setContentText(notice.text).setStyle(Notification.BigTextStyle().bigText(notice.text))
+                .setSmallIcon(R.drawable.ic_stat_svyaz).setContentTitle(getString(R.string.push_title))
+                .setContentText(getString(notice.text)).setStyle(Notification.BigTextStyle().bigText(getString(notice.text)))
                 .setContentIntent(tap).setAutoCancel(true).setOnlyAlertOnce(true)
             if (notice == WakeNotice.CALL) notification.setTimeoutAfter(60_000L)
             manager.notify(id, notification.build())
@@ -229,7 +225,7 @@ class UnifiedPushPlugin(private val host: Activity) : Plugin(host) {
                 put("distributors", JSONArray(names.map { (id, name) -> JSONObject().put("id", id).put("name", name) }))
             })
         } catch (_: Exception) {
-            invoke.reject("Ошибка регистрации UnifiedPush")
+            invoke.reject(host.getString(R.string.push_error))
         }
     }
 }

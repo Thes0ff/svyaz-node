@@ -98,7 +98,7 @@ FunctionEnd
   ${If} ${FileExists} "$INSTDIR\svyaz-server.exe"
     System::Call 'kernel32::SetEnvironmentVariableW(w "SVYAZ_INSTALL_SIDECAR", w "$INSTDIR\svyaz-server.exe") i.r0'
     ${If} $0 == 0
-      Abort "Не удалось определить путь локального узла."
+      Abort "$(svyazStopServerError)"
     ${EndIf}
     ; A 32-bit process cannot inspect MainModule of a 64-bit server.
     StrCpy $0 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
@@ -117,13 +117,13 @@ FunctionEnd
     Pop $0
     System::Call 'kernel32::SetEnvironmentVariableW(w "SVYAZ_INSTALL_SIDECAR", p 0)'
     ${If} $0 != 0
-      Abort "Не удалось остановить локальный узел. Закройте $INSTDIR\svyaz-server.exe и повторите установку."
+      Abort "$(svyazStopServerError)"
     ${EndIf}
     ; A process we could not inspect must never be killed. Check write access
     ; before replacing the client (GENERIC_WRITE, share all, OPEN_EXISTING).
     System::Call 'kernel32::CreateFileW(w "$INSTDIR\svyaz-server.exe", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p.r0'
     ${If} $0 == -1
-      Abort "Файл $INSTDIR\svyaz-server.exe занят или недоступен для записи. Установка прервана."
+      Abort "$(svyazServerLocked)"
     ${EndIf}
     System::Call 'kernel32::CloseHandle(p r0)'
   ${EndIf}
@@ -132,7 +132,7 @@ FunctionEnd
 !macro NSIS_HOOK_POSTINSTALL
   ; The URL scheme is needed in every install mode: a setup link can arrive
   ; long after the installer finished.
-  WriteRegStr HKCU "${DEEP_LINK_PROTOCOL_KEY}" "" "URL:Svyaz setup link"
+  WriteRegStr HKCU "${DEEP_LINK_PROTOCOL_KEY}" "" "$(svyazSetupLink)"
   WriteRegStr HKCU "${DEEP_LINK_PROTOCOL_KEY}" "URL Protocol" ""
   WriteRegStr HKCU "${DEEP_LINK_PROTOCOL_KEY}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
 
@@ -174,7 +174,7 @@ FunctionEnd
       Abort
     ${EndIf}
 
-    !insertmacro MUI_HEADER_TEXT "Запуск «Связи»" "Приложение может открываться автоматически при входе в Windows."
+    !insertmacro MUI_HEADER_TEXT "$(svyazAutostartTitle)" "$(svyazAutostartDescription)"
 
     nsDialogs::Create 1018
     Pop $0
@@ -182,16 +182,16 @@ FunctionEnd
       Abort
     ${EndIf}
 
-    ${NSD_CreateLabel} 0 0 100% 24u "Выберите, как «Связь» должна вести себя при входе в Windows."
+    ${NSD_CreateLabel} 0 0 100% 24u "$(svyazAutostartPrompt)"
     Pop $0
 
-    ${NSD_CreateCheckbox} 0 32u 100% 24u "Запускать «Связь» автоматически при входе в Windows"
+    ${NSD_CreateCheckbox} 0 32u 100% 24u "$(svyazAutostartCheckbox)"
     Pop $AutostartCheckboxHwnd
     ${If} $AutostartCheckboxState = 1
       ${NSD_Check} $AutostartCheckboxHwnd
     ${EndIf}
 
-    ${NSD_CreateLabel} 12u 54u -12u 32u "Приложение запустится тихо: значок в трее, сообщения и звонки приходят, окно не открывается."
+    ${NSD_CreateLabel} 12u 54u -12u 32u "$(svyazAutostartHint)"
     Pop $0
 
     nsDialogs::Show

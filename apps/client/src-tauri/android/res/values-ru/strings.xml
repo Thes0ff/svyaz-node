@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="call_channel">Звонки</string>
+    <string name="call_incoming">Входящий звонок</string>
+    <string name="call_decline">Отклонить</string>
+    <string name="call_answer">Ответить</string>
+    <string name="call_active_channel">Текущий звонок</string>
+    <string name="call_active">Идёт звонок</string>
+    <string name="call_notification_error">Не удалось показать уведомление о звонке</string>
+    <string name="ble_channel">Офлайн Bluetooth</string>
+    <string name="ble_active">Связь · Офлайн Bluetooth активен</string>
+    <string name="ble_stop">Выключить</string>
+    <string name="push_channel">Фоновые уведомления</string>
+    <string name="push_event">Новое событие — откройте приложение</string>
+    <string name="push_message">Новое сообщение — откройте, чтобы расшифровать</string>
+    <string name="push_call_channel">Входящие звонки</string>
+    <string name="push_call">Входящий звонок — откройте приложение</string>
+    <string name="push_recent_channel">Недавние звонки</string>
+    <string name="push_recent">Пропущенный или недавний звонок — откройте приложение</string>
+    <string name="push_title">Связь</string>
+    <string name="push_error">Ошибка регистрации UnifiedPush</string>
+    <string name="permission_unknown">Неизвестное разрешение</string>
+    <string name="permission_unavailable">Настройки разрешений недоступны</string>
+</resources>

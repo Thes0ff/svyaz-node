@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="call_channel">Calls</string>
+    <string name="call_incoming">Incoming call</string>
+    <string name="call_decline">Decline</string>
+    <string name="call_answer">Answer</string>
+    <string name="call_active_channel">Active call</string>
+    <string name="call_active">Call in progress</string>
+    <string name="call_notification_error">Cannot display Android call notification</string>
+    <string name="ble_channel">Offline Bluetooth</string>
+    <string name="ble_active">Svyaz · Offline Bluetooth is active</string>
+    <string name="ble_stop">Turn off</string>
+    <string name="push_channel">Background notifications</string>
+    <string name="push_event">New event — open the app</string>
+    <string name="push_message">New message — open the app to decrypt</string>
+    <string name="push_call_channel">Incoming calls</string>
+    <string name="push_call">Incoming call — open the app</string>
+    <string name="push_recent_channel">Recent calls</string>
+    <string name="push_recent">Missed or recent call — open the app</string>
+    <string name="push_title">Svyaz</string>
+    <string name="push_error">UnifiedPush registration failed</string>
+    <string name="permission_unknown">Unknown permission</string>
+    <string name="permission_unavailable">Permission settings unavailable</string>
+</resources>

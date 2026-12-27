@@ -47,8 +47,12 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["Russian"],
-        "displayLanguageSelector": false,
+        "languages": ["English", "Russian"],
+        "displayLanguageSelector": true,
+        "customLanguageFiles": {
+          "English": "nsis/English.nsh",
+          "Russian": "nsis/Russian.nsh"
+        },
         "installerIcon": "icons/icon.ico",
         "compression": "lzma",
         "installerHooks": "nsis/hooks.nsh"

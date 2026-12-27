@@ -72,6 +72,13 @@ mkdirSync(pkg, { recursive: true });
 for (const file of ["Permissions.kt", "Calls.kt", "Ble.kt", "BlePolicy.kt", "UnifiedPushBridge.kt"]) {
   copyFileSync(new URL(`../apps/client/src-tauri/android/${file}`, import.meta.url), join(pkg, file));
 }
+for (const values of ["values", "values-ru"]) {
+  const source = new URL(`../apps/client/src-tauri/android/res/${values}/strings.xml`, import.meta.url);
+  const targetDir = join(app, "src/main/res", values);
+  const target = join(targetDir, "strings.xml");
+  mkdirSync(targetDir, { recursive: true });
+  copyFileSync(source, target);
+}
 // The plugin classes are resolved by name via JNI, including in minified APKs.
 writeFileSync(join(app, "svyaz-native.pro"),
   "-keep class app.svyaz.node.PermissionsPlugin { *; }\n-keep class app.svyaz.node.CallsPlugin { *; }\n-keep class app.svyaz.node.BlePlugin { *; }\n-keep class app.svyaz.node.UnifiedPushPlugin { *; }\n");

@@ -116,13 +116,13 @@ class PermissionsPlugin(activity: Activity) : Plugin(activity) {
                 choices.add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
             "camera", "microphone" -> Unit
-            else -> return invoke.reject("Unknown permission")
+            else -> return invoke.reject(host.getString(R.string.permission_unknown))
         }
         choices.add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri))
         for (intent in choices) {
             if (runCatching { host.startActivity(intent) }.isSuccess) return invoke.resolve(status())
         }
-        invoke.reject("Permission settings unavailable")
+        invoke.reject(host.getString(R.string.permission_unavailable))
     }
 }
 
