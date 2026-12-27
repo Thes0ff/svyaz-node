@@ -10,7 +10,10 @@ pub(super) fn claim_generation(
     let changed=tx.execute("INSERT INTO crypto_generation(device,minimum,scope) VALUES(?,?,?) ON CONFLICT(device) DO UPDATE SET minimum=excluded.minimum,scope=excluded.scope WHERE excluded.minimum>minimum OR (excluded.minimum=minimum AND (scope IS NULL OR scope=excluded.scope))",params![address.device_id,address.generation as i64,scope])?;
     ensure!(
         changed == 1,
-        "Поколение E2EE устарело: создайте и подтвердите новое устройство"
+        crate::i18n::text(
+            "Поколение E2EE устарело: создайте и подтвердите новое устройство",
+            "E2EE generation is outdated: create and verify a new device"
+        )
     );
     tx.execute(
         "UPDATE crypto_vault SET fence='' WHERE scope<>? AND fence<>''",
@@ -73,7 +76,7 @@ impl Db {
                 for (chat,epoch,hash,cursor) in &t.boundaries {
                     ensure!(!chat.is_empty() && *epoch>0 && *epoch<=i64::MAX as u64 && *cursor<=i64::MAX as u64 && URL_SAFE_NO_PAD.decode(hash)?.len()==32,"invalid boundary");
                     let updated=tx.execute("INSERT INTO crypto_floor VALUES(?,?,?,?) ON CONFLICT(chat) DO UPDATE SET epoch=excluded.epoch,hash=excluded.hash,cutover=excluded.cutover WHERE (epoch<excluded.epoch AND cutover<=excluded.cutover) OR (epoch=excluded.epoch AND hash=excluded.hash AND cutover=excluded.cutover)",params![chat,*epoch as i64,hash,*cursor as i64])?;
-                    ensure!(updated==1,"Конфликт границы E2EE при восстановлении");
+                    ensure!(updated==1,"{}",crate::i18n::text("Конфликт границы E2EE при восстановлении", "E2EE boundary conflict during recovery"));
                 }
             }
             Ok(())

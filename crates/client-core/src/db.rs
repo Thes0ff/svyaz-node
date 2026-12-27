@@ -13,9 +13,9 @@ use crate::search::{LocalSearch, SearchInput};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientDbError {
-    #[error("sqlite: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("SQLite", "SQLite"))]
     Sqlite(#[from] rusqlite::Error),
-    #[error("io: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("Файловая система", "Filesystem"))]
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Invalid(String),
@@ -864,7 +864,7 @@ impl ClientDb {
 
     fn require_legacy(conn: &Connection, chat: &str) -> ClientDbResult<()> {
         if conn.query_row("SELECT EXISTS(SELECT 1 FROM crypto_floor WHERE chat=?1 UNION ALL SELECT 1 FROM chats WHERE id=?1 AND crypto_mode<>'legacy')",[chat],|r|r.get::<_,bool>(0))? {
-            return Err(ClientDbError::Invalid("Чат E2EE v3: требуется защищённое соединение. BleCapsule v1, LAN и отправка v1/v2 отключены".into()));
+            return Err(ClientDbError::Invalid(crate::i18n::text("Чат E2EE v3: требуется защищённое соединение. BleCapsule v1, LAN и отправка v1/v2 отключены", "E2EE v3 chat requires a secure connection. BleCapsule v1, LAN, and v1/v2 sending are disabled").into()));
         }
         Ok(())
     }
@@ -1606,7 +1606,11 @@ impl ClientDb {
         body: &str,
         outgoing_root: Option<&str>,
     ) -> ClientDbResult<bool> {
-        let invalid = || ClientDbError::Invalid("Некорректный конверт LAN".into());
+        let invalid = || {
+            ClientDbError::Invalid(
+                crate::i18n::text("Некорректный конверт LAN", "Invalid LAN envelope").into(),
+            )
+        };
         let id = req.client_id.as_deref().ok_or_else(invalid)?;
         if uuid::Uuid::parse_str(id).is_err()
             || !req.body.is_empty()
@@ -1783,7 +1787,11 @@ impl ClientDb {
         let conn = self.conn();
         if archived && Self::chat_is_official(&conn, chat_id)? {
             return Err(ClientDbError::Invalid(
-                "официальный канал нельзя отправить в архив".into(),
+                crate::i18n::text(
+                    "официальный канал нельзя отправить в архив",
+                    "Official channels cannot be archived",
+                )
+                .into(),
             ));
         }
         conn.execute(

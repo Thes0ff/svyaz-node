@@ -54,7 +54,10 @@ impl Proposal {
         let bytes = self.bytes();
         ensure!(
             approvals.len() == self.roster.len(),
-            "Не все устройства подтвердили переход"
+            crate::i18n::text(
+                "Не все устройства подтвердили переход",
+                "Not all devices confirmed the transition"
+            )
         );
         for a in approvals {
             ensure!(seen.insert(&a.address), "duplicate approval");
@@ -90,16 +93,28 @@ impl State<'_> {
             ensure!(
                 pins.devices.values().any(|d| d.certificate == *c)
                     && !pins.revoked.contains(&c.address),
-                "Устройство не подтверждено или отозвано"
+                crate::i18n::text(
+                    "Устройство не подтверждено или отозвано",
+                    "Device is unverified or revoked"
+                )
             );
-            ensure!(c.expires_at > now(), "Сертификат устройства истёк");
+            ensure!(
+                c.expires_at > now(),
+                "{}",
+                crate::i18n::text(
+                    "Сертификат устройства истёк",
+                    "Device certificate has expired"
+                )
+            );
             nodes.insert(&c.address.node_id);
         }
         let federated = nodes.len() > 1;
         for node in nodes {
-            let (key, caps): (String, E2eeCapabilities) = self
-                .get("caps", node)?
-                .context("Нет подписанных возможностей узла")?;
+            let (key, caps): (String, E2eeCapabilities) =
+                self.get("caps", node)?.context(crate::i18n::text(
+                    "Нет подписанных возможностей узла",
+                    "Signed node capabilities are missing",
+                ))?;
             directory::verify_capabilities(&key, node, &caps, now())?;
             if !caps.supports_ratchet(federated) {
                 return Ok(false);
@@ -131,7 +146,10 @@ impl State<'_> {
         );
         ensure!(
             self.supports(&p.roster)?,
-            "Нужна поддержка E2EE v3 всеми устройствами и узлами"
+            crate::i18n::text(
+                "Нужна поддержка E2EE v3 всеми устройствами и узлами",
+                "All devices and nodes must support E2EE v3"
+            )
         );
         let prior: Option<(i64, String, i64)> = self
             .tx
@@ -145,16 +163,28 @@ impl State<'_> {
             prior.as_ref().map(|x| &x.1) == p.previous_commit_hash.as_ref()
                 && prior
                     .is_none_or(|(e, _, cursor)| p.epoch > e as u64 && p.cutover >= cursor as u64),
-            "Цепочка переходов E2EE изменилась"
+            crate::i18n::text(
+                "Цепочка переходов E2EE изменилась",
+                "E2EE transition chain has changed"
+            )
         );
         let pending:bool=self.tx.query_row("SELECT EXISTS(SELECT 1 FROM messages m WHERE m.chat_id=?1 AND (EXISTS (SELECT 1 FROM lan_outbox l WHERE l.message_id=m.id) OR EXISTS(SELECT 1 FROM outbox o WHERE o.id=m.id)) UNION ALL SELECT 1 FROM pending_uploads WHERE chat_id=?1)",[&p.chat_id],|r|r.get(0))?;
-        ensure!(!pending, "Дождитесь отправки старой очереди");
+        ensure!(
+            !pending,
+            "{}",
+            crate::i18n::text(
+                "Дождитесь отправки старой очереди",
+                "Wait for the old queue to be sent"
+            )
+        );
         Ok(())
     }
     pub(super) fn current(&self, chat: &str) -> Result<Proposal> {
-        let (p, hash): (Proposal, String) = self
-            .get("commit", chat)?
-            .context("Нет подтверждённого перехода E2EE v3")?;
+        let (p, hash): (Proposal, String) =
+            self.get("commit", chat)?.context(crate::i18n::text(
+                "Нет подтверждённого перехода E2EE v3",
+                "No confirmed E2EE v3 transition",
+            ))?;
         let valid: bool = self.tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM crypto_floor WHERE chat=? AND epoch=? AND hash=?)",
             params![chat, p.epoch as i64, hash],
@@ -162,7 +192,10 @@ impl State<'_> {
         )?;
         ensure!(
             valid && self.supports(&p.roster)?,
-            "Отправка остановлена: требуется повторная проверка E2EE v3"
+            crate::i18n::text(
+                "Отправка остановлена: требуется повторная проверка E2EE v3",
+                "Sending stopped: E2EE v3 verification is required again"
+            )
         );
         Ok(p)
     }
@@ -333,7 +366,10 @@ impl Vault {
             if let Some((old, seen)) = s.get::<(String, E2eeCapabilities)>("caps", &caps.node_id)? {
                 ensure!(
                     old == pinned_key && caps.issued_at >= seen.issued_at,
-                    "Смена ключа или откат возможностей узла"
+                    crate::i18n::text(
+                        "Смена ключа или откат возможностей узла",
+                        "Node key changed or capabilities were downgraded"
+                    )
                 );
             }
             s.put("caps", &caps.node_id, &(pinned_key, caps))

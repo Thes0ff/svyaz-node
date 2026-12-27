@@ -78,9 +78,9 @@ impl TransportMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Авто (QUIC → HTTPS)",
-            Self::DpiQuic => "Только QUIC (UDP)",
-            Self::Https => "Только HTTPS",
+            Self::Auto => crate::i18n::text("Авто (QUIC → HTTPS)", "Automatic (QUIC → HTTPS)"),
+            Self::DpiQuic => crate::i18n::text("Только QUIC (UDP)", "QUIC only (UDP)"),
+            Self::Https => crate::i18n::text("Только HTTPS", "HTTPS only"),
         }
     }
 }
@@ -113,8 +113,8 @@ impl ActiveTransport {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Disconnected => "Нет подключения",
-            Self::Https => "HTTPS (резерв)",
+            Self::Disconnected => crate::i18n::text("Нет подключения", "Disconnected"),
+            Self::Https => crate::i18n::text("HTTPS (резерв)", "HTTPS (fallback)"),
             Self::DpiQuic => "QUIC (UDP)",
         }
     }
@@ -359,7 +359,11 @@ impl Transport {
         if !response.status().is_success() {
             return Err(EngineError::Api {
                 code: response.status().as_u16().to_string(),
-                message: "не удалось получить настройки транспорта".into(),
+                message: crate::i18n::text(
+                    "не удалось получить настройки транспорта",
+                    "Failed to load transport settings",
+                )
+                .into(),
             });
         }
         let info: messeger_shared::TransportInfo = response.json().await?;

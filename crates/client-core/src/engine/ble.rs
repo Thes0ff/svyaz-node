@@ -110,7 +110,7 @@ fn devices(member: &ChatMemberKey) -> Vec<String> {
 }
 
 fn unavailable() -> EngineError {
-    EngineError::Other("Bluetooth: откройте сведения E2E личного чата на обоих устройствах при подключении к узлу (ключи действуют сутки)".into())
+    EngineError::Other(crate::i18n::text("Bluetooth: откройте сведения E2E личного чата на обоих устройствах при подключении к узлу (ключи действуют сутки)", "Bluetooth: open the private chat's E2E details on both devices while connected to the node (keys are valid for one day)").into())
 }
 
 impl Engine {
@@ -181,7 +181,11 @@ impl Engine {
         self.db().ensure_legacy(chat)?;
         if body.len() > 3800 {
             return Err(EngineError::Other(
-                "Bluetooth: максимум 3800 байт текста".into(),
+                crate::i18n::text(
+                    "Bluetooth: максимум 3800 байт текста",
+                    "Bluetooth: text is limited to 3800 bytes",
+                )
+                .into(),
             ));
         }
         let _account = self.transition.lock().unwrap_or_else(|p| p.into_inner());

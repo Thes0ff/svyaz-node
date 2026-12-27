@@ -32,15 +32,18 @@ pub use hyper::Method;
 /// Failure of a request, whichever backend produced it.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("сеть: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("сеть", "Network"))]
     Reqwest(#[from] reqwest::Error),
-    #[error("сеть: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("сеть", "Network"))]
     Hyper(String),
-    #[error("сеть: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("сеть", "Network"))]
     Io(#[from] std::io::Error),
-    #[error("нет доступного транспорта: {0}")]
+    #[error(
+        "{prefix}: {0}",
+        prefix = crate::i18n::text("нет доступного транспорта", "No available transport")
+    )]
     Unavailable(String),
-    #[error("ответ сервера: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("ответ сервера", "Server response"))]
     Json(#[from] serde_json::Error),
 }
 
@@ -550,9 +553,15 @@ impl RequestBuilder {
         self
     }
 
-    pub async fn send(self) -> Result<Response, Error> {
+    pub async fn send(mut self) -> Result<Response, Error> {
         if let Some(error) = self.error {
             return Err(error);
+        }
+        if !self.headers.contains_key(header::ACCEPT_LANGUAGE) {
+            self.headers.insert(
+                header::ACCEPT_LANGUAGE,
+                header::HeaderValue::from_static(crate::i18n::accept_language()),
+            );
         }
         crate::node_url::transport_url(&self.url, false)
             .map_err(|e| Error::Hyper(e.to_string()))?;

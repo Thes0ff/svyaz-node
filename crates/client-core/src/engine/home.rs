@@ -20,7 +20,11 @@ fn lan_grace_and_version_gate() {
 
 pub(super) fn unavailable() -> EngineError {
     EngineError::Other(
-        "Дома доступен текст личных чатов. Обновите ключи чата на основном узле.".into(),
+        crate::i18n::text(
+            "Дома доступен текст личных чатов. Обновите ключи чата на основном узле.",
+            "Private chat text is available at home. Update chat keys on the primary node.",
+        )
+        .into(),
     )
 }
 

@@ -194,11 +194,11 @@ async fn cancellable_upload<T>(
 }
 
 fn upload_cancelled() -> EngineError {
-    EngineError::Other("загрузка отменена".into())
+    EngineError::Other(crate::i18n::text("загрузка отменена", "Upload cancelled").into())
 }
 
 fn is_upload_cancelled(e: &EngineError) -> bool {
-    matches!(e, EngineError::Other(message) if message == "загрузка отменена")
+    matches!(e, EngineError::Other(message) if message == "загрузка отменена" || message == "Upload cancelled")
 }
 
 /// Catch-up page size for `GET /api/messages` (server caps at 1000).
@@ -243,15 +243,18 @@ impl EngineConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
-    #[error("нужно войти в аккаунт")]
+    #[error(
+        "{0}",
+        crate::i18n::text("нужно войти в аккаунт", "Sign in to your account")
+    )]
     NotAuthenticated,
-    #[error("сеть: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("сеть", "Network"))]
     Http(#[from] crate::http::Error),
-    #[error("локальная БД: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("локальная БД", "Local database"))]
     Db(#[from] ClientDbError),
-    #[error("файлы: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("файлы", "Files"))]
     Io(#[from] std::io::Error),
-    #[error("шифрование: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("шифрование", "Encryption"))]
     Crypto(#[from] crate::crypto::CryptoError),
     #[error("{message}")]
     Api { code: String, message: String },
@@ -260,7 +263,7 @@ pub enum EngineError {
     /// already configured node (409).
     #[error("{message}")]
     SetupClaim { status: u16, message: String },
-    #[error("аудио: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("аудио", "Audio"))]
     Audio(#[from] AudioError),
     #[error("{0}")]
     Other(String),
@@ -995,8 +998,14 @@ impl Engine {
         self.stop_native_call();
         let mut config = NativeCallConfig::new(mode);
         config.ice_servers = ice_servers;
-        let session = NativeCallSession::start(config, Arc::clone(&self.audio), on_event)
-            .map_err(|error| EngineError::Other(format!("нативный звонок: {error}")))?;
+        let session = NativeCallSession::start(config, Arc::clone(&self.audio), on_event).map_err(
+            |error| {
+                EngineError::Other(format!(
+                    "{}: {error}",
+                    crate::i18n::text("нативный звонок", "Native call")
+                ))
+            },
+        )?;
         *self
             .native_call
             .lock()
@@ -1010,9 +1019,12 @@ impl Engine {
             .native_call
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = guard
-            .as_ref()
-            .ok_or_else(|| EngineError::Other("нативный звонок не запущен".to_string()))?;
+        let session = guard.as_ref().ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("нативный звонок не запущен", "Native call is not running")
+                    .to_string(),
+            )
+        })?;
         session
             .apply_remote_sdp(kind, sdp)
             .map_err(|error| EngineError::Other(error.to_string()))
@@ -1024,9 +1036,12 @@ impl Engine {
             .native_call
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = guard
-            .as_ref()
-            .ok_or_else(|| EngineError::Other("нативный звонок не запущен".to_string()))?;
+        let session = guard.as_ref().ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("нативный звонок не запущен", "Native call is not running")
+                    .to_string(),
+            )
+        })?;
         session
             .add_remote_ice(candidate)
             .map_err(|error| EngineError::Other(error.to_string()))
@@ -1195,7 +1210,7 @@ impl Engine {
             .is_some_and(|bound| !bound.is_empty() && bound != root.public_b64())
         {
             return Err(EngineError::Crypto(CryptoError::BadKey(
-                "Аккаунт привязан к другому корневому ключу. Импортируйте исходный снимок личности.".into(),
+                crate::i18n::text("Аккаунт привязан к другому корневому ключу. Импортируйте исходный снимок личности.", "The account is bound to another root key. Import the original identity snapshot.").into(),
             )));
         }
         let identity = self.identity();
@@ -1346,7 +1361,11 @@ impl Engine {
         self.check_generation(generation)?;
         if snapshot.identity_root_secret.trim().is_empty() {
             return Err(EngineError::Crypto(CryptoError::Format(
-                "в снимке нет корневого ключа личности".into(),
+                crate::i18n::text(
+                    "в снимке нет корневого ключа личности",
+                    "Snapshot does not contain an identity root key",
+                )
+                .into(),
             )));
         }
         let root = crate::crypto::IdentityRootKey::from_secret_b64(&snapshot.identity_root_secret)?;
@@ -1354,7 +1373,11 @@ impl Engine {
             snapshot.identity_pubkey = root.public_b64();
         } else if snapshot.identity_pubkey.trim() != root.public_b64() {
             return Err(EngineError::Crypto(CryptoError::BadKey(
-                "корневой ключ снимка не совпадает с публичным ключом".into(),
+                crate::i18n::text(
+                    "корневой ключ снимка не совпадает с публичным ключом",
+                    "Snapshot root key does not match the public key",
+                )
+                .into(),
             )));
         }
         let active = self.current_user().is_some();
@@ -1476,7 +1499,11 @@ impl Engine {
         let new_node_id = new_node_id.trim();
         if new_username.is_empty() || new_node_id.is_empty() {
             return Err(EngineError::Other(
-                "укажите никнейм и узел назначения".into(),
+                crate::i18n::text(
+                    "укажите никнейм и узел назначения",
+                    "Enter a username and destination node",
+                )
+                .into(),
             ));
         }
         let (old_username, old_node_id, _old_node_url, base_seq) = if new_node_id == current_node_id

@@ -140,7 +140,13 @@ impl LanDiscovery for Multicast {
 }
 
 fn invalid() -> EngineError {
-    EngineError::Other("Домашний узел не прошёл проверку адреса, подписи или совместимости".into())
+    EngineError::Other(
+        crate::i18n::text(
+            "Домашний узел не прошёл проверку адреса, подписи или совместимости",
+            "The home node failed address, signature, or compatibility verification",
+        )
+        .into(),
+    )
 }
 fn origin(raw: &str) -> Result<String, EngineError> {
     let url = crate::node_url::node_base(raw)?;
@@ -178,13 +184,14 @@ async fn get<T: serde::de::DeserializeOwned>(
 pub(crate) async fn response_json<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> Result<T, EngineError> {
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| EngineError::Other("Домашний узел недоступен".into()))?;
+    let mut response = request.send().await.map_err(|_| {
+        EngineError::Other(
+            crate::i18n::text("Домашний узел недоступен", "Home node is unavailable").into(),
+        )
+    })?;
     if !response.status().is_success() {
         return Err(EngineError::Other(
-            "Домашний узел отклонил запрос. Проверьте срок и повторное использование кода".into(),
+            crate::i18n::text("Домашний узел отклонил запрос. Проверьте срок и повторное использование кода", "The home node rejected the request. Check whether the code expired or was already used").into(),
         ));
     }
     let mut bytes = Vec::new();

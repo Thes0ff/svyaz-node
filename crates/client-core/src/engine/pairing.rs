@@ -23,13 +23,13 @@ pub(super) struct Pending {
 }
 
 fn signature_error() -> EngineError {
-    EngineError::Other("Подпись не совпала".into())
+    EngineError::Other(crate::i18n::text("Подпись не совпала", "Signature does not match").into())
 }
 fn expired() -> EngineError {
-    EngineError::Other("Срок приглашения истёк".into())
+    EngineError::Other(crate::i18n::text("Срок приглашения истёк", "Invitation has expired").into())
 }
 fn cancelled() -> EngineError {
-    EngineError::Other("Привязка отменена".into())
+    EngineError::Other(crate::i18n::text("Привязка отменена", "Pairing cancelled").into())
 }
 
 impl Pending {
@@ -62,7 +62,13 @@ impl Engine {
             {
                 expired()
             } else {
-                EngineError::Other("Недействительный QR-код домашнего узла".into())
+                EngineError::Other(
+                    crate::i18n::text(
+                        "Недействительный QR-код домашнего узла",
+                        "Invalid home-node QR code",
+                    )
+                    .into(),
+                )
             }
         })?;
         if !valid_node_frame(&q.node_public_key, &q.payload(), &q.signature) {

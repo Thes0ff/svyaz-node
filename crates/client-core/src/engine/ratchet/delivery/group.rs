@@ -97,10 +97,10 @@ impl State<'_> {
         typing: bool,
     ) -> Result<SecretVec> {
         let id = serde_json::to_string(&(slot(&e.chat_id, typing), e.epoch, &sender.address, sid))?;
-        let mut room = InboundGroupSession::from_pickle(
-            self.get("receiving-group", &id)?
-                .context("Ожидание ключа группы")?,
-        );
+        let mut room =
+            InboundGroupSession::from_pickle(self.get("receiving-group", &id)?.context(
+                crate::i18n::text("Ожидание ключа группы", "Waiting for group key"),
+            )?);
         let msg = MegolmMessage::from_base64(ct)?;
         ensure!(msg.message_index() < 100, "Megolm limit exceeded");
         let plain = crypto::megolm_decrypt(&mut room, &msg)?;

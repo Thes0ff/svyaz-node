@@ -23,11 +23,16 @@ fn load_pair<T>(
         return if cached.is_none() {
             Ok(None)
         } else {
-            Err(ClientDbError::Invalid("Отсутствует приватный ключ".into()))
+            Err(ClientDbError::Invalid(
+                crate::i18n::text("Отсутствует приватный ключ", "Private key is missing").into(),
+            ))
         };
     };
-    let pair =
-        parse(&raw).map_err(|_| ClientDbError::Invalid("Повреждён приватный ключ".into()))?;
+    let pair = parse(&raw).map_err(|_| {
+        ClientDbError::Invalid(
+            crate::i18n::text("Повреждён приватный ключ", "Private key is corrupted").into(),
+        )
+    })?;
     let derived = derive(&pair);
     if cached.as_ref() != Some(&derived) {
         db.set_setting(public, &derived)?;

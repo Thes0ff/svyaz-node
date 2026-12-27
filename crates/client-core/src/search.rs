@@ -69,15 +69,24 @@ type IndexableRow = (String, String, i64, Option<String>, Option<String>);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
-    #[error("tantivy: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("Индекс поиска", "Search index"))]
     Tantivy(#[from] tantivy::TantivyError),
-    #[error("io: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("Файловая система", "Filesystem"))]
     Io(#[from] std::io::Error),
-    #[error("sqlite: {0}")]
+    #[error("{prefix}: {0}", prefix = crate::i18n::text("SQLite", "SQLite"))]
     Sqlite(#[from] rusqlite::Error),
-    #[error("search index is not open")]
+    #[error(
+        "{}",
+        crate::i18n::text("Индекс поиска не открыт", "Search index is not open")
+    )]
     Unavailable,
-    #[error("search index rebuild did not converge")]
+    #[error(
+        "{}",
+        crate::i18n::text(
+            "Не удалось согласовать перестроенный индекс поиска",
+            "Search index rebuild did not converge"
+        )
+    )]
     RebuildMismatch,
 }
 

@@ -28,10 +28,12 @@ fn now() -> u64 {
 
 impl State<'_> {
     fn account(&self) -> Result<Account> {
-        Ok(Account::from_pickle(
-            self.get("account", "self")?
-                .context("Сначала опубликуйте ключи устройства")?,
-        ))
+        Ok(Account::from_pickle(self.get("account", "self")?.context(
+            crate::i18n::text(
+                "Сначала опубликуйте ключи устройства",
+                "Publish the device keys first",
+            ),
+        )?))
     }
 }
 
@@ -141,7 +143,7 @@ impl Vault {
                     }
                     .await;
                     if result.is_err() && client.check_generation(generation).is_ok() {
-                        client.emit(super::EngineEvent::Warning{message:"Синхронизация E2EE v3 приостановлена. Проверьте сеть, ключи и состав чата.".into()});
+                        client.emit(super::EngineEvent::Warning{message:crate::i18n::text("Синхронизация E2EE v3 приостановлена. Проверьте сеть, ключи и состав чата.", "E2EE v3 sync is paused. Check the network, keys, and chat members.").into()});
                     }
                 }
                 tokio::select! {_=db.ratchet_sync.notified()=>{},_=tokio::time::sleep_until(next_pool)=>{}}
@@ -153,7 +155,10 @@ impl Vault {
     pub fn unlock(db: &Db, profile: &str, address: DeviceAddress, password: &[u8]) -> Result<Self> {
         ensure!(
             address.valid() && !profile.is_empty() && !password.is_empty(),
-            "Требуется локальная разблокировка E2EE"
+            crate::i18n::text(
+                "Требуется локальная разблокировка E2EE",
+                "Unlock E2EE locally to continue"
+            )
         );
         let scope = serde_json::to_string(&(profile, &address))?;
         let stored = db
@@ -228,7 +233,10 @@ impl Vault {
                 params![self.scope, self.fence],
                 |_| Ok(()),
             )
-            .context("Сессия E2EE устарела")?;
+            .context(crate::i18n::text(
+                "Сессия E2EE устарела",
+                "E2EE session is outdated",
+            ))?;
             op(&State {
                 tx,
                 address: &self.address,

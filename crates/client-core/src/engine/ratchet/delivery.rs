@@ -75,7 +75,10 @@ impl State<'_> {
         } else {
             ensure!(
                 chains.len() < 16,
-                "Слишком много сессий: требуется повторная проверка устройства"
+                crate::i18n::text(
+                    "Слишком много сессий: требуется повторная проверка устройства",
+                    "Too many sessions: verify the device again"
+                )
             );
             chains.push(Chain {
                 id: id.clone(),
@@ -115,14 +118,17 @@ impl State<'_> {
             }
             let peer = peer_id(to)?;
             let mut session = if let Some(id) = self.preferred(&peer)? {
-                Session::from_pickle(
-                    self.get("olm", &format!("{peer}/{id}"))?
-                        .context("Сессия утрачена, требуется повторная проверка")?,
-                )
+                Session::from_pickle(self.get("olm", &format!("{peer}/{id}"))?.context(
+                    crate::i18n::text(
+                        "Сессия утрачена, требуется повторная проверка",
+                        "Session lost; verification is required again",
+                    ),
+                )?)
             } else {
-                let bundle = claims
-                    .get(to)
-                    .context("Нет одноразового ключа, отправка приостановлена")?;
+                let bundle = claims.get(to).context(crate::i18n::text(
+                    "Нет одноразового ключа, отправка приостановлена",
+                    "No one-time key; sending is paused",
+                ))?;
                 ensure!(bundle.cert == *c, "device changed during claim");
                 let root = pins.roots.get(&to.identity_id).context("unpinned device")?;
                 self.remove("claim", &peer)?;
@@ -437,7 +443,14 @@ impl Vault {
         let caps =
             directory::fetch_capabilities(&engine.http, &base, &self.address.node_id, &key).await?;
         self.remember_node(&h.db, &key, &caps)?;
-        ensure!(caps.supports_ratchet(false), "Узел не поддерживает E2EE v3");
+        ensure!(
+            caps.supports_ratchet(false),
+            "{}",
+            crate::i18n::text(
+                "Узел не поддерживает E2EE v3",
+                "Node does not support E2EE v3"
+            )
+        );
         let root = engine.identity_root();
         ensure!(
             engine.device_id() == self.address.device_id
@@ -516,7 +529,7 @@ impl Vault {
         if event.kind == "read" {
             ensure!(
                 engine.require_me()?.read_receipts_enabled,
-                "Отчёты о прочтении отключены"
+                crate::i18n::text("Отчёты о прочтении отключены", "Read receipts are disabled")
             );
         }
         let group = self.write(&engine.db(), |s| s.group_chat(chat))?;
@@ -659,7 +672,10 @@ impl Vault {
             }
         }
         if let Some(e) = error {
-            return Err(e.context("Не удалось открыть пакет E2EE, сохранён для повтора"));
+            return Err(e.context(crate::i18n::text(
+                "Не удалось открыть пакет E2EE, сохранён для повтора",
+                "Could not open E2EE packet; saved for retry",
+            )));
         }
         Ok(())
     }

@@ -13,6 +13,7 @@ pub mod db;
 pub mod engine;
 pub mod files;
 pub mod http;
+pub mod i18n;
 pub mod lan;
 pub mod node_url;
 pub mod search;

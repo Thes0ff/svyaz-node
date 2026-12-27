@@ -31,7 +31,13 @@ pub fn node_base(raw: &str) -> Result<Url, EngineError> {
 }
 
 fn invalid() -> EngineError {
-    EngineError::Other("Проверьте адрес узла. Для публичного узла требуется HTTPS.".into())
+    EngineError::Other(
+        crate::i18n::text(
+            "Проверьте адрес узла. Для публичного узла требуется HTTPS.",
+            "Check the node address. Public nodes require HTTPS.",
+        )
+        .into(),
+    )
 }
 
 pub(crate) fn transport_url(raw: &str, socket: bool) -> Result<Url, EngineError> {
