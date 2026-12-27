@@ -1,0 +1,36 @@
+services:
+  svyaz:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      SVYAZ_PUBLIC_URL: https://${SVYAZ_HOST:?set SVYAZ_HOST}
+      SVYAZ_MEDIA_MAX_DISK_GB: ${SVYAZ_MEDIA_MAX_DISK_GB:-10}
+      SVYAZ_UPNP_ENABLED: '0'
+      TURN_ENABLED: '1'
+      TURN_BIND_ADDR: 0.0.0.0:3578
+      TURN_PUBLIC_IP: ${SVYAZ_IP:?set SVYAZ_IP}
+      TURN_RELAY_PORT_MIN: '49352'
+      TURN_RELAY_PORT_MAX: '49452'
+      SFU_BIND_ADDR: 0.0.0.0:3579
+      SFU_PUBLIC_IP: ${SVYAZ_IP}
+    volumes:
+      - node-data:/var/lib/svyaz
+    ports:
+      - '127.0.0.1:8443:8443' # HTTPS/WSS terminates on the host
+      - '3578:3578/udp' # STUN/TURN
+      - '3579:3579/udp' # SFU
+      - '49352-49452:49352-49452/udp' # relay allocations
+    # turns:443 requires a separate TLS terminator; see docs/deploy-zero-touch.md.
+    # For Traefik/Coolify attach both containers to a shared private network.
+    # labels:
+    #   traefik.enable: 'true'
+    #   traefik.http.routers.svyaz.rule: Host(`${SVYAZ_HOST}`)
+    #   traefik.http.routers.svyaz.entrypoints: websecure
+    #   traefik.http.routers.svyaz.tls: 'true'
+    #   traefik.http.services.svyaz.loadbalancer.server.port: '8443'
+volumes:
+  node-data:

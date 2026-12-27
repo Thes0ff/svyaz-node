@@ -1,0 +1,10 @@
+# /etc/wireguard/wg-svyaz.conf, root:root 0600. Replace placeholders locally.
+[Interface]
+Address = 10.77.0.2/32
+PrivateKey = <node-private-key>
+
+[Peer]
+PublicKey = <gateway-public-key>
+Endpoint = <gateway-host>:51820
+AllowedIPs = 10.77.0.1/32
+PersistentKeepalive = 25

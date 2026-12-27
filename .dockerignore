@@ -6,6 +6,10 @@
 .github
 .local-profiles
 .secrets
+screenshots
+**/.env
+**/*.key
+**/wg-svyaz.conf
 svyaz-data
 target
 **/target

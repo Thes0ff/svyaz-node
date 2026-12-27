@@ -8,8 +8,8 @@
 #     -p 8443:8443 -p 3578:3578/udp -p 3579:3579/udp \
 #     -v svyaz-data:/var/lib/svyaz svyaz-server
 #
-# The first start prints the `svyaz-node://setup?...` link and its QR code to the
-# container log (`docker logs -f svyaz`); scan it in the app to create the
+# Run `docker exec -it svyaz svyaz-server --print-setup` on a private terminal
+# and scan the QR code in the app to create the
 # administrator. `/var/lib/svyaz` holds SQLite, `node_identity.key` and the relay
 # buffer, so it must be a persistent volume.
 
