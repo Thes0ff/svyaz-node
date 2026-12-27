@@ -770,8 +770,24 @@ async fn set_setting(
 struct TrayLabels(Vec<(tauri::menu::MenuItem<tauri::Wry>, &'static str)>);
 
 #[tauri::command]
-async fn set_ui_language(app: tauri::AppHandle, locale: String) -> Result<(), String> {
+async fn set_ui_language(
+    app: tauri::AppHandle,
+    locale: String,
+    automatic: Option<bool>,
+) -> Result<(), String> {
     language::set(locale == "ru");
+    #[cfg(target_os = "android")]
+    android_native::set_language(
+        &app,
+        if automatic == Some(true) {
+            "auto"
+        } else {
+            &locale
+        },
+    )
+    .await?;
+    #[cfg(not(target_os = "android"))]
+    let _ = automatic;
     #[cfg(desktop)]
     blocking(move || {
         if let Some(labels) = app.try_state::<TrayLabels>() {

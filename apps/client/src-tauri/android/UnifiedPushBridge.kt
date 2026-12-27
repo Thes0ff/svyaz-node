@@ -101,7 +101,7 @@ class PushServiceImpl : PushService() {
         runCatching {
             val manager = getSystemService(NotificationManager::class.java)
             if (!manager.areNotificationsEnabled()) return
-            manager.createNotificationChannel(NotificationChannel(notice.channel, getString(notice.label), notice.importance))
+            manager.createNotificationChannel(NotificationChannel(notice.channel, uiString(notice.label), notice.importance))
             val open = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             val tap = PendingIntent.getActivity(this, WAKE_ID, open, PendingIntent.FLAG_IMMUTABLE)
             val id = when (notice) {
@@ -110,8 +110,8 @@ class PushServiceImpl : PushService() {
                 else -> WAKE_ID
             }
             val notification = Notification.Builder(this, notice.channel)
-                .setSmallIcon(R.drawable.ic_stat_svyaz).setContentTitle(getString(R.string.push_title))
-                .setContentText(getString(notice.text)).setStyle(Notification.BigTextStyle().bigText(getString(notice.text)))
+                .setSmallIcon(R.drawable.ic_stat_svyaz).setContentTitle(uiString(R.string.push_title))
+                .setContentText(uiString(notice.text)).setStyle(Notification.BigTextStyle().bigText(uiString(notice.text)))
                 .setContentIntent(tap).setAutoCancel(true).setOnlyAlertOnce(true)
             if (notice == WakeNotice.CALL) notification.setTimeoutAfter(60_000L)
             manager.notify(id, notification.build())
@@ -225,7 +225,7 @@ class UnifiedPushPlugin(private val host: Activity) : Plugin(host) {
                 put("distributors", JSONArray(names.map { (id, name) -> JSONObject().put("id", id).put("name", name) }))
             })
         } catch (_: Exception) {
-            invoke.reject(host.getString(R.string.push_error))
+            invoke.reject(host.uiString(R.string.push_error))
         }
     }
 }

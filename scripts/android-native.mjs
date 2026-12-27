@@ -75,7 +75,8 @@ for (const file of ["Permissions.kt", "Calls.kt", "Ble.kt", "BlePolicy.kt", "Uni
 for (const values of ["values", "values-ru"]) {
   const source = new URL(`../apps/client/src-tauri/android/res/${values}/strings.xml`, import.meta.url);
   const targetDir = join(app, "src/main/res", values);
-  const target = join(targetDir, "strings.xml");
+  // Keep the generated app_name and any operator-provided resources intact.
+  const target = join(targetDir, "svyaz_strings.xml");
   mkdirSync(targetDir, { recursive: true });
   copyFileSync(source, target);
 }

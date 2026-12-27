@@ -4,6 +4,9 @@ import android.Manifest.permission.*
 import android.app.Activity
 import android.app.NotificationManager
 import android.content.Intent
+import android.content.Context
+import android.content.res.Configuration
+import java.util.Locale
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -17,8 +20,24 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 
+// Avoid recreating the Activity and losing the current WebView on language changes.
+internal fun Context.uiString(id: Int): String {
+    val language = getSharedPreferences("svyaz_ui", Context.MODE_PRIVATE).getString("language", null)
+        ?: return getString(id)
+    val config = Configuration(resources.configuration)
+    config.setLocale(Locale.forLanguageTag(language))
+    return createConfigurationContext(config).getString(id)
+}
+
 @TauriPlugin
 class PermissionsPlugin(activity: Activity) : Plugin(activity) {
+    @Command
+    fun setLanguage(invoke: Invoke) {
+        val language = invoke.getArgs().optString("language")
+        host.getSharedPreferences("svyaz_ui", Context.MODE_PRIVATE).edit()
+            .putString("language", language.takeIf { it == "ru" || it == "en" }).apply()
+        invoke.resolve()
+    }
     private val host = activity as MainActivity
     private val asked = host.getSharedPreferences("permission_requests", Activity.MODE_PRIVATE)
     private val manager = host.getSystemService(NotificationManager::class.java)
@@ -116,13 +135,13 @@ class PermissionsPlugin(activity: Activity) : Plugin(activity) {
                 choices.add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
             "camera", "microphone" -> Unit
-            else -> return invoke.reject(host.getString(R.string.permission_unknown))
+            else -> return invoke.reject(host.uiString(R.string.permission_unknown))
         }
         choices.add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri))
         for (intent in choices) {
             if (runCatching { host.startActivity(intent) }.isSuccess) return invoke.resolve(status())
         }
-        invoke.reject(host.getString(R.string.permission_unavailable))
+        invoke.reject(host.uiString(R.string.permission_unavailable))
     }
 }
 

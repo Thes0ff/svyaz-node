@@ -7,6 +7,14 @@ use tauri::{ipc::Channel, plugin::PluginHandle, AppHandle, Emitter, Manager, Wry
 struct Permissions(PluginHandle<Wry>);
 struct Calls(PluginHandle<Wry>);
 
+pub async fn set_language(app: &AppHandle, language: &str) -> Result<(), String> {
+    app.state::<Permissions>()
+        .0
+        .run_mobile_plugin_async::<()>("setLanguage", json!({"language":language}))
+        .await
+        .map_err(super::err)
+}
+
 pub fn install(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
     builder
         .plugin(

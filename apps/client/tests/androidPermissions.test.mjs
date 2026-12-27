@@ -24,7 +24,7 @@ test("Android patch survives regeneration, preserves existing entries and is ide
   const patch = () => execFileSync(process.execPath, [script, root]);
   patch();
   const snapshot = () =>
-    [manifest, join(pkg, "Permissions.kt"), join(pkg, "Calls.kt"), join(pkg, "Ble.kt"), gradle, join(pkg, "UnifiedPushBridge.kt"), join(root, "app/src/main/res/values/strings.xml"), join(root, "app/src/main/res/values-ru/strings.xml")].map((path) =>
+    [manifest, join(pkg, "Permissions.kt"), join(pkg, "Calls.kt"), join(pkg, "Ble.kt"), gradle, join(pkg, "UnifiedPushBridge.kt"), join(root, "app/src/main/res/values/svyaz_strings.xml"), join(root, "app/src/main/res/values-ru/svyaz_strings.xml")].map((path) =>
       readFileSync(path, "utf8"),
     );
   const first = snapshot();

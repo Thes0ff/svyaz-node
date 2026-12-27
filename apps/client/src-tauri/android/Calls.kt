@@ -46,7 +46,7 @@ private object Room {
     fun ring(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
         if (!manager.areNotificationsEnabled()) return
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, context.getString(R.string.call_channel), NotificationManager.IMPORTANCE_HIGH).apply {
+        manager.createNotificationChannel(NotificationChannel(CHANNEL, context.uiString(R.string.call_channel), NotificationManager.IMPORTANCE_HIGH).apply {
             enableVibration(true)
             setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
                 AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build())
@@ -55,7 +55,7 @@ private object Room {
         val decline = intent(context, "decline")
         val builder = Notification.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_svyaz)
-            .setContentTitle(context.getString(R.string.call_incoming))
+            .setContentTitle(context.uiString(R.string.call_incoming))
             .setCategory(Notification.CATEGORY_CALL)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(intent(context, "open"))
@@ -64,11 +64,11 @@ private object Room {
             builder.setFullScreenIntent(intent(context, "ring"), true)
         }
         if (Build.VERSION.SDK_INT >= 31) {
-            val person = Person.Builder().setName(context.getString(R.string.call_incoming)).build()
+            val person = Person.Builder().setName(context.uiString(R.string.call_incoming)).build()
             builder.setStyle(Notification.CallStyle.forIncomingCall(person, decline, answer))
         } else {
-            builder.addAction(Notification.Action.Builder(null, context.getString(R.string.call_decline), decline).build())
-            builder.addAction(Notification.Action.Builder(null, context.getString(R.string.call_answer), answer).build())
+            builder.addAction(Notification.Action.Builder(null, context.uiString(R.string.call_decline), decline).build())
+            builder.addAction(Notification.Action.Builder(null, context.uiString(R.string.call_answer), answer).build())
         }
         manager.notify(RING, builder.build())
     }
@@ -126,7 +126,7 @@ class CallsPlugin(private val host: Activity) : Plugin(host) {
                 Room.sync(host, args.getString("id"), args.getString("state"), !visible)
                 invoke.resolve()
             } catch (_: RuntimeException) {
-                invoke.reject(host.getString(R.string.call_notification_error))
+                invoke.reject(host.uiString(R.string.call_notification_error))
             }
         }
     }
@@ -160,9 +160,9 @@ class CallActivity : Activity() {
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            addView(TextView(context).apply { text = context.getString(R.string.call_incoming); textSize = 24f })
-            addView(Button(context).apply { text = context.getString(R.string.call_answer); setOnClickListener { dispatch("answer") } })
-            addView(Button(context).apply { text = context.getString(R.string.call_decline); setOnClickListener { dispatch("decline") } })
+            addView(TextView(context).apply { text = context.uiString(R.string.call_incoming); textSize = 24f })
+            addView(Button(context).apply { text = context.uiString(R.string.call_answer); setOnClickListener { dispatch("answer") } })
+            addView(Button(context).apply { text = context.uiString(R.string.call_decline); setOnClickListener { dispatch("decline") } })
         })
     }
 
@@ -187,10 +187,10 @@ class CallService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(NotificationChannel(ACTIVE_CHANNEL, getString(R.string.call_active_channel), NotificationManager.IMPORTANCE_LOW))
+            manager.createNotificationChannel(NotificationChannel(ACTIVE_CHANNEL, uiString(R.string.call_active_channel), NotificationManager.IMPORTANCE_LOW))
             val notification = Notification.Builder(this, ACTIVE_CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_svyaz)
-                .setContentTitle(getString(R.string.call_active)).setOngoing(true)
+                .setContentTitle(uiString(R.string.call_active)).setOngoing(true)
                 .setContentIntent(Room.intent(this, "open")).build()
             if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(ONGOING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)

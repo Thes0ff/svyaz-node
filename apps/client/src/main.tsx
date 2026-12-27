@@ -1,5 +1,5 @@
 import React from "react";
-import { locale, subscribeLanguage } from './i18n.ts';
+import { locale, preference, subscribeLanguage } from './i18n.ts';
 import { invoke, isTauri } from './bridge';
 import ReactDOM from "react-dom/client";
 import { guestRoute } from "./guestLinks";
@@ -19,7 +19,7 @@ function render(view: () => React.ReactNode) {
 }
 async function start() {
   if (!isToast && isTauri()) {
-    const sync = () => invoke('set_ui_language', {locale: locale()}).catch(() => undefined);
+    const sync = () => invoke('set_ui_language', {locale: locale(), automatic: preference() === 'auto'}).catch(() => undefined);
     subscribeLanguage(sync);
     await sync();
   }

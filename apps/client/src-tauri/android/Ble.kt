@@ -31,12 +31,12 @@ class BleForegroundService : Service() {
     override fun onBind(intent: Intent?) = null
     override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, getString(R.string.ble_channel), NotificationManager.IMPORTANCE_LOW))
+            NotificationChannel(CHANNEL, uiString(R.string.ble_channel), NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getBroadcast(this, 0, Intent(this, BleStopReceiver::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val note = Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_stat_svyaz)
-            .setContentTitle(getString(R.string.ble_active)).setOngoing(true)
-            .addAction(Notification.Action.Builder(null, getString(R.string.ble_stop), stop).build()).build()
+            .setContentTitle(uiString(R.string.ble_active)).setOngoing(true)
+            .addAction(Notification.Action.Builder(null, uiString(R.string.ble_stop), stop).build()).build()
         try {
             startForeground(6213, note) // connectedDevice is declared in the manifest
             if (running == null) stopSelf()
