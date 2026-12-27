@@ -183,6 +183,26 @@ async fn node_identity_survives_restarts() {
     assert_eq!(offline.node_id(), first.node_id);
 }
 
+#[tokio::test]
+async fn ordinary_registration_cannot_claim_a_fresh_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().to_owned(),
+        bind: "127.0.0.1".into(),
+        port: 0,
+        require_invite: false,
+        ..Default::default()
+    };
+    let (base, _handle, state) = spawn_server_with_state(cfg).await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/api/auth/register"))
+        .json(&serde_json::json!({"username":"visitor","password":PASSWORD}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(!state.db.has_server_admin().unwrap());
+    assert!(setup::SETUP_TOKEN_TTL_MS <= 3_600_000);
+}
+
 /// Full bootstrap cycle: setup_required → claim creates the administrator →
 /// setup_required is false and the same token can never be used again.
 #[tokio::test]
