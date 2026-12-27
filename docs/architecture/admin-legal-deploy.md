@@ -118,8 +118,10 @@
   Android APK, `SHA256SUMS.txt`, `latest.json`, публикация релиза. Desktop и
   Android пропускаются, если нет подписных секретов, — форк без них не
   падает; упавшая сборка desktop/Android блокирует публикацию неполного
-  релиза. `release-server.yml` оставлен ручным dry-run серверной части и не
-  публикует теги (единственный публикатор — `release.yml`). `SECURITY.md` — раскрытие уязвимостей и модель угроз (включая
+   релиза. Для ручной проверки `release-server.yml` выбирайте ветку: на теге
+   `v*` этот workflow может создать релиз и заменить серверные артефакты.
+   При создании релиза оба workflow собирают EN и RU через `.github/release-notes.sh`.
+   `SECURITY.md` — раскрытие уязвимостей и модель угроз (включая
   границу моста §7.10 и DTLS-SRTP гостевых звонков);
   `docs/RELEASE_CHECKLIST.md` — единый чек-лист тега.
 * Проверки: `cargo test -p messeger-server --test stage6_legal_and_updates`,
@@ -128,8 +130,8 @@
 
 ## 9. Точки размещения `BOOSTY_URL`
 
-Ссылка на поддержку живёт **ровно в одной константе** и нигде не
-дублируется литералом:
+В клиенте ссылка на добровольную поддержку разработки и тестовых стендов
+задаётся одной константой. В описаниях не обещайте услуги по управлению узлом.
 
 1. `apps/client/src/projectLinks.ts` — `export const BOOSTY_URL = "https://boosty.to/svyaznode";`
    (единственный источник рядом с `PROJECT_REPO_URL`; тексты
@@ -137,24 +139,19 @@
    `support.ts`).
 2. `apps/client/src/components/SupportProject.tsx` — `SupportProjectLink`
    (href из `projectLinks.ts` и обработчик внешнего браузера), модалка «Наш
-   Boosty», карточка `SupportProjectCard` и `BoostyPerksCard` («Связь на
+   Boosty» и карточка `BoostyPerksCard` («Связь на
    Boosty») берут URL из `projectLinks.ts`, тексты из `support.ts`.
 3. `apps/client/src/components/Sidebar.tsx` — кнопка-пилюля «Наш Boosty»
    внизу списка чатов видна по умолчанию и открывает модалку без сетевого запроса.
    Скрыть при сборке: `VITE_SHOW_BOOSTY_SIDEBAR=false`. [Сетевые вызовы](../network-audit.md).
 4. `apps/client/src/components/SettingsScreen.tsx` — монтирует
-   `<SupportProjectCard />` и `<BoostyPerksCard />` в разделе настроек
-   (девлоги, ранние беты, темы, Админ-пак).
-5. `apps/client/src/components/CreateServerWizard.tsx` — «Не хочу
-   разбираться сам» и кнопка «Настроить сервер под ключ (Boosty)»
-   (stage 1C).
-6. `apps/client/src/components/LocalServerPanel.tsx` — блок «Админ-пак на
-   Boosty» (автобэкапы и мониторинг сервера) в карточке «Мой сервер».
-7. `crates/server/src/download_page.rs` — `const BOOSTY_URL` на публичной
+   `<BoostyPerksCard />` в разделе настроек.
+5. `apps/client/src/components/CreateServerWizard.tsx` — новости разработки
+   и добровольная поддержка. Для установки узла поддержка не требуется.
+6. `crates/server/src/download_page.rs` — `const BOOSTY_URL` на публичной
    странице `/download` (сервер рендерит её сам, поэтому константа есть и
    в Rust).
-8. `deploy/svyaz-server.service.example` (поле `Documentation`) и
-   `README.md` — операторские документы; меняются вместе с константой.
+7. При изменении адреса сверяйте `README.md`, `README.ru.md` и оба установщика.
 
 Правила: кнопка называется **«Наш Boosty»**; никаких «Поддержать проект»,
 Сбера, банковских ссылок, попапов при старте и навязчивых напоминаний.
@@ -165,8 +162,8 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
 
 ## 10. Развёртывание узла (шаблон)
 
-* Одна команда на Ubuntu/Debian: `curl -fsSL https://<узел>/install.sh | sudo bash`
-  (или `deploy/install.sh`): определяет `x86_64`/`aarch64`, скачивает
+* На Ubuntu/Debian проверьте `install.sh` по подписанному списку сумм релиза
+  перед запуском через `sudo`. Скрипт определяет `x86_64`/`aarch64`, скачивает
   `svyaz-server-linux-<arch>` из `SVYAZ_RELEASE_URL`, создаёт
   `svyaznode`/`/var/lib/svyaz-node`/`/etc/svyaz-node/server.env`, ставит unit.
   Для HTTPS укажите `--tls domain|ip|sslip`, для своего прокси — `proxy-only`.
@@ -182,16 +179,16 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
   позволяет повторить установку вручную; успешное обновление удаляет отметку.
   Шаблоны `deploy/svyaz-update-trigger.*.example` не включаются установщиком.
 * Формат серверных релизов (контракт `install.sh` и
-  `.github/workflows/release.yml`, ручной dry-run — `release-server.yml`):
+  `.github/workflows/release.yml`, ручная проверка на ветке — `release-server.yml`):
   голые musl-бинарники `svyaz-server-linux-x86_64` и
   `svyaz-server-linux-aarch64`, архив PWA `svyaz-web-dist.tar.gz`
   (распаковывается в корень веб-каталога) и `SHA256SUMS.txt`. Workflow
   собирает их `cargo zigbuild`; по тегу `v*` публикует в GitHub Release
-  (`releases/latest/download`) `release.yml`, по `workflow_dispatch` — только
+  (`releases/latest/download`) `release.yml`, при запуске на ветке — только
   артефакты прогона. `install.sh` не требует
   веб-архив: без него ставится только бинарник, с ним — распаковывает в
-  `/opt/svyaz/web` и дописывает `SVYAZ_WEB_DIR` в `server.env` (идемпотентно);
-  если релиз отдаёт `SHA256SUMS.txt`, скачанные файлы проверяются по нему.
+  `/opt/svyaz-node/web` и дописывает `SVYAZ_WEB_DIR` в `server.env`.
+  Для проверки файлов требуется подписанный `SHA256SUMS.txt`.
 * CI: `.github/workflows/docker.yml` собирает `Dockerfile` на Linux-раннере
   (`docker/build-push-action`, `push: false`, кэш `type=gha`) на `push`/`pr`
   при изменениях `Dockerfile`, `.dockerignore`, `Cargo.*`, `crates/**`,

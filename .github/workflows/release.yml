@@ -413,7 +413,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: docs/releases
+          sparse-checkout: |
+            docs/releases
+            .github
       - uses: actions/download-artifact@v4
         with:
           name: svyaz-release
@@ -422,7 +424,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          body_path: docs/releases/${{ github.ref_name }}.md
         run: |
           notes="$RUNNER_TEMP/release.md"
           exists=false
@@ -430,8 +431,9 @@ jobs:
             exists=true
           fi
           # Keep manually written notes on retries when the tag has no Markdown file.
-          if [[ -f "$body_path" ]] && grep -q '[^[:space:]]' "$body_path"; then
-            cp "$body_path" "$notes"
+          bash .github/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/translations.md"
+          if [[ -s "$RUNNER_TEMP/translations.md" ]]; then
+            mv "$RUNNER_TEMP/translations.md" "$notes"
           elif ! grep -q '[^[:space:]]' "$notes"; then
             gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
               -f tag_name="$GITHUB_REF_NAME" --jq '.body' > "$notes"

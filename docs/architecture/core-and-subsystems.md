@@ -184,12 +184,12 @@
   `showStartScreen` — чистая функция в `localServerModel.ts`. «Создать» →
   `CreateServerWizard`: «Запустить на этом ПК» (только desktop, QR первой
   настройки и LAN-адрес), «Развернуть на своём VPS» (домен →
-  `curl -fsSL https://<домен>/install.sh | sudo bash` → подключение),
-  «Не хочу разбираться сам» → Boosty.
+  [проверка и запуск установщика](../deploy-zero-touch.md) → подключение),
+  «Наш Boosty» → новости разработки и добровольная поддержка проекта.
 * `LocalServerPanel` в настройках: статус/uptime/порт, старт/стоп/перезапуск,
   тумблеры UPnP и «запускать с системой», выбор каталога данных и занятое
   место, QR настройки, пока узел ждёт админа, «Срок хранения медиа» → якорь
-  `#media-storage`, «Админ-пак на Boosty». На Android/PWA карточка не
+  `#media-storage`. На Android/PWA карточка не
   рендерится (`canRunLocalServer`). На экранах входа и подключения (desktop)
   показывается компактная плашка `LocalServerQuickBar` («Мой сервер»), если
   `local_server.json.enabled` или закреплённый узел указывает на loopback:

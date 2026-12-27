@@ -1,6 +1,6 @@
 name: Server release
 
-# Builds the static Linux binaries the installer expects (manual dry-run).
+# Builds the static Linux binaries the installer expects (manual dispatch).
 #
 # Contract with `deploy/install.sh` (do not rename without updating it):
 #   svyaz-server-linux-x86_64      x86_64-unknown-linux-musl, bare executable
@@ -8,11 +8,8 @@ name: Server release
 #   svyaz-web-dist.tar.gz          `pnpm build:web` output, unpacked to /opt/svyaz/web
 #   SHA256SUMS.txt                 checksums of the three assets above
 #
-# Tagged releases (`v*`) are published by `release.yml` only: it builds the
-# same server/web assets together with desktop/Android bundles and latest.json,
-# so two workflows never race on the same GitHub Release. This workflow stays
-# as a manual dry run of the server/web portion; its files are attached to the
-# Actions run so the pipeline can be validated before tagging.
+# Use a branch for a dry run. Manual dispatch on a v* tag publishes assets;
+# never run it alongside the full release.yml workflow.
 #
 # Musl keeps the node dependency-free: no glibc version to match, no OpenSSL,
 # no shared libs. `cargo zigbuild` supplies the C compiler/linker that `ring`,
@@ -151,6 +148,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            docs/releases
+            .github
       - uses: actions/download-artifact@v4
         with:
           name: svyaz-server-release
@@ -160,8 +163,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" \
-                 --title "Связь $GITHUB_REF_NAME" --generate-notes
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            notes="$RUNNER_TEMP/release.md"
+            bash .github/release-notes.sh "$GITHUB_REF_NAME" > "$notes"
+            args=(--generate-notes)
+            if [[ -s "$notes" ]]; then args=(--notes-file "$notes"); fi
+            gh release create "$GITHUB_REF_NAME" --verify-tag \
+              --title "Связь $GITHUB_REF_NAME" "${args[@]}"
+          fi
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'

@@ -9,12 +9,14 @@
 * Политика хранения в `node_settings` (и env
   `SVYAZ_MEDIA_RETENTION_MODE`, `SVYAZ_MEDIA_MAX_DISK_GB`,
   `SVYAZ_MEDIA_TTL_DAYS`): `max_disk_gb` (безопасный дефолт, 10 ГБ),
-  `ttl_days` (90 дней) или `forever`. Меняется без рестарта через
+  `ttl_days` (90 дней) или `forever`. В `forever` отключена базовая очистка
+  по возрасту, но отдельный лимит `media_retention_days` сохраняет силу.
+  Базовая политика меняется без рестарта через
   `PATCH /api/admin/node/settings` (`media_retention_mode`,
   `media_max_disk_gb`, `media_ttl_days`) и в UI «Хранилище медиа».
 * Метаданные в `media_blobs`: `size_bytes`, `is_preview`, `created_at`,
-  `last_accessed_at`, `deleted_reason`. Ни имён файлов, ни MIME —
-  Zero-Knowledge. Прочитанность/TTL считаются по этим полям.
+  `last_accessed_at`, `deleted_reason`. Для E2EE-вложений имя и MIME
+  не записываются в эти поля. О восстановлении ключей см. [SECURITY.md](../../SECURITY.md).
 * Вытеснение при переполнении квоты: сначала `is_preview = 0` и тяжёлые
   оригиналы (≥ `HEAVY_ORIGINAL_BYTES` = 3 МиБ), затем мелкие оригиналы,
   самыми последними — превью (`is_preview = 1`), внутри группы — старые по

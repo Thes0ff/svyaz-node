@@ -1,0 +1,28 @@
+**English** | [Русский](./CHANGELOG.ru.md)
+
+# Svyaz changelog
+
+Highlights by tag, newest first. Follow a version for release notes, upgrade instructions and known limits. See [GitHub Releases](https://github.com/Thes0ff/svyaz-node/releases) for downloads.
+
+## 1.x
+
+- [v1.2.1](./docs/releases/v1.2.1.en.md) — Fixed Android crashes when opening or sharing downloads. Added MIME type fallback and localized errors.
+- [v1.2.0](./docs/releases/v1.2.0.en.md) — Added English and Russian language selection, localized installers and language preferences for APNs notifications.
+- [v1.1.0](./docs/releases/v1.1.0.en.md) — Added HTTPS for public IPv4, TURN over TLS, SSH setup and cloud-init. Setup tokens expire after 60 minutes.
+- [v1.0.1](./docs/releases/v1.0.1.en.md) — Added chat drag and drop. Fixed desktop updates, SSH deployment and Android package signing.
+- [v1.0.0](./docs/releases/v1.0.0.en.md) — Added chunked attachment uploads and separate document confirmations. Experimental v3 messaging and SFU frame encryption are off by default.
+
+## 0.x
+
+- [v0.8.1](./docs/releases/v0.8.1.en.md) — Redesigned settings with search and fixed home node startup in protected Windows directories.
+- [v0.8.0](./docs/releases/v0.8.0.en.md) — Added LAN/mDNS fallback and experimental Android BLE messaging.
+- [v0.7.1](./docs/releases/v0.7.1.en.md) — Improved connection diagnostics, version checks and node updater rollback handling.
+- [v0.7.0](./docs/releases/v0.7.0.en.md) — Required encrypted envelopes in unofficial chats. Raised minimum Rust to 1.89. Upgrade from 0.6.x manually.
+- [v0.6.9](./docs/releases/v0.6.9.en.md) — Moved WebSocket authentication to the first frame and added session token hashing. Upgrade server and clients together.
+- [v0.6.8](./docs/releases/v0.6.8.en.md) — Added permission guidance and Android incoming call notifications.
+- [v0.6.7](./docs/releases/v0.6.7.en.md) — Added home node Wi-Fi pairing by QR code and local connection diagnostics.
+- [v0.6.6](./docs/releases/v0.6.6.en.md) — Added cosmetic supporter badges, frames and acknowledgments.
+- [v0.6.5](./docs/releases/v0.6.5.en.md) — Added signed project news and optional nightly server patch updates.
+- [v0.6.4](./docs/releases/v0.6.4.en.md) — Fixed external update links on Android and rebuilt WASM.
+- [v0.6.3](./docs/releases/v0.6.3.en.md) — Fixed recovery, trust checks, synchronization and installation rollback.
+- [v0.6.2](./docs/releases/v0.6.2.en.md) — First public release: self-hosted messaging, calls, home nodes and Linux installer.

@@ -1,157 +1,162 @@
-# Связь (Svyaz)
+**English** | [Русский](./README.ru.md)
 
-Лёгкий self-hosted мессенджер со сквозным шифрованием (E2EE), групповыми звонками, федерацией и офлайн-доставкой. Основной узел разворачивается на вашем сервере: один Rust-бинарник и встроенный SQLite. По умолчанию узел запрашивает новости с GitHub. Обновления и внешние push-уведомления при их включении также могут обращаться к сторонним службам.
+# Svyaz (Связь)
 
-**[Скачать релиз](https://github.com/Thes0ff/svyaz-node/releases/latest)** · **[Наш Boosty](https://boosty.to/svyaznode)** · [MIT](LICENSE) · [Сторонние компоненты](THIRD_PARTY_NOTICES.md)
+Svyaz is a lightweight self-hosted messenger with end-to-end encrypted messaging (E2EE), group calls, federation and offline delivery. Run a node on your server with one Rust binary and embedded SQLite. By default the node fetches project news from GitHub. Updates and external push notifications can also contact third parties when enabled.
 
----
-
-## Возможности
-
-- **Сквозное шифрование переписки (E2EE):** `X25519 + HKDF-SHA256 + XChaCha20-Poly1305` и подписи `Ed25519` для офлайн-капсул. Тексты и содержимое файлов хранятся на узле в зашифрованном виде. В стандартном режиме `server` узел может расшифровать сохранённую резервную копию секрета устройства и получить доступ к защищённым этим ключом данным. В `strict` загрузка такой копии отключена. В обоих режимах узлу доступны идентификаторы, время и размеры шифртекста.
-- **Личные чаты, группы и каналы:** ответы, редактирование, реакции, удаление для всех, локальный полнотекстовый поиск с морфологией, голосовые сообщения, видеокружки и произвольные файлы.
-- **Звонки 1:1, групповые SFU и гостевые ссылки:** встроенные STUN/TURN и медиа-сервер SFU на `str0m` прямо в одном бинарнике. Гости могут подключиться к звонку по ссылке из браузера без регистрации.
-- **Федерация между узлами:** личные чаты, групповые чаты и звонки между пользователями разных серверов с криптографической проверкой узлов (TOFU) и политиками доступа (`off` / `allowlist` / `open`).
-- **Домашний узел и доступ за CGNAT:** сервер можно запустить на собственном ПК прямо из Desktop-клиента и вывести в интернет через мост (`/bridge/<node_id>/`) без белого IP и проброса портов.
-- **Резерв в локальной сети (LAN/mDNS):** автоматическое обнаружение доверенного домашнего узла в локальной сети, передача зашифрованных сообщений при недоступности основного сервера и синхронизация после восстановления связи.
-- **Экспериментальная BLE-сеть (Android):** передача сообщений без интернета через бинарный формат `BleCapsule` с ретрансляцией до трёх радиопереходов (`hop_limit`: `2 → 1 → 0`), фрагментацией, дедупликацией, foreground-службой, exponential backoff и проверкой ATT-запросов. Чужие зашифрованные капсулы пересылаются вслепую без добавления контакта; для локальной расшифровки и показа сообщения нужны принятый личный чат и проверенные ключи контакта. В PWA на iOS Bluetooth-режим недоступен — поддержка запланирована в нативном приложении.
-- **Переносимая личность:** перенос аккаунта, ключей и контактов на другой узел с помощью зашифрованного снимка без потери переписок.
-- **Администрирование и брендинг:** режимы регистрации (открытая, по инвайтам, закрытая), роли, баны, журнал аудита, правовые документы (ToS / Privacy), кастомный логотип, экспорт/импорт Админ-пака.
-- **Клиенты под основные платформы:** нативные приложения для Windows и Linux (`Tauri v2`), Android (`APK`), а также встроенный веб-клиент / PWA (в том числе для iOS Safari).
+**[Download the latest release](https://github.com/Thes0ff/svyaz-node/releases/latest)** · [Changelog](./CHANGELOG.md) · [Security](./SECURITY.md) · [MIT](./LICENSE) · [Third-party notices](./THIRD_PARTY_NOTICES.md)
 
 ---
 
-## Перед запуском v1.0.0
+## Features
 
-[Что изменилось и как обновить VPS](docs/releases/v1.0.0.md)
+- **Encrypted messaging:** `X25519 + HKDF-SHA256 + XChaCha20-Poly1305`, with `Ed25519` signatures for offline capsules. The node stores encrypted messages and attachments as ciphertext. In the default `server` recovery mode, the node can decrypt a stored backup of the device secret and access data protected by that key. `strict` disables uploading this backup. In both modes the node sees identifiers, timestamps and ciphertext sizes.
+- **Direct chats, groups and channels:** replies, edits, reactions, deletion for everyone, local full-text search with morphological analysis, voice messages, video notes and file attachments.
+- **One-to-one calls, SFU group calls and guest links:** built-in STUN/TURN and a `str0m` SFU. Guests can join from a browser without registering.
+- **Federation:** direct messages, groups and calls across servers with trust on first use (TOFU) and access policies (`disabled` / `allowlist` / `blocklist` / `open`).
+- **Home nodes behind CGNAT:** start a node on your PC from the desktop app. A bridge (`/bridge/<node_id>/`) can provide internet access without a public IP on the PC or port forwarding.
+- **LAN fallback:** discover a trusted home node via mDNS, exchange encrypted text messages when the primary node is unavailable and sync when it comes back online.
+- **Experimental Bluetooth Low Energy (BLE) on Android:** relay fragmented `BleCapsule` messages over up to three radio hops (`hop_limit`: `2 → 1 → 0`). The client uses deduplication, a foreground service, exponential backoff and ATT request validation. Relaying requires no contact entry. Reading a message requires an accepted direct chat and verified contact keys. BLE is unavailable in the iOS PWA; native support is planned.
+- **Portable identity:** move your identity, keys and contacts to another node with an encrypted snapshot. Check history and attachment availability separately.
+- **Administration and branding:** open, invitation-only or closed registration, roles, bans, audit log, terms and privacy documents, custom logo and admin pack import/export.
+- **Clients:** Windows and Linux (Tauri v2), Android (APK) and a bundled web client/PWA including Safari on iOS.
 
-`SVYAZ_E2EE_RATCHET=1` включает экспериментальный режим сообщений v3 и связанный профиль покадрового SFU E2EE. В v1.0.0 оба опциональны и по умолчанию выключены. Для этого профиля физический Android, WebView2, Safari и Firefox не проверены. Нативный Opus E2EE в `native-call` и федеративное согласование медиаключей не реализованы. Независимый криптографический аудит не проводился. До полностью потоковой отправки рекомендуем лимит загрузки **200 МиБ**.
+---
 
-В гостевых звонках `/join/` и обычных SFU-звонках без покадрового E2EE сервер имеет доступ к аудио и видео. Перед публикацией узла заполните [черновики документов](docs/legal/operator.md) и проверьте их с юристом своей юрисдикции. По умолчанию узел запрашивает подписанные новости с GitHub; отключение — `official_news_enabled=false`. См. [сетевые вызовы](docs/network-audit.md) и [отчёт перед выпуском](LEGAL-RELEASE-REPORT.md).
+## Before running a node
 
-## Быстрый старт: запуск своего сервера
+**Software author.** The author publishes the source under MIT. The author's legal documents cover only the author's own node `node.svyazmsg.ru`, the website `svyazmsg.ru` and the Boosty token issuance system.
 
-### Вариант 1. Свой VPS (рекомендуется)
+**Node operator.** You are responsible for your server's configuration, data processing and compliance with applicable law. Before opening registration, adapt the [operator templates](docs/legal/operator.md) and review them with counsel in your jurisdiction.
 
-Подойдёт VPS с Ubuntu или Debian, systemd, OpenSSL 3 и публичным IPv4 (`x86_64` или `ARM64`). Для команд ниже нужен подписанный релиз с `--setup-stdin` и новым установщиком. В `v1.0.1` этих возможностей ещё нет. См. [инструкцию по SSH, cloud-init, HTTPS и TURN/TLS](docs/deploy-zero-touch.md).
+**E2EE limits.** Official channel posts and system events may be plaintext. The server can access audio and video in guest calls (`/join/`) and regular SFU calls without frame-level E2EE. TLS terminates at the bridge when one is used, exposing HTTP headers and session tokens to its operator.
+
+`SVYAZ_E2EE_RATCHET=1` enables experimental v3 messaging and the associated SFU frame encryption profile. Both were opt-in and off by default in v1.0.0. The profile was untested on physical Android devices, WebView2, Safari and Firefox. Native Opus E2EE in `native-call` and federated media key negotiation are unimplemented. There has been no independent cryptographic audit. Until uploads are fully streamed, we recommend a **200 MiB** upload limit.
+
+Set `official_news_enabled=false` to disable signed news downloads from GitHub. See [network connections](docs/network-audit.md), the [pre-release report](LEGAL-RELEASE-REPORT.md) and the [v1.0.0 upgrade guide](docs/releases/v1.0.0.en.md).
+
+## Quick start: run your own server
+
+### Option 1. Your VPS (recommended)
+
+Use Ubuntu or Debian with systemd, OpenSSL 3 and a public IPv4 address (`x86_64` or `ARM64`). Use a signed release with installer version 1.1.0 or later. Before running it with `sudo`, inspect the script and compare its SHA-256 with the verified signed checksum list for the same release. See [SSH, cloud-init, HTTPS and TURN/TLS](docs/deploy-zero-touch.md).
 
 ```bash
 curl -fsSL https://github.com/Thes0ff/svyaz-node/releases/latest/download/install.sh -o install.sh
 sudo bash install.sh --tls domain --domain chat.example.com
 ```
 
-Если домена пока нет, можно указать IP-адрес сервера:
+Without a domain, substitute the server's IP address:
 
 ```bash
 sudo bash install.sh --tls ip --ip 203.0.113.10
 ```
 
-В приватном терминале появятся QR-код и одноразовая ссылка. В течение 60 минут отсканируйте код в приложении или вставьте ссылку в окно подключения, чтобы создать администратора. Не публикуйте ссылку или снимок терминала.
+Use a private terminal. Within 60 minutes, scan the QR code in the app or paste the one-time link into the connection screen to create the first administrator. Keep the link and terminal screenshots private.
 
-### Вариант 2. Домашний сервер на своём ПК
+### Option 2. A home server on your PC
 
-1. Скачайте установщик **Windows Desktop** со страницы [Releases](https://github.com/Thes0ff/svyaz-node/releases/latest).
-2. На стартовом экране выберите **«Создать свой сервер»** — встроенный мастер поднимет локальный узел на вашем компьютере.
-3. Для доступа из интернета без белого IP подключите узел к мосту в настройках сервера.
+1. Download the **Windows desktop** installer from [Releases](https://github.com/Thes0ff/svyaz-node/releases/latest).
+2. Choose **Create your own server** on the start screen and use the wizard to start a local node.
+3. For internet access without a public IP, connect the node to a bridge in server settings.
 
-### Обновление существующего узла
+### Upgrade an existing node
 
-Для перехода между минорными ветками (например, с `0.7.x` на `0.8.0`) выполните на сервере:
+To move between minor versions (for example, from `0.7.x` to `0.8.0`), run on the server:
 
 ```bash
 sudo svyaz-update
 ```
 
-Автоматическое обновление ограничено текущей веткой версий.
+Automatic updates stay on the current minor version.
 
 ---
 
-## Установка клиентов
+## Install a client
 
-Готовые подписанные сборки и контрольные суммы (`SHA256SUMS.txt`, `SHA256SUMS.txt.sig`) публикуются в разделе **[GitHub Releases](https://github.com/Thes0ff/svyaz-node/releases/latest)**:
+See [GitHub Releases](https://github.com/Thes0ff/svyaz-node/releases/latest) for builds and signed checksums (`SHA256SUMS.txt`, `SHA256SUMS.txt.sig`).
 
-| Платформа | Как установить |
+| Platform | Installation |
 | :--- | :--- |
-| **Windows (x64)** | Установщик `Svyaz_*_x64-setup.exe` (NSIS) из последнего релиза |
-| **Linux (x64)** | `Svyaz_*_amd64.AppImage` или `Svyaz_*_amd64.deb` (либо веб-версия / PWA) |
+| **Windows (x64)** | `Svyaz_*_x64-setup.exe` (NSIS) |
+| **Linux (x64)** | `Svyaz_*_amd64.AppImage`, `Svyaz_*_amd64.deb` or the web client/PWA |
 | **Android** | `app-universal-release.apk` (Android 9+, `arm64-v8a`) |
-| **Веб / iOS** | Откройте адрес вашего узла в браузере и добавьте PWA на экран «Домой» *(офлайн-режим BLE в PWA на iOS недоступен — появится с нативным `.ipa`-приложением)* |
+| **Web / iOS** | Open your node in a browser and add the PWA to your home screen. BLE is unavailable in the iOS PWA. |
 
-Клиент также можно скачать прямо со страницы `/download` любого развёрнутого узла «Связь».
+You can also find client downloads at `/download` on a deployed node.
 
 ---
 
-## Безопасность и архитектура
+## Security and architecture
 
-- **Один бинарник сервера (`svyaz-server`):** `axum` + `tokio` + встроенный SQLite (`rusqlite` bundled) + `str0m` SFU + встроенный STUN/TURN + адаптивный QUIC-транспорт.
-- **Проверка подлинности узла (TOFU):** у каждого узла есть постоянная Ed25519-идентичность (`node_id` и отпечаток ключа). Клиент проверяет подпись узла при первом подключении и предупреждает о смене ключа.
-- **Офлайн-ретрансляция (`BleCapsule`):** 34-байтный заголовок (версия, UUIDv4, `hop_limit`, срок жизни 3600 с, `routing_hint`), шифрование `X25519 + HKDF-SHA256 + XChaCha20-Poly1305` с подписью `Ed25519`, ограничение очереди (500 капсул) и дедупликация (2048 последних ID). Промежуточные узлы пересылают капсулы вслепую и не имеют доступа к содержимому.
-- **Пароли и сессии:** хеширование `Argon2id`, опциональная двухфакторная защита (TOTP + резервные коды), управление активными устройствами и мгновенный отзыв сессий.
-- **Контроль хранения медиа:** для зашифрованных файлов можно задать срок хранения или квоту диска. Режим `forever` отключает базовую очистку по возрасту, но отдельное ограничение `media_retention_days` может действовать и в этом режиме. На клиенте работает локальный LRU-кэш с ограничением объёма.
+- **One server binary (`svyaz-server`):** `axum`, `tokio`, embedded SQLite (bundled `rusqlite`), `str0m` SFU, built-in STUN/TURN and adaptive QUIC transport.
+- **Node authentication (TOFU):** each node has a persistent Ed25519 identity (`node_id` and key fingerprint). The client verifies the signature on first connection and warns about key changes.
+- **Offline relay (`BleCapsule`):** a 34-byte header (version, UUIDv4, `hop_limit`, expiry, `routing_hint`), `X25519 + HKDF-SHA256 + XChaCha20-Poly1305` with `Ed25519` signatures, a 500-capsule queue and deduplication over the last 2,048 IDs. Relays forward without decrypting. Sizes, timing and retransmissions are observable.
+- **Passwords and sessions:** `Argon2id` hashing, optional two-factor authentication (TOTP and backup codes), device management and session revocation.
+- **Media retention:** configure a disk quota or an age limit for encrypted files. `forever` disables age-based cleanup under the base policy. A separate `media_retention_days` limit still applies when configured. Clients use a size-limited local LRU cache.
 
-### Структура репозитория
+### Repository layout
 
 ```text
 svyaz-node/
 ├── crates/
-│   ├── server/          # HTTP/WS API, SQLite, BlobStore, федерация, мост, админка
-│   ├── client-core/     # Клиентское ядро: локальная БД, E2EE, кэш медиа, синхронизация, BLE-очередь
-│   ├── crypto/          # E2EE-криптография (X25519, HKDF-SHA256, XChaCha20-Poly1305, Ed25519)
-│   ├── crypto-wasm/     # WASM-сборка криптоядра для веб-клиента
-│   ├── media-sfu/       # Встроенные STUN/TURN и SFU на str0m
-│   ├── media-sanitize/  # Очистка EXIF/метаданных и безопасная обработка изображений
-│   ├── transport/       # Адаптивный QUIC-транспорт с пиннингом по BLAKE3
-│   ├── audio-engine/    # Обработка звука (Opus, DSP, шумоподавление)
-│   ├── native-call/     # Нативный голосовой движок для Desktop
-│   └── shared/          # Общие типы протокола, контракты API/WS и кодек BleCapsule
+│   ├── server/          # HTTP/WS API, SQLite, BlobStore, federation, bridge, administration
+│   ├── client-core/     # Local database, E2EE, media cache, sync, BLE queue
+│   ├── crypto/          # Messaging and offline cryptography
+│   ├── crypto-wasm/     # WebAssembly build for the web client
+│   ├── media-sfu/       # STUN/TURN and str0m SFU
+│   ├── media-sanitize/  # EXIF/metadata removal and image processing
+│   ├── transport/       # Adaptive QUIC transport with BLAKE3 pinning
+│   ├── audio-engine/    # Opus, DSP, noise suppression
+│   ├── native-call/     # Native desktop voice engine
+│   └── shared/          # Protocol types, API/WS contracts, BleCapsule codec
 ├── apps/client/
-│   ├── src-tauri/       # Оболочка Tauri v2 (Windows / Linux / Android) и нативный BLE-мост (Ble.kt)
-│   └── src/             # Интерфейс React + TypeScript и PWA-слой
+│   ├── src-tauri/       # Tauri v2 shell and Android BLE bridge (Ble.kt)
+│   └── src/             # React, TypeScript and PWA
 ├── tools/
-│   └── ble-probe/       # Локальный Windows-стенд (bleak) для проверки BLE-ретрансляции
-├── deploy/              # Шаблоны systemd и развёртывания
-├── docs/                # Техническая документация, план iOS CoreBluetooth и заметки о релизах
-└── install.sh           # Скрипт автоматической установки узла на Linux
+│   └── ble-probe/       # Windows BLE relay test tool (bleak)
+├── deploy/              # systemd and deployment templates
+├── docs/                # Technical docs, iOS CoreBluetooth plan, release notes
+└── install.sh           # Linux node installer
 ```
 
 ---
 
-## Сборка из исходников (для разработчиков)
+## Build from source
 
-### Требования
+### Requirements
 
-- **Rust** ≥ 1.80
-- **Node.js** ≥ 18 и **pnpm**
+- **Rust** ≥ 1.89
+- **Node.js** 22 (as in CI) and **pnpm**
 - **Windows:** Visual Studio Build Tools (MSVC), Windows SDK, WebView2 Runtime
-- **Опционально:** `ffmpeg` в `PATH` (сжатие видео/кружков на десктопе), Android SDK + NDK + JDK 21 (сборка APK)
+- **Optional:** `ffmpeg` on `PATH` for desktop video compression; Android SDK, NDK and JDK 21 for APK builds
 
-### Локальный запуск и проверка
+### Run and test locally
 
 ```bash
-# Сборка и запуск сервера
+# Start the server
 cargo run -p messeger-server
 
-# Тесты всего Rust workspace
+# Test the Rust workspace
 cargo test --workspace
 
-# Фронтенд и PWA
+# Frontend and PWA
 pnpm --dir apps/client install
 pnpm --dir apps/client test
 pnpm --dir apps/client build
 pnpm --dir apps/client build:web
 ```
 
-Подробная техническая документация по подсистемам, офлайн-протоколу BLE и будущей интеграции iOS (`CoreBluetooth`) находится в каталоге `docs/`.
+See `docs/` for subsystem documentation, the offline BLE protocol and plans for iOS CoreBluetooth integration.
 
 ---
 
-## Лицензии при публикации
+## Redistribution
 
-Проект распространяется по MIT (`Copyright (c) 2026 Thes0ff`). Рядом с бинарниками и APK публикуйте `LICENSE`, `THIRD_PARTY_NOTICES.md` и всю папку [LICENSES](LICENSES/README.md), сохраняя структуру ссылок. Сверьте комплект с составом сборки и обеспечьте доступ к соответствующим исходникам MPL, включая ваши изменения.
+Svyaz is distributed under MIT (`Copyright (c) 2026 Thes0ff`). Include `LICENSE`, `THIRD_PARTY_NOTICES.md` and the entire [LICENSES directory](LICENSES/README.md) alongside binaries and APKs, preserving relative paths. Check the bundle against each build and provide access to corresponding MPL sources, including your modifications.
 
-## Поддержка проекта
+## Support the project
 
-Если проект оказался полезен, поддержать разработку можно здесь:
-**[Наш Boosty](https://boosty.to/svyaznode)**
+**[Our Boosty](https://boosty.to/svyaznode)** accepts voluntary contributions toward development and test environments. Contributions are optional for node installation and do not include hosting, setup or maintenance services.
 
-Кнопка «Наш Boosty» видна в боковой панели по умолчанию. Чтобы скрыть её, задайте `VITE_SHOW_BOOSTY_SIDEBAR=false` при сборке клиента или PWA. Это действует для всех узлов в этой сборке. Ссылки в настройках остаются.
+The sidebar button is visible by default. Build the client or PWA with `VITE_SHOW_BOOSTY_SIDEBAR=false` to hide it across all nodes in that build. Settings links remain available.
