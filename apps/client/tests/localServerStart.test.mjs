@@ -158,8 +158,11 @@ test("manual install stays interactive and cloud-init can opt into a private tok
   assert.equal(buildInstallCommand("https://chat.example.com/"), domain);
   assert.equal(buildInstallCommand("http://203.0.113.7/"), `curl -fsSL ${raw} | sudo bash -s -- --tls ip --ip 203.0.113.7`);
   const cloudInit = buildCloudInit("chat.example.com");
-  assert.match(cloudInit, new RegExp(`curl -fSsL ${raw.replaceAll(".", "\\.")} -o /run/svyaz-install\\.sh`));
-  assert.match(cloudInit, /bash \/run\/svyaz-install\.sh --tls domain --domain chat\.example\.com --private-setup --auto-update/);
+  assert.match(cloudInit, /SHA256SUMS\.txt\.sig/);
+  assert.ok(cloudInit.indexOf("openssl pkeyutl -verify") > 0);
+  assert.ok(cloudInit.indexOf("sha256sum -c") > cloudInit.indexOf("openssl pkeyutl -verify"));
+  assert.ok(cloudInit.indexOf("bash install.sh") > cloudInit.indexOf("sha256sum -c"));
+  assert.match(cloudInit, /bash install\.sh --tls domain --domain chat\.example\.com --private-setup --auto-update/);
   assert.match(cloudInit, /run\/svyaz-setup\.link/);
   assert.doesNotMatch(cloudInit, /--setup-stdin|write_files:|[a-f0-9]{64}/);
   const tokenCloudInit = buildCloudInit("203.0.113.7", "ip", "a".repeat(64));
@@ -171,8 +174,9 @@ test("manual install stays interactive and cloud-init can opt into a private tok
   for (const packageName of ["curl", "iproute2", "python3", "openssl"]) {
     assert.match(tokenCloudInit, new RegExp(`  - ${packageName}`));
   }
-  assert.match(tokenCloudInit, /curl -fSsL .* -o \/run\/svyaz-install\.sh/);
-  assert.match(tokenCloudInit, /bash \/run\/svyaz-install\.sh/);
+  assert.doesNotMatch(tokenCloudInit.split("runcmd:")[1], /a{64}/);
+  assert.equal(buildCloudInit("chat.example.org; id"), null);
+  assert.equal(buildCloudInit("chat.example.org", "domain", "\n#bad"), null);
   assert.match(buildCloudInit("203.0.113.7", "sslip"), /--tls sslip --ip 203\.0\.113\.7/);
   assert.equal(buildCloudInit("chat.example.com", "ip"), null);
   assert.equal(buildInstallCommand(""), null);

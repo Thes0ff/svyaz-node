@@ -13,6 +13,9 @@ test("parses common pasted SSH commands and keeps option order irrelevant", () =
 });
 
 test("parses bracketed IPv6 and Russian-prefixed connection instructions", () => {
+  assert.deepEqual(parseSshPaste("IP: 2001:0db8:0:0:0:0:0:8\nЛогин: root"), {
+    host: "2001:0db8:0:0:0:0:0:8", user: "root", port: 22,
+  });
   assert.deepEqual(parseSshPaste("Подключение к VPS: ssh admin@[2001:db8::8] -p 2200"), {
     host: "2001:db8::8", user: "admin", port: 2200,
   });
