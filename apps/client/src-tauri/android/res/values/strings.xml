@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="file_no_handler">No installed app can handle this file type.</string>
+    <string name="file_access_error">Cannot grant access to this file. Try downloading it again.</string>
     <string name="call_channel">Calls</string>
     <string name="call_incoming">Incoming call</string>
     <string name="call_decline">Decline</string>

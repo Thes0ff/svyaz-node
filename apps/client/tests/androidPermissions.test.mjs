@@ -12,6 +12,9 @@ test("Android patch survives regeneration, preserves existing entries and is ide
   const main = join(root, "app/src/main");
   const pkg = join(main, "java/app/svyaz/node");
   mkdirSync(pkg, { recursive: true });
+  const paths = join(main, "res/xml/file_paths.xml");
+  mkdirSync(join(main, "res/xml"), { recursive: true });
+  writeFileSync(paths, '<paths><external-path name="my_images" path="." /></paths>');
   const gradle = join(root, "app/build.gradle.kts");
   writeFileSync(gradle, "dependencies {}\n");
   const manifest = join(main, "AndroidManifest.xml");
@@ -28,8 +31,14 @@ test("Android patch survives regeneration, preserves existing entries and is ide
       readFileSync(path, "utf8"),
     );
   const first = snapshot();
+  const firstPaths = readFileSync(paths, "utf8");
   patch();
   assert.deepEqual(snapshot(), first);
+  assert.equal(readFileSync(paths, "utf8"), firstPaths);
+  assert.match(firstPaths, /external-path name="my_images" path="\."/);
+  assert.match(firstPaths, /files-path name="svyaz_downloads" path="downloads\/"/);
+  assert.equal(readFileSync(join(pkg, "DownloadedFiles.kt"), "utf8"),
+    readFileSync(new URL("../src-tauri/android/DownloadedFiles.kt", import.meta.url), "utf8"));
   const [xml, permissions, calls, ble, build, push] = first;
   assert.match(xml, /<service android:name="\.PushServiceImpl" android:exported="false">\s*<intent-filter>\s*<action android:name="org\.unifiedpush\.android\.connector\.PUSH_EVENT"/);
   assert.match(build, /org\.unifiedpush\.android:connector:3\.3\.6/);
@@ -80,13 +89,25 @@ test("Android patch survives regeneration, preserves existing entries and is ide
   for (const command of ["fun start(", "fun stop(", "fun exchange("])
     assert.ok(ble.includes(command), `BLE plugin command ${command}`);
   for (const feature of ["startScan", "connectGatt", "requestMtu", "discoverServices", "writeCharacteristic", "readCharacteristic", "MessageDigest", "Base64"])
-    assert.ok(ble.includes(feature), `BLE transport uses ${feature}`);
+  assert.ok(ble.includes(feature), `BLE transport uses ${feature}`);
+});
+
+test("Android file actions use the app loader and a minification-safe Kotlin bridge", () => {
+  const rust = readFileSync(new URL("../src-tauri/src/android_files.rs", import.meta.url), "utf8");
+  assert.doesNotMatch(rust, /(?:find_class|call_static_method|new_object)\(\s*"(?:androidx|app)\//);
+  assert.match(rust, /fn dispatch[^]*?getClassLoader[^]*?app\.svyaz\.node\.DownloadedFiles[^]*?loadClass[^]*?exception_clear/);
+  const kt = readFileSync(new URL("../src-tauri/android/DownloadedFiles.kt", import.meta.url), "utf8");
+  assert.match(kt, /@Keep\s+object DownloadedFiles\s*\{\s*@JvmStatic\s+fun dispatch/);
+  assert.match(kt, /FileProvider\.getUriForFile\(.*packageName\}\.fileprovider/);
+  for (const token of ["ACTION_VIEW", "ACTION_SEND", "FLAG_GRANT_READ_URI_PERMISSION", "ActivityNotFoundException", "IllegalArgumentException", "SecurityException", "MimeTypeMap"]) {
+    assert.ok(kt.includes(token), token);
+  }
 });
 
 test("Android user-facing strings live in both locale resources and are copied during generation", () => {
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   const android = join(root, "apps/client/src-tauri/android");
-  const source = ["Calls.kt", "Ble.kt", "UnifiedPushBridge.kt", "Permissions.kt"]
+  const source = ["Calls.kt", "Ble.kt", "UnifiedPushBridge.kt", "Permissions.kt", "DownloadedFiles.kt"]
     .map((file) => readFileSync(join(android, file), "utf8"))
     .join("\n");
   assert.doesNotMatch(source, /[А-Яа-яЁё]/, "Kotlin must not contain hard-coded Cyrillic UI strings");
@@ -96,7 +117,7 @@ test("Android user-facing strings live in both locale resources and are copied d
   const english = readFileSync(join(android, "res/values/strings.xml"), "utf8");
   const russian = readFileSync(join(android, "res/values-ru/strings.xml"), "utf8");
   const generator = readFileSync(join(root, "scripts/android-native.mjs"), "utf8");
-  for (const resource of ["call_incoming", "call_answer", "call_decline", "call_active", "ble_channel", "ble_active", "ble_stop", "push_channel", "push_event", "push_message", "push_call", "push_recent", "push_error", "permission_unknown", "permission_unavailable", "call_channel", "call_active_channel", "call_notification_error", "push_call_channel", "push_recent_channel", "push_title"]) {
+  for (const resource of ["file_no_handler", "file_access_error", "call_incoming", "call_answer", "call_decline", "call_active", "ble_channel", "ble_active", "ble_stop", "push_channel", "push_event", "push_message", "push_call", "push_recent", "push_error", "permission_unknown", "permission_unavailable", "call_channel", "call_active_channel", "call_notification_error", "push_call_channel", "push_recent_channel", "push_title"]) {
     assert.match(english, new RegExp(`<string name="${resource}">`), `English resource ${resource}`);
     assert.match(russian, new RegExp(`<string name="${resource}">`), `Russian resource ${resource}`);
   }

@@ -156,7 +156,7 @@ pub fn text(english: &'static str) -> &'static str {
         "Invalid link" => "Некорректная ссылка",
         "Only HTTP(S) links are allowed" => "Разрешены только HTTP(S)-ссылки",
         "Could not open link. Check that a browser is installed." => "Не удалось открыть ссылку. Проверьте, установлен ли браузер.",
-        "Open with" => "Открыть с помощью",
+        "Could not open or share the file." => "Не удалось открыть файл или поделиться им.",
         "UnifiedPush registration failed" => "Ошибка регистрации UnifiedPush",
         "Could not update subscription on node" => "Не удалось обновить подписку на узле",
         "Unknown UnifiedPush command" => "Неизвестная команда UnifiedPush",

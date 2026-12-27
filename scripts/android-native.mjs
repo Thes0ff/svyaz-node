@@ -60,6 +60,17 @@ if (!xml.includes(pushService)) {
 }
 writeFileSync(manifest, xml);
 
+// Tauri covers external downloads; file_download_dir can fall back to files/downloads.
+const pathsFile = join(main, "res/xml/file_paths.xml");
+const paths = readFileSync(pathsFile, "utf8");
+const downloads = '<files-path name="svyaz_downloads" path="downloads/" />';
+if (!paths.includes(downloads)) {
+  if (!paths.includes("</paths>") || paths.includes('name="svyaz_downloads"')) {
+    throw new Error("Unexpected Android FileProvider paths");
+  }
+  writeFileSync(pathsFile, paths.replace("</paths>", `    ${downloads}\n</paths>`));
+}
+
 const gradleFile = join(app, "build.gradle.kts");
 const gradle = readFileSync(gradleFile, "utf8");
 const connector = 'implementation("org.unifiedpush.android:connector:3.3.6")';
@@ -69,7 +80,7 @@ if (!gradle.includes(connector)) {
 }
 
 mkdirSync(pkg, { recursive: true });
-for (const file of ["Permissions.kt", "Calls.kt", "Ble.kt", "BlePolicy.kt", "UnifiedPushBridge.kt"]) {
+for (const file of ["Permissions.kt", "Calls.kt", "Ble.kt", "BlePolicy.kt", "UnifiedPushBridge.kt", "DownloadedFiles.kt"]) {
   copyFileSync(new URL(`../apps/client/src-tauri/android/${file}`, import.meta.url), join(pkg, file));
 }
 for (const values of ["values", "values-ru"]) {

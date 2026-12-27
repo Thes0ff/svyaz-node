@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="file_no_handler">Нет приложения для работы с этим типом файлов.</string>
+    <string name="file_access_error">Не удалось предоставить доступ к файлу. Попробуйте скачать его ещё раз.</string>
     <string name="call_channel">Звонки</string>
     <string name="call_incoming">Входящий звонок</string>
     <string name="call_decline">Отклонить</string>
