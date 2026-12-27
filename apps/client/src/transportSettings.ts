@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "./i18n.ts";
 // Pure presentation rules for «Сеть и транспорт». Kept apart from the React
 // component so the mobile/desktop differences are unit-tested in Node.
 
@@ -7,13 +8,13 @@ export type BleStatus = { state: string; peers: number };
 
 export function bleLabel({ state, peers }: BleStatus): string {
   switch (state) {
-    case "disabled": return "Выключен";
-    case "permission_required": return "Нужны разрешения для поиска устройств рядом";
-    case "bluetooth_off": return "Включите Bluetooth";
-    case "scanning": return "Поиск устройств рядом…";
-    case "connected": return `На связи по Bluetooth (${peers} рядом)`;
-    case "unsupported": return "Не поддерживается на этом устройстве";
-    default: return "Ошибка Bluetooth. Попробуйте включить режим снова.";
+    case "disabled": return tr("transportSettings1833");
+    case "permission_required": return tr("transportSettings1834");
+    case "bluetooth_off": return tr("transportSettings1835");
+    case "scanning": return tr("transportSettings1836");
+    case "connected": return tr("transportSettings1837", { v0: peers });
+    case "unsupported": return tr("transportSettings1838");
+    default: return tr("transportSettings1839");
   }
 }
 
@@ -24,23 +25,25 @@ export interface TransportModeOption {
 }
 
 /** Selector order: the recommended cascade first, pinned modes after it. */
-export const TRANSPORT_MODE_OPTIONS: TransportModeOption[] = [
+function makeTRANSPORT_MODE_OPTIONS(): TransportModeOption[] { return [
   {
     value: "auto",
-    label: "Авто (QUIC → HTTPS)",
-    hint: "Сначала адаптивный UDP-транспорт; если сеть его не пропускает — HTTPS.",
+    label: tr("transportSettings1840"),
+    hint: tr("transportSettings1841"),
   },
   {
     value: "dpi_quic",
-    label: "Только QUIC (UDP)",
-    hint: "Без резерва: если UDP в этой сети недоступен, соединение не установится.",
+    label: tr("transportSettings1842"),
+    hint: tr("transportSettings1843"),
   },
   {
     value: "https",
-    label: "Только HTTPS",
-    hint: "Обычный защищённый веб-транспорт, как в браузере.",
+    label: tr("transportSettings1844"),
+    hint: tr("transportSettings1845"),
   },
-];
+]; }
+export let TRANSPORT_MODE_OPTIONS: TransportModeOption[] = makeTRANSPORT_MODE_OPTIONS();
+subscribeLanguage(() => { TRANSPORT_MODE_OPTIONS = makeTRANSPORT_MODE_OPTIONS(); });
 
 /** Which body the settings card shows: real controls or the browser note. */
 export function transportSectionBody(isNativeHost: boolean): "controls" | "web-note" {
@@ -56,9 +59,9 @@ export function activeTransportLabel(active: ActiveTransport): string {
     case "dpi_quic":
       return "QUIC (UDP)";
     case "https":
-      return "HTTPS (резерв)";
+      return tr("transportSettings1846");
     default:
-      return "Нет соединения";
+      return tr("transportSettings1847");
   }
 }
 
@@ -76,7 +79,7 @@ export function connectionDot(active: ActiveTransport): "online" | "connecting" 
 
 export function formatRtt(rttMs: number | undefined | null): string | null {
   if (typeof rttMs !== "number" || !Number.isFinite(rttMs) || rttMs <= 0) return null;
-  return `${Math.round(rttMs)} мс`;
+  return tr("CallOverlay196", { v0: Math.round(rttMs) });
 }
 
 /** One line under the dot: what is live right now, plus RTT when known. */
@@ -84,7 +87,7 @@ export function transportStatusLine(
   settings: Pick<TransportSettings, "active_transport" | "rtt_ms">,
   serverUrl?: string,
 ): string {
-  if (settings.active_transport === "https" && serverUrl?.startsWith("http:")) return "HTTP (резерв)";
+  if (settings.active_transport === "https" && serverUrl?.startsWith("http:")) return tr("transportSettings1848");
   const label = activeTransportLabel(settings.active_transport);
   const rtt = formatRtt(settings.rtt_ms);
   if (settings.active_transport === "dpi_quic" && rtt) {
@@ -96,16 +99,16 @@ export function transportStatusLine(
 /** Secondary explanation, tailored to what the server offers. */
 export function transportHint(settings: TransportSettings): string {
   if (settings.mode === "https") {
-    return "Выбран только HTTPS: адаптивный UDP-транспорт не используется.";
+    return tr("transportSettings1849");
   }
   if (!settings.server_dpi_available) {
-    return "Сервер не публикует UDP-транспорт — используется HTTPS.";
+    return tr("transportSettings1850");
   }
   if (settings.active_transport === "dpi_quic") {
-    return "Соединение идёт по адаптивному UDP-транспорту — он устойчив к нестабильным сетям и смене сети.";
+    return tr("transportSettings1851");
   }
   if (settings.mode === "dpi_quic") {
-    return "Проверяется UDP-транспорт сервера.";
+    return tr("transportSettings1852");
   }
-  return "UDP-транспорт недоступен — автоматически выбран HTTPS.";
+  return tr("transportSettings1853");
 }

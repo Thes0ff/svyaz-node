@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 import { mediaKindForFile } from "./attach.ts";
 
 export type DropZone = "file" | "media" | "zip";
@@ -28,14 +29,14 @@ export function zoneAt(zones: DropZone[], y: number, height: number) {
 function checkSize(size: number, limit: number) {
   const overhead = size <= 1048576 ? 16 : 77 + 20 * Math.ceil(size / 262144);
   if (size + overhead > limit) {
-    throw new Error(`Превышен лимит загрузки (${limit / 1024 ** 2} МиБ с учётом шифрования).`);
+    throw new Error(tr("chatDrop93", { v0: limit / 1024 ** 2 }));
   }
 }
 
 export function validateFiles(files: File[], limit: number) {
-  if (!files.length) throw new Error("Не удалось получить файлы. Перетащите их ещё раз.");
+  if (!files.length) throw new Error(tr("chatDrop94"));
   for (const file of files) {
-    if (!file.size) throw new Error("Папки и пустые файлы прикрепить нельзя.");
+    if (!file.size) throw new Error(tr("chatDrop95"));
     checkSize(file.size, limit);
   }
 }
@@ -75,7 +76,7 @@ export async function makeZip(files: File[], limit: number, signal?: AbortSignal
   const names = files.map(file => entryName(file.name, used));
   const total = files.reduce((sum, file, i) => sum + file.size + 76 + 2 * names[i].length, 22);
   if (total >= 0xffffffff || files.length >= 65535 || names.some(name => name.length > 65535)) {
-    throw new Error("Слишком большой ZIP. Разделите файлы на несколько архивов.");
+    throw new Error(tr("chatDrop96"));
   }
   checkSize(total, limit);
   const parts: BlobPart[] = [];

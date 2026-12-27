@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "./i18n.ts";
 import type { FrameKey, FrameSession } from './frameSession.ts';
 import type { WebRatchet } from './web/ratchet';
 
@@ -6,9 +7,15 @@ type Member = [device: string, peer: number, challenge: string, generation: numb
 export type Round = { instance: string; epoch: number; previous: string; hash: string; members: Member[]; packets: string[] };
 type Offer = { secret: number[]; ids: string[] };
 export type Announcement = { hash: string; present?: boolean; offer?: Offer; ack?: string };
-export const guestWarning = 'Гостевой звонок · сервер имеет доступ к медиа. Без покадрового E2EE';
-export const unsupported = 'Защищённый звонок недоступен. Нужен браузер с поддержкой покадрового шифрования и разблокированное устройство v3.';
-export const paused = 'Медиа приостановлено. Не удалось согласовать ключи всех устройств.';
+function makeguestWarning() { return tr("callSecurity76"); }
+export let guestWarning = makeguestWarning();
+subscribeLanguage(() => { guestWarning = makeguestWarning(); });
+function makeunsupported() { return tr("callSecurity77"); }
+export let unsupported = makeunsupported();
+subscribeLanguage(() => { unsupported = makeunsupported(); });
+function makepaused() { return tr("callSecurity78"); }
+export let paused = makepaused();
+subscribeLanguage(() => { paused = makepaused(); });
 const tracks = ['audio', 'camera', 'screen'];
 
 async function digest(input: unknown) {
@@ -88,7 +95,7 @@ export class CallSecurity {
     if (this.active) this.deadline = performance.now() + 15000;
     this.active = false;
     this.frames.pause();
-    this.report('Обновляем ключи');
+    this.report(tr("callSecurity79"));
   }
 
   rekey() {
@@ -150,7 +157,7 @@ export class CallSecurity {
     if (this.closed) return;
     if (this.round?.hash !== r.hash) {
       if (this.round && (this.round.instance !== r.instance || r.previous !== this.round.hash || r.epoch !== this.round.epoch + 1)) throw Error();
-      if (this.round) this.pause(); else this.report('Ожидание ключей');
+      if (this.round) this.pause(); else this.report(tr("callSecurity80"));
       this.clear();
       this.expected = membership(r.members.map(([device,peer]) => [device,peer]));
       this.round = { ...r, packets: [] };
@@ -213,6 +220,6 @@ export class CallSecurity {
     if (this.closed || this.rotate || this.expected !== this.observed || this.acks.size !== r.members.length) return;
     this.frames.resume();
     this.active = true;
-    this.report(`Сквозное шифрование · устройств: ${r.members.length}`);
+    this.report(tr("callSecurity81", { v0: r.members.length }));
   }
 }

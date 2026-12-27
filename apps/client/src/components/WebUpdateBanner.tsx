@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // «Доступна новая версия веб-приложения — Обновить».
 //
 // The service worker installs a freshly deployed bundle in the background;
@@ -35,12 +36,12 @@ export default function WebUpdateBanner() {
 
   return (
     <div className="web-update-banner" role="status" aria-live="polite">
-      <span>Доступна новая версия веб-приложения.</span>
+      <span>{tr("WebUpdateBanner1511")}</span>
       <button type="button" className="primary small-btn" disabled={busy} onClick={() => void apply()}>
-        {busy ? "Обновляем…" : "Обновить"}
+        {busy ? tr("AudioSettingsCard134") : tr("MessageBubble794")}
       </button>
       <button type="button" className="ghost small-btn" onClick={() => setVisible(false)}>
-        Позже
+        {tr("LegalDocuments625")}
       </button>
     </div>
   );

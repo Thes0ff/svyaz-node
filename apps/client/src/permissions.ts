@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "./i18n.ts";
 import {
   getPermissionsStatus,
   requestPermission,
@@ -32,21 +33,25 @@ export function currentEnvironment() {
   return environment(window.navigator, "__TAURI_INTERNALS__" in window, isStandalone());
 }
 
-const descriptions = {
-  microphone: ["Микрофон", "Для голосовых сообщений и аудиозвонков."],
-  camera: ["Камера", "Для видеозвонков и сканирования QR-кода."],
-  notifications: ["Уведомления", "Для сообщений и входящих звонков, когда приложение свёрнуто."],
+function makedescriptions() { return {
+  microphone: [tr("audioSettings63"), tr("permissions1715")],
+  camera: [tr("CallOverlay190"), tr("permissions1716")],
+  notifications: [tr("permissions1717"), tr("permissions1718")],
   fullScreenIntent: [
-    "Звонки поверх экрана",
-    "Для показа входящего звонка, когда приложение свёрнуто или экран заблокирован.",
+    tr("permissions1719"),
+    tr("permissions1720"),
   ],
   batteryOptimization: [
-    "Работа в фоне без ограничений батареи",
-    "Помогает избежать приостановки приложения при энергосбережении. Если система выгрузит приложение, звонок может не прийти.",
+    tr("permissions1721"),
+    tr("permissions1722"),
   ],
-};
-const install =
-  "В Safari выберите «Поделиться» → «На экран “Домой”» и откройте приложение с экрана «Домой».";
+}; }
+let descriptions = makedescriptions();
+subscribeLanguage(() => { descriptions = makedescriptions(); });
+function makeinstall() { return tr("permissions1723"); }
+let install =
+  makeinstall();
+subscribeLanguage(() => { install = makeinstall(); });
 const special = (kind: PermissionKind) => kind === "fullScreenIntent" || kind === "batteryOptimization";
 export function rows(env: Environment) {
   return (Object.keys(descriptions) as PermissionKind[])
@@ -56,7 +61,7 @@ export function rows(env: Environment) {
       let text = purpose;
       if (kind === "notifications" && env.startsWith("ios")) {
         if (env === "ios") text += " " + install;
-        text += " При закрытой PWA системный экран входящего звонка на iOS не поддерживается.";
+        text += tr("permissions1724");
       }
       return { kind, title, text };
     });
@@ -174,23 +179,23 @@ export function guidance(
   else if (settings || status === "denied" || (refused(error) && env.startsWith("ios"))) action = "instructions";
   const [title, purpose] = descriptions[kind];
   let text = busy
-    ? `${title}: устройство занято другим приложением или заблокировано системой. Закройте другие приложения и повторите попытку.`
-    : `Нужен доступ: «${title}». ${purpose}`;
+    ? tr("permissions1725", { v0: title })
+    : tr("permissions1726", { v0: title, v1: purpose });
   if (action === "instructions") {
     if (env === "ios" && kind === "notifications") text += " " + install;
     else if (env.startsWith("ios"))
       text +=
         kind === "notifications"
-          ? " Откройте «Настройки» → «Уведомления» → «Связь»."
-          : " Проверьте разрешения сайта в Safari и доступ приложения в настройках iOS.";
+          ? tr("permissions1727")
+          : tr("permissions1728");
     else if (env === "desktop")
-      text += " Проверьте доступ для «Связи» в системных настройках конфиденциальности и уведомлений.";
+      text += tr("permissions1729");
     else
       text +=
-        " Проверьте разрешения сайта рядом с адресной строкой и настройки системы. Для доступа нужен HTTPS.";
+        tr("permissions1730");
   }
   if (env.startsWith("ios") && kind === "notifications") {
-    text += " При закрытой PWA системный экран входящего звонка на iOS не поддерживается.";
+    text += tr("permissions1724");
   }
   return { action, text, busy };
 }

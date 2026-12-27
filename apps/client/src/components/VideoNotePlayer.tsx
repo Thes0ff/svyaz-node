@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useRef, useState } from "react";
 import { claimPlayback, releasePlayback } from "../audio";
 import { formatDuration } from "../format";
@@ -104,7 +105,7 @@ export default function VideoNotePlayer({
         className="video-note-wrap"
         role="button"
         tabIndex={0}
-        aria-label={playing ? "Пауза" : "Воспроизвести видеокружок"}
+        aria-label={playing ? tr("AudioFilePlayer122") : tr("VideoNotePlayer1497")}
         title={failure ? `${failure.message} (${failure.detail})` : undefined}
         onClick={toggle}
         onKeyDown={(event) => {

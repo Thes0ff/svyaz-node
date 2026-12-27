@@ -1,3 +1,4 @@
+import { t as tr, ru, en } from "./i18n.ts";
 export interface ParsedSshPaste {
   host: string;
   user: string;
@@ -6,17 +7,12 @@ export interface ParsedSshPaste {
   password?: string;
 }
 
-const SAFE_STAGES = new Set([
-  "Проверка узла",
-  "Загрузка сервера",
-  "Настройка HTTPS",
-  "Настройка службы и портов",
-  "Проверка готовности узла",
-]);
+const stages = ['SshDeploy1359', 'SshDeploy1360', 'SshDeploy1361', 'SshDeploy1362', 'SshDeploy1363'] as const;
 
 /** Fixed labels only: never put raw SSH output, passwords or tokens in the UI journal. */
 export function safeSshStage(value: string): string | null {
-  return SAFE_STAGES.has(value) ? value : null;
+  const key = stages.find(k => ru[k] === value || en[k] === value);
+  return key ? tr(key) : null;
 }
 
 function validIpv6(host: string): boolean {

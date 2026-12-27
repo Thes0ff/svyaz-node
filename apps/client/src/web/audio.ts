@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Browser voice path for «Звук и голос» (stage 3A).
 //
 // The PWA cannot open WASAPI/AAudio, so the same five commands are answered
@@ -82,7 +83,7 @@ function toDeviceInfo(info: MediaDeviceInfo, kind: "input" | "output", index: nu
     id: info.deviceId || `device-${index}`,
     name:
       info.label ||
-      (kind === "input" ? `Микрофон ${index + 1}` : `Устройство вывода ${index + 1}`),
+      (kind === "input" ? tr("CallOverlay189", { v0: index + 1 }) : tr("audio1878", { v0: index + 1 })),
     is_default: info.deviceId === "default",
     kind,
   };
@@ -108,14 +109,14 @@ function mediaErrorMessage(error: unknown): string {
   switch (name) {
     case "NotAllowedError":
     case "SecurityError":
-      return "Нет доступа к микрофону. Разрешите его в настройках браузера.";
+      return tr("audio1879");
     case "NotFoundError":
     case "OverconstrainedError":
-      return "Микрофон не найден.";
+      return tr("audio1880");
     case "NotReadableError":
-      return "Микрофон занят другим приложением.";
+      return tr("audio1881");
     default:
-      return "Не удалось открыть микрофон.";
+      return tr("AudioSettingsCard126");
   }
 }
 
@@ -139,7 +140,7 @@ export async function startWebMicTest(loopback: boolean): Promise<void> {
   stopWebMicTest();
   const token = generation;
   if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-    throw new Error("Микрофон недоступен в этом браузере.");
+    throw new Error(tr("audio1882"));
   }
   const current = loadWebAudioSettings();
   const audio: MediaTrackConstraints = {
@@ -178,7 +179,7 @@ export async function startWebMicTest(loopback: boolean): Promise<void> {
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!Context) {
     for (const track of stream.getTracks()) track.stop();
-    throw new Error("Браузер не поддерживает обработку звука.");
+    throw new Error(tr("audio1883"));
   }
   const context = new Context();
   const source = context.createMediaStreamSource(stream);

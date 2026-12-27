@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "../i18n.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "../bridge";
@@ -18,24 +19,26 @@ import PerkBadge from "./PerkBadge";
 import Icon, { type IconName } from "./Icon";
 import UserPicker from "./UserPicker";
 
-const TABS: { id: string; label: string; icon: IconName }[] = [
-  { id: "photo", label: "Фото", icon: "image" },
-  { id: "video", label: "Видео", icon: "video" },
-  { id: "file", label: "Файлы", icon: "file" },
-  { id: "audio", label: "Аудио", icon: "music" },
-  { id: "voice", label: "Голосовые", icon: "mic" },
-];
+function makeTABS(): { id: string; label: string; icon: IconName }[] { return [
+  { id: "photo", label: tr("App2"), icon: "image" },
+  { id: "video", label: tr("App3"), icon: "video" },
+  { id: "file", label: tr("ChatInfoModal252"), icon: "file" },
+  { id: "audio", label: tr("App6"), icon: "music" },
+  { id: "voice", label: tr("ChatInfoModal253"), icon: "mic" },
+]; }
+let TABS: { id: string; label: string; icon: IconName }[] = makeTABS();
+subscribeLanguage(() => { TABS = makeTABS(); });
 
 function stateLabel(state: string): string | null {
   switch (state) {
     case "evicted":
-      return "удалено из кэша";
+      return tr("ChatInfoModal254");
     case "deferred":
-      return "не загружено";
+      return tr("ChatInfoModal255");
     case "expired":
-      return "срок истёк";
+      return tr("ChatInfoModal256");
     case "missing":
-      return "недоступно";
+      return tr("ChatInfoModal257");
     default:
       return null;
   }
@@ -45,15 +48,15 @@ function itemName(m: MessageView, tab: string): string {
   if (m.media_name && m.media_name.trim()) return m.media_name;
   switch (tab) {
     case "photo":
-      return "Фото";
+      return tr("App2");
     case "video":
-      return m.media_kind === "video_note" ? "Видеокружок" : "Видео";
+      return m.media_kind === "video_note" ? tr("ChatInfoModal258") : tr("App3");
     case "audio":
-      return "Аудиофайл";
+      return tr("AudioFilePlayer121");
     case "voice":
-      return "Голосовое сообщение";
+      return tr("App5");
     default:
-      return "Файл";
+      return tr("App7");
   }
 }
 
@@ -241,9 +244,9 @@ export default function ChatInfoModal({
   }, [open, tab, items]);
 
   const subtitle = useMemo(() => {
-    if (isGroup) return `${members.length || "…"} участников · группа`;
+    if (isGroup) return tr("ChatInfoModal259", { v0: members.length || "…" });
     const peer = members.find((m) => !m.is_me);
-    return peer ? `@${peer.username} · личный чат` : "личный чат";
+    return peer ? tr("ChatInfoModal260", { v0: peer.username }) : tr("ChatInfoModal261");
   }, [isGroup, members]);
 
   if (!open || !chat) return null;
@@ -304,7 +307,7 @@ export default function ChatInfoModal({
     setAvatarError(null);
     try {
       const ok = await onUploadChatAvatar(file, chat.id);
-      if (!ok) setAvatarError("Не удалось обновить фото. Попробуйте ещё раз.");
+      if (!ok) setAvatarError(tr("ChatInfoModal262"));
     } catch (err) {
       setAvatarError(String(err));
     } finally {
@@ -318,7 +321,7 @@ export default function ChatInfoModal({
     setAvatarError(null);
     try {
       const ok = await onDeleteChatAvatar(chat.id);
-      if (!ok) setAvatarError("Не удалось удалить фото. Попробуйте ещё раз.");
+      if (!ok) setAvatarError(tr("ChatInfoModal263"));
       else setAvatarPreview(false);
     } catch (err) {
       setAvatarError(String(err));
@@ -332,15 +335,15 @@ export default function ChatInfoModal({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Информация о чате"
+      aria-label={tr("ChatInfoModal264")}
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
       <div className="modal chat-info-modal">
         <div className="modal-head">
-          <h3>О чате</h3>
-          <button className="icon" onClick={onClose} aria-label="Закрыть">
+          <h3>{tr("ChatInfoModal265")}</h3>
+          <button className="icon" onClick={onClose} aria-label={tr("CallStartModal216")}>
             <Icon name="x" size={18} />
           </button>
         </div>
@@ -355,12 +358,12 @@ export default function ChatInfoModal({
               }`}
               title={
                 avatarPresent
-                  ? "Открыть фото"
+                  ? tr("ChatInfoModal266")
                   : canEditAvatar
-                    ? "Добавить фото"
+                    ? tr("ChatInfoModal267")
                     : chat.title
               }
-              aria-label={canEditAvatar ? "Фото группы" : undefined}
+              aria-label={canEditAvatar ? tr("ChatInfoModal268") : undefined}
               disabled={avatarBusy}
               onClick={() => {
                 if (avatarPresent) setAvatarPreview(true);
@@ -392,8 +395,8 @@ export default function ChatInfoModal({
                   <button
                     type="button"
                     className="avatar-remove"
-                    title="Удалить фото"
-                    aria-label="Удалить фото"
+                    title={tr("ChatInfoModal269")}
+                    aria-label={tr("ChatInfoModal269")}
                     disabled={avatarBusy}
                     onClick={() => void removeAvatar()}
                   >
@@ -417,10 +420,10 @@ export default function ChatInfoModal({
                   >
                     <Icon name="image" size={14} />
                     {avatarBusy
-                      ? "Сохраняем…"
+                      ? tr("ChatInfoModal270")
                       : avatarPresent
-                        ? "Изменить фото"
-                        : "Добавить фото"}
+                        ? tr("ChatInfoModal271")
+                        : tr("ChatInfoModal267")}
                   </button>
                 )}
                 {canEditAvatar && avatarPresent && (
@@ -430,7 +433,7 @@ export default function ChatInfoModal({
                     disabled={avatarBusy}
                     onClick={() => void removeAvatar()}
                   >
-                    <Icon name="trash" size={14} /> Удалить фото
+                    <Icon name="trash" size={14} /> {tr("ChatInfoModal269")}
                   </button>
                 )}
                 {!canEditAvatar && avatarPresent && (
@@ -439,7 +442,7 @@ export default function ChatInfoModal({
                     className="ghost small-btn"
                     onClick={() => setAvatarPreview(true)}
                   >
-                    <Icon name="eye" size={14} /> Открыть фото
+                    <Icon name="eye" size={14} /> {tr("ChatInfoModal266")}
                   </button>
                 )}
               </div>
@@ -450,7 +453,7 @@ export default function ChatInfoModal({
                 {members.slice(0, 6).map((member) => (
                   <span className="chat-info-member" key={member.user_id}>
                     {member.username}<PerkBadge user={member} />
-                    {member.is_me ? " (вы)" : ""}
+                    {member.is_me ? tr("ChatInfoModal272") : ""}
                   </span>
                 ))}
                 {members.length > 6 && (
@@ -464,48 +467,48 @@ export default function ChatInfoModal({
         <div className="chat-info-description">
           <div className="settings-row">
             <div>
-              <div className="setting-title">Исчезающие сообщения</div>
+              <div className="setting-title">{tr("ChatInfoModal273")}</div>
               <div className="muted small">
-                Старые сообщения этого чата удаляются локально на этом устройстве.
+                {tr("ChatInfoModal274")}
               </div>
             </div>
             <select
               value={ttl}
               onChange={(event) => onDisappearTtl(Number(event.target.value))}
             >
-              <option value={0}>Выключены</option>
-              <option value={60}>1 минута</option>
-              <option value={300}>5 минут</option>
-              <option value={3600}>1 час</option>
-              <option value={86400}>24 часа</option>
-              <option value={604800}>7 дней</option>
+              <option value={0}>{tr("ChatInfoModal275")}</option>
+              <option value={60}>{tr("ChatInfoModal276")}</option>
+              <option value={300}>{tr("ChatInfoModal277")}</option>
+              <option value={3600}>{tr("ChatInfoModal278")}</option>
+              <option value={86400}>{tr("ChatInfoModal279")}</option>
+              <option value={604800}>{tr("ChatInfoModal280")}</option>
             </select>
           </div>
           {peer && (
             <div className="settings-row">
               <div>
                 <div className="setting-title">
-                  {peerBlocked ? "Пользователь заблокирован" : "Чёрный список"}
+                  {peerBlocked ? tr("ChatInfoModal281") : tr("ChatInfoModal282")}
                 </div>
                 <div className="muted small">
                   {peerBlocked
-                    ? `@${peer.username} больше не может вам писать.`
-                    : `Скрыть сообщения от @${peer.username}.`}
+                    ? tr("ChatInfoModal283", { v0: peer.username })
+                    : tr("ChatInfoModal284", { v0: peer.username })}
                 </div>
               </div>
               <button
                 className={peerBlocked ? "ghost small-btn" : "danger small-btn"}
                 onClick={() => onToggleBlock(peer.user_id)}
               >
-                {peerBlocked ? "Разблокировать" : "Заблокировать"}
+                {peerBlocked ? tr("chatMenu107") : tr("chatMenu108")}
               </button>
             </div>
           )}
           <div className="settings-row">
-            <div className="setting-title">Описание</div>
+            <div className="setting-title">{tr("ChatInfoModal285")}</div>
             {canEdit && !editingDescription && (
               <button className="ghost small-btn" onClick={() => setEditingDescription(true)}>
-                {chat.description ? "Изменить" : "Добавить"}
+                {chat.description ? tr("ChatInfoModal286") : tr("ChatInfoModal287")}
               </button>
             )}
           </div>
@@ -515,7 +518,7 @@ export default function ChatInfoModal({
                 value={description}
                 maxLength={500}
                 rows={3}
-                placeholder="Расскажите о чате…"
+                placeholder={tr("ChatInfoModal288")}
                 onChange={(event) => setDescription(event.target.value)}
               />
               <div className="description-actions">
@@ -527,20 +530,20 @@ export default function ChatInfoModal({
                     setEditingDescription(false);
                   }}
                 >
-                  Отмена
+                  {tr("ChatInfoModal289")}
                 </button>
                 <button
                   className="small-btn"
                   disabled={busy || description.trim() === (chat.description ?? "")}
                   onClick={() => void saveDescription()}
                 >
-                  Сохранить
+                  {tr("ChatInfoModal290")}
                 </button>
               </div>
             </div>
           ) : (
             <div className={chat.description ? "muted" : "muted small"}>
-              {chat.description || "Описание не задано."}
+              {chat.description || tr("ChatInfoModal291")}
             </div>
           )}
         </div>
@@ -549,9 +552,9 @@ export default function ChatInfoModal({
           <div className="chat-info-invites">
             <div className="settings-row">
               <div>
-                <div className="setting-title">Участники</div>
+                <div className="setting-title">{tr("ChatInfoModal292")}</div>
                 <div className="muted small">
-                  Приглашённые вступят в группу только после подтверждения.
+                  {tr("ChatInfoModal293")}
                 </div>
               </div>
               <button
@@ -559,7 +562,7 @@ export default function ChatInfoModal({
                 className="small-btn"
                 onClick={() => setInviteOpen((value) => !value)}
               >
-                {inviteOpen ? "Свернуть" : "+ Пригласить участников"}
+                {inviteOpen ? tr("CallOverlay180") : tr("ChatInfoModal294")}
               </button>
             </div>
             {inviteOpen && (
@@ -579,7 +582,7 @@ export default function ChatInfoModal({
                     }}
                     disabled={inviteBusy}
                   >
-                    Отмена
+                    {tr("ChatInfoModal289")}
                   </button>
                   <button
                     type="button"
@@ -587,7 +590,7 @@ export default function ChatInfoModal({
                     disabled={inviteBusy || inviteSelected.length === 0}
                     onClick={() => void sendInvites()}
                   >
-                    {inviteBusy ? "Приглашаем…" : `Пригласить (${inviteSelected.length})`}
+                    {inviteBusy ? tr("ChatInfoModal295") : tr("ChatInfoModal296", { v0: inviteSelected.length })}
                   </button>
                 </div>
               </div>
@@ -595,7 +598,7 @@ export default function ChatInfoModal({
             {inviteError && <div className="error small">{inviteError}</div>}
             {invites.length > 0 && (
               <div className="pending-invites">
-                <div className="setting-title">Ожидают ответа ({invites.length})</div>
+                <div className="setting-title">{tr("ChatInfoModal297")}{invites.length})</div>
                 {invites.map((invite) => (
                   <div className="pending-invite-row" key={invite.id}>
                     <Avatar
@@ -616,7 +619,7 @@ export default function ChatInfoModal({
                       disabled={inviteBusy}
                       onClick={() => void cancelInvite(invite.id)}
                     >
-                      Отменить
+                      {tr("ChatInfoModal298")}
                     </button>
                   </div>
                 ))}
@@ -642,9 +645,9 @@ export default function ChatInfoModal({
         </div>
 
         <div className={isGrid ? "chat-info-grid" : "chat-info-media"}>
-          {loading && <div className="muted small">Загрузка…</div>}
+          {loading && <div className="muted small">{tr("ChannelComments234")}</div>}
           {!loading && items.length === 0 && (
-            <div className="muted small">В этой категории пока ничего нет.</div>
+            <div className="muted small">{tr("ChatInfoModal299")}</div>
           )}
           {!loading &&
             items.map((item) => {
@@ -675,11 +678,11 @@ export default function ChatInfoModal({
                     )}
                     {tab === "video" && item.media_duration_ms ? (
                       <span className="chat-info-tile-dur">
-                        {Math.max(1, Math.round(item.media_duration_ms / 1000))} с
+                        {Math.max(1, Math.round(item.media_duration_ms / 1000))} {tr("ChatInfoModal300")}
                       </span>
                     ) : null}
                     {item.media_protected && (
-                      <span className="chat-info-tile-lock" title="Защищено от очистки">
+                      <span className="chat-info-tile-lock" title={tr("ChatInfoModal301")}>
                         <Icon name="shield" size={11} />
                       </span>
                     )}
@@ -696,7 +699,7 @@ export default function ChatInfoModal({
                     onJump(item.id);
                     onClose();
                   }}
-                  title="Перейти к сообщению"
+                  title={tr("ChatInfoModal302")}
                 >
                   <span className={`icon-badge kind-${tab}`}>
                     <Icon name={TABS.find((t) => t.id === tab)?.icon ?? "file"} size={16} />
@@ -707,12 +710,12 @@ export default function ChatInfoModal({
                       {formatTime(item.created_at)}
                       {item.media_size ? ` · ${formatBytes(item.media_size)}` : ""}
                       {item.media_duration_ms
-                        ? ` · ${Math.round(item.media_duration_ms / 1000)} с`
+                        ? tr("ChatInfoModal303", { v0: Math.round(item.media_duration_ms / 1000) })
                         : ""}
                     </span>
                   </span>
                   {item.media_protected && (
-                    <span className="chat-info-protected" title="Защищено от очистки">
+                    <span className="chat-info-protected" title={tr("ChatInfoModal301")}>
                       <Icon name="shield" size={13} />
                     </span>
                   )}
@@ -725,7 +728,7 @@ export default function ChatInfoModal({
         </div>
 
         <div className="chat-info-secure">
-          <Icon name="lock" size={13} /> Переписка защищена сквозным шифрованием
+          <Icon name="lock" size={13} /> {tr("ChatInfoModal304")}
         </div>
 
         {avatarPreview &&
@@ -735,7 +738,7 @@ export default function ChatInfoModal({
               className="avatar-preview"
               role="dialog"
               aria-modal="true"
-              aria-label={`Фото чата ${chat.title}`}
+              aria-label={tr("ChatInfoModal305", { v0: chat.title })}
               onClick={() => setAvatarPreview(false)}
             >
               <img
@@ -747,7 +750,7 @@ export default function ChatInfoModal({
               <button
                 type="button"
                 className="icon avatar-preview-close"
-                aria-label="Закрыть"
+                aria-label={tr("CallStartModal216")}
                 onClick={() => setAvatarPreview(false)}
               >
                 <Icon name="x" size={20} />

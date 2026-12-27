@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 // Client diagnostic log: a small ring buffer of technical events.
 //
 // It exists so a user can attach "what happened" to a bug report without us
@@ -241,7 +242,7 @@ export function platformLabel(): string {
 
 export function diagHeader(appVersion: string): Record<string, string | number | boolean> {
   return {
-    app: "Связь",
+    app: tr("App9"),
     version: appVersion,
     platform: platformLabel(),
     online: typeof navigator !== "undefined" ? navigator.onLine : true,

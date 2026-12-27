@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 // Pure rules behind the unified “hold to record” control in the composer.
 //
 // The button looks like a single microphone/video-note toggle, but it hides a
@@ -50,8 +51,8 @@ export function toggleRecordMode(mode: RecordMode): RecordMode {
 /** Text of the glass pill shown after a tap on the toggle. */
 export function modeHint(mode: RecordMode): string {
   return mode === "video_note"
-    ? "Кружок — удерживайте. Голос — нажмите"
-    : "Голос — удерживайте. Кружок — нажмите";
+    ? tr("recordGestures1741")
+    : tr("recordGestures1742");
 }
 
 export function distanceMoved(dx: number, dy: number): number {

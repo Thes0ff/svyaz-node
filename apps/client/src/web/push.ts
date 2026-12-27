@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Web Push (VAPID) for the PWA.
 //
 // The subscription is opaque key material; the relay only ever sends a blind
@@ -91,10 +92,10 @@ export async function enableWebPush(): Promise<PushState> {
 }
 
 async function enableWebPushInner(): Promise<PushState> {
-  if (!pushSupported()) throw new Error("Браузер не поддерживает push-уведомления");
+  if (!pushSupported()) throw new Error(tr("push1963"));
   if (isIos() && !isStandalone()) {
     throw new Error(
-      "На iPhone уведомления работают только в установленном приложении: «Поделиться» → «На экран «Домой»»",
+      tr("push1964"),
     );
   }
   const permission = await notificationAccess(true);
@@ -104,7 +105,7 @@ async function enableWebPushInner(): Promise<PushState> {
   }
   const vapid = await engine.vapidPublicKey();
   if (!vapid.enabled || !vapid.public_key) {
-    throw new Error("Сервер не поддерживает Web Push");
+    throw new Error(tr("push1965"));
   }
   const reg = await registration();
   const existing = await reg.pushManager.getSubscription();
@@ -121,7 +122,7 @@ async function enableWebPushInner(): Promise<PushState> {
   const endpoint = json.endpoint ?? subscription.endpoint;
   const p256dh = json.keys?.p256dh ?? bytesToBase64Url(subscription.getKey("p256dh"));
   const auth = json.keys?.auth ?? bytesToBase64Url(subscription.getKey("auth"));
-  if (!endpoint || !p256dh || !auth) throw new Error("Не удалось создать push-подписку");
+  if (!endpoint || !p256dh || !auth) throw new Error(tr("push1966"));
   const saved = await engine.subscribeWebPush({ endpoint, p256dh, auth });
   window.localStorage.setItem(SUBSCRIPTION_KEY, saved.id);
   diag.info("push", "web push subscribed", { standalone: isStandalone() });
@@ -214,13 +215,13 @@ export async function webPushDiagnostics(): Promise<PushDiagnostics> {
 
 /** Local notification through the service worker: proves the display path. */
 export async function showWebTestNotification(): Promise<void> {
-  if (!pushSupported()) throw new Error("Браузер не поддерживает уведомления");
+  if (!pushSupported()) throw new Error(tr("push1967"));
   if (Notification.permission !== "granted") {
-    throw new Error("Сначала разрешите уведомления");
+    throw new Error(tr("push1968"));
   }
   const reg = await registration();
-  await reg.showNotification("Связь", {
-    body: "Тестовое уведомление: всё работает",
+  await reg.showNotification(tr("App9"), {
+    body: tr("push1969"),
     icon: "/icons/icon-192.png?v=1.1.0",
     badge: "/icons/icon-192.png?v=1.1.0",
     tag: "svyaz-node-test",

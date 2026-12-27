@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Command dispatcher for the browser build.
 //
 // The React UI was written against Tauri's `invoke(name, args)`. This module
@@ -115,10 +116,10 @@ function openExternal(url: string): void {
   try {
     parsed = new URL(url);
   } catch {
-    throw new Error("некорректная ссылка");
+    throw new Error(tr("commands1884"));
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("разрешены только ссылки http(s)");
+    throw new Error(tr("commands1885"));
   }
   window.open(parsed.toString(), "_blank", "noopener,noreferrer");
 }
@@ -146,12 +147,12 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
     case "lan_probe":
     case "lan_add":
     case "lan_update":
-      throw new Error("Домашний резерв доступен в приложении");
+      throw new Error(tr("commands1886"));
     case "lan_pair_start":
     case "lan_pair_poll":
     case "lan_pair_cancel":
     case "local_server_pair":
-      throw new Error("Привязка устройств по локальной сети доступна в приложении на компьютере и в его сети");
+      throw new Error(tr("commands1887"));
     case "get_transport_settings":
       return webTransportSettings();
     case "set_transport_mode":
@@ -182,7 +183,7 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
     case "native_call_start":
     case "native_call_apply_sdp":
     case "native_call_add_ice":
-      throw new Error("Нативный аудиодвижок недоступен в браузере");
+      throw new Error(tr("commands1888"));
     case "native_call_set_muted":
     case "native_call_stop":
       return undefined;
@@ -302,7 +303,7 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return engine.setSetting(str(args, "key"), str(args, "value"));
     case "update_window_title": {
       const unread = num(args, "unread");
-      document.title = unread > 0 ? `(${unread}) Связь` : "Связь";
+      document.title = unread > 0 ? tr("commands1889", { v0: unread }) : tr("App9");
       return undefined;
     }
 
@@ -585,7 +586,7 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
     case "recent_contacts":
       return engine.recentContacts() satisfies Promise<UserSearchResult[]>;
     case "set_perk":
-      if (typeof args.token !== "string") throw new Error("Укажите токен");
+      if (typeof args.token !== "string") throw new Error(tr("commands1890"));
       return engine.setPerk(args.token);
     case "set_profile":
       return engine.setProfile(
@@ -758,11 +759,11 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
     case "check_update":
       return engine.checkUpdate() satisfies Promise<ReleaseInfo | null>;
     case "download_update":
-      throw new Error("В веб-версии обновление ставится автоматически при перезагрузке");
+      throw new Error(tr("commands1891"));
     case "install_update":
       return undefined;
     case "install_desktop_update":
-      throw new Error("Автоматическое обновление доступно только в приложении для Windows");
+      throw new Error(tr("commands1892"));
 
     // -- notifications / links ----------------------------------------------
     case "notification_permission":
@@ -774,7 +775,7 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
         return undefined;
       }
       try {
-        new Notification(str(args, "title") || "Связь", {
+        new Notification(str(args, "title") || tr("App9"), {
           body: str(args, "body"),
           icon: "/icons/icon-192.png?v=1.1.0",
           badge: "/icons/icon-192.png?v=1.1.0",
@@ -823,6 +824,6 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
     case "main_window_state":
       return { visible: true, focused: document.hasFocus() };
     default:
-      throw new Error(`неизвестная команда: ${command}`);
+      throw new Error(tr("commands1893", { v0: command }));
   }
 }

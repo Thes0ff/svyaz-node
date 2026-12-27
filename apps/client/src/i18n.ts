@@ -1,12 +1,17 @@
+import { russian, english } from './catalog.ts';
 export type Locale = 'ru' | 'en';
 export type Language = Locale | 'auto';
 export const ru = {
+  ...russian,
+  allowed: 'разрешены', disabled: 'отключены',
   count: 'Количество: {{n}}', brand: 'Связь', today: 'Сегодня', yesterday: 'Вчера',
   bytes: 'Б КБ МБ ГБ', automatic: 'Авто', language: 'Язык',
   description: 'Связь — защищённый мессенджер. Переписка, файлы и звонки.',
 };
 type Key = keyof typeof ru;
 export const en: Record<Key, string> = {
+  ...english,
+  allowed: 'allowed', disabled: 'disabled',
   count: 'Count: {{n}}', brand: 'Svyaz', today: 'Today', yesterday: 'Yesterday',
   bytes: 'B KB MB GB', automatic: 'Automatic', language: 'Language',
   description: 'Svyaz — secure messaging, file sharing and calls.',

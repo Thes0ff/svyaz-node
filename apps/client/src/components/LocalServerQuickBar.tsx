@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Compact «Мой сервер» bar for the pre-login / node-connect screens (desktop
 // only). It appears when the embedded node was enabled earlier or the pinned
 // node points at loopback, so a stopped local node can never trap the user on
@@ -109,7 +110,7 @@ export default function LocalServerQuickBar({
   async function savePort() {
     const port = Number.parseInt(portDraft, 10);
     if (!Number.isFinite(port) || port < 1 || port > 65535) {
-      setError("Порт должен быть в диапазоне 1–65535");
+      setError(tr("LocalServerQuickBar724"));
       return;
     }
     setSavingPort(true);
@@ -119,7 +120,7 @@ export default function LocalServerQuickBar({
       const next = await localServerUpdateConfig({ ...current.config, port });
       setStatus(next);
       await onServerChanged?.();
-      setPortNotice("Порт сохранён");
+      setPortNotice(tr("LocalServerQuickBar725"));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -129,15 +130,15 @@ export default function LocalServerQuickBar({
 
   return (
     <>
-      <div className="local-quickbar" role="status" aria-label="Мой сервер">
+      <div className="local-quickbar" role="status" aria-label={tr("LocalServerQuickBar726")}>
         <div className="local-quickbar-head">
-          <strong>Мой сервер</strong>
+          <strong>{tr("LocalServerQuickBar726")}</strong>
           <span
-            className={`node-badge${current.running ? " open" : label === "ошибка" ? " warn" : ""}`}
+            className={`node-badge${current.running ? " open" : label === tr("LocalServerQuickBar727") ? " warn" : ""}`}
           >
             {label}
           </span>
-          <span className="muted small">порт {current.config.port}</span>
+          <span className="muted small">{tr("LocalServerQuickBar728")} {current.config.port}</span>
         </div>
         {current.last_error && (
           <div className="local-quickbar-error">{current.last_error}</div>
@@ -151,10 +152,10 @@ export default function LocalServerQuickBar({
             onClick={() => void run(current.running ? "restart" : "start")}
           >
             {busy
-              ? "Подождите…"
+              ? tr("LocalServerQuickBar729")
               : current.running
-                ? "Перезапустить"
-                : "Запустить"}
+                ? tr("LocalServerPanel680")
+                : tr("LocalServerQuickBar730")}
           </button>
           <button
             type="button"
@@ -166,7 +167,7 @@ export default function LocalServerQuickBar({
               setModalOpen(true);
             }}
           >
-            Настроить сервер
+            {tr("LocalServerQuickBar731")}
           </button>
         </div>
       </div>
@@ -176,30 +177,29 @@ export default function LocalServerQuickBar({
           className="modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Настройка локального сервера"
+          aria-label={tr("LocalServerQuickBar732")}
           onClick={(event) => {
             if (event.target === event.currentTarget) setModalOpen(false);
           }}
         >
           <div className="modal local-config-modal">
             <div className="modal-head">
-              <h3>Настройка локального сервера</h3>
+              <h3>{tr("LocalServerQuickBar732")}</h3>
               <button
                 type="button"
                 className="icon"
-                aria-label="Закрыть"
+                aria-label={tr("CallStartModal216")}
                 onClick={() => setModalOpen(false)}
               >
                 ×
               </button>
             </div>
             <p className="muted small">
-              Работает без входа в аккаунт. Порт, внешний адрес и мост сохраняются в
-              local_server.json; запущенный узел перезапустится.
+              {tr("LocalServerQuickBar733")}
             </p>
 
             <label className="field">
-              <span className="muted small">Порт HTTP/API</span>
+              <span className="muted small">{tr("LocalServerPanel708")}</span>
               <div className="local-port-row">
                 <input
                   type="number"
@@ -217,7 +217,7 @@ export default function LocalServerQuickBar({
                   }
                   onClick={() => void savePort()}
                 >
-                  {savingPort ? "Сохраняем…" : "Сохранить порт"}
+                  {savingPort ? tr("ChatInfoModal270") : tr("LocalServerQuickBar734")}
                 </button>
               </div>
             </label>
@@ -233,8 +233,8 @@ export default function LocalServerQuickBar({
             />
 
             <div className="local-log-tail">
-              <div className="setting-title">Последние строки local-server.log</div>
-              <pre>{current.log_tail.length ? current.log_tail.join("\n") : "Журнал пока пуст"}</pre>
+              <div className="setting-title">{tr("LocalServerQuickBar735")}</div>
+              <pre>{current.log_tail.length ? current.log_tail.join("\n") : tr("LocalServerQuickBar736")}</pre>
             </div>
           </div>
         </div>

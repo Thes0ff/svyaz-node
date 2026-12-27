@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 export interface UnifiedPushStatus {
   state: "disabled" | "missing" | "connected" | "pending" | "error";
   distributor: string;
@@ -5,12 +6,12 @@ export interface UnifiedPushStatus {
 }
 
 export function unifiedPushLabel(status: UnifiedPushStatus | null): string {
-  if (!status) return "Проверка…";
+  if (!status) return tr("PinLockOverlay909");
   switch (status.state) {
-    case "disabled": return "Выключено";
-    case "missing": return "Не найден дистрибьютор";
-    case "connected": return `Подключено (${status.distributor || "дистрибьютор"})`;
-    case "pending": return "Подключение…";
-    case "error": return "Ошибка регистрации";
+    case "disabled": return tr("unifiedPush1854");
+    case "missing": return tr("unifiedPush1855");
+    case "connected": return tr("unifiedPush1856", { v0: status.distributor || "дистрибьютор" });
+    case "pending": return tr("BridgeSettings141");
+    case "error": return tr("unifiedPush1857");
   }
 }

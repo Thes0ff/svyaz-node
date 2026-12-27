@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Front ↔ back camera swap during a call.
 //
 // Mobile WebViews (Android, iOS) usually cannot open the second camera while
@@ -129,7 +130,7 @@ export async function switchCameraTrack(
     track: restored,
     facing,
     error: restored
-      ? "Не удалось переключить камеру — используется прежняя"
-      : "Не удалось переключить камеру, видео остановлено",
+      ? tr("cameraSwitch1749")
+      : tr("cameraSwitch1750"),
   };
 }

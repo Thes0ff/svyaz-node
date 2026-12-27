@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "../bridge";
 import { ratchetLabels, recoveryWarning, offlineWarning, type Preview, type SecureView } from "../ratchet";
@@ -65,9 +66,9 @@ export function RatchetPanel({ controls: c }: { controls: Controls }) {
         style={{ width: "min(420px,92vw)", maxHeight: "90dvh", overflow: "auto", overflowWrap: "anywhere" }}
       >
         <div className="modal-head">
-          <h3>Сквозное шифрование v3</h3>
+          <h3>{tr("ChatView333")}</h3>
           <button className="ghost" disabled={busy} onClick={() => c.show(false)}>
-            Закрыть
+            {tr("CallStartModal216")}
           </button>
         </div>
         <p>{ratchetLabels[c.view.status]}</p>
@@ -81,41 +82,41 @@ export function RatchetPanel({ controls: c }: { controls: Controls }) {
             }}
           >
             <label>
-              Локальный пароль · при первом входе придумайте его
+              {tr("RatchetPanel915")}
               <input
                 type="password"
                 name="password"
                 required
                 minLength={8}
                 autoComplete="off"
-                placeholder="Не менее 8 символов"
+                placeholder={tr("RatchetPanel916")}
               />
             </label>
-            <button disabled={busy}>Разблокировать</button>
+            <button disabled={busy}>{tr("chatMenu107")}</button>
           </form>
         ) : (
           <>
             {preview ? (
               <>
-                <p>Сверьте отпечатки с участниками по другому каналу. Устройств: {preview.devices}.</p>
+                <p>{tr("RatchetPanel917")} {preview.devices}.</p>
                 {preview.fingerprints.map((f) => (
                   <p key={f}>
                     <code>{f}</code>
                   </p>
                 ))}
                 <button disabled={busy} onClick={() => void run("approve", preview.challenge)}>
-                  Отпечатки совпадают, подписать переход
+                  {tr("RatchetPanel918")}
                 </button>
               </>
             ) : (
               ["available", "pending"].includes(c.view.status) && (
                 <button disabled={busy} onClick={() => void run("preview")}>
-                  Проверить устройства
+                  {tr("RatchetPanel919")}
                 </button>
               )
             )}
             <button className="ghost" disabled={busy} onClick={() => void run("lock")}>
-              Заблокировать хранилище
+              {tr("RatchetPanel920")}
             </button>
           </>
         )}
@@ -166,12 +167,12 @@ export function SecureComposer({
       <input
         style={{ flex: 1, minWidth: 0 }}
         name="text"
-        placeholder="Сообщение · E2EE v3"
+        placeholder={tr("RatchetPanel921")}
         maxLength={8192}
         autoComplete="off"
         disabled={busy}
       />
-      <button disabled={busy}>Отправить</button>
+      <button disabled={busy}>{tr("ChannelComments242")}</button>
     </form>
   );
 }

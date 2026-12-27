@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import { invoke } from "../bridge";
 import { recoveryWarning } from "../ratchet";
@@ -79,23 +80,23 @@ export default function ForgotPasswordModal({
     event.preventDefault();
     const name = username.trim();
     if (!name) {
-      setError("Введите никнейм");
+      setError(tr("App27"));
       return;
     }
     if (newPassword.length < 8) {
-      setError("Новый пароль должен содержать минимум 8 символов");
+      setError(tr("ForgotPasswordModal480"));
       return;
     }
     if (newPassword !== confirm) {
-      setError("Пароли не совпадают");
+      setError(tr("App30"));
       return;
     }
     if (step === "admin" && !code.trim()) {
-      setError("Введите код от администратора");
+      setError(tr("ForgotPasswordModal481"));
       return;
     }
     if (step === "key" && !recoveryKey.trim()) {
-      setError("Введите личный ключ восстановления");
+      setError(tr("ForgotPasswordModal482"));
       return;
     }
     setBusy(true);
@@ -135,14 +136,14 @@ export default function ForgotPasswordModal({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Восстановление доступа"
+      aria-label={tr("ForgotPasswordModal483")}
       onClick={(event) => {
         if (event.target === event.currentTarget && !busy && step !== "result") onClose();
       }}
     >
       <div className="modal recovery-modal">
         <div className="modal-head">
-          <h3>Восстановление доступа</h3>
+          <h3>{tr("ForgotPasswordModal483")}</h3>
           {step !== "result" && (
             <button type="button" className="icon" onClick={onClose} disabled={busy}>
               <Icon name="x" size={18} />
@@ -154,19 +155,16 @@ export default function ForgotPasswordModal({
         {step === "choose" && (
           <>
             <p className="muted small">
-              Пароль восстановить нельзя, но доступ к аккаунту можно вернуть одним из двух
-              способов. Администратор сервера выдаёт одноразовый код, а личный ключ
-              восстановления вы сохраняете сами.
+              {tr("ForgotPasswordModal484")}
             </p>
             <button type="button" className="primary" onClick={() => setStep("admin")}>
-              У меня есть код от администратора
+              {tr("ForgotPasswordModal485")}
             </button>
             <button type="button" onClick={() => setStep("key")}>
-              У меня есть личный ключ восстановления
+              {tr("ForgotPasswordModal486")}
             </button>
             <p className="muted small">
-              Переписка защищена шифрованием. В режиме максимальной приватности история
-              открывается только с личным ключом или на доверенном устройстве.
+              {tr("ForgotPasswordModal487")}
             </p>
           </>
         )}
@@ -175,11 +173,11 @@ export default function ForgotPasswordModal({
           <form onSubmit={submit} className="security-form">
             <p className="muted small">
               {step === "admin"
-                ? "Введите одноразовый код, который выдал администратор сервера. Он действует 15 минут."
-                : "Введите ключ восстановления из 8 групп вида XXXX-XXXX-… и задайте новый пароль."}
+                ? tr("ForgotPasswordModal488")
+                : tr("ForgotPasswordModal489")}
             </p>
             <label className="field">
-              <span className="muted small">Никнейм</span>
+              <span className="muted small">{tr("ForgotPasswordModal490")}</span>
               <input
                 value={username}
                 onChange={(event) => setUsername(event.target.value)}
@@ -191,7 +189,7 @@ export default function ForgotPasswordModal({
             </label>
             {step === "admin" ? (
               <label className="field">
-                <span className="muted small">Код восстановления</span>
+                <span className="muted small">{tr("ForgotPasswordModal491")}</span>
                 <input
                   value={code}
                   onChange={(event) => setCode(event.target.value)}
@@ -204,7 +202,7 @@ export default function ForgotPasswordModal({
               </label>
             ) : (
               <label className="field">
-                <span className="muted small">Личный ключ восстановления</span>
+                <span className="muted small">{tr("ForgotPasswordModal492")}</span>
                 <input
                   value={recoveryKey}
                   onChange={(event) => setRecoveryKey(event.target.value)}
@@ -217,17 +215,17 @@ export default function ForgotPasswordModal({
               </label>
             )}
             <label className="field">
-              <span className="muted small">Новый пароль</span>
+              <span className="muted small">{tr("ForgotPasswordModal493")}</span>
               <input
                 type="password"
                 value={newPassword}
                 onChange={(event) => setNewPassword(event.target.value)}
-                placeholder="минимум 8 символов"
+                placeholder={tr("ForgotPasswordModal494")}
                 autoComplete="new-password"
               />
             </label>
             <label className="field">
-              <span className="muted small">Повторите новый пароль</span>
+              <span className="muted small">{tr("ForgotPasswordModal495")}</span>
               <input
                 type="password"
                 value={confirm}
@@ -238,14 +236,14 @@ export default function ForgotPasswordModal({
             {error && <div className="login-error">{error}</div>}
             <div className="modal-actions">
               <button type="button" onClick={() => setStep("choose")} disabled={busy}>
-                Назад
+                {tr("CreateServerWizard419")}
               </button>
               <button type="submit" className="primary" disabled={busy || cooldown > 0}>
                 {busy
-                  ? "Восстанавливаем…"
+                  ? tr("ForgotPasswordModal496")
                   : cooldown > 0
-                    ? `Подождите ${waitLabel(cooldown)}`
-                    : "Восстановить доступ"}
+                    ? tr("ForgotPasswordModal497", { v0: waitLabel(cooldown) })
+                    : tr("ForgotPasswordModal498")}
               </button>
             </div>
           </form>
@@ -255,34 +253,30 @@ export default function ForgotPasswordModal({
           <>
             {result.restored_identity ? (
               <p className="muted small">
-                Доступ восстановлен, ключи переписки на месте — история чатов откроется
-                сразу.
+                {tr("ForgotPasswordModal499")}
               </p>
             ) : result.strict ? (
               <div className="notice warning">
-                <strong>Максимальная приватность переписок включена.</strong>
+                <strong>{tr("ForgotPasswordModal500")}</strong>
                 <span>
-                  Сервер не хранит копию ключей, поэтому прошлая история откроется только на
-                  устройстве, где она уже есть, или после ввода личного ключа восстановления.
+                  {tr("ForgotPasswordModal501")}
                 </span>
-                <span>Новые сообщения будут защищены новым ключом устройства.</span>
+                <span>{tr("ForgotPasswordModal502")}</span>
               </div>
             ) : (
               <div className="notice warning">
-                <strong>История недоступна.</strong>
+                <strong>{tr("ForgotPasswordModal503")}</strong>
                 <span>
-                  Серверная копия ключей не найдена. Аккаунт восстановлен, но старые
-                  сообщения останутся закрытыми.
+                  {tr("ForgotPasswordModal504")}
                 </span>
               </div>
             )}
             {result.new_recovery_key && (
               <>
                 <div className="notice warning">
-                  <strong>Новый ключ восстановления</strong>
+                  <strong>{tr("ForgotPasswordModal505")}</strong>
                   <span>
-                    Старый ключ использован и больше не действует. Сохраните новый — без
-                    него повторное восстановление будет невозможно.
+                    {tr("ForgotPasswordModal506")}
                   </span>
                 </div>
                 <div className="totp-secret">
@@ -292,7 +286,7 @@ export default function ForgotPasswordModal({
                     className="ghost small-btn"
                     onClick={() => void copyText(result.new_recovery_key ?? "")}
                   >
-                    Скопировать
+                    {tr("BridgeSettings149")}
                   </button>
                 </div>
                 <label className="checkbox-row">
@@ -301,7 +295,7 @@ export default function ForgotPasswordModal({
                     checked={keySaved}
                     onChange={(event) => setKeySaved(event.target.checked)}
                   />
-                  <span>Я сохранил новый ключ</span>
+                  <span>{tr("ForgotPasswordModal507")}</span>
                 </label>
               </>
             )}
@@ -312,7 +306,7 @@ export default function ForgotPasswordModal({
                 disabled={!!result.new_recovery_key && !keySaved}
                 onClick={() => void finish()}
               >
-                {result.restored_identity ? "Продолжить" : "Начать с чистой историей"}
+                {result.restored_identity ? tr("ForgotPasswordModal508") : tr("ForgotPasswordModal509")}
               </button>
             </div>
           </>

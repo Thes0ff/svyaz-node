@@ -1,3 +1,5 @@
+import LanguageSelect from "./LanguageSelect";
+import { t as tr } from "../i18n.ts";
 // First-admin wizard: the node has no administrator yet and the setup link
 // carried a one-time token. The form reuses the ordinary account rules; the
 // token itself is never shown, logged or stored.
@@ -44,15 +46,15 @@ export default function SetupWizard({
     event.preventDefault();
     const name = username.trim();
     if (!name) {
-      setLocalError("Введите никнейм администратора");
+      setLocalError(tr("SetupWizard1295"));
       return;
     }
     if (password.length < 8) {
-      setLocalError("Пароль должен содержать минимум 8 символов");
+      setLocalError(tr("App29"));
       return;
     }
     if (password !== confirm) {
-      setLocalError("Пароли не совпадают");
+      setLocalError(tr("App30"));
       return;
     }
     setLocalError(null);
@@ -65,10 +67,10 @@ export default function SetupWizard({
         <div className="login-brand">
           <BrandLogo size={52} />
           <div>
-            <h1>Первый администратор</h1>
+            <h1>{tr("SetupWizard1296")}</h1>
+            <LanguageSelect />
             <p className="muted">
-              Узел «{nodeName || "Связь"}» ещё не настроен. Создайте аккаунт
-              администратора — он станет владельцем узла.
+              {tr("SetupWizard1297")}{nodeName || tr("App9")}{tr("SetupWizard1298")}
             </p>
           </div>
         </div>
@@ -76,13 +78,13 @@ export default function SetupWizard({
         <div className="node-card node-card-compact">
           <div className="node-card-head">
             <div>
-              <div className="node-card-name">{nodeName || "Узел Связь"}</div>
+              <div className="node-card-name">{nodeName || tr("LoginScreen748")}</div>
               <div className="muted small">{nodeUrl}</div>
             </div>
-            <span className="node-badge">Настройка узла</span>
+            <span className="node-badge">{tr("SetupWizard1299")}</span>
           </div>
           <div className="node-fingerprint-row">
-            <span className="muted small">Отпечаток ключа</span>
+            <span className="muted small">{tr("NodeConnectScreen835")}</span>
             <span className="node-fingerprint">{fingerprint || "—"}</span>
           </div>
         </div>
@@ -92,18 +94,18 @@ export default function SetupWizard({
             if (qr) return setQr("");
             try {
               setQr(await QRCode.toDataURL(buildSetupLink(setup), { width: 280, margin: 4 }));
-            } catch { setLocalError("Не удалось сформировать QR-код."); }
-          }}>{qr ? "Скрыть QR-код" : "Создать администратора на телефоне · показать QR"}</button>
-          {qr && <><p className="small">Кто отсканирует код первым, сможет стать администратором. Не пересылайте его.</p>
-            <img src={qr} alt="Одноразовый QR-код настройки" /></>}
+            } catch { setLocalError(tr("SetupWizard1300")); }
+          }}>{qr ? tr("SetupWizard1301") : tr("SetupWizard1302")}</button>
+          {qr && <><p className="small">{tr("SetupWizard1303")}</p>
+            <img src={qr} alt={tr("SetupWizard1304")} /></>}
         </div>}
         <form onSubmit={submit} className="login-form">
           <label className="field">
-            <span className="muted small">Никнейм администратора</span>
+            <span className="muted small">{tr("SetupWizard1305")}</span>
             <input
               value={username}
               onChange={(event) => setUsername(event.target.value)}
-              placeholder="например, owner"
+              placeholder={tr("SetupWizard1306")}
               spellCheck={false}
               autoCapitalize="none"
               autoCorrect="off"
@@ -112,40 +114,40 @@ export default function SetupWizard({
           </label>
 
           <label className="field">
-            <span className="muted small">Пароль</span>
+            <span className="muted small">{tr("LoginScreen759")}</span>
             <input
               type="password"
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              placeholder="минимум 8 символов"
+              placeholder={tr("ForgotPasswordModal494")}
               autoComplete="new-password"
             />
           </label>
 
           <label className="field">
-            <span className="muted small">Повторите пароль</span>
+            <span className="muted small">{tr("LoginScreen762")}</span>
             <input
               type="password"
               value={confirm}
               onChange={(event) => setConfirm(event.target.value)}
-              placeholder="ещё раз"
+              placeholder={tr("LoginScreen763")}
               autoComplete="new-password"
             />
           </label>
 
           <label className="field">
-            <span className="muted small">Отображаемое имя (необязательно)</span>
+            <span className="muted small">{tr("LoginScreen764")}</span>
             <input
               value={displayName}
               onChange={(event) => setDisplayName(event.target.value)}
-              placeholder="как вас показывать в чатах"
+              placeholder={tr("LoginScreen765")}
             />
           </label>
 
           <SnapshotImportOption />
 
           <button type="submit" className="primary login-submit" disabled={busy}>
-            {busy ? "Создаём администратора…" : "Завершить настройку"}
+            {busy ? tr("SetupWizard1307") : tr("SetupWizard1308")}
           </button>
 
           {(localError || error) && (
@@ -153,7 +155,7 @@ export default function SetupWizard({
           )}
 
           <button type="button" className="ghost login-help" onClick={onBack} disabled={busy}>
-            Назад к подключению
+            {tr("SetupWizard1309")}
           </button>
         </form>
       </div>

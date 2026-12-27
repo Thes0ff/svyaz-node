@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 /**
  * Version comparison and “is this update actually newer?” decision shared by the
  * startup prompt and the manual “Проверить обновления” button.
@@ -71,6 +72,6 @@ export function resolveUpdateCheck<TRelease extends VersionedRelease>(
 export function currentVersionMessage(currentVersion: string): string {
   const version = normalizeVersion(currentVersion);
   return version
-    ? `У вас установлена актуальная версия (${version})`
-    : "У вас установлена актуальная версия";
+    ? tr("updateCheck1858", { v0: version })
+    : tr("updateCheck1859");
 }

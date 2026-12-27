@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri, listen } from "./bridge";
 import { playNotificationChime } from "./audio";
@@ -159,24 +160,24 @@ async function chatAvatarDataUrl(chat: Chat | undefined): Promise<string | null>
 
 /** Text for a card preview, including compact labels for media. */
 function toastPreviewText(message: MessageView): string {
-  if (message.kind === "call") return "Звонок";
+  if (message.kind === "call") return tr("App1");
   const text = (message.body ?? "").trim();
   if (text) return text;
   switch (message.media_kind) {
     case "photo":
-      return "Фото";
+      return tr("App2");
     case "video":
-      return "Видео";
+      return tr("App3");
     case "video_note":
-      return "Видеосообщение";
+      return tr("App4");
     case "voice":
-      return "Голосовое сообщение";
+      return tr("App5");
     case "audio":
-      return "Аудио";
+      return tr("App6");
     case "file":
-      return "Файл";
+      return tr("App7");
     default:
-      return "Новое сообщение";
+      return tr("App8");
   }
 }
 
@@ -793,9 +794,9 @@ export default function App() {
   // callback so `handleEvent` can stay stable.
   const showIncomingToast = useCallback((chat: Chat | undefined, message: MessageView) => {
     const previewOn = notifyTextRef.current;
-    const title = chat?.title ?? "Связь";
+    const title = chat?.title ?? tr("App9");
     if (!isNativeAndroid() && desktopToastRef.current) {
-      const body = previewOn ? toastPreviewText(message) : "Новое сообщение";
+      const body = previewOn ? toastPreviewText(message) : tr("App8");
       void chatAvatarDataUrl(chat).then((avatarDataUrl) => {
         showDesktopToast({
           id: `msg-${message.id}`,
@@ -810,13 +811,13 @@ export default function App() {
     }
     const bodyText = message.body ?? "";
     const showText = previewOn && bodyText.length > 0;
-    const notifyTitle = showText || message.kind === "call" ? title : "Связь";
+    const notifyTitle = showText || message.kind === "call" ? title : tr("App9");
     const preview =
       message.kind === "call"
-        ? "Звонок"
+        ? tr("App1")
         : showText
           ? bodyText.slice(0, 140)
-          : `Новое сообщение от ${title}`;
+          : tr("App10", { v0: title });
     showMessageNotification(message.chat_id, notifyTitle, preview);
   }, []);
 
@@ -834,8 +835,8 @@ export default function App() {
           resetSessionUi();
           setError(
             passwordChanged
-              ? "Пароль изменён на другом устройстве. Войдите снова с новым паролем."
-              : "Сессия завершена на другом устройстве. Войдите снова.",
+              ? tr("App11")
+              : tr("App12"),
           );
           break;
         }
@@ -866,11 +867,11 @@ export default function App() {
           setWarning(errorMessage(event.data.message));
           break;
         case "integrity_error":
-          setError(`Проверка целостности не пройдена: ${event.data.message}`);
+          setError(tr("App13", { v0: event.data.message }));
           break;
         case "peer_key_changed":
           setWarning(
-            `${event.data.username}: новое устройство. Часть старых сообщений может быть недоступна.`,
+            tr("App14", { v0: event.data.username }),
           );
           break;
         case "message": {
@@ -999,13 +1000,13 @@ export default function App() {
             });
             break;
           }
-          let label = "печатает…";
+          let label = tr("App15");
           const chat = chatsRef.current.find((item) => item.id === chat_id);
           if (chat?.kind === "group") {
             const name =
               (e2eInfoRef.current?.members ?? []).find((m) => m.user_id === user_id)?.username ??
-              "участник";
-            label = `${name} печатает…`;
+              tr("App16");
+            label = tr("App17", { v0: name });
           }
           setTypingByChat((current) => ({ ...current, [chat_id]: label }));
           typingTimersRef.current[chat_id] = window.setTimeout(() => {
@@ -1073,8 +1074,8 @@ export default function App() {
             showDesktopToast({
               id: `invite-${invite.id}`,
               chatId: invite.chat_id,
-              title: "Приглашение в группу",
-              body: `${who} приглашает в «${invite.chat_title}»`,
+              title: tr("App18"),
+              body: tr("App19", { v0: who, v1: invite.chat_title }),
               kind: "invite",
             });
           };
@@ -1086,8 +1087,8 @@ export default function App() {
             const who = invite.inviter_display_name || invite.inviter_username;
             showMessageNotification(
               invite.chat_id,
-              "Приглашение в группу",
-              `${who} приглашает в «${invite.chat_title}»`,
+              tr("App18"),
+              tr("App19", { v0: who, v1: invite.chat_title }),
             );
           }
           break;
@@ -1324,15 +1325,15 @@ export default function App() {
         if (savedNode || !isTauri()) {
           try {
             if (!isTauri() && base !== engineInfo.server_url) {
-              throw new Error("Сохранённый адрес узла не совпадает с базой API.");
+              throw new Error(tr("App20"));
             }
             const fresh = await fetchNodeInfo(base, { timeoutMs: 6000 });
             if (cancelled) return;
             if (savedNode && (fresh.public_key !== savedNode.publicKey || fresh.node_id !== savedNode.nodeId)) {
-              throw new Error("Ключ узла изменился. Проверьте новый отпечаток, прежде чем подключаться.");
+              throw new Error(tr("App21"));
             }
             const resolved = await invoke<ProfileInfo>("set_server_url", { url: base, publicKey: fresh.public_key });
-            if (resolved.server_url !== base) throw new Error("Адрес узла не подтверждён.");
+            if (resolved.server_url !== base) throw new Error(tr("App22"));
             setInfo(resolved);
             verified = pinnedFromInfo(base, fresh, savedNode?.pinnedAt);
             savePinnedNode(localStoragePinStorage(), verified);
@@ -1472,7 +1473,7 @@ export default function App() {
       const target = inviteNodeAddress(raw);
       const saved = loadPinnedNode(localStoragePinStorage());
       if ((!saved && nativeShell) || (target && target !== saved?.url)) {
-        setNodeConnectIntro(target ? null : "Уточните адрес узла у отправителя и сверьте отпечаток ключа. Код подставится при регистрации.");
+        setNodeConnectIntro(target ? null : tr("App23"));
         setSetupLink(null);
         setNodeConnectKey(value => value + 1);
         setNodeConnectSeed(target);
@@ -1704,7 +1705,7 @@ export default function App() {
               : { state: "invalid", message: result.reason ?? null },
           ),
         )
-        .catch(() => setInviteCheck({ state: "invalid", message: "Не удалось проверить ссылку" }));
+        .catch(() => setInviteCheck({ state: "invalid", message: tr("App24") }));
     }, 500);
     return () => window.clearTimeout(handle);
   }, [inviteCode, authMode, inviteRequired, me, nodeConnectOpen, nativeShell, pinnedNode]);
@@ -1876,8 +1877,8 @@ export default function App() {
   const callIsGroup = callChat?.kind === "group";
   const callTitle = callCtl.call
     ? callIsGroup
-      ? callChat?.title ?? "Групповой звонок"
-      : callCtl.call.participants.find((p) => p.user_id !== me?.id)?.username ?? "Звонок"
+      ? callChat?.title ?? tr("App25")
+      : callCtl.call.participants.find((p) => p.user_id !== me?.id)?.username ?? tr("App1")
     : "";
   const groupCallMembers = useMemo(
     () => (e2eInfo?.members ?? []).filter((m) => m.user_id !== me?.id),
@@ -1895,7 +1896,7 @@ export default function App() {
   const commentAuthors = useMemo(() => {
     const map = new Map<string, string>();
     for (const member of e2eInfo?.members ?? []) map.set(member.user_id, member.username);
-    if (me) map.set(me.id, "Вы");
+    if (me) map.set(me.id, tr("App26"));
     return map;
   }, [e2eInfo, me]);
 
@@ -1928,7 +1929,7 @@ export default function App() {
     setup: SetupLink | null;
   }) {
     const resolved = await invoke<ProfileInfo>("set_server_url", { url, publicKey: node.public_key });
-    if (resolved.server_url !== url) throw new Error("Адрес узла не подтверждён.");
+    if (resolved.server_url !== url) throw new Error(tr("App22"));
     if (!resolved.user_id) resetSessionUi();
     setInfo(resolved);
     const pin = pinnedFromInfo(url, node);
@@ -2021,32 +2022,32 @@ export default function App() {
     event.preventDefault();
     const name = loginName.trim();
     if (!name) {
-      setError("Введите никнейм");
+      setError(tr("App27"));
       return;
     }
     if (!loginPassword) {
-      setError("Введите пароль");
+      setError(tr("App28"));
       return;
     }
     if (authMode === "register") {
       if (loginPassword.length < 8) {
-        setError("Пароль должен содержать минимум 8 символов");
+        setError(tr("App29"));
         return;
       }
       if (loginPassword !== confirmPassword) {
-        setError("Пароли не совпадают");
+        setError(tr("App30"));
         return;
       }
       if (inviteRequired && !inviteCode.trim()) {
-        setError("Введите пригласительную ссылку");
+        setError(tr("App31"));
         return;
       }
       if (inviteRequired && inviteCheck.state === "invalid") {
-        setError(inviteCheck.message || "Ссылка-приглашение недействительна");
+        setError(inviteCheck.message || tr("App32"));
         return;
       }
       if (pinnedNode?.legal?.require_acceptance && (pinnedNode.legal.version ?? 0) > 0 && !legalAccepted) {
-        setError("Подтвердите каждый документ узла");
+        setError(tr("App33"));
         return;
       }
     }
@@ -2139,7 +2140,7 @@ export default function App() {
     if (!twoFactorChallenge) return;
     const code = twoFactorCode.trim();
     if (!code) {
-      setError("Введите код подтверждения");
+      setError(tr("App34"));
       return;
     }
     setBusy(true);
@@ -2513,7 +2514,7 @@ export default function App() {
         // The signed node profile may be stale; photos can also shrink locally.
         const limit = pinnedNode?.policies?.max_upload_mb;
         if (limit && item.kind === "file" && item.file.size >= limit * 1024 ** 2) {
-          setWarning(`Файл с учётом шифрования больше последнего известного лимита узла (${limit} МиБ). Узел может отклонить загрузку.`);
+          setWarning(tr("App35", { v0: limit }));
         }
         const data = await fileToBase64(item.file);
         pendingAttachment.current = { chatId, item };
@@ -2538,7 +2539,7 @@ export default function App() {
       return true;
     } catch (err) {
       // A user-cancelled upload is not an error worth a banner.
-      if (!errorMessage(err).includes("загрузка отменена")) setError(errorMessage(err));
+      if (!errorMessage(err).includes(tr("App36"))) setError(errorMessage(err));
       return false;
     } finally {
       pendingAttachment.current = null;
@@ -2611,7 +2612,7 @@ export default function App() {
         messageId: message.id,
         suggestedName: message.media_name ?? "",
       });
-      setWarning(`Сохранено в ${path}`);
+      setWarning(tr("App37", { v0: path }));
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -2774,7 +2775,7 @@ export default function App() {
       });
       setForwardTarget(null);
       await refreshChats();
-      setWarning("Сообщение переслано");
+      setWarning(tr("App38"));
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -2829,7 +2830,7 @@ export default function App() {
     try {
       const dataB64 = await prepareAvatar(file);
       await invoke<AvatarUploadResponse>("upload_my_avatar", { dataB64 });
-      setWarning("Аватар обновлён");
+      setWarning(tr("App39"));
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -2838,7 +2839,7 @@ export default function App() {
   async function removeMyAvatar() {
     try {
       await invoke("delete_my_avatar");
-      setWarning("Аватар удалён");
+      setWarning(tr("App40"));
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -2851,7 +2852,7 @@ export default function App() {
       const dataB64 = await prepareAvatar(file);
       await invoke<AvatarUploadResponse>("upload_chat_avatar", { chatId, dataB64 });
       await refreshChats();
-      setWarning("Фото чата обновлено");
+      setWarning(tr("App41"));
       return true;
     } catch (err) {
       setError(errorMessage(err));
@@ -2865,7 +2866,7 @@ export default function App() {
     try {
       await invoke("delete_chat_avatar", { chatId });
       await refreshChats();
-      setWarning("Фото чата удалено");
+      setWarning(tr("App42"));
       return true;
     } catch (err) {
       setError(errorMessage(err));
@@ -3021,7 +3022,7 @@ export default function App() {
         if (jumpTokenRef.current !== token) return;
         const post = feed.find((message) => message.id === threadId);
         if (!post || !location) {
-          setError("Сообщение не найдено");
+          setError(tr("App43"));
           return;
         }
         setCommentsHighlightId(messageId);
@@ -3045,7 +3046,7 @@ export default function App() {
       if (jumpTokenRef.current !== token) return;
       if (!list.some((message) => message.id === messageId)) {
         setHighlightId(null);
-        setError("Сообщение не найдено");
+        setError(tr("App43"));
       }
       try {
         setE2eInfo(await invoke<ChatE2eInfo>("chat_e2e_info", { chatId: targetChatId }));
@@ -3235,7 +3236,7 @@ export default function App() {
       }
       return true;
     } catch (err) {
-      if (!errorMessage(err).includes("загрузка отменена")) setError(errorMessage(err));
+      if (!errorMessage(err).includes(tr("App36"))) setError(errorMessage(err));
       return false;
     }
   }
@@ -3400,7 +3401,7 @@ export default function App() {
         null,
         null,
         path === "invited"
-          ? "Вставьте адрес узла, с которого пришло приглашение. Код приглашения подставится при регистрации."
+          ? tr("App44")
           : null,
       );
     };
@@ -3731,19 +3732,19 @@ export default function App() {
             <div className="placeholder">
               <div className="placeholder-card">
                 <BrandLogo size={56} className="placeholder-logo" />
-                <h2 className="placeholder-title">Выберите чат или начните новый</h2>
+                <h2 className="placeholder-title">{tr("App45")}</h2>
                 <p className="placeholder-sub">
-                  Сообщения, файлы и звонки — в одном защищённом пространстве.
+                  {tr("App46")}
                 </p>
                 <span className="placeholder-secure">
-                  <Icon name="lock" size={13} /> Сквозное шифрование активно
+                  <Icon name="lock" size={13} /> {tr("App47")}
                 </span>
                 <button
                   type="button"
                   className="placeholder-action"
                   onClick={() => setComposeSignal((value) => value + 1)}
                 >
-                  Начать чат
+                  {tr("App48")}
                 </button>
               </div>
             </div>
@@ -3828,7 +3829,7 @@ export default function App() {
       <CallStartModal
         open={callStartOpen}
         busy={busy}
-        chatTitle={activeChat?.title ?? "группа"}
+        chatTitle={activeChat?.title ?? tr("App49")}
         members={groupCallMembers}
         initialKind={callStartKind}
         onClose={() => setCallStartOpen(false)}
@@ -3884,7 +3885,7 @@ export default function App() {
           title={
             (groupCallCtl.chatId && chats.find((c) => c.id === groupCallCtl.chatId)?.title) ||
             activeChat?.title ||
-            "Групповой звонок"
+            tr("App25")
           }
           meId={me.id}
           participants={groupCallCtl.participants}

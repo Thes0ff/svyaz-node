@@ -1,3 +1,4 @@
+import { russianSource } from './localizedSource.mjs';
 import test from "node:test";
 import assert from "node:assert/strict";
 import { settingsResults } from "../src/settingsNavigation.ts";
@@ -24,8 +25,8 @@ test("UnifiedPush distinguishes discovery, registration and active delivery", ()
 });
 
 test("unified push UI uses the agreed exact labels and command actions", async () => {
-  const source = await readFile(new URL("../src/components/UnifiedPushSettings.tsx", import.meta.url), "utf8");
-  const screen = await readFile(new URL("../src/components/SettingsScreen.tsx", import.meta.url), "utf8");
+  const source = russianSource(await readFile(new URL("../src/components/UnifiedPushSettings.tsx", import.meta.url), "utf8"));
+  const screen = russianSource(await readFile(new URL("../src/components/SettingsScreen.tsx", import.meta.url), "utf8"));
   for (const action of ["getStatus", "enable", "disable", "sendTestPush", "listDistributors"]) {
     assert.match(source, new RegExp(`"${action}"`));
   }

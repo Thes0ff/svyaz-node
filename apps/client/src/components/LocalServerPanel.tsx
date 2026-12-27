@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // «Мой сервер (на этом ПК)» — settings card for the embedded node (stage 1C).
 //
 // Desktop only: the card returns `null` on Android and in the PWA, so the same
@@ -217,10 +218,10 @@ function LocalServerPanelBody({
     if (!validLanUrl) return;
     try {
       await navigator.clipboard.writeText(validLanUrl);
-      setNotice("Адрес скопирован");
+      setNotice(tr("LocalServerPanel671"));
       setError(null);
     } catch {
-      setError("Не удалось скопировать адрес");
+      setError(tr("LocalServerPanel672"));
     }
   }
 
@@ -256,7 +257,7 @@ function LocalServerPanelBody({
     try {
       const next = await localServerUpdateConfig(config);
       apply(next);
-      setNotice(next.running ? "Настройки узла сохранены" : "Настройки сохранены — узел остановлен");
+      setNotice(next.running ? tr("LocalServerPanel673") : tr("LocalServerPanel674"));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -270,7 +271,7 @@ function LocalServerPanelBody({
       const path = await localServerPickDataDir();
       if (!path || !config) return;
       setDraft({ ...config, data_dir: path });
-      setNotice("Каталог выбран — нажмите «Сохранить», узел перезапустится");
+      setNotice(tr("LocalServerPanel675"));
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -279,7 +280,7 @@ function LocalServerPanelBody({
   return (
     <>
       <div className="card local-server-card">
-        {!status && !error && <p className="muted small">Проверяем локальный узел…</p>}
+        {!status && !error && <p className="muted small">{tr("CreateServerWizard420")}</p>}
 
         {status && (
           <>
@@ -319,14 +320,14 @@ function LocalServerPanelBody({
                     <div className="setting-title">{status.node_name ?? status.config.node_name}</div>
                     <div className="muted small">
                       {status.running
-                        ? `работает · ${formatUptime(status.uptime_secs)} · порт ${status.config.port}`
+                        ? tr("LocalServerPanel676", { v0: formatUptime(status.uptime_secs), v1: status.config.port })
                         : status.available
                           ? null
-                          : "встроенный сервер не найден"}
+                          : tr("LocalServerPanel677")}
                     </div>
                   </div>
                   <span className={status.running ? "node-badge open" : "node-badge"}>
-                    {status.running ? "Узел запущен" : "Остановлен"}
+                    {status.running ? tr("CreateServerWizard424") : tr("CreateServerWizard425")}
                   </span>
                 </div>
 
@@ -338,17 +339,17 @@ function LocalServerPanelBody({
                           type="button"
                           className="ghost"
                           disabled={busy}
-                          onClick={() => void act(localServerStop, "Узел остановлен")}
+                          onClick={() => void act(localServerStop, tr("LocalServerPanel678"))}
                         >
-                          Остановить
+                          {tr("CreateServerWizard433")}
                         </button>
                         <button
                           type="button"
                           className="ghost"
                           disabled={busy}
-                          onClick={() => void act(localServerRestart, "Узел перезапущен")}
+                          onClick={() => void act(localServerRestart, tr("LocalServerPanel679"))}
                         >
-                          <Icon name="refresh" size={14} /> Перезапустить
+                          <Icon name="refresh" size={14} /> {tr("LocalServerPanel680")}
                         </button>
                       </>
                     ) : (
@@ -356,9 +357,9 @@ function LocalServerPanelBody({
                         type="button"
                         className="primary"
                         disabled={busy}
-                        onClick={() => void act(localServerStart, "Узел запущен")}
+                        onClick={() => void act(localServerStart, tr("CreateServerWizard424"))}
                       >
-                        Запустить узел
+                        {tr("CreateServerWizard431")}
                       </button>
                     )}
                   </div>
@@ -383,32 +384,31 @@ function LocalServerPanelBody({
 
                 <button type="button" className="settings-link" onClick={onInternet}>
                   <Icon name="globe" size={18} />
-                  <span>Доступ из интернета</span>
+                  <span>{tr("LocalServerPanel681")}</span>
                   <Icon name="chevron-right" size={16} />
                 </button>
                 {status.running && validLanUrl && (
                   <details className="local-lan-block">
-                    <summary className="setting-title">Адрес и QR-код для телефона</summary>
+                    <summary className="setting-title">{tr("LocalServerPanel682")}</summary>
                     <div className="node-fingerprint-row local-lan-row">
-                      <span className="muted small">Адрес для телефона в этой сети</span>
+                      <span className="muted small">{tr("LocalServerPanel683")}</span>
                       <span className="node-fingerprint">{validLanUrl}</span>
                     </div>
                     {lanQr && (
                       <div className="local-qr">
-                        <img src={lanQr} alt="QR-код адреса узла в локальной сети" width={200} height={200} />
+                        <img src={lanQr} alt={tr("LocalServerPanel684")} width={200} height={200} />
                       </div>
                     )}
                     <p className="muted small">
-                      Отсканируйте камерой или в приложении Связь (телефон и ПК должны быть в одном Wi-Fi)
+                      {tr("LocalServerPanel685")}
                     </p>
                     {/Windows/i.test(navigator.userAgent) && (
                       <p className="muted small">
-                        Если телефон не подключается, разрешите TCP-порт {status.config.port} в брандмауэре
-                        Windows для частной сети.
+                        {tr("LocalServerPanel686")} {status.config.port} {tr("LocalServerPanel687")}
                       </p>
                     )}
                     <button type="button" className="ghost small-btn" onClick={() => void copyLanAddress()}>
-                      Скопировать адрес
+                      {tr("LocalServerPanel688")}
                     </button>
                   </details>
                 )}
@@ -419,14 +419,13 @@ function LocalServerPanelBody({
                     className="local-lan-block"
                     onToggle={(event) => setPairOpen(event.currentTarget.open)}
                   >
-                    <summary className="setting-title">Привязка устройств по локальной сети</summary>
+                    <summary className="setting-title">{tr("LocalServerPanel689")}</summary>
                     <p className="muted small">
-                      Покажите QR-код устройству в той же сети. Перед подтверждением сверьте код безопасности
-                      с пользователем.
+                      {tr("LocalServerPanel690")}
                     </p>
                     {pairUrl ? (
                       <select
-                        aria-label="Адрес домашнего узла для QR"
+                        aria-label={tr("LocalServerPanel691")}
                         value={pairUrl}
                         onChange={(event) => {
                           setPairAddress(event.target.value);
@@ -439,7 +438,7 @@ function LocalServerPanelBody({
                         ))}
                       </select>
                     ) : (
-                      <p>Локальный IPv4-адрес не найден.</p>
+                      <p>{tr("LocalServerPanel692")}</p>
                     )}
                     <button
                       type="button"
@@ -447,26 +446,26 @@ function LocalServerPanelBody({
                       className="ghost small-btn"
                       onClick={() => void createPairQr()}
                     >
-                      Создать QR для привязки
+                      {tr("LocalServerPanel693")}
                     </button>
                     {pairExpiresAt && pairExpiresAt <= pairNow ? (
-                      <p role="status">Срок QR-кода истёк. Создайте новый.</p>
+                      <p role="status">{tr("LocalServerPanel694")}</p>
                     ) : (
                       pairQr && (
                         <>
                           <div className="local-qr">
                             <img
                               src={pairQr}
-                              alt="QR-код привязки устройства"
+                              alt={tr("LocalServerPanel695")}
                               style={{ width: 320, maxWidth: "100%" }}
                             />
                           </div>
                           <p className="muted small">
-                            Код действует ещё {Math.max(0, Math.ceil((pairExpiresAt! - pairNow) / 1000))} с.
+                            {tr("LocalServerPanel696")} {Math.max(0, Math.ceil((pairExpiresAt! - pairNow) / 1000))} {tr("LocalServerPanel697")}
                           </p>
                           <div className="address-copy-row">
                             <input
-                              aria-label="Код привязки"
+                              aria-label={tr("LocalServerPanel698")}
                               readOnly
                               value={pairCode}
                               onFocus={(e) => e.target.select()}
@@ -478,10 +477,10 @@ function LocalServerPanelBody({
                                 void navigator.clipboard
                                   .writeText(pairCode)
                                   .then(() => setPairError(""))
-                                  .catch(() => setPairError("Не удалось скопировать код"))
+                                  .catch(() => setPairError(tr("LocalServerPanel699")))
                               }
                             >
-                              Скопировать код
+                              {tr("LocalServerPanel700")}
                             </button>
                           </div>
                         </>
@@ -490,10 +489,10 @@ function LocalServerPanelBody({
                     {pairRequests.map((request) => (
                       <div className="settings-row" key={request.id}>
                         <div>
-                          <div className="setting-title">Запрос {request.user_id}</div>
+                          <div className="setting-title">{tr("LocalServerPanel701")} {request.user_id}</div>
                           <div className="muted small">
-                            Код безопасности: <strong>{request.sas}</strong> ·{" "}
-                            {request.status === "pending" ? "ожидает" : "подключено"}
+                            {tr("LocalServerPanel702")} <strong>{request.sas}</strong> ·{" "}
+                            {request.status === "pending" ? tr("LocalServerPanel703") : tr("LocalServerPanel704")}
                           </div>
                         </div>
                         {request.status === "pending" ? (
@@ -503,14 +502,14 @@ function LocalServerPanelBody({
                               className="primary small-btn"
                               onClick={() => void pairAction("approve", request.id)}
                             >
-                              Подтвердить
+                              {tr("LocalServerPanel705")}
                             </button>
                             <button
                               type="button"
                               className="ghost small-btn"
                               onClick={() => void pairAction("reject", request.id)}
                             >
-                              Отклонить
+                              {tr("ToastApp51")}
                             </button>
                           </div>
                         ) : (
@@ -519,7 +518,7 @@ function LocalServerPanelBody({
                             className="ghost small-btn"
                             onClick={() => void pairAction("revoke", request.id)}
                           >
-                            Отозвать
+                            {tr("GuestInvites582")}
                           </button>
                         )}
                       </div>
@@ -535,12 +534,11 @@ function LocalServerPanelBody({
                 {status.setup_required && status.setup_link && (
                   <div className="node-note">
                     <p className="muted small">
-                      Узел ждёт первого администратора: отсканируйте код в «Связи» на телефоне или создайте
-                      аккаунт здесь — первый пользователь узла становится админом.
+                      {tr("LocalServerPanel706")}
                     </p>
                     {qr && (
                       <div className="local-qr">
-                        <img src={qr} alt="QR-код настройки узла" width={200} height={200} />
+                        <img src={qr} alt={tr("CreateServerWizard427")} width={200} height={200} />
                       </div>
                     )}
                   </div>
@@ -549,7 +547,7 @@ function LocalServerPanelBody({
                 {config && (
                   <div className="local-server-form">
                     <label className="field">
-                      <span className="muted small">Имя узла</span>
+                      <span className="muted small">{tr("LocalServerPanel707")}</span>
                       <input
                         value={config.node_name}
                         maxLength={64}
@@ -557,7 +555,7 @@ function LocalServerPanelBody({
                       />
                     </label>
                     <label className="field">
-                      <span className="muted small">Порт HTTP/API</span>
+                      <span className="muted small">{tr("LocalServerPanel708")}</span>
                       <input
                         type="number"
                         min={1}
@@ -569,10 +567,9 @@ function LocalServerPanelBody({
 
                     <div className="settings-row">
                       <div>
-                        <div className="setting-title">Открывать порты на роутере (UPnP)</div>
+                        <div className="setting-title">{tr("LocalServerPanel709")}</div>
                         <div className="muted small">
-                          Пробует автоматически пробросить порт узла. Если роутер не умеет UPnP, узел
-                          останется доступен только в этой сети.
+                          {tr("LocalServerPanel710")}
                         </div>
                       </div>
                       <button
@@ -587,9 +584,9 @@ function LocalServerPanelBody({
 
                     <div className="settings-row">
                       <div>
-                        <div className="setting-title">Запускать узел вместе с системой</div>
+                        <div className="setting-title">{tr("LocalServerPanel711")}</div>
                         <div className="muted small">
-                          «Связь» стартует при входе в систему и поднимает узел в фоне.
+                          {tr("LocalServerPanel712")}
                         </div>
                       </div>
                       <button
@@ -609,28 +606,27 @@ function LocalServerPanelBody({
 
                     <div className="settings-row">
                       <div>
-                        <div className="setting-title">Каталог данных</div>
+                        <div className="setting-title">{tr("LocalServerPanel713")}</div>
                         <div className="muted small local-path">{config.data_dir}</div>
                         <div className="muted small">
-                          Занято {formatBytes(status.data_bytes)}. SQLite, файлы и ключи узла лежат только
-                          здесь.
+                          {tr("LocalServerPanel714")} {formatBytes(status.data_bytes)}{tr("LocalServerPanel715")}
                         </div>
                       </div>
                       <button type="button" className="ghost small-btn" onClick={() => void pickDataDir()}>
-                        Изменить
+                        {tr("ChatInfoModal286")}
                       </button>
                     </div>
 
                     {isAdmin && (
                       <div className="settings-row">
                         <div>
-                          <div className="setting-title">Срок хранения медиа</div>
+                          <div className="setting-title">{tr("LocalServerPanel716")}</div>
                           <div className="muted small">
-                            Сколько узел держит вложения и когда вытесняет старые файлы.
+                            {tr("LocalServerPanel717")}
                           </div>
                         </div>
                         <button type="button" className="ghost small-btn" onClick={onMedia}>
-                          К политике хранения
+                          {tr("LocalServerPanel718")}
                         </button>
                       </div>
                     )}
@@ -642,7 +638,7 @@ function LocalServerPanelBody({
                         disabled={busy || !dirty}
                         onClick={() => void save()}
                       >
-                        {busy ? "Сохраняем…" : "Сохранить"}
+                        {busy ? tr("ChatInfoModal270") : tr("ChatInfoModal290")}
                       </button>
                       <button
                         type="button"
@@ -650,19 +646,19 @@ function LocalServerPanelBody({
                         disabled={busy || !dirty}
                         onClick={() => setDraft(status.config)}
                       >
-                        Отменить
+                        {tr("ChatInfoModal298")}
                       </button>
                     </div>
                     {dirty && status.running && (
                       <p className="muted small">
-                        Смена порта, каталога, имени, внешнего адреса, моста или UPnP перезапустит узел.
+                        {tr("LocalServerPanel719")}
                       </p>
                     )}
                   </div>
                 )}
 
                 <details>
-                  <summary className="setting-title">Журнал узла</summary>
+                  <summary className="setting-title">{tr("LocalServerPanel720")}</summary>
                   <div className="node-fingerprint-row">
                     <span className="node-fingerprint local-path">{status.log_path}</span>
                     <button
@@ -671,11 +667,11 @@ function LocalServerPanelBody({
                       onClick={() =>
                         void navigator.clipboard
                           .writeText(status.log_path)
-                          .then(() => setNotice("Путь к журналу скопирован"))
-                          .catch(() => setError("Скопируйте путь к журналу вручную"))
+                          .then(() => setNotice(tr("LocalServerPanel721")))
+                          .catch(() => setError(tr("LocalServerPanel722")))
                       }
                     >
-                      Скопировать путь
+                      {tr("LocalServerPanel723")}
                     </button>
                   </div>
                   {!!status.log_tail?.length && <pre className="diag-view">{status.log_tail.join("\n")}</pre>}

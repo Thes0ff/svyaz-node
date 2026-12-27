@@ -1,12 +1,13 @@
+import { t as tr, subscribeLanguage } from "../i18n.ts";
 // Fully offline emoji picker. A small curated set keeps the bundle light and
 // works without any network fetch (the app must stay usable behind a relay).
 import { useState } from "react";
 import Icon, { type IconName } from "./Icon";
 
-const GROUPS: { id: string; label: string; icon: IconName; emojis: string[] }[] = [
+function makeGROUPS(): { id: string; label: string; icon: IconName; emojis: string[] }[] { return [
   {
     id: "smileys",
-    label: "Смайлы",
+    label: tr("EmojiPicker457"),
     icon: "smile",
     emojis: [
       "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂", "🙂", "🙃",
@@ -22,7 +23,7 @@ const GROUPS: { id: string; label: string; icon: IconName; emojis: string[] }[] 
   },
   {
     id: "gestures",
-    label: "Жесты",
+    label: tr("EmojiPicker458"),
     icon: "user",
     emojis: [
       "👍", "👎", "👌", "🤌", "🤏", "✌️", "🤞", "🤟", "🤘", "🤙",
@@ -33,7 +34,7 @@ const GROUPS: { id: string; label: string; icon: IconName; emojis: string[] }[] 
   },
   {
     id: "hearts",
-    label: "Сердца",
+    label: tr("EmojiPicker459"),
     icon: "heart",
     emojis: [
       "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍", "🤎", "💔",
@@ -44,7 +45,7 @@ const GROUPS: { id: string; label: string; icon: IconName; emojis: string[] }[] 
   },
   {
     id: "animals",
-    label: "Животные",
+    label: tr("EmojiPicker460"),
     icon: "sparkles",
     emojis: [
       "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼", "🐨", "🐯",
@@ -56,7 +57,7 @@ const GROUPS: { id: string; label: string; icon: IconName; emojis: string[] }[] 
   },
   {
     id: "food",
-    label: "Еда",
+    label: tr("EmojiPicker461"),
     icon: "image",
     emojis: [
       "🍏", "🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓", "🫐",
@@ -70,7 +71,7 @@ const GROUPS: { id: string; label: string; icon: IconName; emojis: string[] }[] 
   },
   {
     id: "activity",
-    label: "Активности",
+    label: tr("EmojiPicker462"),
     icon: "music",
     emojis: [
       "⚽", "🏀", "🏈", "⚾", "🥎", "🎾", "🏐", "🏉", "🥏", "🎱",
@@ -82,7 +83,7 @@ const GROUPS: { id: string; label: string; icon: IconName; emojis: string[] }[] 
   },
   {
     id: "travel",
-    label: "Места",
+    label: tr("EmojiPicker463"),
     icon: "phone",
     emojis: [
       "🚗", "🚕", "🚙", "🚌", "🚎", "🏎", "🚓", "🚑", "🚒", "🚐",
@@ -94,7 +95,7 @@ const GROUPS: { id: string; label: string; icon: IconName; emojis: string[] }[] 
   },
   {
     id: "objects",
-    label: "Объекты",
+    label: tr("EmojiPicker464"),
     icon: "file",
     emojis: [
       "💡", "🔦", "🕯", "🔥", "💻", "🖥", "⌨️", "🖱", "💾", "💿",
@@ -107,7 +108,7 @@ const GROUPS: { id: string; label: string; icon: IconName; emojis: string[] }[] 
   },
   {
     id: "symbols",
-    label: "Символы",
+    label: tr("EmojiPicker465"),
     icon: "info",
     emojis: [
       "✅", "❌", "❓", "❗", "‼️", "⁉️", "💯", "🔥", "⚠️", "🚫",
@@ -118,7 +119,9 @@ const GROUPS: { id: string; label: string; icon: IconName; emojis: string[] }[] 
       "➕", "➖", "➗", "✖️", "♾", "💲", "💱", "™️", "©️", "®️",
     ],
   },
-];
+]; }
+let GROUPS: { id: string; label: string; icon: IconName; emojis: string[] }[] = makeGROUPS();
+subscribeLanguage(() => { GROUPS = makeGROUPS(); });
 
 export default function EmojiPicker({
   onPick,
@@ -131,7 +134,7 @@ export default function EmojiPicker({
   const active = GROUPS.find((g) => g.id === group) ?? GROUPS[0];
 
   return (
-    <div className="emoji-picker" role="dialog" aria-label="Выбор эмодзи">
+    <div className="emoji-picker" role="dialog" aria-label={tr("EmojiPicker466")}>
       <div className="emoji-tabs">
         {GROUPS.map((g) => (
           <button
@@ -144,7 +147,7 @@ export default function EmojiPicker({
             <Icon name={g.icon} size={16} />
           </button>
         ))}
-        <button type="button" className="emoji-close" title="Закрыть" onClick={onClose}>
+        <button type="button" className="emoji-close" title={tr("CallStartModal216")} onClick={onClose}>
           <Icon name="x" size={14} />
         </button>
       </div>

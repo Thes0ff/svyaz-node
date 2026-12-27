@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 /**
  * Message action menu — geometry and item rules, free of DOM and React.
  *
@@ -128,37 +129,37 @@ export function menuCapabilities(ctx: MenuContext): MenuCapabilities {
 export function messageMenuItems(caps: MenuCapabilities): MenuItemDescriptor[] {
   const items: MenuItemDescriptor[] = [];
   if (caps.selection) {
-    items.push({ id: "copy-selection", label: "Копировать выделенное", icon: "copy" });
+    items.push({ id: "copy-selection", label: tr("messageMenu1650"), icon: "copy" });
   } else if (caps.copy) {
-    items.push({ id: "copy", label: "Копировать текст", icon: "copy" });
+    items.push({ id: "copy", label: tr("messageMenu1651"), icon: "copy" });
   }
-  if (caps.reply) items.push({ id: "reply", label: "Ответить", icon: "reply" });
-  if (caps.edit) items.push({ id: "edit", label: "Изменить", icon: "edit" });
+  if (caps.reply) items.push({ id: "reply", label: tr("IncomingCallModal587"), icon: "reply" });
+  if (caps.edit) items.push({ id: "edit", label: tr("ChatInfoModal286"), icon: "edit" });
   if (caps.pin) {
     items.push({
       id: caps.pinned ? "unpin" : "pin",
-      label: caps.pinned ? "Открепить" : "Закрепить",
+      label: caps.pinned ? tr("chatMenu99") : tr("chatMenu100"),
       icon: "pin",
     });
   }
-  if (caps.forward) items.push({ id: "forward", label: "Переслать", icon: "forward" });
+  if (caps.forward) items.push({ id: "forward", label: tr("messageMenu1652"), icon: "forward" });
   if (caps.save) {
     items.push({
       id: "save",
-      label: caps.saveLabel ?? "Сохранить",
+      label: caps.saveLabel ?? tr("ChatInfoModal290"),
       icon: caps.saveIcon ?? "download",
     });
   }
   if (caps.protect) {
     items.push({
       id: caps.mediaProtected ? "unprotect" : "protect",
-      label: caps.mediaProtected ? "Снять защиту" : "Защитить от очистки",
+      label: caps.mediaProtected ? tr("Lightbox628") : tr("messageMenu1653"),
       icon: "shield",
     });
   }
-  items.push({ id: "delete", label: "Удалить у себя", icon: "trash", danger: true });
+  items.push({ id: "delete", label: tr("messageMenu1654"), icon: "trash", danger: true });
   if (caps.deleteAll) {
-    items.push({ id: "delete-all", label: "Удалить у всех", icon: "trash", danger: true });
+    items.push({ id: "delete-all", label: tr("messageMenu1655"), icon: "trash", danger: true });
   }
   return items;
 }
@@ -166,8 +167,8 @@ export function messageMenuItems(caps: MenuCapabilities): MenuItemDescriptor[] {
 /** Time line of the card: `изм. 23:18` for edited messages, otherwise the send time. */
 export function menuMetaLabel(time: string, edited: boolean): string {
   const clean = time.trim();
-  if (!clean) return edited ? "изм." : "";
-  return edited ? `изм. ${clean}` : clean;
+  if (!clean) return edited ? tr("MessageBubble785") : "";
+  return edited ? tr("messageMenu1656", { v0: clean }) : clean;
 }
 
 /** Phones get the spotlight; wide screens with a mouse get the floating card. */

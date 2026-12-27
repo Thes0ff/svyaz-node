@@ -1,3 +1,4 @@
+import { t as tr, locale, subscribeLanguage } from "../i18n.ts";
 // Browser-only extras: service worker registration and install affordances.
 
 import { pageBridge } from "../nodeSetup";
@@ -32,6 +33,10 @@ export function registerServiceWorker(): void {
     navigator.serviceWorker
       .register("/sw.js", { scope: "/" })
       .then((registration) => {
+        const syncLanguage = () => registration.active?.postMessage({type: 'language', locale: locale()});
+        subscribeLanguage(syncLanguage);
+        void navigator.serviceWorker.ready.then(syncLanguage);
+        navigator.serviceWorker.addEventListener('controllerchange', syncLanguage);
         if (hadController) {
           registration.addEventListener("updatefound", () => {
             const worker = registration.installing;
@@ -55,7 +60,7 @@ export function registerServiceWorker(): void {
           void registration.update().catch(() => undefined);
         });
       })
-      .catch((error) => console.warn("[pwa] не удалось зарегистрировать service worker", error));
+      .catch((error) => console.warn(tr("pwa1970"), error));
     clearAppBadge();
   };
   if (document.readyState === "complete") start();

@@ -1,3 +1,6 @@
+import { locale } from "../i18n.ts";
+import LanguageSelect from "./LanguageSelect";
+import { t as tr } from "../i18n.ts";
 import BrandLogo from "./BrandLogo";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { invoke, isTauri } from "../bridge";
@@ -76,7 +79,7 @@ import UnifiedPushSettings from "./UnifiedPushSettings";
 
 function formatDate(ms: number | null | undefined): string {
   if (!ms) return "—";
-  return new Date(ms).toLocaleString("ru-RU", {
+  return new Date(ms).toLocaleString(locale(), {
     day: "2-digit",
     month: "2-digit",
     year: "numeric",
@@ -120,11 +123,11 @@ function PasswordAndDevices({ page }: { page: string }) {
     setPasswordError(null);
     setPasswordMessage(null);
     if (newPassword.length < 8) {
-      setPasswordError("Новый пароль должен содержать минимум 8 символов");
+      setPasswordError(tr("ForgotPasswordModal480"));
       return;
     }
     if (newPassword !== confirmNewPassword) {
-      setPasswordError("Новые пароли не совпадают");
+      setPasswordError(tr("SettingsScreen1048"));
       return;
     }
     setPasswordBusy(true);
@@ -134,7 +137,7 @@ function PasswordAndDevices({ page }: { page: string }) {
         newPassword,
         revokeOtherSessions: revokeOthers,
       });
-      setPasswordMessage(revokeOthers ? "Пароль изменён, остальные сессии завершены" : "Пароль изменён");
+      setPasswordMessage(revokeOthers ? tr("SettingsScreen1049") : tr("SettingsScreen1050"));
       setCurrentPassword("");
       setNewPassword("");
       setConfirmNewPassword("");
@@ -160,7 +163,7 @@ function PasswordAndDevices({ page }: { page: string }) {
       <div className="card">
         <form className="security-form" onSubmit={submitPassword}>
           <label className="field">
-            <span className="muted small">Текущий пароль</span>
+            <span className="muted small">{tr("SecuritySettings923")}</span>
             <input
               type="password"
               value={currentPassword}
@@ -169,17 +172,17 @@ function PasswordAndDevices({ page }: { page: string }) {
             />
           </label>
           <label className="field">
-            <span className="muted small">Новый пароль</span>
+            <span className="muted small">{tr("ForgotPasswordModal493")}</span>
             <input
               type="password"
               value={newPassword}
               onChange={(event) => setNewPassword(event.target.value)}
-              placeholder="минимум 8 символов"
+              placeholder={tr("ForgotPasswordModal494")}
               autoComplete="new-password"
             />
           </label>
           <label className="field">
-            <span className="muted small">Повторите новый пароль</span>
+            <span className="muted small">{tr("ForgotPasswordModal495")}</span>
             <input
               type="password"
               value={confirmNewPassword}
@@ -193,10 +196,10 @@ function PasswordAndDevices({ page }: { page: string }) {
               checked={revokeOthers}
               onChange={(event) => setRevokeOthers(event.target.checked)}
             />
-            <span>Завершить остальные сессии</span>
+            <span>{tr("SettingsScreen1051")}</span>
           </label>
           <button type="submit" className="primary" disabled={passwordBusy}>
-            {passwordBusy ? "Сохранение…" : "Изменить пароль"}
+            {passwordBusy ? tr("SettingsScreen1052") : tr("SettingsScreen1053")}
           </button>
           {passwordError && <div className="login-error">{passwordError}</div>}
           {passwordMessage && <div className="muted small">{passwordMessage}</div>}
@@ -208,7 +211,7 @@ function PasswordAndDevices({ page }: { page: string }) {
   return (
     <div className="card">
       <p className="muted small">
-        Каждый вход создаёт отдельное устройство. Завершение сессии сразу закрывает её подключение к серверу.
+        {tr("SettingsScreen1054")}
       </p>
       {sessionsError && <div className="login-error">{sessionsError}</div>}
       <div className="session-list">
@@ -216,20 +219,20 @@ function PasswordAndDevices({ page }: { page: string }) {
           <div className="session-row" key={session.id}>
             <div className="session-main">
               <div className="session-name">
-                {session.device_name || "Устройство"}
-                {session.is_current && <span className="session-badge">Текущее</span>}
+                {session.device_name || tr("SettingsScreen1055")}
+                {session.is_current && <span className="session-badge">{tr("SettingsScreen1056")}</span>}
                 {session.has_e2e_key === false && (
                   <span
                     className="session-badge session-badge-warn"
-                    title="Устройство не получает зашифрованные сообщения"
+                    title={tr("SettingsScreen1057")}
                   >
-                    без ключа
+                    {tr("SettingsScreen1058")}
                   </span>
                 )}
               </div>
               <div className="muted small">
-                Вход: {formatDate(session.created_at)}
-                {session.last_used_at ? ` · активна: ${formatDate(session.last_used_at)}` : ""}
+                {tr("SettingsScreen1059")} {formatDate(session.created_at)}
+                {session.last_used_at ? tr("SettingsScreen1060", { v0: formatDate(session.last_used_at) }) : ""}
               </div>
             </div>
             {!session.is_current && (
@@ -239,13 +242,13 @@ function PasswordAndDevices({ page }: { page: string }) {
                 disabled={sessionsBusy}
                 onClick={() => void revokeSession(session)}
               >
-                Завершить
+                {tr("SettingsScreen1061")}
               </button>
             )}
           </div>
         ))}
         {!sessions.length && !sessionsError && (
-          <div className="muted small">{sessionsBusy ? "Загрузка…" : "Сессий нет"}</div>
+          <div className="muted small">{sessionsBusy ? tr("ChannelComments234") : tr("SettingsScreen1062")}</div>
         )}
       </div>
     </div>
@@ -286,11 +289,11 @@ function PinAndBlocked({ page, onBlockedChanged }: { page: string; onBlockedChan
     setPinError(null);
     setPinMessage(null);
     if (!/^\d{4,8}$/.test(pin)) {
-      setPinError("ПИН-код — от 4 до 8 цифр");
+      setPinError(tr("SettingsScreen1063"));
       return;
     }
     if (pin !== pinConfirm) {
-      setPinError("ПИН-коды не совпадают");
+      setPinError(tr("SettingsScreen1064"));
       return;
     }
     setPinBusy(true);
@@ -299,7 +302,7 @@ function PinAndBlocked({ page, onBlockedChanged }: { page: string; onBlockedChan
       setPinEnabled(true);
       setPin("");
       setPinConfirm("");
-      setPinMessage("ПИН-код установлен");
+      setPinMessage(tr("SettingsScreen1065"));
     } catch (err) {
       setPinError(errorMessage(err));
     } finally {
@@ -314,12 +317,12 @@ function PinAndBlocked({ page, onBlockedChanged }: { page: string; onBlockedChan
     try {
       const ok = await invoke<boolean>("clear_pin", { pin: pinCurrent });
       if (!ok) {
-        setPinError("Неверный ПИН-код");
+        setPinError(tr("PinLockOverlay905"));
         return;
       }
       setPinEnabled(false);
       setPinCurrent("");
-      setPinMessage("ПИН-код отключён");
+      setPinMessage(tr("SettingsScreen1066"));
     } catch (err) {
       setPinError(errorMessage(err));
     } finally {
@@ -341,12 +344,12 @@ function PinAndBlocked({ page, onBlockedChanged }: { page: string; onBlockedChan
     return (
       <div className="card">
         <p className="muted small">
-          Локальная блокировка на этом устройстве. ПИН-код запрашивается при каждом запуске.
+          {tr("SettingsScreen1067")}
         </p>
         {pinEnabled ? (
           <div className="security-form">
             <label className="field">
-              <span className="muted small">Текущий ПИН-код</span>
+              <span className="muted small">{tr("SettingsScreen1068")}</span>
               <input
                 type="password"
                 inputMode="numeric"
@@ -360,13 +363,13 @@ function PinAndBlocked({ page, onBlockedChanged }: { page: string; onBlockedChan
               disabled={pinBusy || pinCurrent.length < 4}
               onClick={() => void disablePin()}
             >
-              Отключить ПИН-код
+              {tr("SettingsScreen1069")}
             </button>
           </div>
         ) : (
           <form className="security-form" onSubmit={enablePin}>
             <label className="field">
-              <span className="muted small">Новый ПИН-код (4–8 цифр)</span>
+              <span className="muted small">{tr("SettingsScreen1070")}</span>
               <input
                 type="password"
                 inputMode="numeric"
@@ -376,7 +379,7 @@ function PinAndBlocked({ page, onBlockedChanged }: { page: string; onBlockedChan
               />
             </label>
             <label className="field">
-              <span className="muted small">Повторите ПИН-код</span>
+              <span className="muted small">{tr("SettingsScreen1071")}</span>
               <input
                 type="password"
                 inputMode="numeric"
@@ -386,7 +389,7 @@ function PinAndBlocked({ page, onBlockedChanged }: { page: string; onBlockedChan
               />
             </label>
             <button type="submit" className="primary" disabled={pinBusy}>
-              {pinBusy ? "Сохранение…" : "Установить ПИН-код"}
+              {pinBusy ? tr("SettingsScreen1052") : tr("SettingsScreen1072")}
             </button>
           </form>
         )}
@@ -397,8 +400,7 @@ function PinAndBlocked({ page, onBlockedChanged }: { page: string; onBlockedChan
   return (
     <div className="card">
       <p className="muted small">
-        Сообщения заблокированных пользователей не показываются и не считаются непрочитанными. Заблокировать
-        можно из карточки чата.
+        {tr("SettingsScreen1073")}
       </p>
       {blockedError && <div className="login-error">{blockedError}</div>}
       <div className="session-list">
@@ -409,11 +411,11 @@ function PinAndBlocked({ page, onBlockedChanged }: { page: string; onBlockedChan
               <div className="muted small">@{user.username}</div>
             </div>
             <button className="ghost" onClick={() => void unblock(user.user_id)}>
-              Разблокировать
+              {tr("chatMenu107")}
             </button>
           </div>
         ))}
-        {!blocked.length && <div className="muted small">Никого не заблокировали</div>}
+        {!blocked.length && <div className="muted small">{tr("SettingsScreen1074")}</div>}
       </div>
     </div>
   );
@@ -461,10 +463,9 @@ function DirectoryPrivacyCard() {
     <div className="card">
       <div className="settings-row">
         <div>
-          <div className="setting-title">Меня можно найти в других узлах</div>
+          <div className="setting-title">{tr("SettingsScreen1075")}</div>
           <div className="muted small">
-            Ник записи в общей сети узлов, которые включили публичный справочник. Выключено — вас не видно
-            никому, кроме своего узла.
+            {tr("SettingsScreen1076")}
           </div>
         </div>
         <button
@@ -480,10 +481,9 @@ function DirectoryPrivacyCard() {
       </div>
       <div className="settings-row">
         <div>
-          <div className="setting-title">Кто может писать первым</div>
+          <div className="setting-title">{tr("SettingsScreen1077")}</div>
           <div className="muted small">
-            Незнакомцы всё равно попадают в тихую папку «Запросы» и могут отправить только одно сообщение,
-            пока вы не примете запрос.
+            {tr("SettingsScreen1078")}
           </div>
         </div>
         <select
@@ -492,9 +492,9 @@ function DirectoryPrivacyCard() {
           disabled={busy || !settings}
           onChange={(event) => void save(undefined, event.target.value)}
         >
-          <option value="everyone">Все из сети</option>
-          <option value="trusted_nodes">Только доверенные узлы</option>
-          <option value="contacts_only">Только мои контакты</option>
+          <option value="everyone">{tr("SettingsScreen1079")}</option>
+          <option value="trusted_nodes">{tr("SettingsScreen1080")}</option>
+          <option value="contacts_only">{tr("SettingsScreen1081")}</option>
         </select>
       </div>
       {error && <div className="muted small">{error}</div>}
@@ -518,12 +518,12 @@ function SettingsLinks({
     if (category === "security") {
       void invoke<SecurityStatus>("security_status")
         .then((data) => {
-          status("totp", data.totp_enabled ? "Вкл" : "Выкл");
-          status("recovery", data.has_recovery_key ? "Создан" : "Ключ не создан");
+          status("totp", data.totp_enabled ? tr("SettingsScreen1082") : tr("SettingsScreen1083"));
+          status("recovery", data.has_recovery_key ? tr("SecuritySettings1016") : tr("SettingsScreen1084"));
         })
         .catch(() => undefined);
       void invoke<boolean>("pin_status")
-        .then((on) => status("pin", on ? "Задан" : "Не задан"))
+        .then((on) => status("pin", on ? tr("SettingsScreen1085") : tr("SettingsScreen1086")))
         .catch(() => undefined);
       void invoke<SessionInfo[]>("list_sessions")
         .then((list) => status("devices", String(list.length)))
@@ -594,10 +594,9 @@ function DirectoryNodeCard() {
     <div className="card">
       <div className="settings-row">
         <div>
-          <div className="setting-title">Публичный узел</div>
+          <div className="setting-title">{tr("SettingsScreen1087")}</div>
           <div className="muted small">
-            Публиковать ники своих пользователей (только тех, кто разрешил поиск) в общей сети узлов и
-            принимать чужие записи. Выключено — узел не участвует в справочнике.
+            {tr("SettingsScreen1088")}
           </div>
         </div>
         <button
@@ -660,10 +659,10 @@ function MediaStorageCard({ uploadMiB }: { uploadMiB: number }) {
     setNotice(null);
     try {
       if (!Number.isInteger(maxDiskGb) || maxDiskGb < 1 || maxDiskGb > 1_000_000) {
-        throw new Error("Максимум хранилища: целое число от 1 до 1000000 ГБ");
+        throw new Error(tr("SettingsScreen1089"));
       }
       if (!Number.isInteger(ttlDays) || ttlDays < 1 || ttlDays > 3650) {
-        throw new Error("Срок хранения: от 1 до 3650 целых дней");
+        throw new Error(tr("SettingsScreen1090"));
       }
       const next = await invoke<NodeSettings>("admin_set_media_retention", {
         mode,
@@ -672,7 +671,7 @@ function MediaStorageCard({ uploadMiB }: { uploadMiB: number }) {
       });
       apply(next);
       setStats(await invoke<AdminStorageStats>("admin_storage_stats"));
-      setNotice("Политика хранения обновлена");
+      setNotice(tr("SettingsScreen1091"));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -688,8 +687,8 @@ function MediaStorageCard({ uploadMiB }: { uploadMiB: number }) {
       const result = await invoke<StoragePruneResult>("admin_storage_prune");
       setStats(result.stats);
       setNotice(
-        `Удалено оригиналов: ${result.removed_originals}, превью: ${result.removed_previews} · ` +
-          `освобождено ${formatBytes(result.freed_bytes)}`,
+        tr("SettingsScreen1092", { v0: result.removed_originals, v1: result.removed_previews }) +
+          tr("SettingsScreen1093", { v0: formatBytes(result.freed_bytes) }),
       );
     } catch (err) {
       setError(errorMessage(err));
@@ -707,63 +706,61 @@ function MediaStorageCard({ uploadMiB }: { uploadMiB: number }) {
     : 0;
   const diskWarning = disk?.low_space || disk?.critical_space;
   const cleanup = <button type="button" className="ghost" disabled={busy} onClick={() => void prune()}>
-    Запустить очистку сейчас
+    {tr("SettingsScreen1094")}
   </button>;
   const modeHelp =
     mode === "forever"
-      ? "Файлы хранятся на узле, пока их не удалит администратор."
+      ? tr("SettingsScreen1095")
       : mode === "ttl_days"
-        ? "Файлы старше указанного срока удаляются автоматически."
-        : "При переполнении квоты первыми удаляются самые старые тяжёлые оригиналы, превью остаются.";
+        ? tr("SettingsScreen1096")
+        : tr("SettingsScreen1097");
 
   return (
     <div className="card" id="media-storage">
-      <div className="setting-title">Хранилище медиа</div>
+      <div className="setting-title">{tr("SettingsScreen1098")}</div>
       <p className="muted small">
-        Узел хранит файлы в зашифрованном виде по выбранной политике. Ему доступны идентификаторы,
-        время и размеры данных. В обычном режиме (server) узел может расшифровать резервную копию
-        секрета устройства. В строгом режиме (strict) загрузка такой копии отключена.
+        {tr("SettingsScreen1099")}
       </p>
       <div className="usage-line">
         <span className="usage-value">{formatBytes(used)}</span>
-        <span className="muted"> / {limit > 0 ? formatBytes(limit) : "без квоты"}</span>
+        <span className="muted"> / {limit > 0 ? formatBytes(limit) : tr("SettingsScreen1100")}</span>
       </div>
-      <div className="storage-bar" role="img" aria-label={`Занято ${percent}% хранилища`}>
+      <div className="storage-bar" role="img" aria-label={tr("SettingsScreen1101", { v0: percent })}>
         <span className="storage-seg" style={{ width: `${limit > 0 ? percent : used > 0 ? 100 : 0}%` }} />
       </div>
       <div className="muted small">
-        Оригиналов: {stats?.originals_count ?? 0} ({formatBytes(stats?.originals_bytes ?? 0)}) · превью:{" "}
+        {tr("SettingsScreen1102")} {stats?.originals_count ?? 0} ({formatBytes(stats?.originals_bytes ?? 0)}{tr("SettingsScreen1103")}{" "}
         {stats?.previews_count ?? 0} ({formatBytes(stats?.previews_bytes ?? 0)})
       </div>
       {disk && (
         <div className="small">
-          Свободно на диске: {formatBytes(disk.free_bytes)} из {formatBytes(disk.total_bytes)}
-          <div className="storage-bar" role="img" aria-label={`Занято ${Math.round(diskPercent)}% диска`}>
+          {tr("SettingsScreen1104")} {formatBytes(disk.free_bytes)} {tr("SettingsScreen1105")} {formatBytes(disk.total_bytes)}
+          <div className="storage-bar" role="img" aria-label={tr("SettingsScreen1106", { v0: Math.round(diskPercent) })}>
             <span
               className="storage-seg"
               style={{ width: `${diskPercent}%`, background: disk.critical_space ? "var(--danger)" : diskWarning ? "var(--warning, #d89b18)" : undefined }}
             />
           </div>
           {diskWarning && <div className="node-note" role="alert">
-            <strong>{disk.critical_space ? "Критически мало места на диске." : "Мало места на диске."}</strong>
-            <div>Очистка применит сохранённую политику хранения медиа.</div>
+            <strong>{disk.critical_space ? tr("SettingsScreen1107") : tr("SettingsScreen1108")}</strong>
+            <div>{tr("SettingsScreen1109")}</div>
             {cleanup}
           </div>}
         </div>
       )}
 
       <label className="field">
-        <span className="muted small">Политика хранения</span>
+        <span className="muted small">{tr("SettingsScreen1110")}</span>
         <select value={mode} onChange={(event) => setMode(event.target.value)}>
-          <option value="max_disk_gb">Ограничить размер (безопасно)</option>
-          <option value="ttl_days">Хранить N дней</option>
-          <option value="forever">Хранить всегда</option>
+          <option value="max_disk_gb">{tr("SettingsScreen1111")}</option>
+          <option value="ttl_days">{tr("SettingsScreen1112")}</option>
+          <option value="forever">{tr("SettingsScreen1113")}</option>
         </select>
       </label>
       <p className="muted small">{modeHelp}</p>
       {mode === "max_disk_gb" && (
         <label className="field">
-          <span className="muted small">Максимум, ГБ</span>
+          <span className="muted small">{tr("SettingsScreen1114")}</span>
           <input
             type="number"
             min={1}
@@ -773,14 +770,14 @@ function MediaStorageCard({ uploadMiB }: { uploadMiB: number }) {
           />
           {settings && uploadMiB > maxDiskGb * 1024 && (
             <span className="small danger-text" role="status">
-              Лимит загрузки превышает квоту ({maxDiskGb * 1024} МиБ). Файл больше квоты может быть удалён при ближайшей очистке.
+              {tr("SettingsScreen1115")}{maxDiskGb * 1024} {tr("SettingsScreen1116")}
             </span>
           )}
         </label>
       )}
       {mode === "ttl_days" && (
         <label className="field">
-          <span className="muted small">Срок хранения, дней</span>
+          <span className="muted small">{tr("SettingsScreen1117")}</span>
           <input
             type="number"
             min={1}
@@ -791,9 +788,9 @@ function MediaStorageCard({ uploadMiB }: { uploadMiB: number }) {
         </label>
       )}
       <div className="row-actions">
-        {!settings && <span className="muted small">Загрузка настроек узла…</span>}
+        {!settings && <span className="muted small">{tr("SettingsScreen1118")}</span>}
         <button type="button" disabled={busy || !settings} onClick={() => void save()}>
-          {busy ? "Сохранение…" : "Сохранить политику"}
+          {busy ? tr("SettingsScreen1052") : tr("SettingsScreen1119")}
         </button>
         {!diskWarning && cleanup}
       </div>
@@ -847,7 +844,7 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
       setCopied(key);
       window.setTimeout(() => setCopied((current) => (current === key ? null : current)), 2500);
     } catch {
-      setError("Не удалось скопировать — выделите ссылку вручную");
+      setError(tr("SettingsScreen1120"));
     }
   }
 
@@ -914,7 +911,7 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
     try {
       await invoke("admin_reset_totp", { userId });
       setPendingTotp(null);
-      setAdminNotice(`Двухфакторная защита сброшена для @${username}`);
+      setAdminNotice(tr("SettingsScreen1121", { v0: username }));
       setUsers(await invoke<AdminUserDto[]>("admin_users"));
     } catch (err) {
       setError(errorMessage(err));
@@ -928,7 +925,7 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
     try {
       await invoke("admin_revoke_recovery_codes", { userId });
       setRecovery(null);
-      setAdminNotice("Код восстановления отозван");
+      setAdminNotice(tr("SettingsScreen1122"));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -944,7 +941,7 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
       await stage5(banned ? "POST" : "DELETE", `/api/admin/users/${encodeURIComponent(user.user_id)}/ban`);
       setUsers(await invoke<AdminUserDto[]>("admin_users"));
       setAdminNotice(
-        banned ? `Пользователь @${user.username} забанен` : `Пользователь @${user.username} разбанен`,
+        banned ? tr("SettingsScreen1123", { v0: user.username }) : tr("SettingsScreen1124", { v0: user.username }),
       );
     } catch (err) {
       setError(errorMessage(err));
@@ -960,17 +957,17 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
         <>
           <div className="invite-create">
             <label className="field compact invite-label-field">
-              <span className="muted small">Кому</span>
+              <span className="muted small">{tr("SettingsScreen1125")}</span>
               <input
                 value={label}
                 onChange={(event) => setLabel(event.target.value)}
                 maxLength={64}
-                placeholder="например, Анна"
+                placeholder={tr("SettingsScreen1126")}
               />
             </label>
             <div className="field compact">
-              <span className="muted small">Использований</span>
-              <div className="segmented" role="group" aria-label="Сколько раз можно использовать">
+              <span className="muted small">{tr("SettingsScreen1127")}</span>
+              <div className="segmented" role="group" aria-label={tr("SettingsScreen1128")}>
                 {[1, 5, 10].map((value) => (
                   <button
                     key={value}
@@ -984,12 +981,12 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
               </div>
             </div>
             <div className="field compact">
-              <span className="muted small">Срок</span>
-              <div className="segmented" role="group" aria-label="Срок действия ссылки">
+              <span className="muted small">{tr("SettingsScreen1129")}</span>
+              <div className="segmented" role="group" aria-label={tr("SettingsScreen1130")}>
                 {[
-                  { hours: 24, label: "24 часа" },
-                  { hours: 168, label: "7 дней" },
-                  { hours: null, label: "Бессрочно" },
+                  { hours: 24, label: tr("ChatInfoModal279") },
+                  { hours: 168, label: tr("ChatInfoModal280") },
+                  { hours: null, label: tr("SettingsScreen1131") },
                 ].map((option) => (
                   <button
                     key={option.label}
@@ -1005,12 +1002,12 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
           </div>
 
           <button type="button" className="primary" disabled={busy} onClick={() => void createInvite()}>
-            {busy ? "Создание…" : "Создать ссылку-приглашение"}
+            {busy ? tr("SettingsScreen1132") : tr("SettingsScreen1133")}
           </button>
 
           {created && (
             <div className="invite-created">
-              <div className="muted small">Готовая ссылка</div>
+              <div className="muted small">{tr("SettingsScreen1134")}</div>
               <div className="invite-link-row">
                 <span className="mono invite-link-text">{inviteLink(created)}</span>
                 <button
@@ -1018,7 +1015,7 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
                   className="ghost"
                   onClick={() => void copy(inviteLink(created), created.code)}
                 >
-                  {copied === created.code ? "Скопировано" : "Скопировать"}
+                  {copied === created.code ? tr("CreateServerWizard443") : tr("BridgeSettings149")}
                 </button>
               </div>
             </div>
@@ -1029,11 +1026,11 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
               <div className="invite-row" key={invite.code}>
                 <div className="invite-row-main">
                   <div className="invite-row-title">
-                    {invite.label?.trim() || "Без названия"}
+                    {invite.label?.trim() || tr("SettingsScreen1135")}
                     <span className="muted small">
                       {" "}
                       · {invite.uses}/{invite.max_uses}
-                      {invite.expires_at ? ` · до ${formatDate(invite.expires_at)}` : " · бессрочная"}
+                      {invite.expires_at ? tr("SettingsScreen1136", { v0: formatDate(invite.expires_at) }) : tr("SettingsScreen1137")}
                     </span>
                   </div>
                   <div className="mono small invite-link-text muted">{inviteLink(invite)}</div>
@@ -1044,7 +1041,7 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
                     className="ghost"
                     onClick={() => void copy(inviteLink(invite), invite.code)}
                   >
-                    {copied === invite.code ? "Скопировано" : "Скопировать"}
+                    {copied === invite.code ? tr("CreateServerWizard443") : tr("BridgeSettings149")}
                   </button>
                   <button
                     type="button"
@@ -1052,43 +1049,43 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
                     disabled={busy}
                     onClick={() => void revoke(invite.code)}
                   >
-                    Отозвать
+                    {tr("GuestInvites582")}
                   </button>
                 </div>
               </div>
             ))}
-            {!active.length && <div className="muted small">Активных ссылок пока нет</div>}
+            {!active.length && <div className="muted small">{tr("SettingsScreen1138")}</div>}
           </div>
         </>
       ) : (
         <div className="admin-users">
-          <div className="setting-title">Зарегистрированные ({users.length})</div>
+          <div className="setting-title">{tr("SettingsScreen1139")}{users.length})</div>
           <div className="admin-users-list">
             {users.map((user) => (
               <div className="admin-user-row" key={user.user_id}>
                 <div className="admin-user-main">
                   <span className="admin-user-name">{user.display_name || user.username}</span>
                   <span className="muted small">@{user.username}</span>
-                  {user.is_server_admin && <span className="session-badge">Админ</span>}
+                  {user.is_server_admin && <span className="session-badge">{tr("GroupInfoModal533")}</span>}
                   {user.totp_enabled && <span className="session-badge">2FA</span>}
-                  {user.backup_mode === "strict" && <span className="session-badge">Приватность</span>}
-                  {user.banned && <span className="session-badge danger-text">Забанен</span>}
+                  {user.backup_mode === "strict" && <span className="session-badge">{tr("SettingsScreen1140")}</span>}
+                  {user.banned && <span className="session-badge danger-text">{tr("SettingsScreen1141")}</span>}
                 </div>
                 <div className="admin-user-actions">
                   <span className="muted small">{formatDate(user.created_at)}</span>
                   {pendingTotp === user.user_id ? (
                     <span className="invite-actions">
-                      <span className="muted small">Сбросить 2FA?</span>
+                      <span className="muted small">{tr("SettingsScreen1142")}</span>
                       <button
                         type="button"
                         className="ghost danger-text"
                         disabled={busy}
                         onClick={() => void resetTotp(user.user_id, user.username)}
                       >
-                        Да
+                        {tr("SettingsScreen1143")}
                       </button>
                       <button type="button" className="ghost" onClick={() => setPendingTotp(null)}>
-                        Нет
+                        {tr("SettingsScreen1144")}
                       </button>
                     </span>
                   ) : (
@@ -1099,7 +1096,7 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
                         disabled={busy}
                         onClick={() => void issueRecovery(user)}
                       >
-                        Сброс пароля
+                        {tr("SettingsScreen1145")}
                       </button>
                       {user.totp_enabled && (
                         <button
@@ -1108,7 +1105,7 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
                           disabled={busy}
                           onClick={() => setPendingTotp(user.user_id)}
                         >
-                          Сбросить 2FA
+                          {tr("SettingsScreen1146")}
                         </button>
                       )}
                       {user.user_id !== meId && (
@@ -1118,7 +1115,7 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
                           disabled={busy}
                           onClick={() => void setUserBanned(user, !user.banned)}
                         >
-                          {user.banned ? "Разбанить" : "Забанить"}
+                          {user.banned ? tr("SettingsScreen1147") : tr("SettingsScreen1148")}
                         </button>
                       )}
                     </span>
@@ -1126,7 +1123,7 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
                 </div>
               </div>
             ))}
-            {!users.length && <div className="muted small">Пока никого нет</div>}
+            {!users.length && <div className="muted small">{tr("SettingsScreen1149")}</div>}
           </div>
           {adminNotice && (
             <div className="muted small" role="status">
@@ -1137,17 +1134,16 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
       )}
 
       {recovery && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Код восстановления">
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={tr("ForgotPasswordModal491")}>
           <div className="modal">
             <div className="modal-head">
-              <h3>Код восстановления доступа</h3>
+              <h3>{tr("SettingsScreen1150")}</h3>
               <button type="button" className="icon" onClick={() => setRecovery(null)}>
                 <Icon name="x" size={18} />
               </button>
             </div>
             <p className="muted small">
-              Передайте этот одноразовый код пользователю @{recovery.username} по доверенному каналу. Код
-              действует до {formatDate(recovery.expiresAt)} и работает один раз.
+              {tr("SettingsScreen1151")}{recovery.username} {tr("SettingsScreen1152")} {formatDate(recovery.expiresAt)} {tr("SettingsScreen1153")}
             </p>
             <div className="totp-secret">
               <code className="mono">{recovery.code}</code>
@@ -1156,7 +1152,7 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
                 className="ghost small-btn"
                 onClick={() => void copy(recovery.code, "recovery")}
               >
-                {copied === "recovery" ? "Скопировано" : "Скопировать"}
+                {copied === "recovery" ? tr("CreateServerWizard443") : tr("BridgeSettings149")}
               </button>
             </div>
             <div className="modal-actions">
@@ -1166,10 +1162,10 @@ function AdminAccess({ meId, usersOnly }: { meId: string | null; usersOnly: bool
                 disabled={busy}
                 onClick={() => void revokeRecoveryCode(recovery.userId)}
               >
-                Отозвать код
+                {tr("SettingsScreen1154")}
               </button>
               <button type="button" className="primary" onClick={() => setRecovery(null)}>
-                Готово
+                {tr("FeedbackModal473")}
               </button>
             </div>
           </div>
@@ -1372,20 +1368,20 @@ function AdminNodePack({
       await stage5("POST", "/api/admin/pack/import", parsed);
       await load();
     } catch (err) {
-      setError(`Не удалось импортировать набор настроек: ${errorMessage(err)}`);
+      setError(tr("SettingsScreen1155", { v0: errorMessage(err) }));
     }
   }
   async function uploadLogo(file?: File) {
     if (!file) return;
     setError(null);
     if (!/^image\/(png|jpeg|webp)$/.test(file.type) || file.size > 2 * 1024 * 1024) {
-      setError("Выберите PNG, JPEG или WebP до 2 МиБ.");
+      setError(tr("SettingsScreen1156"));
       return;
     }
     try {
       const base64 = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
-        reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+        reader.onerror = () => reject(new Error(tr("SettingsScreen1157")));
         reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? "");
         reader.readAsDataURL(file);
       });
@@ -1400,25 +1396,25 @@ function AdminNodePack({
   const tabs = parameters.filter((item) => item.category === "admin" && !item.pane);
   const views: Record<string, string[][]> = {
     access: [
-      ["rules", "Правила"],
-      ["invites", "Приглашения"],
-      ["users", "Участники"],
+      ["rules", tr("SettingsScreen1158")],
+      ["invites", tr("SettingsScreen1159")],
+      ["users", tr("ChatInfoModal292")],
     ],
     media: [
-      ["storage", "Хранилище"],
-      ["bridge", "Узел-мост"],
-      ["connect", "Подключение к мосту"],
+      ["storage", tr("SettingsScreen1160")],
+      ["bridge", tr("SettingsScreen1161")],
+      ["connect", tr("SettingsScreen1162")],
     ],
     audit: [
-      ["updates", "Обновления"],
-      ["journal", "Аудит"],
-      ["feedback", "Обращения"],
+      ["updates", tr("SettingsScreen1163")],
+      ["journal", tr("SettingsScreen1164")],
+      ["feedback", tr("SettingsScreen1165")],
     ],
   };
   const view = pane ?? views[tab]?.[0][0];
   return (
     <section className="admin-pack">
-      <nav className="admin-pack-tabs" aria-label="Разделы настроек узла">
+      <nav className="admin-pack-tabs" aria-label={tr("SettingsScreen1166")}>
         {tabs.map(
           ({ page, title }) =>
             page && (
@@ -1456,7 +1452,7 @@ function AdminNodePack({
       )}
       {tab === "branding" && (
         <div className="card admin-node-pack">
-          <div className="admin-pack-presets" role="group" aria-label="Пресет правил">
+          <div className="admin-pack-presets" role="group" aria-label={tr("SettingsScreen1167")}>
             {PACK_PRESETS.map((preset) => (
               <button
                 key={preset.id}
@@ -1483,7 +1479,7 @@ function AdminNodePack({
           </div>
           <div className="admin-pack-fields">
             <label className="field compact">
-              <span className="muted small">Публичное имя</span>
+              <span className="muted small">{tr("SettingsScreen1168")}</span>
               <input
                 value={pack.branding.display_name}
                 maxLength={120}
@@ -1491,7 +1487,7 @@ function AdminNodePack({
               />
             </label>
             <label className="field compact">
-              <span className="muted small">Акцентный цвет</span>
+              <span className="muted small">{tr("SettingsScreen1169")}</span>
               <input
                 type="color"
                 value={pack.branding.accent_color}
@@ -1499,7 +1495,7 @@ function AdminNodePack({
               />
             </label>
             <label className="field compact">
-              <span className="muted small">Поддержка (только HTTPS)</span>
+              <span className="muted small">{tr("SettingsScreen1170")}</span>
               <input
                 value={pack.branding.support_url}
                 maxLength={500}
@@ -1508,7 +1504,7 @@ function AdminNodePack({
               />
             </label>
             <label className="field compact">
-              <span className="muted small">Название ссылки поддержки</span>
+              <span className="muted small">{tr("SettingsScreen1171")}</span>
               <input
                 value={pack.branding.support_label}
                 maxLength={80}
@@ -1516,7 +1512,7 @@ function AdminNodePack({
               />
             </label>
             <label className="field compact">
-              <span className="muted small">Описание</span>
+              <span className="muted small">{tr("ChatInfoModal285")}</span>
               <textarea
                 value={pack.branding.description}
                 maxLength={1000}
@@ -1524,7 +1520,7 @@ function AdminNodePack({
               />
             </label>
             <label className="field compact">
-              <span className="muted small">Правила (Markdown, отображаются как текст)</span>
+              <span className="muted small">{tr("SettingsScreen1172")}</span>
               <textarea
                 value={pack.branding.rules_markdown}
                 maxLength={12000}
@@ -1535,7 +1531,7 @@ function AdminNodePack({
           </div>
           {pack.branding.logo_url && (
             <button className="ghost" type="button" onClick={() => updateBrand("logo_url", "")}>
-              Скрыть логотип
+              {tr("SettingsScreen1173")}
             </button>
           )}
           <input
@@ -1559,21 +1555,21 @@ function AdminNodePack({
             }}
           />
           <button className="ghost" type="button" onClick={() => fileRef.current?.click()}>
-            Загрузить логотип
+            {tr("SettingsScreen1174")}
           </button>
           <button className="ghost" type="button" disabled={busy} onClick={() => void exportPack()}>
-            Экспорт профиля узла (.json)
+            {tr("SettingsScreen1175")}
           </button>
           <button className="ghost" type="button" disabled={busy} onClick={() => importRef.current?.click()}>
-            Импорт профиля
+            {tr("SettingsScreen1176")}
           </button>
         </div>
       )}
       {tab === "documents" && (
         <div className="card">
-          <div className="setting-title">Правовые документы (ToS / Приватность)</div>
-          <p className="muted small">Редакция {legal.version || "—"} обновляется при изменении текста.</p>
-          <div className="segmented" role="group" aria-label="Документ">
+          <div className="setting-title">{tr("SettingsScreen1177")}</div>
+          <p className="muted small">{tr("SettingsScreen1178")} {legal.version || "—"} {tr("SettingsScreen1179")}</p>
+          <div className="segmented" role="group" aria-label={tr("SettingsScreen1180")}>
             <button
               type="button"
               className={docTab === "terms" ? "active" : ""}
@@ -1586,14 +1582,14 @@ function AdminNodePack({
               className={docTab === "privacy" ? "active" : ""}
               onClick={() => setDocTab("privacy")}
             >
-              Приватность
+              {tr("SettingsScreen1140")}
             </button>
           </div>
           <label className="field admin-document-field">
             <span>
               {docTab === "terms"
-                ? "Условия использования (Markdown)"
-                : "Политика конфиденциальности (Markdown)"}
+                ? tr("SettingsScreen1181")
+                : tr("SettingsScreen1182")}
             </span>
             <textarea
               value={docTab === "terms" ? legal.terms_markdown : legal.privacy_markdown}
@@ -1604,19 +1600,19 @@ function AdminNodePack({
             />
           </label>
           <label className="field compact">
-            <span>Контакт для жалоб и запросов</span>
+            <span>{tr("SettingsScreen1183")}</span>
             <input
               value={legal.contact}
               maxLength={256}
-              placeholder="Электронная почта"
+              placeholder={tr("SettingsScreen1184")}
               onChange={(event) => updateLegal("contact", event.target.value)}
             />
           </label>
           <label className="field admin-document-field">
-            <span>Отдельное согласие на обработку персональных данных (152-ФЗ, если применимо)</span>
+            <span>{tr("SettingsScreen1185")}</span>
             <textarea value={legal.processing_markdown ?? ""} maxLength={32768}
               onChange={(event) => updateLegal("processing_markdown", event.target.value)} />
-            <span>При обязательном принятии заполненный текст добавит третий флажок. Нужна опубликованная политика. До запуска проверьте документы с юристом своей юрисдикции.</span>
+            <span>{tr("SettingsScreen1186")}</span>
           </label>
           <label className="node-trust">
             <input
@@ -1624,7 +1620,7 @@ function AdminNodePack({
               checked={legal.require_acceptance}
               onChange={(event) => updateLegal("require_acceptance", event.target.checked)}
             />
-            Требовать согласие при регистрации
+            {tr("SettingsScreen1187")}
           </label>
         </div>
       )}
@@ -1635,7 +1631,7 @@ function AdminNodePack({
             <div className="card">
               <div className="admin-pack-fields">
                 <label className="field compact">
-                  <span className="muted small">Регистрация</span>
+                  <span className="muted small">{tr("LoginScreen756")}</span>
                   <select
                     value={pack.policies.registration_mode}
                     onChange={(event) =>
@@ -1648,13 +1644,13 @@ function AdminNodePack({
                       }))
                     }
                   >
-                    <option value="invite_only">По приглашениям</option>
-                    <option value="open">Открытая</option>
-                    <option value="closed">Закрыта</option>
+                    <option value="invite_only">{tr("SettingsScreen1188")}</option>
+                    <option value="open">{tr("SettingsScreen1189")}</option>
+                    <option value="closed">{tr("SettingsScreen1190")}</option>
                   </select>
                 </label>
                 <label className="field compact">
-                  <span className="muted small">Федерация</span>
+                  <span className="muted small">{tr("SettingsScreen1191")}</span>
                   <select
                     value={pack.policies.federation_policy}
                     onChange={(event) =>
@@ -1667,10 +1663,10 @@ function AdminNodePack({
                       }))
                     }
                   >
-                    <option value="disabled">Отключена</option>
-                    <option value="allowlist">По списку</option>
-                    <option value="blocklist">С блок-листом</option>
-                    <option value="open">Открытая</option>
+                    <option value="disabled">{tr("SettingsScreen1192")}</option>
+                    <option value="allowlist">{tr("SettingsScreen1193")}</option>
+                    <option value="blocklist">{tr("SettingsScreen1194")}</option>
+                    <option value="open">{tr("SettingsScreen1189")}</option>
                   </select>
                 </label>
                 <label className="node-trust">
@@ -1684,7 +1680,7 @@ function AdminNodePack({
                       }))
                     }
                   />
-                  Гостевые звонки разрешены
+                  {tr("SettingsScreen1195")}
                 </label>
                 <label className="node-trust">
                   <input
@@ -1698,10 +1694,10 @@ function AdminNodePack({
                       }));
                     }}
                   />
-                  Получать официальные новости Связи
+                  {tr("SettingsScreen1196")}
                 </label>
                 <label className="field compact">
-                  <span className="muted small">Макс. пользователей (пусто — без лимита)</span>
+                  <span className="muted small">{tr("SettingsScreen1197")}</span>
                   <input
                     type="number"
                     min="1"
@@ -1720,38 +1716,38 @@ function AdminNodePack({
               </div>
               <form className="admin-pack-rule" onSubmit={(event) => void addRule(event)}>
                 <label className="field compact">
-                  <span className="muted small">Узел федерации</span>
+                  <span className="muted small">{tr("SettingsScreen1198")}</span>
                   <input
                     value={target}
                     maxLength={256}
                     onChange={(event) => setTarget(event.target.value)}
-                    placeholder="node-id или адрес узла"
+                    placeholder={tr("SettingsScreen1199")}
                   />
                 </label>
                 <select
                   value={ruleType}
                   onChange={(event) => setRuleType(event.target.value as "allow" | "block")}
-                  aria-label="Тип правила"
+                  aria-label={tr("SettingsScreen1200")}
                 >
-                  <option value="allow">Разрешить</option>
-                  <option value="block">Заблокировать</option>
+                  <option value="allow">{tr("PermissionPanel883")}</option>
+                  <option value="block">{tr("chatMenu108")}</option>
                 </select>
                 <input
                   value={note}
-                  aria-label="Примечание"
-                  placeholder="Примечание"
+                  aria-label={tr("SettingsScreen1201")}
+                  placeholder={tr("SettingsScreen1201")}
                   maxLength={256}
                   onChange={(event) => setNote(event.target.value)}
                 />
                 <button className="ghost" disabled={busy || !target.trim()}>
-                  Добавить правило
+                  {tr("SettingsScreen1202")}
                 </button>
               </form>
               <div className="invite-list">
                 {pack.federation_rules.map((rule) => (
                   <div className="invite-row" key={rule.target}>
                     <span>
-                      {rule.rule_type === "allow" ? "Разрешён" : "Заблокирован"}: {rule.target} {rule.note}
+                      {rule.rule_type === "allow" ? tr("SettingsScreen1203") : tr("SettingsScreen1204")}: {rule.target} {rule.note}
                     </span>
                     <button
                       className="ghost danger-text"
@@ -1759,7 +1755,7 @@ function AdminNodePack({
                       disabled={busy}
                       onClick={() => void removeRule(rule)}
                     >
-                      Удалить
+                      {tr("BridgeSettings167")}
                     </button>
                   </div>
                 ))}
@@ -1774,7 +1770,7 @@ function AdminNodePack({
           <>
             <div className="card admin-pack-fields">
               <label className="field compact">
-                <span className="muted small">Макс. загрузка, МиБ</span>
+                <span className="muted small">{tr("SettingsScreen1205")}</span>
                 <input
                   type="number"
                   min="1"
@@ -1788,12 +1784,11 @@ function AdminNodePack({
                   }
                 />
                 <span className="muted small" style={{ overflowWrap: "anywhere" }}>
-                  1–{MAX_UPLOAD_MIB} МиБ с учётом шифрования. Согласуйте размер запроса с client_max_body_size в Nginx.
-                  Даже при передаче по частям клиент шифрует файл целиком: нужны запас RAM и место на диске.
+                  1–{MAX_UPLOAD_MIB} {tr("SettingsScreen1206")}
                 </span>
               </label>
               <label className="field compact">
-                <span className="muted small">Срок хранения медиа, дней (пусто — без срока)</span>
+                <span className="muted small">{tr("SettingsScreen1207")}</span>
                 <input
                   type="number"
                   min="1"
@@ -1818,31 +1813,31 @@ function AdminNodePack({
       {(tab === "branding" || tab === "documents" || view === "rules" || view === "storage") && (
         <div className="admin-pack-actions">
           <button type="button" className="primary" disabled={busy} onClick={() => void save()}>
-            {busy ? "Сохранение…" : view === "storage" ? "Сохранить лимиты" : "Сохранить изменения"}
+            {busy ? tr("SettingsScreen1052") : view === "storage" ? tr("SettingsScreen1208") : tr("SettingsScreen1209")}
           </button>
         </div>
       )}
       {view === "storage" && <MediaStorageCard uploadMiB={pack.policies.max_upload_mb} />}
       {tab === "audit" && view === "updates" && (
         <div className="card">
-          <div className="setting-title">Обновления узла</div>
-          <p className="muted small">При открытии настроек узел проверяет свою ленту релизов.</p>
+          <div className="setting-title">{tr("SettingsScreen1210")}</div>
+          <p className="muted small">{tr("SettingsScreen1211")}</p>
           <button
             className="ghost"
             type="button"
             disabled={updateBusy}
             onClick={() => void checkNodeUpdate()}
           >
-            {updateBusy ? "Проверяем…" : "Проверить обновления узла"}
+            {updateBusy ? tr("CallOverlay193") : tr("SettingsScreen1212")}
           </button>
           {nodeUpdate && (
             <div className="muted small" style={{ marginTop: 8 }}>
               {notice ? (
                 <>
-                  <strong>Доступно обновление сервера v{notice.version}</strong>
+                  <strong>{tr("SettingsScreen1213")}{notice.version}</strong>
                   {notice.notes && <p>{notice.notes}</p>}
                   {sidecar ? (
-                    <p>Чтобы обновить локальный узел, обновите приложение «Связь».</p>
+                    <p>{tr("SettingsScreen1214")}</p>
                   ) : (
                     <button
                       className="ghost small-btn"
@@ -1852,16 +1847,16 @@ function AdminNodePack({
                           await navigator.clipboard.writeText("sudo svyaz-update");
                           setCopied(true);
                         } catch {
-                          setUpdateError("Скопируйте команду вручную: sudo svyaz-update");
+                          setUpdateError(tr("SettingsScreen1215"));
                         }
                       }}
                     >
-                      {copied ? "Команда скопирована" : "Скопировать sudo svyaz-update"}
+                      {copied ? tr("SettingsScreen1216") : tr("SettingsScreen1217")}
                     </button>
                   )}
                 </>
               ) : (
-                `Узел обновлён: ${nodeUpdate.current_version}.`
+                tr("SettingsScreen1218", { v0: nodeUpdate.current_version })
               )}
               {nodeUpdate.sha256 ? ` · sha256 ${nodeUpdate.sha256.slice(0, 12)}…` : ""}
               {nodeUpdate.release_url && (
@@ -1870,7 +1865,7 @@ function AdminNodePack({
                   type="button"
                   onClick={() => void openExternal(nodeUpdate.release_url as string, setUpdateError)}
                 >
-                  Открыть страницу релиза
+                  {tr("SettingsScreen1219")}
                 </button>
               )}
             </div>
@@ -1881,7 +1876,7 @@ function AdminNodePack({
       {tab === "audit" && view === "journal" && (
         <div className="card">
           <button className="ghost" type="button" onClick={() => void readAudit()}>
-            Обновить аудит
+            {tr("SettingsScreen1220")}
           </button>
           <div className="admin-journal">
             {entries.map((entry) => (
@@ -1892,7 +1887,7 @@ function AdminNodePack({
             ))}
             {more && (
               <button className="ghost" onClick={() => void readAudit(entries[entries.length - 1]?.id)}>
-                Показать ещё
+                {tr("SettingsScreen1221")}
               </button>
             )}
           </div>
@@ -1952,14 +1947,14 @@ function UpdateSettings() {
   async function saveFeed(value: string) {
     const trimmed = value.trim();
     if (!isSafeUpdateUrl(trimmed, true)) {
-      setError("Лента обновлений должна быть HTTPS-адресом файла latest.json.");
+      setError(tr("SettingsScreen1222"));
       return;
     }
     setFeedUrl(trimmed);
     setError(null);
     try {
       await invoke("set_setting", { key: "update_feed_url", value: trimmed });
-      setNotice("Источник обновлений сохранён.");
+      setNotice(tr("SettingsScreen1223"));
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -1992,16 +1987,16 @@ function UpdateSettings() {
         text = await fetchWebManifest(feedUrl);
       }
       const manifest = parseUpdateManifest(JSON.parse(text), { allowHttp: true });
-      if (!manifest) throw new Error("манифест не содержит файлов обновления");
+      if (!manifest) throw new Error(tr("SettingsScreen1224"));
       const version = currentVersion || (await invoke<string>("app_version"));
       if (!currentVersion) setCurrentVersion(version);
       const target = platform === "android" ? "android" : "desktop";
       const info = resolveAppUpdate(manifest, version, target, platform || "windows");
-      if (!info) throw new Error("Нет сборки для этой платформы с корректными URL, SHA-256 и подписью");
+      if (!info) throw new Error(tr("SettingsScreen1225"));
       setUpdate(info);
       setChecked(true);
     } catch (err) {
-      setError(`Ошибка проверки: ${errorMessage(err)}`);
+      setError(tr("SettingsScreen1226", { v0: errorMessage(err) }));
     } finally {
       setBusy(false);
     }
@@ -2014,16 +2009,16 @@ function UpdateSettings() {
       <div className="settings-brand">
         <BrandLogo size={42} />
         <div>
-          <strong>Связь · {currentVersion || "—"}</strong>
+          <strong>{tr("SettingsScreen1227")} {currentVersion || "—"}</strong>
           <span className="muted small">{platform}</span>
         </div>
       </div>
       <label className="node-trust">
         <input type="checkbox" checked={autoCheck} onChange={(event) => void setAuto(event.target.checked)} />
-        Проверять обновления при запуске
+        {tr("SettingsScreen1228")}
       </label>
       <label className="field compact">
-        <span className="muted small">Источник релизов (latest.json)</span>
+        <span className="muted small">{tr("SettingsScreen1229")}</span>
         <input
           value={feedUrl}
           disabled={busy || installing}
@@ -2034,10 +2029,10 @@ function UpdateSettings() {
       </label>
       <div className="profile-actions">
         <button className="ghost" disabled={busy || installing || !platform} onClick={() => void check()}>
-          {busy ? "Проверка…" : "Проверить обновления"}
+          {busy ? tr("PinLockOverlay909") : tr("SettingsScreen1230")}
         </button>
         <button className="ghost" type="button" disabled={busy || installing} onClick={() => void saveFeed(feedUrl)}>
-          Сохранить источник
+          {tr("SettingsScreen1231")}
         </button>
       </div>
       {checked && update && !update.available && (
@@ -2049,7 +2044,7 @@ function UpdateSettings() {
       {update?.available && !canInstall && (
         <div className="update-panel">
           <div className="muted small">
-            Доступна версия {update.latest} (у вас {update.current || "—"})
+            {tr("SettingsScreen1232")} {update.latest} {tr("SettingsScreen1233")} {update.current || "—"})
             {update.pubDate ? ` · ${new Date(update.pubDate).toLocaleDateString()}` : ""}
             {update.sha256 ? ` · sha256 ${update.sha256.slice(0, 12)}…` : ""}
           </div>
@@ -2060,7 +2055,7 @@ function UpdateSettings() {
               type="button"
               onClick={() => void openExternal(update.releasePage, setError)}
             >
-              Открыть страницу релиза
+              {tr("SettingsScreen1219")}
             </button>
             {platform === "android" && (
               <button
@@ -2068,13 +2063,13 @@ function UpdateSettings() {
                 type="button"
                 onClick={() => void openExternal(update.url, setError)}
               >
-                Скачать APK
+                {tr("SettingsScreen1234")}
               </button>
             )}
           </div>
           {platform === "android" && (
             <p className="muted small">
-              APK загружается в браузере по HTTPS; перед установкой сверьте SHA-256 с указанным выше.
+              {tr("SettingsScreen1235")}
             </p>
           )}
         </div>
@@ -2082,7 +2077,7 @@ function UpdateSettings() {
       {notice && <div className="muted small">{notice}</div>}
       {error && canInstall && (
         <button className="ghost" type="button" onClick={() => void openExternal(DEFAULT_RELEASES_PAGE, setError)}>
-          Скачать вручную
+          {tr("SettingsScreen1236")}
         </button>
       )}
       {error && <div className="login-error">{error}</div>}
@@ -2192,7 +2187,7 @@ export default function SettingsScreen({
   const category = (allowed && route?.category) || (wide ? "profile" : null);
   const page = allowed ? route?.page : undefined;
   const detail = page && category !== "admin" ? parameters.find((item) => item.page === page) : null;
-  const title = category ? categories[category][0] : "Настройки";
+  const title = category ? categories[category][0] : tr("SettingsScreen1237");
   function navigate({ category, page, pane }: Destination) {
     setRoute({ category, page, pane });
     setQuery("");
@@ -2272,9 +2267,9 @@ export default function SettingsScreen({
         await refreshWebPushDiag();
       } else {
         hintIncoming();
-        await invoke("notify", { title: "Связь", body: "Тестовое уведомление" });
+        await invoke("notify", { title: tr("App9"), body: tr("SettingsScreen1238") });
       }
-      setTestInfo("Тестовое уведомление отправлено. Если вы его не видите, проверьте настройки системы.");
+      setTestInfo(tr("SettingsScreen1239"));
     } catch (error) {
       setSettingsError(errorMessage(error));
     }
@@ -2316,7 +2311,7 @@ export default function SettingsScreen({
       const effective = await invoke<boolean>("set_autostart_enabled", { enabled: next });
       setAutostart(effective);
     } catch (err) {
-      setSettingsError(`Не удалось изменить автозапуск: ${errorMessage(err)}`);
+      setSettingsError(tr("SettingsScreen1240", { v0: errorMessage(err) }));
     } finally {
       setAutostartBusy(false);
     }
@@ -2352,25 +2347,26 @@ export default function SettingsScreen({
       <header className="settings-head">
         {(!wide || detail) && (
           <button className="settings-back" onClick={back}>
-            <Icon name="chevron-left" size={19} /> Назад
+            <Icon name="chevron-left" size={19} /> {tr("CreateServerWizard419")}
           </button>
         )}
         <h2 className="settings-title">{detail ? `${wide ? title + " › " : ""}${detail.title}` : title}</h2>
+            <LanguageSelect />
         {wide && (
-          <button className="icon settings-close" onClick={onBack} aria-label="Закрыть настройки">
+          <button className="icon settings-close" onClick={onBack} aria-label={tr("SettingsScreen1241")}>
             <Icon name="x" size={20} />
           </button>
         )}
       </header>
       <div className="settings-layout">
         {(wide || !category) && (
-          <nav className="settings-nav" aria-label="Настройки">
+          <nav className="settings-nav" aria-label={tr("SettingsScreen1237")}>
             <label className="settings-search">
               <Icon name="search" size={17} />
               <input
                 type="search"
-                aria-label="Поиск по настройкам"
-                placeholder="Поиск по настройкам"
+                aria-label={tr("SettingsScreen1242")}
+                placeholder={tr("SettingsScreen1242")}
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={(event) => {
@@ -2396,12 +2392,12 @@ export default function SettingsScreen({
                     <small>
                       {item.category === "appearance"
                         ? theme === "dark"
-                          ? "Тёмная"
-                          : "Светлая"
+                          ? tr("SettingsScreen1243")
+                          : tr("SettingsScreen1244")
                         : item.category === "storage" && stats
                           ? formatBytes(stats.total_bytes)
                           : item.category === "admin"
-                            ? "Админ"
+                            ? tr("GroupInfoModal533")
                             : ""}
                     </small>
                     <Icon name="chevron-right" size={16} />
@@ -2411,7 +2407,7 @@ export default function SettingsScreen({
             ))}
             {!results.length && (
               <p className="muted small" role="status">
-                Ничего не найдено
+                {tr("ChatView350")}
               </p>
             )}
           </nav>
@@ -2428,16 +2424,16 @@ export default function SettingsScreen({
                         user={me}
                         avatarId={me?.avatar_id}
                         hash={me?.avatar_hash}
-                        name={me?.username ?? "Профиль"}
+                        name={me?.username ?? tr("SettingsScreen1245")}
                       />
                       <PerkBadge user={me} />
                       <div className="profile-actions">
                         <button className="ghost" onClick={() => avatarInputRef.current?.click()}>
-                          Загрузить фото
+                          {tr("SettingsScreen1246")}
                         </button>
                         {(me?.avatar_id || me?.avatar_hash) && (
                           <button className="ghost" onClick={onAvatarDelete}>
-                            Удалить
+                            {tr("BridgeSettings167")}
                           </button>
                         )}
                         <input
@@ -2467,21 +2463,21 @@ export default function SettingsScreen({
                       }}
                     >
                       <label>
-                        <span className="muted small">Имя</span>
+                        <span className="muted small">{tr("SettingsScreen1247")}</span>
                         <input
                           value={displayNameDraft}
                           maxLength={64}
-                          placeholder="Отображаемое имя"
+                          placeholder={tr("SettingsScreen1248")}
                           onChange={(event) => setDisplayNameDraft(event.target.value)}
                         />
                       </label>
                       <label>
-                        <span className="muted small">О себе</span>
+                        <span className="muted small">{tr("SettingsScreen1249")}</span>
                         <textarea
                           value={bioDraft}
                           maxLength={300}
                           rows={3}
-                          placeholder="Немного о себе (до 300 символов)"
+                          placeholder={tr("SettingsScreen1250")}
                           onChange={(event) => setBioDraft(event.target.value)}
                         />
                       </label>
@@ -2497,13 +2493,13 @@ export default function SettingsScreen({
                               bioDraft.trim() === (me?.bio ?? ""))
                           }
                         >
-                          Сохранить
+                          {tr("ChatInfoModal290")}
                         </button>
                       </div>
                     </form>
                   </div>
                   <button className="ghost danger-text settings-logout" onClick={() => void onLogout()}>
-                    <Icon name="log-out" size={17} /> Выйти из аккаунта
+                    <Icon name="log-out" size={17} /> {tr("SettingsScreen1251")}
                   </button>
                 </>
               )}
@@ -2513,10 +2509,9 @@ export default function SettingsScreen({
                   <div className="card">
                     <div className="settings-row">
                       <div>
-                        <div className="setting-title">Отчёты о прочтении</div>
+                        <div className="setting-title">{tr("SettingsScreen1252")}</div>
                         <div className="muted small">
-                          Собеседники видят «✓✓», когда вы прочитали сообщение. Если выключить, ваши отметки
-                          перестанут отправляться, но чужие вы всё равно увидите.
+                          {tr("SettingsScreen1253")}
                         </div>
                       </div>
                       <button
@@ -2537,7 +2532,7 @@ export default function SettingsScreen({
                 <>
                   <SettingsLinks category={category} open={openPage} />
                   <p className="muted small">
-                    До отправки «Связь» удаляет из фото данные EXIF, включая координаты и модель камеры.
+                    {tr("SettingsScreen1254")}
                   </p>
                 </>
               )}
@@ -2560,28 +2555,27 @@ export default function SettingsScreen({
                 <div className="card node-settings-card">
                   <div className="node-card-head">
                     <div>
-                      <div className="setting-title">{node?.nodeName || "Узел Связь"}</div>
-                      <div className="muted small">{node?.url || "адрес не сохранён"}</div>
+                      <div className="setting-title">{node?.nodeName || tr("LoginScreen748")}</div>
+                      <div className="muted small">{node?.url || tr("SettingsScreen1255")}</div>
                     </div>
                     <span className={node?.registrationMode === "open" ? "node-badge open" : "node-badge"}>
                       {node?.registrationMode === "open"
-                        ? "Открытая регистрация"
+                        ? tr("NodeConnectScreen832")
                         : node?.registrationMode === "closed"
-                          ? "Регистрация закрыта"
-                          : "По приглашениям"}
+                          ? tr("NodeConnectScreen833")
+                          : tr("SettingsScreen1188")}
                     </span>
                   </div>
                   <div className="node-fingerprint-row">
-                    <span className="muted small">Отпечаток ключа</span>
+                    <span className="muted small">{tr("NodeConnectScreen835")}</span>
                     <span className="node-fingerprint">{node?.fingerprint || "—"}</span>
                   </div>
                   <p className="muted small">
-                    Ключ узла проверяется при каждом подключении. Смена ключа потребует подтверждения, а вход
-                    на другой узел завершит текущую сессию.
+                    {tr("SettingsScreen1256")}
                   </p>
                   <div className="node-connect-actions">
                     <button type="button" className="ghost" onClick={onChangeNode}>
-                      Сменить узел
+                      {tr("LoginScreen752")}
                     </button>
                   </div>
                   <NodePackSummary
@@ -2597,30 +2591,30 @@ export default function SettingsScreen({
                   <div className="card">
                     <div className="settings-row">
                       <div>
-                        <div className="setting-title">Тема оформления</div>
+                        <div className="setting-title">{tr("SettingsScreen1257")}</div>
                       </div>
-                      <div className="segmented" role="group" aria-label="Тема">
+                      <div className="segmented" role="group" aria-label={tr("SettingsScreen1258")}>
                         <button
                           type="button"
                           className={theme === "dark" ? "active" : ""}
                           onClick={() => onTheme("dark")}
                         >
-                          <Icon name="moon" size={14} /> Тёмная
+                          <Icon name="moon" size={14} /> {tr("SettingsScreen1243")}
                         </button>
                         <button
                           type="button"
                           className={theme === "light" ? "active" : ""}
                           onClick={() => onTheme("light")}
                         >
-                          <Icon name="sun" size={14} /> Светлая
+                          <Icon name="sun" size={14} /> {tr("SettingsScreen1244")}
                         </button>
                       </div>
                     </div>
 
                     <div className="settings-row">
                       <div>
-                        <div className="setting-title">Звук уведомлений</div>
-                        <div className="muted small">Мягкий сигнал для входящих в неактивном чате.</div>
+                        <div className="setting-title">{tr("SettingsScreen1259")}</div>
+                        <div className="muted small">{tr("SettingsScreen1260")}</div>
                       </div>
                       <button
                         type="button"
@@ -2640,10 +2634,9 @@ export default function SettingsScreen({
 
                     <div className="settings-row">
                       <div>
-                        <div className="setting-title">Текст в уведомлениях</div>
+                        <div className="setting-title">{tr("SettingsScreen1261")}</div>
                         <div className="muted small">
-                          По умолчанию на компьютере видно имя чата и текст сообщения; на телефоне — только
-                          «Новое сообщение». Выключите, чтобы скрыть текст.
+                          {tr("SettingsScreen1262")}
                         </div>
                       </div>
                       <button
@@ -2660,17 +2653,17 @@ export default function SettingsScreen({
                     {platform === "web" && (
                       <div className="settings-row">
                         <div>
-                          <div className="setting-title">Push-уведомления в браузере</div>
+                          <div className="setting-title">{tr("SettingsScreen1263")}</div>
                           <div className="muted small">
                             {webPush?.status === "subscribed"
-                              ? "Приходят, даже когда вкладка закрыта."
+                              ? tr("SettingsScreen1264")
                               : webPush?.iosNeedsInstall
-                                ? "На iPhone: «Поделиться» → «На экран «Домой»», затем включите здесь."
+                                ? tr("SettingsScreen1265")
                                 : webPush?.status === "denied"
-                                  ? "Уведомления запрещены в настройках браузера."
+                                  ? tr("SettingsScreen1266")
                                   : webPush?.status === "unsupported"
-                                    ? "Браузер не поддерживает push-уведомления."
-                                    : "Сообщения и звонки, когда приложение закрыто."}
+                                    ? tr("SettingsScreen1267")
+                                    : tr("SettingsScreen1268")}
                           </div>
                         </div>
                         <button
@@ -2686,7 +2679,7 @@ export default function SettingsScreen({
                           }
                           onClick={() => void toggleWebPush()}
                         >
-                          {webPushBusy ? "…" : webPush?.status === "subscribed" ? "Отключить" : "Включить"}
+                          {webPushBusy ? "…" : webPush?.status === "subscribed" ? tr("BridgeSettings152") : tr("SecuritySettings1031")}
                         </button>
                       </div>
                     )}
@@ -2696,23 +2689,23 @@ export default function SettingsScreen({
                     {platform === "web" && webPushDiag && (
                       <div className="settings-row">
                         <div className="muted small">
-                          Разрешение:{" "}
+                          {tr("SettingsScreen1269")}{" "}
                           {webPushDiag.permission === "granted"
-                            ? "выдано"
+                            ? tr("SettingsScreen1270")
                             : webPushDiag.permission === "denied"
-                              ? "запрещено"
-                              : "не выдано"}
+                              ? tr("SettingsScreen1271")
+                              : tr("SettingsScreen1272")}
                           {" · "}
-                          Подписка: {webPushDiag.subscribed ? "есть" : "нет"}
+                          {tr("SettingsScreen1273")} {webPushDiag.subscribed ? tr("SettingsScreen1274") : tr("SettingsScreen1275")}
                           {" · "}
-                          Сервер:{" "}
+                          {tr("SettingsScreen1276")}{" "}
                           {webPushDiag.serverEnabled === null
-                            ? "нет ответа"
+                            ? tr("SettingsScreen1277")
                             : webPushDiag.serverEnabled
-                              ? "push включён"
-                              : "push не настроен"}
+                              ? tr("SettingsScreen1278")
+                              : tr("SettingsScreen1279")}
                           {" · "}
-                          {webPushDiag.standalone ? "установленное приложение" : "вкладка браузера"}
+                          {webPushDiag.standalone ? tr("SettingsScreen1280") : tr("SettingsScreen1281")}
                         </div>
                       </div>
                     )}
@@ -2720,14 +2713,14 @@ export default function SettingsScreen({
                     {(platform === "web" || platform === "android") && (
                       <div className="settings-row">
                         <div className="muted small">
-                          {testInfo || "Проверка уведомлений на этом устройстве"}
+                          {testInfo || tr("SettingsScreen1282")}
                         </div>
                         <button
                           type="button"
                           className="ghost small-btn"
                           onClick={() => void sendTestNotification()}
                         >
-                          Отправить тестовое уведомление
+                          {tr("SettingsScreen1283")}
                         </button>
                       </div>
                     )}
@@ -2743,10 +2736,9 @@ export default function SettingsScreen({
                 <div className="card">
                   <div className="settings-row">
                     <div>
-                      <div className="setting-title">Всплывающие уведомления в углу экрана</div>
+                      <div className="setting-title">{tr("SettingsScreen1284")}</div>
                       <div className="muted small">
-                        Карточки в правом нижнем углу поверх других окон: клик открывает диалог, крестик —
-                        только закрывает карточку.
+                        {tr("SettingsScreen1285")}
                       </div>
                     </div>
                     <button
@@ -2761,9 +2753,9 @@ export default function SettingsScreen({
                   </div>
                   <div className="settings-row">
                     <div>
-                      <div className="setting-title">Сворачивать в трей при закрытии окна</div>
+                      <div className="setting-title">{tr("SettingsScreen1286")}</div>
                       <div className="muted small">
-                        Приложение продолжает работать и получать сообщения без окна.
+                        {tr("SettingsScreen1287")}
                       </div>
                     </div>
                     <button
@@ -2785,10 +2777,9 @@ export default function SettingsScreen({
                   </div>
                   <div className="settings-row">
                     <div>
-                      <div className="setting-title">Холодный трей (экономия ОЗУ)</div>
+                      <div className="setting-title">{tr("SettingsScreen1288")}</div>
                       <div className="muted small">
-                        Выгружать интерфейс при закрытии окна, оставляя в фоне только лёгкое ядро для
-                        сообщений и звонков.
+                        {tr("SettingsScreen1289")}
                       </div>
                     </div>
                     <button
@@ -2810,8 +2801,8 @@ export default function SettingsScreen({
                   </div>
                   <div className="settings-row">
                     <div>
-                      <div className="setting-title">Запускать при старте Windows</div>
-                      <div className="muted small">Тихо открывать в трее при включении компьютера.</div>
+                      <div className="setting-title">{tr("SettingsScreen1290")}</div>
+                      <div className="muted small">{tr("SettingsScreen1291")}</div>
                     </div>
                     <button
                       type="button"
@@ -2837,7 +2828,7 @@ export default function SettingsScreen({
                   onCleanup={() => openPage("cleanup")}
                 >
                   <div className="slider-head">
-                    <span>Максимальный объём кэша</span>
+                    <span>{tr("SettingsScreen1292")}</span>
                     <strong>{formatBytes(limits[sliderIndex] ?? limit)}</strong>
                   </div>
                   <input
@@ -2875,7 +2866,7 @@ export default function SettingsScreen({
                     ))}
                   </div>
                   <p className="muted small">
-                    При уменьшении лимита самые старые файлы удаляются сразу. Сообщения остаются с заглушкой.
+                    {tr("SettingsScreen1293")}
                   </p>
                 </StorageSettings>
               )}
@@ -2884,7 +2875,7 @@ export default function SettingsScreen({
                   <PermissionPanel />
                   <IncomingWarning />
                   <AudioSettingsCard />
-                  <p className="muted small">Аудио и видео звонков защищены шифрованием.</p>
+                  <p className="muted small">{tr("SettingsScreen1294")}</p>
                 </>
               )}
               {category === "home" && desktop && (

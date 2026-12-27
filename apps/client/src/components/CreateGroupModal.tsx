@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import type { UserSearchResult } from "../types";
 import Icon from "./Icon";
@@ -60,7 +61,7 @@ export default function CreateGroupModal({
     event.preventDefault();
     const cleanTitle = title.trim();
     if (!cleanTitle) {
-      setError(isChannel ? "Введите название канала" : "Введите название группы");
+      setError(isChannel ? tr("CreateGroupModal385") : tr("CreateGroupModal386"));
       return;
     }
     setSubmitting(true);
@@ -96,7 +97,7 @@ export default function CreateGroupModal({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label={isChannel ? "Создание канала" : "Создание группы"}
+      aria-label={isChannel ? tr("CreateGroupModal387") : tr("CreateGroupModal388")}
       onClick={(event) => {
         if (event.target === event.currentTarget && !submitting) onClose();
       }}
@@ -107,20 +108,20 @@ export default function CreateGroupModal({
             <span className="icon-badge kind-photo">
               <Icon name={isChannel ? "megaphone" : "users"} size={16} />
             </span>
-            <h3>{isChannel ? "Новый канал" : "Новая группа"}</h3>
+            <h3>{isChannel ? tr("CreateGroupModal389") : tr("CreateGroupModal390")}</h3>
           </div>
           <button
             type="button"
             className="icon"
             onClick={onClose}
             disabled={submitting}
-            aria-label="Закрыть"
+            aria-label={tr("CallStartModal216")}
           >
             <Icon name="x" size={18} />
           </button>
         </div>
 
-        <div className="segmented create-kind-toggle" role="tablist" aria-label="Тип чата">
+        <div className="segmented create-kind-toggle" role="tablist" aria-label={tr("CreateGroupModal391")}>
           <button
             type="button"
             role="tab"
@@ -130,7 +131,7 @@ export default function CreateGroupModal({
             disabled={submitting}
           >
             <Icon name="users" size={16} />
-            <span>Обычная группа</span>
+            <span>{tr("CreateGroupModal392")}</span>
           </button>
           <button
             type="button"
@@ -141,33 +142,33 @@ export default function CreateGroupModal({
             disabled={submitting}
           >
             <Icon name="megaphone" size={16} />
-            <span>Новостной канал</span>
+            <span>{tr("ChatView327")}</span>
           </button>
         </div>
 
         <p className="muted small">
           {isChannel
-            ? "Публиковать посты смогут только администраторы, участники — комментировать."
-            : "Групповые сообщения и медиа защищены для каждого участника отдельно. Можно добавить человека из другого узла — введите его адрес вида имя@узел. Приглашённые увидят группу только после того, как примут приглашение."}
+            ? tr("CreateGroupModal393")
+            : tr("CreateGroupModal394")}
         </p>
 
         <label className="field">
-          <span className="field-label">{isChannel ? "Название канала" : "Название группы"}</span>
+          <span className="field-label">{isChannel ? tr("CreateGroupModal395") : tr("CreateGroupModal396")}</span>
           <input
             autoFocus
             value={title}
             maxLength={64}
-            placeholder={isChannel ? "Например, «Новости проекта»" : "Например, «Проект Этап 4»"}
+            placeholder={isChannel ? tr("CreateGroupModal397") : tr("CreateGroupModal398")}
             onChange={(event) => setTitle(event.target.value)}
           />
         </label>
         <label className="field">
-          <span className="field-label">Описание (необязательно)</span>
+          <span className="field-label">{tr("CreateGroupModal399")}</span>
           <textarea
             value={description}
             maxLength={500}
             rows={2}
-            placeholder={isChannel ? "О чём этот канал?" : "О чём эта группа?"}
+            placeholder={isChannel ? tr("CreateGroupModal400") : tr("CreateGroupModal401")}
             onChange={(event) => setDescription(event.target.value)}
           />
         </label>
@@ -175,16 +176,16 @@ export default function CreateGroupModal({
         {isChannel && (
           <div className="settings-row channel-comments-toggle">
             <div>
-              <div className="setting-title">Разрешить комментарии под постами</div>
+              <div className="setting-title">{tr("CreateGroupModal402")}</div>
               <div className="muted small">
-                Участники смогут обсуждать публикации в отдельной ветке.
+                {tr("CreateGroupModal403")}
               </div>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={commentsEnabled}
-              aria-label="Разрешить комментарии под постами"
+              aria-label={tr("CreateGroupModal402")}
               className={`switch ${commentsEnabled ? "on" : ""}`}
               onClick={() => setCommentsEnabled((value) => !value)}
               disabled={submitting}
@@ -195,20 +196,20 @@ export default function CreateGroupModal({
         )}
 
         <div className="field">
-          <span className="field-label">Пригласить участников</span>
+          <span className="field-label">{tr("CreateGroupModal404")}</span>
           <UserPicker selected={selected} onChange={setSelected} />
         </div>
         {error && <div className="error">{error}</div>}
         <div className="modal-actions">
           <button type="button" onClick={onClose} disabled={submitting}>
-            Отмена
+            {tr("ChatInfoModal289")}
           </button>
           <button type="submit" className="primary" disabled={submitting || busy}>
             {submitting
-              ? "Создаём…"
+              ? tr("CreateGroupModal405")
               : isChannel
-                ? "Создать канал"
-                : "Создать группу"}
+                ? tr("CreateGroupModal406")
+                : tr("CreateGroupModal407")}
           </button>
         </div>
       </form>

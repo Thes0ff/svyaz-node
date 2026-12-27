@@ -1,9 +1,10 @@
+import { russianSource } from './localizedSource.mjs';
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
 
-const read = p => readFileSync(new URL("../src/" + p, import.meta.url), "utf8");
+const read = p => russianSource(readFileSync(new URL("../src/" + p, import.meta.url), "utf8"));
 const app = read("App.tsx");
 const engine = read("web/engine.ts");
 

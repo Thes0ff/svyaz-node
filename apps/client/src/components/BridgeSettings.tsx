@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "../i18n.ts";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import QRCode from "qrcode";
 import { invoke } from "../bridge";
@@ -28,10 +29,12 @@ interface Home {
   bytes: number;
   created_at: number | null;
 }
-const labels: Record<string, string> = {
-  connected: "Подключён", connecting: "Подключение…", disabled: "Отключён",
-  rejected: "Отклонён мостом — попросите добавить ваш Node ID", error: "Ошибка",
-};
+function makelabels(): Record<string, string> { return {
+  connected: tr("BridgeSettings140"), connecting: tr("BridgeSettings141"), disabled: tr("BridgeSettings142"),
+  rejected: tr("BridgeSettings143"), error: tr("BridgeSettings144"),
+}; }
+let labels: Record<string, string> = makelabels();
+subscribeLanguage(() => { labels = makelabels(); });
 function admin<T>(action: string, data?: unknown) {
   return invoke<T>("admin_bridge", { action, data: data ?? null });
 }
@@ -44,7 +47,7 @@ export function BridgeSection({status, children}: {status: string; children: Rea
     }
   }, [status]);
   return <details ref={details}>
-    <summary className="setting-title" style={{cursor: "pointer"}}>Доступ из интернета (для домашнего Wi-Fi не нужно)</summary>
+    <summary className="setting-title" style={{cursor: "pointer"}}>{tr("BridgeSettings145")}</summary>
     {children}
   </details>;
 }
@@ -76,7 +79,7 @@ export function BridgeClient({network, initial, persist, setup}: {
     try {
       if (!setup) {
         if (persist && (await admin<Network>("network")).node_id !== network.node_id) {
-          throw new Error("Войдите администратором именно на этом ПК-узле.");
+          throw new Error(tr("BridgeSettings146"));
         }
         if (create) {
           const result = await invoke<InviteCodeInfo>("create_invite", {maxUses: 1, ttlHours: 24, label: null});
@@ -92,24 +95,24 @@ export function BridgeClient({network, initial, persist, setup}: {
   }
 
   return <div className="local-server-form">
-    <strong>Узел-мост (доступ с мобильного без белого IP)</strong>
+    <strong>{tr("BridgeSettings147")}</strong>
     <div className="settings-row">
       <code style={{overflowWrap: "anywhere"}}>{network.node_id}</code>
-      <button type="button" onClick={() => void navigator.clipboard.writeText(network.node_id).catch(() => setError("Скопируйте Node ID вручную"))}>Скопировать</button>
+      <button type="button" onClick={() => void navigator.clipboard.writeText(network.node_id).catch(() => setError(tr("BridgeSettings148")))}>{tr("BridgeSettings149")}</button>
     </div>
-    <label className="field">Адрес доверенного моста
+    <label className="field">{tr("BridgeSettings150")}
       <input type="url" placeholder="https://…" value={url} onChange={e => { setUrl(e.target.value); setError(""); }} />
     </label>
     {url && !input.ok && <div className="login-error">{input.error}</div>}
     <div className="settings-row">
-      <button type="button" disabled={busy || !input.ok} onClick={() => input.value && void run(input.value)}>Подключить</button>
-      {(initial || network.bridge_status !== "disabled") && <button type="button" disabled={busy} onClick={() => void run(null)}>Отключить</button>}
+      <button type="button" disabled={busy || !input.ok} onClick={() => input.value && void run(input.value)}>{tr("BridgeSettings151")}</button>
+      {(initial || network.bridge_status !== "disabled") && <button type="button" disabled={busy} onClick={() => void run(null)}>{tr("BridgeSettings152")}</button>}
     </div>
     <div role="status">{labels[network.bridge_status]}{network.bridge_status === "error" && network.bridge_error && `: ${errorMessage(network.bridge_error)}`}</div>
     {link && <>
       <code style={{overflowWrap: "anywhere"}}>{link}</code>
-      {qr && <div className="local-qr"><img src={qr} alt="QR подключения через мост" width={200} height={200} /></div>}
-      {!setup && !invite && <button type="button" disabled={busy} onClick={() => void run(null, true)}>Создать приглашение на 24 часа</button>}
+      {qr && <div className="local-qr"><img src={qr} alt={tr("BridgeSettings153")} width={200} height={200} /></div>}
+      {!setup && !invite && <button type="button" disabled={busy} onClick={() => void run(null, true)}>{tr("BridgeSettings154")}</button>}
     </>}
     {error && <div role="alert">{error}</div>}
   </div>;
@@ -153,22 +156,22 @@ export default function BridgeSettings({ connect }: { connect: boolean }) {
   return <>
     <div className="card">
       <div className="settings-row">
-        <strong>Узел-мост (помощь домашним узлам)</strong>
-        <button type="button" aria-label="Включить мост" role="switch" className={`switch ${settings?.bridge_enabled ? "on" : ""}`} aria-checked={!!settings?.bridge_enabled}
+        <strong>{tr("BridgeSettings155")}</strong>
+        <button type="button" aria-label={tr("BridgeSettings156")} role="switch" className={`switch ${settings?.bridge_enabled ? "on" : ""}`} aria-checked={!!settings?.bridge_enabled}
           disabled={busy || !settings} onClick={() => void change("update", {bridge_enabled: !settings?.bridge_enabled})}><span className="switch-knob" /></button>
       </div>
       {settings && <fieldset className="local-server-form" disabled={busy}>
-        <select aria-label="Режим моста" value={settings.bridge_mode} onChange={e => void change("update", {bridge_mode: e.target.value})}>
-          <option value="allowlist">Только разрешённые узлы</option><option value="open">Открытый</option>
+        <select aria-label={tr("BridgeSettings157")} value={settings.bridge_mode} onChange={e => void change("update", {bridge_mode: e.target.value})}>
+          <option value="allowlist">{tr("BridgeSettings158")}</option><option value="open">{tr("BridgeSettings159")}</option>
         </select>
         <label className="field">Node ID<input value={id} onChange={e => setId(e.target.value)} /></label>
-        <label className="field">Заметка<input value={label} onChange={e => setLabel(e.target.value)} placeholder="Домашний ПК Андрея" /></label>
-        <button type="button" disabled={!id.trim()} onClick={() => void change("add", {node_id: id.trim(), label})}>Добавить узел</button>
+        <label className="field">{tr("BridgeSettings160")}<input value={label} onChange={e => setLabel(e.target.value)} placeholder={tr("BridgeSettings161")} /></label>
+        <button type="button" disabled={!id.trim()} onClick={() => void change("add", {node_id: id.trim(), label})}>{tr("BridgeSettings162")}</button>
         {nodes.map(row => <div className="settings-row" key={row.node_id}>
-          <div style={{overflowWrap: "anywhere"}}>{row.label} · {row.status === "online" ? "Онлайн" : "Офлайн"}
-            <div className="muted small">{row.node_id} · запросов: {row.requests} · {row.bytes} Б</div>
+          <div style={{overflowWrap: "anywhere"}}>{row.label} · {row.status === "online" ? tr("BridgeSettings163") : tr("BridgeSettings164")}
+            <div className="muted small">{row.node_id} {tr("BridgeSettings165")} {row.requests} · {row.bytes} {tr("BridgeSettings166")}</div>
           </div>
-          {row.created_at && <button type="button" onClick={() => void change("remove", {node_id: row.node_id})}>Удалить</button>}
+          {row.created_at && <button type="button" onClick={() => void change("remove", {node_id: row.node_id})}>{tr("BridgeSettings167")}</button>}
         </div>)}
       </fieldset>}
       {error && <div role="alert">{error}</div>}

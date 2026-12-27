@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 export function apiBase(page: Window, bridge: string, development: boolean): string {
   const { origin, search } = page.location;
   if (bridge || !development) return origin + bridge;
@@ -9,7 +10,7 @@ export function apiBase(page: Window, bridge: string, development: boolean): str
 }
 
 export function historyName(url: string, key: string, userId: string): string {
-  if (!url || !key || !userId) throw new Error("Не подтверждены узел и аккаунт");
+  if (!url || !key || !userId) throw new Error(tr("sessionScope1973"));
   return "svyaz-node-history:" + JSON.stringify([url, key, userId]);
 }
 

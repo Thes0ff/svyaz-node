@@ -1,3 +1,5 @@
+import { locale } from "../i18n.ts";
+import { t as tr, subscribeLanguage } from "../i18n.ts";
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "../bridge";
 import QRCode from "qrcode";
@@ -23,7 +25,7 @@ import Icon from "./Icon";
 
 function formatDate(ms: number | null | undefined): string {
   if (!ms) return "—";
-  return new Date(ms).toLocaleString("ru-RU", {
+  return new Date(ms).toLocaleString(locale(), {
     day: "2-digit",
     month: "2-digit",
     year: "numeric",
@@ -64,7 +66,7 @@ function PasswordPrompt({
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (!password) {
-      setError("Введите текущий пароль");
+      setError(tr("SecuritySettings922"));
       return;
     }
     setBusy(true);
@@ -97,7 +99,7 @@ function PasswordPrompt({
         </div>
         <p className="muted small">{description}</p>
         <label className="field">
-          <span className="muted small">Текущий пароль</span>
+          <span className="muted small">{tr("SecuritySettings923")}</span>
           <input
             autoFocus
             type="password"
@@ -109,14 +111,14 @@ function PasswordPrompt({
         {error && <div className="login-error">{error}</div>}
         <div className="modal-actions">
           <button type="button" onClick={onClose} disabled={busy}>
-            Отмена
+            {tr("ChatInfoModal289")}
           </button>
           <button
             type="submit"
             className={danger ? "danger" : "primary"}
             disabled={busy}
           >
-            {busy ? "Проверяем…" : submitLabel}
+            {busy ? tr("CallOverlay193") : submitLabel}
           </button>
         </div>
       </form>
@@ -143,8 +145,7 @@ function BackupCodesModal({
           <h3>{title}</h3>
         </div>
         <p className="muted small">
-          Каждый код одноразовый. Сохраните их в надёжном месте — больше мы их не покажем.
-          Подойдёт и один код из списка, если телефон с аутентификатором недоступен.
+          {tr("SecuritySettings924")}
         </p>
         <div className="backup-codes mono">
           {codes.map((code) => (
@@ -157,7 +158,7 @@ function BackupCodesModal({
             className="ghost"
             onClick={async () => setCopied(await copyText(codes.join("\n")))}
           >
-            {copied ? "Скопировано" : "Скопировать"}
+            {copied ? tr("CreateServerWizard443") : tr("BridgeSettings149")}
           </button>
         </div>
         <label className="checkbox-row">
@@ -166,11 +167,11 @@ function BackupCodesModal({
             checked={saved}
             onChange={(event) => setSaved(event.target.checked)}
           />
-          <span>Я сохранил резервные коды</span>
+          <span>{tr("SecuritySettings925")}</span>
         </label>
         <div className="modal-actions">
           <button type="button" className="primary" disabled={!saved} onClick={onClose}>
-            Готово
+            {tr("FeedbackModal473")}
           </button>
         </div>
       </div>
@@ -196,7 +197,7 @@ function ModeChangeModal({
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (!password) {
-      setError("Введите текущий пароль");
+      setError(tr("SecuritySettings922"));
       return;
     }
     setBusy(true);
@@ -219,7 +220,7 @@ function ModeChangeModal({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Режим восстановления"
+      aria-label={tr("SecuritySettings926")}
       onClick={(event) => {
         if (event.target === event.currentTarget && !busy) onClose();
       }}
@@ -228,8 +229,8 @@ function ModeChangeModal({
         <div className="modal-head">
           <h3>
             {toStrict
-              ? "Максимальная приватность переписок"
-              : "Вернуть обычный режим"}
+              ? tr("SecuritySettings927")
+              : tr("SecuritySettings928")}
           </h3>
           <button type="button" className="icon" onClick={onClose} disabled={busy}>
             <Icon name="x" size={18} />
@@ -237,19 +238,15 @@ function ModeChangeModal({
         </div>
         {toStrict ? (
           <div className="notice warning">
-            <strong>Сервер удалит копию ключей переписки.</strong>
+            <strong>{tr("SecuritySettings929")}</strong>
             <span>
-              После сброса пароля история откроется только на устройстве, где она уже
-              есть, или после ввода личного ключа восстановления. Администратор сервера
-              помочь не сможет.
+              {tr("SecuritySettings930")}
             </span>
-            <span>Новые сообщения продолжат работать как обычно.</span>
+            <span>{tr("SecuritySettings931")}</span>
           </div>
         ) : (
           <p className="muted small">
-            В обычном режиме (server) устройство снова сможет загрузить резервную копию секрета.
-            Узел может её расшифровать. На новом устройстве восстановление истории зависит от
-            наличия подходящей копии и сохранённых сообщений.
+            {tr("SecuritySettings932")}
           </p>
         )}
         {toStrict && (
@@ -259,11 +256,11 @@ function ModeChangeModal({
               checked={ack}
               onChange={(event) => setAck(event.target.checked)}
             />
-            <span>Я понимаю и принимаю риск</span>
+            <span>{tr("SecuritySettings933")}</span>
           </label>
         )}
         <label className="field">
-          <span className="muted small">Текущий пароль</span>
+          <span className="muted small">{tr("SecuritySettings923")}</span>
           <input
             type="password"
             value={password}
@@ -274,14 +271,14 @@ function ModeChangeModal({
         {error && <div className="login-error">{error}</div>}
         <div className="modal-actions">
           <button type="button" onClick={onClose} disabled={busy}>
-            Отмена
+            {tr("ChatInfoModal289")}
           </button>
           <button type="submit" className="primary" disabled={busy || (toStrict && !ack)}>
             {busy
-              ? "Сохраняем…"
+              ? tr("ChatInfoModal270")
               : toStrict
-                ? "Включить максимальную приватность"
-                : "Вернуть обычный режим"}
+                ? tr("SecuritySettings934")
+                : tr("SecuritySettings928")}
           </button>
         </div>
       </form>
@@ -301,10 +298,10 @@ function downloadTextFile(filename: string, content: string): void {
 }
 
 function migrationStatusLabel(status: string): string {
-  if (status === "confirmed") return "подтверждено";
-  if (status === "queued") return "в очереди на доставку";
-  if (status === "rejected") return "отклонено узлом";
-  if (status === "failed") return "ошибка доставки";
+  if (status === "confirmed") return tr("SecuritySettings935");
+  if (status === "queued") return tr("SecuritySettings936");
+  if (status === "rejected") return tr("SecuritySettings937");
+  if (status === "failed") return tr("SecuritySettings938");
   return status;
 }
 
@@ -345,11 +342,11 @@ function SnapshotExportModal({
     event.preventDefault();
     setError(null);
     if (!secret.trim()) {
-      setError(mode === "password" ? "Введите пароль" : "Введите ключ восстановления");
+      setError(mode === "password" ? tr("App28") : tr("SecuritySettings939"));
       return;
     }
     if (mode === "password" && secret.length < 8) {
-      setError("Пароль должен быть не короче 8 символов");
+      setError(tr("SecuritySettings940"));
       return;
     }
     setBusy(true);
@@ -374,42 +371,40 @@ function SnapshotExportModal({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Экспорт снимка аккаунта"
+      aria-label={tr("SecuritySettings941")}
       onClick={(event) => {
         if (event.target === event.currentTarget && !busy) onClose();
       }}
     >
       <form className="modal" onSubmit={submit}>
         <div className="modal-head">
-          <h3>Сохранить зашифрованный снимок</h3>
+          <h3>{tr("SecuritySettings942")}</h3>
           <button type="button" className="icon" onClick={onClose} disabled={busy}>
             <Icon name="x" size={18} />
           </button>
         </div>
         <p className="muted small">
-          Снимок содержит корневой ключ личности, устройство, принятые контакты с
-          закреплёнными ключами и федеративные группы. Файл зашифрован Argon2id + AEAD
-          и без пароля бесполезен.
+          {tr("SecuritySettings943")}
         </p>
-        <div className="segmented" role="group" aria-label="Способ шифрования">
+        <div className="segmented" role="group" aria-label={tr("SecuritySettings944")}>
           <button
             type="button"
             className={mode === "password" ? "active" : ""}
             onClick={() => setMode("password")}
           >
-            Пароль
+            {tr("LoginScreen759")}
           </button>
           <button
             type="button"
             className={mode === "recovery" ? "active" : ""}
             onClick={() => setMode("recovery")}
           >
-            Ключ восстановления
+            {tr("SecuritySettings945")}
           </button>
         </div>
         <label className="field">
           <span className="muted small">
-            {mode === "password" ? "Пароль шифрования (минимум 8 символов)" : "Личный ключ восстановления"}
+            {mode === "password" ? tr("SecuritySettings946") : tr("ForgotPasswordModal492")}
           </span>
           <input
             autoFocus
@@ -423,10 +418,10 @@ function SnapshotExportModal({
         {error && <div className="login-error">{error}</div>}
         <div className="modal-actions">
           <button type="button" onClick={onClose} disabled={busy}>
-            Отмена
+            {tr("ChatInfoModal289")}
           </button>
           <button type="submit" className="primary" disabled={busy}>
-            {busy ? "Шифруем…" : "Скачать снимок"}
+            {busy ? tr("SecuritySettings947") : tr("SecuritySettings948")}
           </button>
         </div>
       </form>
@@ -465,11 +460,11 @@ function SnapshotImportModal({
     event.preventDefault();
     setError(null);
     if (!fileText.trim()) {
-      setError("Выберите файл снимка");
+      setError(tr("SecuritySettings949"));
       return;
     }
     if (!secret.trim()) {
-      setError(mode === "password" ? "Введите пароль" : "Введите ключ восстановления");
+      setError(mode === "password" ? tr("App28") : tr("SecuritySettings939"));
       return;
     }
     setBusy(true);
@@ -497,24 +492,23 @@ function SnapshotImportModal({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Импорт снимка аккаунта"
+      aria-label={tr("SecuritySettings950")}
       onClick={(event) => {
         if (event.target === event.currentTarget && !busy) onClose();
       }}
     >
       <form className="modal" onSubmit={submit}>
         <div className="modal-head">
-          <h3>Импортировать снимок</h3>
+          <h3>{tr("SecuritySettings951")}</h3>
           <button type="button" className="icon" onClick={onClose} disabled={busy}>
             <Icon name="x" size={18} />
           </button>
         </div>
         <p className="muted small">
-          Корневой ключ личности, устройство, контакты и подсказки узлов из снимка
-          восстановятся на этом устройстве.
+          {tr("SecuritySettings952")}
         </p>
         <label className="field">
-          <span className="muted small">Файл снимка</span>
+          <span className="muted small">{tr("SecuritySettings953")}</span>
           <input
             type="file"
             accept=".json,.svyazsnapshot,application/json"
@@ -522,25 +516,25 @@ function SnapshotImportModal({
           />
           {fileName && <span className="muted small">{fileName}</span>}
         </label>
-        <div className="segmented" role="group" aria-label="Способ расшифровки">
+        <div className="segmented" role="group" aria-label={tr("SecuritySettings954")}>
           <button
             type="button"
             className={mode === "password" ? "active" : ""}
             onClick={() => setMode("password")}
           >
-            Пароль
+            {tr("LoginScreen759")}
           </button>
           <button
             type="button"
             className={mode === "recovery" ? "active" : ""}
             onClick={() => setMode("recovery")}
           >
-            Ключ восстановления
+            {tr("SecuritySettings945")}
           </button>
         </div>
         <label className="field">
           <span className="muted small">
-            {mode === "password" ? "Пароль шифрования" : "Личный ключ восстановления"}
+            {mode === "password" ? tr("SecuritySettings955") : tr("ForgotPasswordModal492")}
           </span>
           <input
             type={mode === "password" ? "password" : "text"}
@@ -552,10 +546,10 @@ function SnapshotImportModal({
         {error && <div className="login-error">{error}</div>}
         <div className="modal-actions">
           <button type="button" onClick={onClose} disabled={busy}>
-            Отмена
+            {tr("ChatInfoModal289")}
           </button>
           <button type="submit" className="primary" disabled={busy}>
-            {busy ? "Расшифровываем…" : "Импортировать"}
+            {busy ? tr("SecuritySettings956") : tr("SecuritySettings957")}
           </button>
         </div>
       </form>
@@ -565,13 +559,15 @@ function SnapshotImportModal({
 
 type MigrationStep = "export" | "old_notify" | "switch" | "import" | "new_notify";
 
-const MIGRATION_STEPS: { id: MigrationStep; title: string }[] = [
-  { id: "export", title: "Снимок" },
-  { id: "old_notify", title: "Старый узел" },
-  { id: "switch", title: "Новый узел" },
-  { id: "import", title: "Импорт" },
-  { id: "new_notify", title: "Подтверждение" },
-];
+function makeMIGRATION_STEPS(): { id: MigrationStep; title: string }[] { return [
+  { id: "export", title: tr("PhotoCameraModal897") },
+  { id: "old_notify", title: tr("SecuritySettings958") },
+  { id: "switch", title: tr("SecuritySettings959") },
+  { id: "import", title: tr("SecuritySettings960") },
+  { id: "new_notify", title: tr("SecuritySettings961") },
+]; }
+let MIGRATION_STEPS: { id: MigrationStep; title: string }[] = makeMIGRATION_STEPS();
+subscribeLanguage(() => { MIGRATION_STEPS = makeMIGRATION_STEPS(); });
 
 function MigrationWizardModal({
   onChangeNode,
@@ -611,7 +607,7 @@ function MigrationWizardModal({
 
   async function resolveNode(address: string) {
     const url = parseNodeAddress(address.trim());
-    if (!url) throw new Error("Не удалось разобрать адрес узла (нужен https://…)");
+    if (!url) throw new Error(tr("SecuritySettings962"));
     // The PWA CSP only allows same-origin fetches, so the node info is fetched
     // through our authenticated server proxy and verified locally here.
     const raw = await invoke<unknown>("probe_migration_node", { url });
@@ -652,7 +648,7 @@ function MigrationWizardModal({
         setOldFingerprint(resolved.info.fingerprint);
       }
       const username = oldUsername.trim();
-      if (!username) throw new Error("Укажите никнейм на новом узле");
+      if (!username) throw new Error(tr("SecuritySettings963"));
       const cert = await invoke<MigrationCert>("issue_migration_cert", {
         newUsername: username,
         newNodeId: nodeId,
@@ -661,7 +657,7 @@ function MigrationWizardModal({
       const result = await invoke<MigrateOutResponse>("account_migrate_out", { cert });
       setOldStatuses(result.notified_nodes);
       setOldDone(true);
-      onNotice("Старый узел подписал и разослал сертификат переезда");
+      onNotice(tr("SecuritySettings964"));
     } catch (err) {
       setOldError(errorMessage(err));
     } finally {
@@ -699,7 +695,7 @@ function MigrationWizardModal({
         setNewFingerprint(info.fingerprint);
       }
       const username = newUsername.trim();
-      if (!username) throw new Error("Укажите никнейм на новом узле");
+      if (!username) throw new Error(tr("SecuritySettings963"));
       const cert = await invoke<MigrationCert>("issue_migration_cert", {
         newUsername: username,
         newNodeId: nodeId,
@@ -712,7 +708,7 @@ function MigrationWizardModal({
       });
       setNewStatuses(result.notified_nodes);
       setNewDone(true);
-      onNotice("Новый узел подтвердил переезд и уведомил пиров");
+      onNotice(tr("SecuritySettings965"));
     } catch (err) {
       setNewError(errorMessage(err));
     } finally {
@@ -728,19 +724,19 @@ function MigrationWizardModal({
         className="modal-backdrop"
         role="dialog"
         aria-modal="true"
-        aria-label="Переезд на другой узел"
+        aria-label={tr("SecuritySettings966")}
         onClick={(event) => {
           if (event.target === event.currentTarget) onClose();
         }}
       >
         <div className="modal migration-wizard">
           <div className="modal-head">
-            <h3>Переезд на другой узел</h3>
+            <h3>{tr("SecuritySettings966")}</h3>
             <button type="button" className="icon" onClick={onClose}>
               <Icon name="x" size={18} />
             </button>
           </div>
-          <div className="migration-steps" role="tablist" aria-label="Шаги переезда">
+          <div className="migration-steps" role="tablist" aria-label={tr("SecuritySettings967")}>
             {MIGRATION_STEPS.map((item, index) => (
               <button
                 key={item.id}
@@ -762,8 +758,7 @@ function MigrationWizardModal({
           {step === "export" && (
             <div className="migration-pane">
               <p className="muted small">
-                Сначала сохраните зашифрованный снимок аккаунта. Он перенесёт корневой
-                ключ личности, устройство, контакты и группы на новый узел.
+                {tr("SecuritySettings968")}
               </p>
               <div className="modal-actions">
                 <button
@@ -771,12 +766,12 @@ function MigrationWizardModal({
                   className="primary"
                   onClick={() => setShowExport(true)}
                 >
-                  {snapshotSaved ? "Сохранить ещё раз" : "Сохранить паролем или ключом"}
+                  {snapshotSaved ? tr("SecuritySettings969") : tr("SecuritySettings970")}
                 </button>
               </div>
               {snapshotSaved && (
                 <div className="security-status-row">
-                  <span className="security-badge on">Снимок сохранён</span>
+                  <span className="security-badge on">{tr("SecuritySettings971")}</span>
                 </div>
               )}
               <div className="modal-actions">
@@ -786,7 +781,7 @@ function MigrationWizardModal({
                   disabled={!snapshotSaved}
                   onClick={() => setStep("old_notify")}
                 >
-                  Далее
+                  {tr("PermissionPanel885")}
                 </button>
               </div>
             </div>
@@ -795,12 +790,10 @@ function MigrationWizardModal({
           {step === "old_notify" && (
             <div className="migration-pane">
               <p className="muted small">
-                Пока старый узел доступен, подпишите сертификат переезда и отправьте его
-                старому узлу — он уведомит пиров. Если старый узел уже недоступен
-                (аварийное восстановление), этот шаг можно пропустить.
+                {tr("SecuritySettings972")}
               </p>
               <label className="field">
-                <span className="muted small">Никнейм на новом узле</span>
+                <span className="muted small">{tr("SecuritySettings973")}</span>
                 <input
                   value={oldUsername}
                   onChange={(event) => setOldUsername(event.target.value)}
@@ -809,7 +802,7 @@ function MigrationWizardModal({
                 />
               </label>
               <label className="field">
-                <span className="muted small">Адрес нового узла</span>
+                <span className="muted small">{tr("SecuritySettings974")}</span>
                 <input
                   value={oldAddress}
                   onChange={(event) => {
@@ -829,12 +822,12 @@ function MigrationWizardModal({
                   disabled={oldChecking || oldBusy}
                   onClick={() => void checkOldNode()}
                 >
-                  {oldChecking ? "Проверяем…" : "Проверить подпись узла"}
+                  {oldChecking ? tr("CallOverlay193") : tr("SecuritySettings975")}
                 </button>
               </div>
               {oldNodeId && (
                 <div className="node-fingerprint-row">
-                  <span className="muted small">Узел проверен</span>
+                  <span className="muted small">{tr("SecuritySettings976")}</span>
                   <span className="node-fingerprint">{oldFingerprint}</span>
                 </div>
               )}
@@ -846,7 +839,7 @@ function MigrationWizardModal({
                   disabled={oldBusy}
                   onClick={() => setStep("switch")}
                 >
-                  Пропустить
+                  {tr("SecuritySettings977")}
                 </button>
                 <button
                   type="button"
@@ -854,12 +847,12 @@ function MigrationWizardModal({
                   disabled={oldBusy}
                   onClick={() => void notifyOldNode()}
                 >
-                  {oldBusy ? "Подписываем…" : "Подписать и уведомить"}
+                  {oldBusy ? tr("SecuritySettings978") : tr("SecuritySettings979")}
                 </button>
               </div>
               <div className="modal-actions">
                 <button type="button" className="primary" onClick={() => setStep("switch")}>
-                  Далее
+                  {tr("PermissionPanel885")}
                 </button>
               </div>
             </div>
@@ -868,23 +861,19 @@ function MigrationWizardModal({
           {step === "switch" && (
             <div className="migration-pane">
               <p className="muted small">
-                Подключитесь к новому узлу и при создании аккаунта откройте
-                «Переезжаю с другого узла — импортировать снимок» (или импортируйте
-                снимок до входа). После входа снова откройте этот раздел и перейдите
-                к шагу «Импорт».
+                {tr("SecuritySettings980")}
               </p>
               <div className="notice warning">
                 <span>
-                  Смена узла завершит текущую сессию. Снимок и корневой ключ остаются на
-                  этом устройстве.
+                  {tr("SecuritySettings981")}
                 </span>
               </div>
               <div className="modal-actions">
                 <button type="button" onClick={() => setStep("import")}>
-                  Далее
+                  {tr("PermissionPanel885")}
                 </button>
                 <button type="button" className="primary" onClick={onChangeNode}>
-                  Сменить узел
+                  {tr("LoginScreen752")}
                 </button>
               </div>
             </div>
@@ -893,8 +882,7 @@ function MigrationWizardModal({
           {step === "import" && (
             <div className="migration-pane">
               <p className="muted small">
-                Импортируйте сохранённый снимок на новом узле. Это восстановит сведения о
-                прежнем аккаунте и подсказки узлов для уведомления пиров.
+                {tr("SecuritySettings982")}
               </p>
               <div className="modal-actions">
                 <button
@@ -902,12 +890,12 @@ function MigrationWizardModal({
                   className="primary"
                   onClick={() => setShowImport(true)}
                 >
-                  {snapshotImported ? "Импортировать другой снимок" : "Импортировать снимок"}
+                  {snapshotImported ? tr("SecuritySettings983") : tr("SecuritySettings951")}
                 </button>
               </div>
               {snapshotImported && (
                 <div className="security-status-row">
-                  <span className="security-badge on">Снимок применён</span>
+                  <span className="security-badge on">{tr("SecuritySettings984")}</span>
                 </div>
               )}
               <div className="modal-actions">
@@ -920,7 +908,7 @@ function MigrationWizardModal({
                     void loadCurrentNode();
                   }}
                 >
-                  Далее
+                  {tr("PermissionPanel885")}
                 </button>
               </div>
             </div>
@@ -929,11 +917,10 @@ function MigrationWizardModal({
           {step === "new_notify" && (
             <div className="migration-pane">
               <p className="muted small">
-                Подпишите сертификат переезда корневым ключом личности и подтвердите его на
-                новом узле. Новый узел разошлёт его известным пирам.
+                {tr("SecuritySettings985")}
               </p>
               <label className="field">
-                <span className="muted small">Никнейм на новом узле</span>
+                <span className="muted small">{tr("SecuritySettings973")}</span>
                 <input
                   value={newUsername}
                   onChange={(event) => setNewUsername(event.target.value)}
@@ -941,7 +928,7 @@ function MigrationWizardModal({
                 />
               </label>
               <label className="field">
-                <span className="muted small">Адрес нового узла</span>
+                <span className="muted small">{tr("SecuritySettings974")}</span>
                 <input
                   value={newAddress}
                   readOnly
@@ -950,7 +937,7 @@ function MigrationWizardModal({
               </label>
               {newNodeId && (
                 <div className="node-fingerprint-row">
-                  <span className="muted small">Новый узел</span>
+                  <span className="muted small">{tr("SecuritySettings959")}</span>
                   <span className="node-fingerprint">{newFingerprint || newNodeId}</span>
                 </div>
               )}
@@ -962,7 +949,7 @@ function MigrationWizardModal({
                   disabled={newBusy}
                   onClick={onClose}
                 >
-                  Закрыть
+                  {tr("CallStartModal216")}
                 </button>
                 <button
                   type="button"
@@ -970,7 +957,7 @@ function MigrationWizardModal({
                   disabled={newBusy}
                   onClick={() => void notifyNewNode()}
                 >
-                  {newBusy ? "Подтверждаем…" : "Подписать и подтвердить"}
+                  {newBusy ? tr("SecuritySettings986") : tr("SecuritySettings987")}
                 </button>
               </div>
             </div>
@@ -1035,7 +1022,7 @@ function PortableIdentityCard({ onChangeNode }: { onChangeNode: () => void }) {
     try {
       const next = await invoke<IdentityStatus>("bind_identity");
       setStatus(next);
-      setNotice("Переносимая личность привязана к аккаунту");
+      setNotice(tr("SecuritySettings988"));
     } catch (err) {
       setLoadError(errorMessage(err));
     } finally {
@@ -1049,13 +1036,12 @@ function PortableIdentityCard({ onChangeNode }: { onChangeNode: () => void }) {
   return (
     <>
       <div className="card">
-        <div className="setting-title">Переносимая личность и переезд</div>
+        <div className="setting-title">{tr("SecuritySettings989")}</div>
         <p className="muted small">
-          Постоянный корневой ключ личности остаётся с вами при смене узла. Подписанный
-          им сертификат доказывает собеседникам, что переезд совершили именно вы.
+          {tr("SecuritySettings990")}
         </p>
         <div className="node-fingerprint-row">
-          <span className="muted small">Отпечаток личности</span>
+          <span className="muted small">{tr("SecuritySettings991")}</span>
           <span className="node-fingerprint">
             {root ? `${root.fingerprint} · ${root.identity_id}` : "—"}
           </span>
@@ -1065,32 +1051,31 @@ function PortableIdentityCard({ onChangeNode }: { onChangeNode: () => void }) {
               className="ghost small-btn"
               onClick={async () => setCopied(await copyText(root.fingerprint))}
             >
-              {copied ? "Скопировано" : "Скопировать"}
+              {copied ? tr("CreateServerWizard443") : tr("BridgeSettings149")}
             </button>
           )}
         </div>
         <div className="security-status-row">
-          <span className="muted small">Привязка к аккаунту</span>
+          <span className="muted small">{tr("SecuritySettings992")}</span>
           {boundOther ? (
-            <span className="security-badge off">Другой корневой ключ</span>
+            <span className="security-badge off">{tr("SecuritySettings993")}</span>
           ) : boundKey ? (
-            <span className="security-badge on">Привязана</span>
+            <span className="security-badge on">{tr("SecuritySettings994")}</span>
           ) : status ? (
-            <span className="security-badge off">Не привязана</span>
+            <span className="security-badge off">{tr("SecuritySettings995")}</span>
           ) : (
-            <span className="security-badge off">Нет связи с узлом</span>
+            <span className="security-badge off">{tr("SecuritySettings996")}</span>
           )}
         </div>
         {status && status.migration_seq > 0 && (
           <p className="muted small">
-            Переездов подтверждено: {status.migration_seq}
-            {status.migrated_to ? ` · новый адрес: ${status.migrated_to}` : ""}
+            {tr("SecuritySettings997")} {status.migration_seq}
+            {status.migrated_to ? tr("SecuritySettings998", { v0: status.migrated_to }) : ""}
           </p>
         )}
         {boundOther && (
           <p className="muted small">
-            Аккаунт уже привязан к другому корневому ключу. Импортируйте снимок прежнего
-            аккаунта или войдите под правильным аккаунтом.
+            {tr("SecuritySettings999")}
           </p>
         )}
         {loadError && <div className="login-error">{loadError}</div>}
@@ -1107,21 +1092,21 @@ function PortableIdentityCard({ onChangeNode }: { onChangeNode: () => void }) {
               disabled={bindBusy}
               onClick={() => void bind()}
             >
-              {bindBusy ? "Привязываем…" : "Привязать личность"}
+              {bindBusy ? tr("SecuritySettings1000") : tr("SecuritySettings1001")}
             </button>
           )}
           <button type="button" className="ghost" disabled={boundOther} onClick={() => setExportOpen(true)}>
-            Экспорт снимка
+            {tr("SecuritySettings1002")}
           </button>
           <button type="button" className="ghost" onClick={() => setImportOpen(true)}>
-            Импорт снимка
+            {tr("SecuritySettings1003")}
           </button>
           <button
             type="button"
             className="primary"
             onClick={() => setWizardOpen(true)}
           >
-            Переезд на другой узел
+            {tr("SecuritySettings966")}
           </button>
         </div>
       </div>
@@ -1130,7 +1115,7 @@ function PortableIdentityCard({ onChangeNode }: { onChangeNode: () => void }) {
           onClose={() => setExportOpen(false)}
           onDone={() => {
             setExportOpen(false);
-            setNotice("Зашифрованный снимок сохранён");
+            setNotice(tr("SecuritySettings1004"));
           }}
         />
       )}
@@ -1140,7 +1125,7 @@ function PortableIdentityCard({ onChangeNode }: { onChangeNode: () => void }) {
           onDone={(snapshot) => {
             setImportOpen(false);
             setNotice(
-              `Снимок импортирован: ${snapshot.old_username || "аккаунт"} · ${snapshot.old_node_id || "узел"}`,
+              tr("SecuritySettings1005", { v0: snapshot.old_username || tr("SnapshotImportOption1351"), v1: snapshot.old_node_id || tr("UserPicker1489") }),
             );
             void load();
           }}
@@ -1245,7 +1230,7 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
   async function disableTwoFactor(password: string) {
     await invoke("totp_disable", { currentPassword: password });
     setDisablePrompt(false);
-    setNotice("Двухфакторная защита отключена");
+    setNotice(tr("SecuritySettings1006"));
     await load();
   }
 
@@ -1272,7 +1257,7 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
   async function deleteRecoveryKey(password: string) {
     await invoke("delete_recovery_key", { currentPassword: password });
     setDeleteKeyPrompt(false);
-    setNotice("Ключ восстановления удалён");
+    setNotice(tr("SecuritySettings1007"));
     await load();
   }
 
@@ -1280,16 +1265,15 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
     <>
       {page === "totp" && <div className="card">
         <p className="muted small">
-          Дополнительный код из приложения-аутентификатора при входе. Даже если пароль
-          узнают, без кода войти не получится.
+          {tr("SecuritySettings1008")}
         </p>
         <div className="security-status-row">
           <span className={`security-badge ${totpEnabled ? "on" : "off"}`}>
-            {totpEnabled ? "Включена" : "Выключена"}
+            {totpEnabled ? tr("SecuritySettings1009") : tr("SecuritySettings1010")}
           </span>
           {totpEnabled && (
             <span className="muted small">
-              Резервных кодов осталось: {status?.backup_codes_left ?? 0}
+              {tr("SecuritySettings1011")} {status?.backup_codes_left ?? 0}
             </span>
           )}
         </div>
@@ -1297,15 +1281,15 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
         {totpEnabled ? (
           <div className="modal-actions">
             <button type="button" className="ghost" onClick={() => setRegenPrompt(true)}>
-              Новые резервные коды
+              {tr("SecuritySettings1012")}
             </button>
             <button type="button" className="ghost" onClick={() => setDisablePrompt(true)}>
-              Отключить
+              {tr("BridgeSettings152")}
             </button>
           </div>
         ) : (
           <button type="button" className="primary" onClick={() => setWizard({ step: "password" })}>
-            Включить двухфакторную защиту
+            {tr("SecuritySettings1013")}
           </button>
         )}
       </div>}
@@ -1315,36 +1299,35 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
         {error && <div className="login-error">{error}</div>}
         <p className="muted small">
           {strict
-            ? "Строгий режим (strict): загрузка копии секрета устройства отключена. Для доступа к истории после сброса пароля сохраните личный ключ или устройство с перепиской."
-            : "Обычный режим (server): узел может расшифровать сохранённую копию секрета устройства. После сброса пароля на новом устройстве можно восстановить сообщения, если они сохранились и для них есть подходящие ключи."}
+            ? tr("SecuritySettings1014")
+            : tr("SecuritySettings1015")}
         </p>
 
         <div className="security-status-row">
-          <span className="muted small">Личный ключ восстановления</span>
+          <span className="muted small">{tr("ForgotPasswordModal492")}</span>
           <span className={`security-badge ${hasKey ? "on" : "off"}`}>
-            {hasKey ? "Создан" : "Не создан"}
+            {hasKey ? tr("SecuritySettings1016") : tr("SecuritySettings1017")}
           </span>
         </div>
         {hasKey && (
-          <p className="muted small">Создан: {formatDate(status?.recovery_key_created_at)}</p>
+          <p className="muted small">{tr("SecuritySettings1018")} {formatDate(status?.recovery_key_created_at)}</p>
         )}
         <div className="modal-actions">
           <button type="button" className="ghost" onClick={() => setKeyPrompt(true)}>
-            {hasKey ? "Пересоздать ключ" : "Создать ключ восстановления"}
+            {hasKey ? tr("SecuritySettings1019") : tr("SecuritySettings1020")}
           </button>
           {hasKey && (
             <button type="button" className="ghost" onClick={() => setDeleteKeyPrompt(true)}>
-              Удалить ключ
+              {tr("SecuritySettings1021")}
             </button>
           )}
         </div>
 
         <div className="security-toggle-row">
           <div>
-            <div>Максимальная приватность переписок</div>
+            <div>{tr("SecuritySettings927")}</div>
             <p className="muted small">
-              Сервер удалит копию ключей. Восстановление — только личным ключом или с
-              доверенного устройства.
+              {tr("SecuritySettings1022")}
             </p>
           </div>
           <button
@@ -1363,7 +1346,7 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
         </div>
         {!strict && !hasKey && (
           <p className="muted small">
-            Чтобы включить максимальную приватность, сначала создайте ключ восстановления.
+            {tr("SecuritySettings1023")}
           </p>
         )}
       </div>}
@@ -1378,29 +1361,28 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
 
       {wizard?.step === "password" && (
         <PasswordPrompt
-          title="Включение двухфакторной защиты"
-          description="Подтвердите пароль, чтобы начать настройку. Затем отсканируйте QR-код приложением-аутентификатором."
-          submitLabel="Продолжить"
+          title={tr("SecuritySettings1024")}
+          description={tr("SecuritySettings1025")}
+          submitLabel={tr("ForgotPasswordModal508")}
           onClose={() => setWizard(null)}
           onConfirm={startTwoFactor}
         />
       )}
 
       {wizard?.step === "scan" && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Настройка 2FA">
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={tr("SecuritySettings1026")}>
           <form className="modal" onSubmit={confirmTwoFactor}>
             <div className="modal-head">
-              <h3>Подключите аутентификатор</h3>
+              <h3>{tr("SecuritySettings1027")}</h3>
               <button type="button" className="icon" onClick={() => setWizard(null)}>
                 <Icon name="x" size={18} />
               </button>
             </div>
             <p className="muted small">
-              Отсканируйте QR-код в Google Authenticator, Aegis, Microsoft Authenticator или
-              другом приложении. Если камера недоступна, введите ключ вручную.
+              {tr("SecuritySettings1028")}
             </p>
             <div className="totp-qr">
-              <img src={wizard.qr} alt="QR-код для аутентификатора" />
+              <img src={wizard.qr} alt={tr("SecuritySettings1029")} />
             </div>
             <div className="totp-secret">
               <code className="mono">{wizard.secret}</code>
@@ -1409,11 +1391,11 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
                 className="ghost small-btn"
                 onClick={() => void copyText(wizard.secret)}
               >
-                Скопировать
+                {tr("BridgeSettings149")}
               </button>
             </div>
             <label className="field">
-              <span className="muted small">Код из приложения</span>
+              <span className="muted small">{tr("SecuritySettings1030")}</span>
               <input
                 autoFocus
                 value={wizard.code}
@@ -1429,10 +1411,10 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
             {wizardError && <div className="login-error">{wizardError}</div>}
             <div className="modal-actions">
               <button type="button" onClick={() => setWizard(null)} disabled={wizardBusy}>
-                Отмена
+                {tr("ChatInfoModal289")}
               </button>
               <button type="submit" className="primary" disabled={wizardBusy}>
-                {wizardBusy ? "Проверяем…" : "Включить"}
+                {wizardBusy ? tr("CallOverlay193") : tr("SecuritySettings1031")}
               </button>
             </div>
           </form>
@@ -1441,20 +1423,20 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
 
       {wizard?.step === "codes" && (
         <BackupCodesModal
-          title="Резервные коды"
+          title={tr("SecuritySettings1032")}
           codes={wizard.codes}
           onClose={() => {
             setWizard(null);
-            setNotice("Двухфакторная защита включена");
+            setNotice(tr("SecuritySettings1033"));
           }}
         />
       )}
 
       {disablePrompt && (
         <PasswordPrompt
-          title="Отключение двухфакторной защиты"
-          description="Без второго фактора вход будет защищён только паролем."
-          submitLabel="Отключить"
+          title={tr("SecuritySettings1034")}
+          description={tr("SecuritySettings1035")}
+          submitLabel={tr("BridgeSettings152")}
           danger
           onClose={() => setDisablePrompt(false)}
           onConfirm={disableTwoFactor}
@@ -1463,9 +1445,9 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
 
       {regenPrompt && (
         <PasswordPrompt
-          title="Новые резервные коды"
-          description="Старые резервные коды перестанут работать."
-          submitLabel="Создать коды"
+          title={tr("SecuritySettings1012")}
+          description={tr("SecuritySettings1036")}
+          submitLabel={tr("SecuritySettings1037")}
           onClose={() => setRegenPrompt(false)}
           onConfirm={regenerateCodes}
         />
@@ -1473,7 +1455,7 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
 
       {regenCodes && (
         <BackupCodesModal
-          title="Новые резервные коды"
+          title={tr("SecuritySettings1012")}
           codes={regenCodes}
           onClose={() => setRegenCodes(null)}
         />
@@ -1481,23 +1463,22 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
 
       {keyPrompt && (
         <PasswordPrompt
-          title="Ключ восстановления"
-          description="Ключ создаётся на этом устройстве и показывается один раз. Он позволит вернуть доступ к переписке, даже если пароль будет сброшен."
-          submitLabel="Создать ключ"
+          title={tr("SecuritySettings945")}
+          description={tr("SecuritySettings1038")}
+          submitLabel={tr("SecuritySettings1039")}
           onClose={() => setKeyPrompt(false)}
           onConfirm={createRecoveryKey}
         />
       )}
 
       {newKey && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Ключ восстановления">
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={tr("SecuritySettings945")}>
           <div className="modal">
             <div className="modal-head">
-              <h3>Сохраните ключ восстановления</h3>
+              <h3>{tr("SecuritySettings1040")}</h3>
             </div>
             <p className="muted small">
-              Запишите ключ на бумаге или в менеджере паролей. Мы не сможем показать его
-              снова, а без него доступ к истории после сброса пароля не вернуть.
+              {tr("SecuritySettings1041")}
             </p>
             <div className="totp-secret">
               <code className="mono">{newKey}</code>
@@ -1506,7 +1487,7 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
                 className="ghost small-btn"
                 onClick={async () => setKeyCopied(await copyText(newKey))}
               >
-                {keyCopied ? "Скопировано" : "Скопировать"}
+                {keyCopied ? tr("CreateServerWizard443") : tr("BridgeSettings149")}
               </button>
             </div>
             <label className="checkbox-row">
@@ -1515,7 +1496,7 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
                 checked={keySaved}
                 onChange={(event) => setKeySaved(event.target.checked)}
               />
-              <span>Я сохранил ключ в надёжном месте</span>
+              <span>{tr("SecuritySettings1042")}</span>
             </label>
             <div className="modal-actions">
               <button
@@ -1524,10 +1505,10 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
                 disabled={!keySaved}
                 onClick={() => {
                   setNewKey(null);
-                  setNotice("Ключ восстановления создан");
+                  setNotice(tr("SecuritySettings1043"));
                 }}
               >
-                Готово
+                {tr("FeedbackModal473")}
               </button>
             </div>
           </div>
@@ -1543,8 +1524,8 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
             setStrictPrompt(null);
             setNotice(
               next.backup_mode === "strict"
-                ? "Включена максимальная приватность переписок"
-                : "Снова включён обычный режим восстановления",
+                ? tr("SecuritySettings1044")
+                : tr("SecuritySettings1045"),
             );
             void load();
           }}
@@ -1553,9 +1534,9 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
 
       {deleteKeyPrompt && (
         <PasswordPrompt
-          title="Удаление ключа восстановления"
-          description="Без ключа восстановление после сброса пароля будет невозможно."
-          submitLabel="Удалить ключ"
+          title={tr("SecuritySettings1046")}
+          description={tr("SecuritySettings1047")}
+          submitLabel={tr("SecuritySettings1021")}
           danger
           onClose={() => setDeleteKeyPrompt(false)}
           onConfirm={deleteRecoveryKey}

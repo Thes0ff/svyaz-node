@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Android screen sharing bridge.
 //
 // The Android WebView has no `getDisplayMedia`, so the native side captures the
@@ -43,7 +44,7 @@ function waitForPort(): Promise<number> {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error("Android не открыл трансляцию экрана"));
+      reject(new Error(tr("androidScreenCapture1743")));
     }, READY_TIMEOUT_MS);
     w.__messegerScreenReady = (port) => {
       if (settled) return;
@@ -55,7 +56,7 @@ function waitForPort(): Promise<number> {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error(message || "не удалось начать трансляцию экрана"));
+      reject(new Error(message || tr("androidScreenCapture1744")));
     };
     w.MessegerScreen?.start();
   });
@@ -65,14 +66,14 @@ export async function startAndroidScreenCapture(
   onStopped?: () => void,
 ): Promise<AndroidScreenSource> {
   const bridge = (window as ScreenBridgeWindow).MessegerScreen;
-  if (!bridge) throw new Error("трансляция экрана недоступна на этом устройстве");
+  if (!bridge) throw new Error(tr("androidScreenCapture1745"));
 
   const port = await waitForPort();
   const canvas = document.createElement("canvas");
   canvas.width = 1280;
   canvas.height = 720;
   const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("canvas 2d недоступен");
+  if (!ctx) throw new Error(tr("androidScreenCapture1746"));
 
   const ws = new WebSocket(`ws://127.0.0.1:${port}`);
   ws.binaryType = "arraybuffer";
@@ -99,14 +100,14 @@ export async function startAndroidScreenCapture(
   };
 
   await new Promise<void>((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error("нет соединения с трансляцией экрана")), 8_000);
+    const timer = window.setTimeout(() => reject(new Error(tr("androidScreenCapture1747"))), 8_000);
     ws.onopen = () => {
       window.clearTimeout(timer);
       resolve();
     };
     ws.onerror = () => {
       window.clearTimeout(timer);
-      reject(new Error("ошибка соединения с трансляцией экрана"));
+      reject(new Error(tr("androidScreenCapture1748")));
     };
   }).catch((err) => {
     cleanup();

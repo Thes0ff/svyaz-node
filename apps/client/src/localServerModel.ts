@@ -1,3 +1,5 @@
+import { locale } from "./i18n.ts";
+import { t as tr, subscribeLanguage } from "./i18n.ts";
 // Pure model of the desktop sidecar panel (stage 1C).
 //
 // Everything here is DOM-free (only pure project-link constants are imported)
@@ -107,26 +109,26 @@ export function startScreenCards(desktop: boolean): StartCard[] {
   return [
     {
       id: "invited",
-      title: "Меня пригласили",
-      text: "Подключитесь к узлу, с которого пришло приглашение, и зарегистрируйтесь по коду.",
+      title: tr("localServerModel1573"),
+      text: tr("localServerModel1574"),
       disabled: false,
       note: null,
     },
     {
       id: "connect",
-      title: "Подключиться к серверу",
-      text: "У меня уже есть узел: введу адрес или вставлю ссылку настройки.",
+      title: tr("localServerModel1575"),
+      text: tr("localServerModel1576"),
       disabled: false,
       note: null,
     },
     {
       id: "create",
-      title: "Создать свой сервер",
+      title: tr("CreateServerWizard408"),
       text: desktop
-        ? "Запустить узел на этом компьютере, развернуть на VPS или заказать настройку под ключ."
-        : "Узел живёт на компьютере или VPS. На телефоне можно подключиться к уже готовому узлу.",
+        ? tr("localServerModel1577")
+        : tr("localServerModel1578"),
       disabled: !desktop,
-      note: desktop ? null : "Запустить узел можно только в приложении для компьютера.",
+      note: desktop ? null : tr("localServerModel1579"),
     },
   ];
 }
@@ -247,6 +249,7 @@ packages:
 ${tokenFile}runcmd:
   - |
     set -eu
+    export SVYAZ_LANG=${locale()}
     work=$(mktemp -d /run/svyaz-install.XXXXXXXX)
     trap 'rm -rf -- "$work"${setupToken ? "; rm -f /run/svyaz-setup-token" : ""}' EXIT
     cd "$work"
@@ -315,10 +318,10 @@ export function isLocalServerUrl(
 /** Human status of the embedded node for the compact login-screen bar. */
 export function localServerStatusLabel(
   status: Pick<LocalServerStatus, "running" | "available" | "last_error">,
-): "работает" | "остановлен" | "ошибка" {
-  if (status.running) return "работает";
-  if (!status.available || status.last_error) return "ошибка";
-  return "остановлен";
+): string {
+  if (status.running) return tr("localServerModel1580");
+  if (!status.available || status.last_error) return tr("LocalServerQuickBar727");
+  return tr("CreateServerWizard423");
 }
 
 type QuickBarStatus = Pick<LocalServerStatus, "config"> &
@@ -389,8 +392,8 @@ export function publicAccessInfo(
     return {
       mode: "upnp",
       url: status.external_url,
-      title: "Доступен из интернета",
-      text: "Роутер открыл порт, узел доступен из других сетей и городов.",
+      title: tr("localServerModel1581"),
+      text: tr("localServerModel1582"),
       tone: "ok",
     };
   }
@@ -398,8 +401,8 @@ export function publicAccessInfo(
     return {
       mode: "bridge",
       url: status.bridge_public_url,
-      title: "Доступен через узел-мост",
-      text: "Публичный адрес моста можно отправить друзьям или открыть с телефона.",
+      title: tr("localServerModel1583"),
+      text: tr("localServerModel1584"),
       tone: "ok",
     };
   }
@@ -409,18 +412,18 @@ export function publicAccessInfo(
     return {
       mode: "configured",
       url,
-      title: "Указан внешний адрес",
-      text: "Узел сообщает этот адрес в ссылках приглашения и настройки.",
+      title: tr("localServerModel1585"),
+      text: tr("localServerModel1586"),
       tone: "ok",
     };
   }
   return {
     mode: "local",
     url: null,
-    title: "Только локальные адреса",
+    title: tr("localServerModel1587"),
     text:
-      "Сейчас узел виден только в этой сети. Чтобы подключаться из другого города, " +
-      "укажите белый IP или адрес VPN, либо подключите узел-мост.",
+      tr("localServerModel1588") +
+      tr("localServerModel1589"),
     tone: "muted",
   };
 }
@@ -441,42 +444,42 @@ export function bridgeStatusInfo(
     case "connected":
       return {
         tone: "ok",
-        title: "Мост подключён",
-        text: "Публичная HTTPS-ссылка готова — её можно открыть с телефона и в браузере.",
+        title: tr("localServerModel1590"),
+        text: tr("localServerModel1591"),
       };
     case "connecting":
       return {
         tone: "muted",
-        title: "Подключение к мосту…",
-        text: "Узел устанавливает исходящее соединение с мостом. Обычно это занимает несколько секунд.",
+        title: tr("localServerModel1592"),
+        text: tr("localServerModel1593"),
       };
     case "rejected":
       return {
         tone: "warn",
-        title: "Мост отклонил подключение",
+        title: tr("localServerModel1594"),
         text:
-          "Проверьте, что Node ID добавлен в список разрешённых узлов на мосту." +
+          tr("localServerModel1595") +
           (error ? ` (${error})` : ""),
       };
     case "error":
       return {
         tone: "warn",
-        title: "Мост временно недоступен",
+        title: tr("localServerModel1596"),
         text:
-          `${error || "Не удалось подключиться к мосту"}. ` +
-          "Узел будет переподключаться автоматически.",
+          `${error || tr("localServerModel1597")}. ` +
+          tr("localServerModel1598"),
       };
     default:
       return configured
         ? {
             tone: "muted",
-            title: "Мост отключён",
-            text: "Сохранённый адрес моста не используется. Включите мост, чтобы получить публичную HTTPS-ссылку.",
+            title: tr("localServerModel1599"),
+            text: tr("localServerModel1600"),
           }
         : {
             tone: "muted",
-            title: "Мост не настроен",
-            text: "Введите HTTPS-адрес узла-моста, чтобы получить публичную ссылку без проброса портов.",
+            title: tr("localServerModel1601"),
+            text: tr("localServerModel1602"),
           };
   }
 }
@@ -500,7 +503,7 @@ export function bridgeUpstreamInputState(
     const localV6 = host === "[::]" || host.startsWith("[::ffff:") || /^\[(fc|fd|fe[89ab])/.test(host);
     if (isLocalOrPrivateHost(host) || isLocalServerUrl(trimmed, localIps) ||
         host.endsWith(".localhost") || localV6) {
-      return { ok: false, value: null, error: "Укажите внешний HTTPS-адрес VPS-моста. Для подключения телефона по домашнему Wi-Fi мост не нужен." };
+      return { ok: false, value: null, error: tr("localServerModel1603") };
     }
     if (!/^https:\/\/[^\s\\/?#@]+\/?$/i.test(trimmed) || !host || parsed.port === "0") {
       throw new Error("invalid");
@@ -510,7 +513,7 @@ export function bridgeUpstreamInputState(
     return {
       ok: false,
       value: null,
-      error: "Укажите HTTPS-адрес моста без пути, например https://bridge.example.com.",
+      error: tr("localServerModel1604"),
     };
   }
 }
@@ -578,12 +581,12 @@ export function vpnNetworkName(url: string): string {
   } catch {
     /* fall through */
   }
-  return "VPN-сеть";
+  return tr("localServerModel1605");
 }
 
 /** Port hint under the manual public address field. */
 export function publicPortHint(port: number): string {
-  return `Для белого IP пробросьте на роутере TCP ${port}, UDP 3578, UDP 3579.`;
+  return tr("localServerModel1606", { v0: port });
 }
 
 export interface PublicUrlInputState {
@@ -613,35 +616,37 @@ export function publicUrlInputState(raw: string): PublicUrlInputState {
     return {
       ok: false,
       value: null,
-      error: "Проверьте адрес. Для публичного узла требуется HTTPS.",
+      error: tr("localServerModel1607"),
     };
   }
 }
 
 export function missingServerMessage(isDevBuild: boolean): { title: string; text: string } {
-  const title = "Встроенный сервер не найден";
+  const title = tr("localServerModel1608");
   if (isDevBuild) {
     return {
       title,
       text:
-        "Обычная сборка «Связи» кладёт svyaz-server рядом с приложением. " +
-        "В сборке из исходников сначала выполните cargo build -p messeger-server в каталоге проекта.",
+        tr("localServerModel1609") +
+        tr("localServerModel1610"),
     };
   }
   return {
     title,
     text:
-      "Компонент сервера отсутствует рядом с приложением — возможно, его заблокировал " +
-      "антивирус или установка завершилась не полностью. Переустановите «Связь» или " +
-      "выберите другой способ запуска.",
+      tr("localServerModel1611") +
+      tr("localServerModel1612") +
+      tr("localServerModel1613"),
   };
 }
 
-const httpsRequired = {
-  title: "Для доступа из интернета требуется HTTPS",
-  text: "Настройте HTTPS или узел-мост. В одной сети Wi-Fi используйте локальный адрес.",
+function makehttpsRequired() { return {
+  title: tr("localServerModel1614"),
+  text: tr("localServerModel1615"),
   tone: "warn",
-} as const;
+} as const; }
+let httpsRequired = makehttpsRequired();
+subscribeLanguage(() => { httpsRequired = makehttpsRequired(); });
 
 /**
  * Honest wording for how the node can be reached. `public_upnp` is the only
@@ -654,32 +659,32 @@ export function reachabilityInfo(
 ): ReachabilityInfo {
   switch (reachability) {
     case "public_bridge":
-      return { title: "Доступен через мост", text: "Можно подключиться из мобильной сети.", tone: "ok" };
+      return { title: tr("localServerModel1616"), text: tr("localServerModel1617"), tone: "ok" };
     case "public_upnp":
       if (externalUrl && !parseNodeAddress(externalUrl)) return httpsRequired;
       return {
-        title: "Доступен из интернета",
+        title: tr("localServerModel1581"),
         text: externalUrl
-          ? `Роутер пробросил порты сам: ${externalUrl}`
-          : "Роутер пробросил порты сам, адрес указан ниже.",
+          ? tr("localServerModel1618", { v0: externalUrl })
+          : tr("localServerModel1619"),
         tone: "ok",
       };
     case "cgnat_or_no_upnp":
       return {
-        title: "Только эта сеть",
+        title: tr("localServerModel1620"),
         text:
-          "Роутер не открыл порт или провайдер использует общий (CGNAT) адрес. " +
-          "Телефон в той же Wi-Fi сети подключится по LAN-адресу, из мобильного " +
-          "интернета — только через свой домен или VPS.",
+          tr("localServerModel1621") +
+          tr("localServerModel1622") +
+          tr("localServerModel1623"),
         tone: "warn",
       };
     default:
       return {
-        title: "Только эта сеть",
+        title: tr("localServerModel1620"),
         text:
-          "Узел доступен устройствам в этой же Wi-Fi сети по LAN-адресу. " +
-          "Для доступа из интернета нужен домен и проброс портов — это делается " +
-          "на роутере или на VPS.",
+          tr("localServerModel1624") +
+          tr("localServerModel1625") +
+          tr("localServerModel1626"),
         tone: "muted",
       };
   }
@@ -687,12 +692,12 @@ export function reachabilityInfo(
 
 /** «2 ч 14 мин», «45 сек». Zero/short values stay short for a live panel. */
 export function formatUptime(seconds: number | null | undefined): string {
-  if (!seconds || seconds < 1) return "меньше минуты";
+  if (!seconds || seconds < 1) return tr("localServerModel1627");
   const total = Math.floor(seconds);
   const days = Math.floor(total / 86_400);
   const hours = Math.floor((total % 86_400) / 3_600);
   const minutes = Math.floor((total % 3_600) / 60);
-  if (days > 0) return hours > 0 ? `${days} д ${hours} ч` : `${days} д`;
-  if (hours > 0) return minutes > 0 ? `${hours} ч ${minutes} мин` : `${hours} ч`;
-  return `${Math.max(1, minutes)} мин`;
+  if (days > 0) return hours > 0 ? tr("localServerModel1628", { v0: days, v1: hours }) : tr("localServerModel1629", { v0: days });
+  if (hours > 0) return minutes > 0 ? tr("localServerModel1630", { v0: hours, v1: minutes }) : tr("localServerModel1631", { v0: hours });
+  return tr("LoginScreen739", { v0: Math.max(1, minutes) });
 }

@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { t as tr } from "../i18n.ts";
 // Thin same-origin HTTP client for the browser build.
 //
 // The relay serves both the PWA and `/api/*`, so no CORS handshake is needed in
@@ -42,7 +43,7 @@ function failureFromBody(status: number, text: string): ApiFailure {
   const uploadFailure = uploadHttpFailure(status);
   if (uploadFailure) return new ApiFailure(status, uploadFailure.code, uploadFailure.message);
   let code = String(status);
-  let message = `Ошибка запроса (HTTP ${status}).`;
+  let message = tr("errorText1514", { v0: status });
   try {
     const body = JSON.parse(text) as { code?: string; message?: string };
     if (body.code) code = body.code;
@@ -193,7 +194,7 @@ export function isApiFailure(value: unknown): value is ApiFailure {
 
 export function resolveBaseUrl(): string {
   const base = parseNodeAddress(apiBase(window, pageBridge, import.meta.env.DEV));
-  if (!base) throw new Error("Для публичного узла требуется HTTPS.");
+  if (!base) throw new Error(tr("GuestCall543"));
   return base;
 }
 
@@ -229,7 +230,7 @@ export class Api {
         url: sanitizeUrl(path),
         online: navigator.onLine,
       });
-      throw new ApiFailure(0, timedOut ? "timeout" : "network", timedOut ? "сервер не отвечает" : "нет соединения с сервером");
+      throw new ApiFailure(0, timedOut ? "timeout" : "network", timedOut ? tr("api1875") : tr("api1876"));
     } finally {
       window.clearTimeout(timer);
     }
@@ -267,7 +268,7 @@ export class Api {
       throw new ApiFailure(
         0,
         timedOut ? "timeout" : "network",
-        timedOut ? "сервер не отвечает" : "нет соединения с сервером",
+        timedOut ? tr("api1875") : tr("api1876"),
       );
     } finally {
       window.clearTimeout(timer);
@@ -305,7 +306,7 @@ export class Api {
       throw new ApiFailure(
         0,
         timedOut ? "timeout" : "network",
-        timedOut ? "сервер не отвечает" : "нет соединения с сервером",
+        timedOut ? tr("api1875") : tr("api1876"),
       );
     } finally {
       window.clearTimeout(timer);
@@ -345,7 +346,7 @@ export class Api {
           try {
             resolve((xhr.responseText ? JSON.parse(xhr.responseText) : undefined) as T);
           } catch {
-            reject(new ApiFailure(xhr.status, "bad_json", "некорректный ответ сервера"));
+            reject(new ApiFailure(xhr.status, "bad_json", tr("api1877")));
           }
           return;
         }
@@ -355,9 +356,9 @@ export class Api {
       };
       xhr.onerror = () => {
         diag.warn("http", "upload network error", { url: sanitizeUrl(path), online: navigator.onLine });
-        reject(new ApiFailure(0, "network", "нет соединения с сервером"));
+        reject(new ApiFailure(0, "network", tr("api1876")));
       };
-      xhr.onabort = () => reject(new ApiFailure(0, "cancelled", "загрузка отменена"));
+      xhr.onabort = () => reject(new ApiFailure(0, "cancelled", tr("App36")));
       xhr.send(form);
     });
     return { promise, abort: () => xhr.abort() };

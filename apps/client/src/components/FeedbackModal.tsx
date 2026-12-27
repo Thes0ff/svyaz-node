@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import { invoke } from "../bridge";
 import { platformLabel } from "../diagnostics";
@@ -5,11 +6,13 @@ import { appVersion, exportDiagLog } from "../logExport";
 import type { FeedbackKind, FeedbackRequest } from "../types";
 import Icon from "./Icon";
 
-const KINDS: { value: FeedbackKind; label: string }[] = [
-  { value: "bug", label: "Ошибка / баг" },
-  { value: "suggestion", label: "Предложение" },
-  { value: "complaint", label: "Жалоба" },
-];
+function makeKINDS(): { value: FeedbackKind; label: string }[] { return [
+  { value: "bug", label: tr("FeedbackModal467") },
+  { value: "suggestion", label: tr("FeedbackModal468") },
+  { value: "complaint", label: tr("FeedbackModal469") },
+]; }
+let KINDS: { value: FeedbackKind; label: string }[] = makeKINDS();
+subscribeLanguage(() => { KINDS = makeKINDS(); });
 
 const MAX_TEXT = 4000;
 
@@ -57,7 +60,7 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
     event.preventDefault();
     const body = text.trim();
     if (!body) {
-      setError("Опишите проблему или предложение");
+      setError(tr("FeedbackModal470"));
       return;
     }
     setBusy(true);
@@ -85,29 +88,29 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Жалобы и предложения"
+      aria-label={tr("FeedbackModal471")}
       onClick={(event) => {
         if (event.target === event.currentTarget && !busy) onClose();
       }}
     >
       <div className="modal feedback-modal">
         <div className="modal-head">
-          <h3>Жалобы и предложения</h3>
-          <button type="button" className="icon" onClick={onClose} disabled={busy} aria-label="Закрыть">
+          <h3>{tr("FeedbackModal471")}</h3>
+          <button type="button" className="icon" onClick={onClose} disabled={busy} aria-label={tr("CallStartModal216")}>
             <Icon name="x" size={18} />
           </button>
         </div>
 
         {sent ? (
           <>
-            <p>Спасибо! Обращение отправлено администратору.</p>
+            <p>{tr("FeedbackModal472")}</p>
             <button type="button" className="primary" onClick={onClose}>
-              Готово
+              {tr("FeedbackModal473")}
             </button>
           </>
         ) : (
           <form onSubmit={submit} className="security-form">
-            <div className="feedback-kinds" role="radiogroup" aria-label="Тип обращения">
+            <div className="feedback-kinds" role="radiogroup" aria-label={tr("FeedbackModal474")}>
               {KINDS.map((item) => (
                 <button
                   key={item.value}
@@ -122,7 +125,7 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
               ))}
             </div>
             <label className="field">
-              <span className="muted small">Описание</span>
+              <span className="muted small">{tr("ChatInfoModal285")}</span>
               <textarea
                 className="feedback-text"
                 value={text}
@@ -130,13 +133,13 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
                 rows={5}
                 onChange={(event) => setText(event.target.value)}
                 placeholder={
-                  kind === "bug" ? "Что произошло и как это повторить?" : "Расскажите подробнее"
+                  kind === "bug" ? tr("FeedbackModal475") : tr("FeedbackModal476")
                 }
                 autoFocus
               />
             </label>
             <label className="field">
-              <span className="muted small">Как с вами связаться (необязательно)</span>
+              <span className="muted small">{tr("FeedbackModal477")}</span>
               <input value={contact} maxLength={200} onChange={(event) => setContact(event.target.value)} />
             </label>
             <label className="check-row">
@@ -148,11 +151,11 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
                   setAttachLogs(event.target.checked);
                 }}
               />
-              <span>Прикрепить технические логи (без переписок и паролей)</span>
+              <span>{tr("FeedbackModal478")}</span>
             </label>
             {error && <p className="error small">{error}</p>}
             <button type="submit" className="primary" disabled={busy}>
-              {busy ? "Отправка…" : "Отправить"}
+              {busy ? tr("FeedbackModal479") : tr("ChannelComments242")}
             </button>
           </form>
         )}

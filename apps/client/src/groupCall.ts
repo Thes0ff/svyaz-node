@@ -1,3 +1,5 @@
+import { locale } from "./i18n.ts";
+import { t as tr } from "./i18n.ts";
 // Group-call rules shared by the React UI and the Node tests.
 //
 // This module is deliberately DOM-free (no `window`, no `RTCPeerConnection`):
@@ -36,22 +38,20 @@ export function groupCallHeaderVisible(
 
 /** «N участников» with correct Russian plural forms. */
 export function participantsWord(count: number): string {
-  const mod100 = Math.abs(count) % 100;
-  const mod10 = Math.abs(count) % 10;
-  if (mod100 >= 11 && mod100 <= 14) return "участников";
-  if (mod10 === 1) return "участник";
-  if (mod10 >= 2 && mod10 <= 4) return "участника";
-  return "участников";
+  const form = new Intl.PluralRules(locale()).select(count);
+  if (form === 'one') return tr("App16");
+  if (form === 'few') return tr("groupCall1546");
+  return tr("CallOverlay186");
 }
 
 /** «Звонок · 3 участника» — the banner text above the message list. */
 export function groupCallBannerText(count: number): string {
-  return `Звонок · ${count} ${participantsWord(count)}`;
+  return tr("groupCall1547", { v0: count, v1: participantsWord(count) });
 }
 
 /** «Вы в звонке · 3» — the collapsed overlay label. */
 export function groupCallCollapsedText(count: number): string {
-  return `Вы в звонке · ${count}`;
+  return tr("groupCall1548", { v0: count });
 }
 
 /**
@@ -157,7 +157,7 @@ export function sortParticipants(
     const mineA = a.user_id === meId ? 0 : 1;
     const mineB = b.user_id === meId ? 0 : 1;
     if (mineA !== mineB) return mineA - mineB;
-    const byName = a.display_name.localeCompare(b.display_name, "ru");
+    const byName = a.display_name.localeCompare(b.display_name, locale());
     if (byName !== 0) return byName;
     return a.peer_id - b.peer_id;
   });
@@ -281,7 +281,7 @@ export function callBlockedReason(
   inOneToOne: boolean,
   inGroup: boolean,
 ): string | null {
-  if (inOneToOne) return "Сначала завершите текущий звонок";
-  if (inGroup) return "Вы уже участвуете в групповом звонке";
+  if (inOneToOne) return tr("groupCall1549");
+  if (inGroup) return tr("groupCall1550");
   return null;
 }

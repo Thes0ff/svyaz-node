@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "../i18n.ts";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { PermissionKind, PermissionsStatus } from "../androidNative";
@@ -20,13 +21,15 @@ import {
 } from "../permissions";
 import { invoke } from "../bridge";
 
-const labels = {
-  granted: "Разрешено ✓",
-  prompt: "Можно запросить",
-  denied: "Нет доступа",
-  permanently_denied: "Запрещено в настройках",
-  unsupported: "Недоступно",
-};
+function makelabels() { return {
+  granted: tr("PermissionPanel872"),
+  prompt: tr("PermissionPanel873"),
+  denied: tr("PermissionPanel874"),
+  permanently_denied: tr("PermissionPanel875"),
+  unsupported: tr("PermissionPanel876"),
+}; }
+let labels = makelabels();
+subscribeLanguage(() => { labels = makelabels(); });
 
 function useAccess() {
   const [status, setStatus] = useState<PermissionsStatus>();
@@ -112,7 +115,7 @@ function AccessRows({
           window.dispatchEvent(new Event("svyaz-node-push-changed"));
         } catch {
           setMessage(
-            "Разрешение получено. Не удалось подключить Web Push. Повторите в разделе «Уведомления».",
+            tr("PermissionPanel877"),
           );
           return;
         }
@@ -125,8 +128,8 @@ function AccessRows({
       }
       setMessage(
         settings
-          ? "Не удалось открыть настройки. Откройте настройки приложения вручную."
-          : "Не удалось получить доступ. Проверьте настройки и повторите попытку.",
+          ? tr("PermissionPanel878")
+          : tr("PermissionPanel879"),
       );
     } finally {
       setBusy(false);
@@ -142,8 +145,8 @@ function AccessRows({
     );
   return (
     <>
-      {failed && <p role="alert">Не удалось проверить разрешения.</p>}
-      {!status && !failed && <p role="status">Проверяем разрешения…</p>}
+      {failed && <p role="alert">{tr("PermissionPanel880")}</p>}
+      {!status && !failed && <p role="status">{tr("PermissionPanel881")}</p>}
       {status && (
         <ul className="perms-list">
           {items.map(({ kind, title, text }) => {
@@ -172,7 +175,7 @@ function AccessRows({
                       disabled={busy}
                       onClick={() => void act(kind, true)}
                     >
-                      Открыть настройки
+                      {tr("PermissionPanel882")}
                     </button>
                   )}
                   {!resolved && !instructions && (
@@ -181,12 +184,12 @@ function AccessRows({
                       disabled={busy}
                       onClick={() => void act(kind, help.action === "settings")}
                     >
-                      {help.action === "settings" ? "Открыть настройки" : "Разрешить"}
+                      {help.action === "settings" ? tr("PermissionPanel882") : tr("PermissionPanel883")}
                     </button>
                   )}
                   {retry && (
                     <button className="ghost small-btn" disabled={busy} onClick={() => void act(kind)}>
-                      Повторить попытку
+                      {tr("PermissionPanel884")}
                     </button>
                   )}
                 </div>
@@ -212,7 +215,7 @@ function AccessRows({
             } else void act(next.kind, help.action === "settings");
           }}
         >
-          {visited.length ? "Далее" : "Настроить по порядку"}: {next.title}
+          {visited.length ? tr("PermissionPanel885") : tr("PermissionPanel886")}: {next.title}
         </button>
       )}
       {((!wizard && !hint) || failed) && (
@@ -220,7 +223,7 @@ function AccessRows({
           className="ghost small-btn"
           onClick={() => window.dispatchEvent(new Event(accessChanged))}
         >
-          Обновить статус
+          {tr("PermissionPanel887")}
         </button>
       )}
     </>
@@ -233,15 +236,15 @@ function Wizard({ close }: { close: () => void }) {
     close();
   };
   return (
-    <Dialog title="Настроим «Связь»" close={() => finish("later")}>
-      <p className="muted small">Выберите нужные разрешения. Их можно изменить позже в настройках.</p>
+    <Dialog title={tr("PermissionPanel888")} close={() => finish("later")}>
+      <p className="muted small">{tr("PermissionPanel889")}</p>
       <AccessRows wizard />
       <div className="perms-actions">
         <button className="primary" onClick={() => finish("done")}>
-          Готово
+          {tr("FeedbackModal473")}
         </button>
         <button className="ghost" onClick={() => finish("later")}>
-          Настроить позже
+          {tr("PermissionPanel890")}
         </button>
       </div>
     </Dialog>
@@ -260,10 +263,9 @@ function AndroidWarning() {
     <>
       {status && incomingLimited(status) && (
         <div className="card small">
-          Когда приложение свёрнуто, входящие звонки могут не отображаться. Проверьте уведомления, показ
-          поверх экрана и ограничения батареи.
+          {tr("PermissionPanel891")}
           <button className="ghost small-btn" onClick={() => setOpen(true)}>
-            Настроить разрешения
+            {tr("PermissionPanel892")}
           </button>
         </div>
       )}
@@ -279,11 +281,11 @@ export function PermissionPanel() {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <h3 className="section-title">Разрешения</h3>
+      <h3 className="section-title">{tr("PermissionPanel893")}</h3>
       <div className="card device-settings-card permission-panel">
         <AccessRows />
         <button className="ghost small-btn" onClick={() => setOpen(true)}>
-          Открыть мастер настройки
+          {tr("PermissionPanel894")}
         </button>
       </div>
       {open && <Wizard close={() => setOpen(false)} />}
@@ -300,10 +302,10 @@ export function PermissionHints() {
   }, []);
   const close = () => setHint(undefined);
   return hint ? (
-    <Dialog title="Проверьте разрешения" close={close}>
+    <Dialog title={tr("PermissionPanel895")} close={close}>
       <AccessRows hint={hint} close={close} />
       <button className="ghost" onClick={close}>
-        Закрыть
+        {tr("CallStartModal216")}
       </button>
     </Dialog>
   ) : null;

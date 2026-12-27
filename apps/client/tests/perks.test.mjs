@@ -72,7 +72,7 @@ function component(name, deps = {}) {
     jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
   }});
   const exports = {};
-  const load = id => deps[id] ?? (id === '../perks' ? require('../src/perks.ts') : require(id));
+  const load = id => deps[id] ?? (id === '../i18n.ts' ? require('../src/i18n.ts') : id === '../perks' ? require('../src/perks.ts') : require(id));
   new Function('exports', 'require', outputText)(exports, load);
   return exports;
 }

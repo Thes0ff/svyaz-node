@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { RtcPeerStats, RtcSnapshot } from "../services/webrtcCall";
 import type { CallTransport } from "../nativeCall";
@@ -81,17 +82,17 @@ function StreamAudio({
 function peerStatus(participant: CallParticipant, peer: CallPeerView | undefined): string {
   switch (participant.state) {
     case "ringing":
-      return "Звоним…";
+      return tr("CallOverlay168");
     case "declined":
-      return "Отклонил";
+      return tr("CallOverlay169");
     case "left":
-      return "Вышел";
+      return tr("CallOverlay170");
     case "joined":
       if (!peer || peer.connection === "connecting" || peer.connection === "new") {
-        return "Подключение…";
+        return tr("BridgeSettings141");
       }
-      if (peer.connection === "failed") return "Связь потеряна";
-      if (peer.connection === "disconnected") return "Переподключение…";
+      if (peer.connection === "failed") return tr("CallOverlay171");
+      if (peer.connection === "disconnected") return tr("CallOverlay172");
       return "";
     default:
       return "";
@@ -213,7 +214,7 @@ export default function CallOverlay({
   const spotlightStream = spotlightIsMe
     ? (localScreenStream ?? localStream)
     : ((spotlightId ? peerMap.get(spotlightId)?.stream : null) ?? null);
-  const spotlightName = spotlightIsMe ? "Вы" : (spotlightParticipant?.username ?? "Участник");
+  const spotlightName = spotlightIsMe ? tr("App26") : (spotlightParticipant?.username ?? tr("CallOverlay173"));
 
   function toggleExpanded() {
     const element = spotlightRef.current;
@@ -230,11 +231,11 @@ export default function CallOverlay({
 
   if (minimized) {
     return (
-      <button className="call-strip" onClick={onExpand} title="Развернуть звонок">
+      <button className="call-strip" onClick={onExpand} title={tr("CallOverlay174")}>
         <span className="call-strip-pulse" />
         <span className="call-strip-title">{title}</span>
         <span className="call-strip-time">{duration}</span>
-        <span className="call-strip-hint">развернуть</span>
+        <span className="call-strip-hint">{tr("CallOverlay175")}</span>
         <span
           className="call-strip-end"
           role="button"
@@ -287,7 +288,7 @@ export default function CallOverlay({
             </span>
           )}
           {micOff && (
-            <span className="call-tile-mute" title="Микрофон выключен">
+            <span className="call-tile-mute" title={tr("CallOverlay176")}>
               <MicOffIcon size={14} />
             </span>
           )}
@@ -315,24 +316,24 @@ export default function CallOverlay({
             {call.kind === "video" && !cameraAvailable ? (
               <VideoOffIcon size={24} />
             ) : (
-              (me?.username ?? "Я").slice(0, 1).toUpperCase()
+              (me?.username ?? tr("CallOverlay177")).slice(0, 1).toUpperCase()
             )}
           </div>
         )}
         <div className="call-tile-bar">
-          <span className="call-tile-name">Вы</span>
+          <span className="call-tile-name">{tr("App26")}</span>
           {screenSharing && (
             <span className="call-tile-screen">
               <ScreenShareIcon size={14} />
             </span>
           )}
           {!audioEnabled && (
-            <span className="call-tile-mute" title="Микрофон выключен">
+            <span className="call-tile-mute" title={tr("CallOverlay176")}>
               <MicOffIcon size={14} />
             </span>
           )}
           {call.kind === "video" && !cameraAvailable && !screenSharing && (
-            <span className="call-tile-status">камера недоступна</span>
+            <span className="call-tile-status">{tr("CallOverlay178")}</span>
           )}
         </div>
       </div>
@@ -353,12 +354,12 @@ export default function CallOverlay({
           </div>
         )}
         <div className="call-spotlight-badge">
-          <ScreenShareIcon size={13} /> Экран · {spotlightName}
+          <ScreenShareIcon size={13} /> {tr("CallOverlay179")} {spotlightName}
         </div>
         <button
           className="call-spotlight-expand"
           onClick={toggleExpanded}
-          title={expanded ? "Свернуть" : "На весь экран"}
+          title={expanded ? tr("CallOverlay180") : tr("CallOverlay181")}
         >
           {expanded ? <Icon name="minimize" size={16} /> : <Icon name="maximize" size={16} />}
         </button>
@@ -390,26 +391,26 @@ export default function CallOverlay({
           <div className="call-title">{title}</div>
           <div className="call-meta">
             <span className="call-secure">
-              <Icon name="lock" size={13} /> Защищённый звонок
+              <Icon name="lock" size={13} /> {tr("CallOverlay182")}
             </span>
             <span className="call-time">{duration}</span>
             <span
               className={`call-engine${transport === "native" ? " native" : ""}`}
               title={
                 transport === "native"
-                  ? "Звук идёт через нативный движок устройства"
-                  : "Звук идёт через WebRTC"
+                  ? tr("CallOverlay183")
+                  : tr("CallOverlay184")
               }
             >
-              {transport === "native" ? "Нативный" : "WebRTC"}
+              {transport === "native" ? tr("CallOverlay185") : "WebRTC"}
             </span>
             {isGroup && (
-              <span className="muted small">{call.participants.length} участников</span>
+              <span className="muted small">{call.participants.length} {tr("CallOverlay186")}</span>
             )}
             {call.peer_node_name ? (
               <span
                 className="muted small federation-mark"
-                title="Узел собеседника в федерации"
+                title={tr("CallOverlay187")}
               >
                 {call.peer_node_name}
               </span>
@@ -419,8 +420,8 @@ export default function CallOverlay({
         <button
           className="icon call-min"
           onClick={onMinimize}
-          title="Свернуть"
-          aria-label="Свернуть"
+          title={tr("CallOverlay180")}
+          aria-label={tr("CallOverlay180")}
         >
           <ChevronDownIcon size={22} />
         </button>
@@ -429,67 +430,67 @@ export default function CallOverlay({
       {devicesOpen && (
         <section className="call-devices">
           <div className="call-devices-row">
-            <label>Микрофон</label>
+            <label>{tr("audioSettings63")}</label>
             <select
               value={audioDeviceId ?? ""}
               onChange={(event) => onSelectAudioDevice(event.target.value || null)}
             >
-              <option value="">По умолчанию</option>
+              <option value="">{tr("CallOverlay188")}</option>
               {inputs.map((device, index) => (
                 <option key={device.deviceId} value={device.deviceId}>
-                  {device.label || `Микрофон ${index + 1}`}
+                  {device.label || tr("CallOverlay189", { v0: index + 1 })}
                 </option>
               ))}
             </select>
           </div>
           <div className="call-devices-row">
-            <label>Камера</label>
+            <label>{tr("CallOverlay190")}</label>
             <select
               value={videoDeviceId ?? ""}
               onChange={(event) => onSelectVideoDevice(event.target.value || null)}
             >
-              <option value="">По умолчанию</option>
+              <option value="">{tr("CallOverlay188")}</option>
               {cameras.map((device, index) => (
                 <option key={device.deviceId} value={device.deviceId}>
-                  {device.label || `Камера ${index + 1}`}
+                  {device.label || tr("CallOverlay191", { v0: index + 1 })}
                 </option>
               ))}
             </select>
           </div>
           <div className="call-devices-row">
-            <label>Динамики</label>
+            <label>{tr("AudioSettingsCard129")}</label>
             <select
               value={speakerDeviceId ?? ""}
               onChange={(event) => onSelectSpeakerDevice(event.target.value || null)}
             >
-              <option value="">По умолчанию</option>
+              <option value="">{tr("CallOverlay188")}</option>
               {outputs.map((device, index) => (
                 <option key={device.deviceId} value={device.deviceId}>
-                  {device.label || `Динамики ${index + 1}`}
+                  {device.label || tr("CallOverlay192", { v0: index + 1 })}
                 </option>
               ))}
             </select>
           </div>
           <div className="call-devices-stats">
             <button className="ghost" onClick={() => void refreshStats()} disabled={statsBusy}>
-              {statsBusy ? "Проверяем…" : "Проверить связь"}
+              {statsBusy ? tr("CallOverlay193") : tr("CallOverlay194")}
             </button>
-            {stats && stats.length === 0 && <span className="muted small">Нет подключённых участников</span>}
+            {stats && stats.length === 0 && <span className="muted small">{tr("CallOverlay195")}</span>}
             {stats?.map((entry) => (
               <span key={entry.userId} className="call-stat">
-                {remotes.find((p) => p.user_id === entry.userId)?.username ?? "Участник"}:
+                {remotes.find((p) => p.user_id === entry.userId)?.username ?? tr("CallOverlay173")}:
                 {" "}
-                {entry.rttMs !== null ? `${entry.rttMs} мс` : "—"} · потери{" "}
+                {entry.rttMs !== null ? tr("CallOverlay196", { v0: entry.rttMs }) : "—"} {tr("CallOverlay197")}{" "}
                 {entry.packetLoss !== null ? `${entry.packetLoss}%` : "—"}
               </span>
             ))}
           </div>
           <div className="call-devices-actions">
             <button className="ghost" onClick={onRestartIce}>
-              Переподключить
+              {tr("CallOverlay198")}
             </button>
             <button className="ghost" onClick={() => setDevicesOpen(false)}>
-              Скрыть
+              {tr("CallOverlay199")}
             </button>
           </div>
         </section>
@@ -516,8 +517,8 @@ export default function CallOverlay({
         <button
           className={`call-ctrl ${audioEnabled ? "" : "off"}`}
           onClick={onToggleMic}
-          title={audioEnabled ? "Выключить микрофон" : "Включить микрофон"}
-          aria-label={audioEnabled ? "Выключить микрофон" : "Включить микрофон"}
+          title={audioEnabled ? tr("CallOverlay200") : tr("CallOverlay201")}
+          aria-label={audioEnabled ? tr("CallOverlay200") : tr("CallOverlay201")}
         >
           {audioEnabled ? <MicIcon size={24} /> : <MicOffIcon size={24} />}
         </button>
@@ -526,8 +527,8 @@ export default function CallOverlay({
             className={`call-ctrl ${videoEnabled && cameraAvailable ? "" : "off"}`}
             onClick={onToggleCamera}
             disabled={!snapshot || screenSharing}
-            title={videoEnabled ? "Выключить камеру" : "Включить камеру"}
-            aria-label={videoEnabled ? "Выключить камеру" : "Включить камеру"}
+            title={videoEnabled ? tr("CallOverlay202") : tr("CallOverlay203")}
+            aria-label={videoEnabled ? tr("CallOverlay202") : tr("CallOverlay203")}
           >
             {videoEnabled && cameraAvailable ? (
               <VideoIcon size={24} />
@@ -540,8 +541,8 @@ export default function CallOverlay({
           <button
             className="call-ctrl"
             onClick={onSwitchCamera}
-            title="Сменить камеру"
-            aria-label="Сменить камеру"
+            title={tr("CallOverlay204")}
+            aria-label={tr("CallOverlay204")}
           >
             <SwitchCameraIcon size={24} />
           </button>
@@ -552,17 +553,17 @@ export default function CallOverlay({
           disabled={transport === "native"}
           title={
             transport === "native"
-              ? "Экран доступен в режиме WebRTC"
+              ? tr("CallOverlay205")
               : screenSharing
-                ? "Остановить трансляцию экрана"
-                : "Показать экран"
+                ? tr("CallOverlay206")
+                : tr("CallOverlay207")
           }
           aria-label={
             transport === "native"
-              ? "Экран доступен в режиме WebRTC"
+              ? tr("CallOverlay205")
               : screenSharing
-                ? "Остановить трансляцию экрана"
-                : "Показать экран"
+                ? tr("CallOverlay206")
+                : tr("CallOverlay207")
           }
         >
           <ScreenShareIcon size={24} />
@@ -570,24 +571,24 @@ export default function CallOverlay({
         <button
           className={`call-ctrl ${devicesOpen ? "active" : ""}`}
           onClick={() => setDevicesOpen((value) => !value)}
-          title="Устройства и диагностика"
-          aria-label="Устройства и диагностика"
+          title={tr("CallOverlay208")}
+          aria-label={tr("CallOverlay208")}
         >
           <SettingsIcon size={22} />
         </button>
         {isGroupAdmin ? (
           <>
             <button className="call-end call-end-primary" onClick={onEndCall}>
-              Завершить для всех
+              {tr("CallOverlay209")}
             </button>
             <button className="call-end call-end-secondary" onClick={onHangup}>
-              Выйти
+              {tr("CallOverlay210")}
             </button>
           </>
         ) : (
           <button className="call-end call-end-primary" onClick={onHangup}>
             <PhoneHangupIcon size={20} />
-            {isGroup ? "Выйти из звонка" : "Завершить звонок"}
+            {isGroup ? tr("CallOverlay211") : tr("CallOverlay212")}
           </button>
         )}
       </footer>

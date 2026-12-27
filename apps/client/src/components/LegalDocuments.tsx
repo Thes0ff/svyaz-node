@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Node legal documents (Terms of Use / Privacy Policy) for the login,
 // connection, guest-call and settings surfaces.
 //
@@ -80,9 +81,9 @@ export function LegalChoices({ legal, checks, onChange }: {
     </label>
   );
   return <div>
-    {legal.has_terms && choice("terms", "Принимаю условия использования")}
-    {legal.has_privacy && choice("privacy", "Подтверждаю ознакомление с политикой конфиденциальности")}
-    {legal.has_processing && choice("processing", "Даю согласие на обработку персональных данных")}
+    {legal.has_terms && choice("terms", tr("LegalDocuments609"))}
+    {legal.has_privacy && choice("privacy", tr("LegalDocuments610"))}
+    {legal.has_processing && choice("processing", tr("LegalDocuments611"))}
   </div>;
 }
 
@@ -133,30 +134,30 @@ export function LegalDocumentsDialog({
   const version = docs?.version ?? summary?.version ?? 0;
 
   return (
-    <div className="modal-backdrop legal-modal" role="dialog" aria-modal="true" aria-label="Правовые документы узла">
+    <div className="modal-backdrop legal-modal" role="dialog" aria-modal="true" aria-label={tr("LegalDocuments612")}>
       <div className="modal legal-modal-card">
         <div className="legal-modal-head">
           <div className="segmented" role="tablist">
             <button type="button" role="tab" aria-selected={tab === "terms"} className={tab === "terms" ? "active" : ""} onClick={() => setTab("terms")}>
-              Условия использования
+              {tr("GuestCall572")}
             </button>
             <button type="button" role="tab" aria-selected={tab === "privacy"} className={tab === "privacy" ? "active" : ""} onClick={() => setTab("privacy")}>
-              Политика конфиденциальности
+              {tr("GuestCall573")}
             </button>
             {summary?.has_processing && <button type="button" role="tab" aria-selected={tab === "processing"}
-              className={tab === "processing" ? "active" : ""} onClick={() => setTab("processing")}>Обработка данных</button>}
+              className={tab === "processing" ? "active" : ""} onClick={() => setTab("processing")}>{tr("LegalDocuments613")}</button>}
           </div>
-          <button type="button" className="ghost" onClick={onClose}>Закрыть</button>
+          <button type="button" className="ghost" onClick={onClose}>{tr("CallStartModal216")}</button>
         </div>
         <div className="legal-modal-meta muted small">
-          Версия документов: {version || "—"}
-          {contact && <> · Контакт: {contact}</>}
+          {tr("LegalDocuments614")} {version || "—"}
+          {contact && <> {tr("LegalDocuments615")} {contact}</>}
         </div>
-        {error && <div className="login-error">Не удалось загрузить текст документов. Проверьте подключение к узлу.</div>}
-        {!error && !docs && <div className="muted small">Загружаем документы…</div>}
+        {error && <div className="login-error">{tr("LegalDocuments616")}</div>}
+        {!error && !docs && <div className="muted small">{tr("LegalDocuments617")}</div>}
         {!error && docs && (
           ((tab === "terms" && !hasTerms) || (tab === "privacy" && !hasPrivacy))
-            ? <div className="muted small">Оператор узла не опубликовал этот документ.</div>
+            ? <div className="muted small">{tr("LegalDocuments618")}</div>
             : <LegalMarkdown text={body} />
         )}
       </div>
@@ -184,16 +185,16 @@ export function LegalLinks({
     <div className={compact ? "legal-links compact" : "legal-links"}>
       {legal.has_terms && (
         <button type="button" className="legal-link" onClick={() => setOpen("terms")}>
-          Условия использования
+          {tr("GuestCall572")}
         </button>
       )}
       {legal.has_privacy && (
         <button type="button" className="legal-link" onClick={() => setOpen("privacy")}>
-          Политика конфиденциальности
+          {tr("GuestCall573")}
         </button>
       )}
-      {legal.has_processing && <button type="button" className="legal-link" onClick={() => setOpen("processing")}>Согласие на обработку данных</button>}
-      {legal.version > 0 && <span className="muted small">ред. {legal.version}</span>}
+      {legal.has_processing && <button type="button" className="legal-link" onClick={() => setOpen("processing")}>{tr("LegalDocuments619")}</button>}
+      {legal.version > 0 && <span className="muted small">{tr("LegalDocuments620")} {legal.version}</span>}
       {open && <LegalDocumentsDialog base={base} summary={legal} initialTab={open} onClose={() => setOpen(null)} />}
     </div>
   );
@@ -240,15 +241,15 @@ export function LegalAcceptanceBanner({
   return (
     <div className="legal-banner" role="status">
       <span>
-        Оператор узла обновил правовые документы (редакция {legal.version}). Примите новую редакцию, чтобы продолжить пользоваться узлом.
+        {tr("LegalDocuments621")} {legal.version}{tr("LegalDocuments622")}
       </span>
       <LegalChoices legal={legal} checks={checks} onChange={setChecks} />
       <span className="legal-banner-actions">
-        <button type="button" className="ghost small" onClick={() => setOpen(true)}>Открыть</button>
+        <button type="button" className="ghost small" onClick={() => setOpen(true)}>{tr("LegalDocuments623")}</button>
         <button type="button" className="primary small" disabled={busy || !acceptedAll(legal, checks)} onClick={() => void accept()}>
-          {busy ? "Сохраняем…" : "Принимаю"}
+          {busy ? tr("ChatInfoModal270") : tr("LegalDocuments624")}
         </button>
-        <button type="button" className="ghost small" onClick={onDismiss}>Позже</button>
+        <button type="button" className="ghost small" onClick={onDismiss}>{tr("LegalDocuments625")}</button>
       </span>
       {error && <div className="login-error">{error}</div>}
       {open && <LegalDocumentsDialog base={base} summary={legal} onClose={() => setOpen(false)} />}

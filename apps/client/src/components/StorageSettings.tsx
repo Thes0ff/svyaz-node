@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "../i18n.ts";
 import { useEffect, useState, type ReactNode } from "react";
 import { invoke } from "../bridge";
 import { formatBytes } from "../format";
@@ -21,13 +22,15 @@ export function kindIcon(kind: string): IconName {
   }
 }
 
-const MEDIA_TYPES: { kind: string; label: string }[] = [
-  { kind: "photo", label: "Фото" },
-  { kind: "video", label: "Видео" },
-  { kind: "video_note", label: "Видеокружки" },
-  { kind: "voice", label: "Голосовые" },
-  { kind: "file", label: "Файлы" },
-];
+function makeMEDIA_TYPES(): { kind: string; label: string }[] { return [
+  { kind: "photo", label: tr("App2") },
+  { kind: "video", label: tr("App3") },
+  { kind: "video_note", label: tr("StorageSettings1411") },
+  { kind: "voice", label: tr("ChatInfoModal253") },
+  { kind: "file", label: tr("ChatInfoModal252") },
+]; }
+let MEDIA_TYPES: { kind: string; label: string }[] = makeMEDIA_TYPES();
+subscribeLanguage(() => { MEDIA_TYPES = makeMEDIA_TYPES(); });
 
 export default function StorageSettings({
   stats,
@@ -107,11 +110,10 @@ export default function StorageSettings({
           </div>
           {total > limit && (
             <div className="over-limit small">
-              Кэш превышает лимит на {formatBytes(total - limit)}. Защищённые файлы и файл больше лимита
-              остаются на месте, чтобы не потерять данные.
+              {tr("StorageSettings1412")} {formatBytes(total - limit)}{tr("StorageSettings1413")}
             </div>
           )}
-          <div className="storage-bar" role="img" aria-label={`Занято ${percent}% кэша`}>
+          <div className="storage-bar" role="img" aria-label={tr("StorageSettings1414", { v0: percent })}>
             {segments.map((kind) => (
               <span
                 key={kind.kind}
@@ -130,20 +132,20 @@ export default function StorageSettings({
             ))}
           </div>
           <div className="muted small">
-            {stats?.live_count ?? 0} файлов · {stats?.evicted_count ?? 0} вытеснено · занято {percent}%
+            {stats?.live_count ?? 0} {tr("StorageSettings1415")} {stats?.evicted_count ?? 0} {tr("StorageSettings1416")} {percent}%
           </div>
           <div className="muted small protected-line">
-            <Icon name="shield" size={14} /> Защищено от очистки: {formatBytes(protectedBytes)}
+            <Icon name="shield" size={14} /> {tr("StorageSettings1417")} {formatBytes(protectedBytes)}
             {protectedCount > 0 ? ` (${protectedCount})` : ""}
           </div>
           {savedBytes > 0 && (
             <div className="muted small dedup-line">
-              <Icon name="archive" size={14} /> Дедупликация сэкономила {formatBytes(savedBytes)}
+              <Icon name="archive" size={14} /> {tr("StorageSettings1418")} {formatBytes(savedBytes)}
             </div>
           )}
 
           <div className="breakdown">
-            {(stats?.by_kind ?? []).length === 0 && <div className="muted small">Кэш пуст.</div>}
+            {(stats?.by_kind ?? []).length === 0 && <div className="muted small">{tr("StorageSettings1419")}</div>}
             {(stats?.by_kind ?? []).map((kind) => (
               <div className="breakdown-row" key={kind.kind}>
                 <span className="kind-label">
@@ -152,36 +154,35 @@ export default function StorageSettings({
                   </span>
                   {kind.label}
                 </span>
-                <span className="muted small">{kind.count} шт.</span>
+                <span className="muted small">{kind.count} {tr("StorageSettings1420")}</span>
                 <span>{formatBytes(kind.bytes)}</span>
               </div>
             ))}
           </div>
 
           {children}
-          <div className="setting-title">Автозагрузка медиа</div>
+          <div className="setting-title">{tr("StorageSettings1421")}</div>
           <p className="muted small">
-            Файлы не больше порога скачиваются сразу. Крупные остаются в relay до подтверждения — их можно
-            загрузить вручную из сообщения.
+            {tr("StorageSettings1422")}
           </p>
           <select value={autoBytes} onChange={(event) => void setAutoDownload(Number(event.target.value))}>
             {(autoSteps.length ? autoSteps : [0, 2, 5, 10, 25].map((mb) => mb * 1024 * 1024)).map((bytes) => (
               <option key={bytes} value={bytes}>
-                {bytes === 0 ? "Только вручную" : `до ${formatBytes(bytes)}`}
+                {bytes === 0 ? tr("StorageSettings1423") : tr("PerkSettings863", { v0: formatBytes(bytes) })}
               </option>
             ))}
           </select>
 
           <button type="button" className="settings-link" onClick={onCleanup}>
             <Icon name="eraser" size={18} />
-            <span>Выборочная очистка</span>
+            <span>{tr("StorageSettings1424")}</span>
             <Icon name="chevron-right" size={16} />
           </button>
         </>
       )}
       {cleanup && (
         <>
-          <div className="muted small">Типы медиа</div>
+          <div className="muted small">{tr("StorageSettings1425")}</div>
           <div className="type-checks">
             {MEDIA_TYPES.map((type) => {
               const usage = stats?.by_kind.find((item) => item.kind === type.kind);
@@ -204,9 +205,9 @@ export default function StorageSettings({
             })}
           </div>
           <label className="field">
-            <span className="muted small">Чат</span>
+            <span className="muted small">{tr("StorageSettings1426")}</span>
             <select value={chatScope} onChange={(event) => setChatScope(event.target.value)}>
-              <option value="">Все чаты</option>
+              <option value="">{tr("StorageSettings1427")}</option>
               {(stats?.by_chat ?? []).map((chat) => (
                 <option key={chat.chat_id} value={chat.chat_id}>
                   {chat.title} — {formatBytes(chat.bytes)}
@@ -222,7 +223,7 @@ export default function StorageSettings({
               disabled={protectedCount === 0}
               onChange={(event) => setIncludeProtected(event.target.checked)}
             />
-            <span>Также удалить защищённые файлы</span>
+            <span>{tr("StorageSettings1428")}</span>
           </label>
 
           <div className="row-actions">
@@ -232,19 +233,19 @@ export default function StorageSettings({
               disabled={busy || selectedTypes.length === 0}
               onClick={() => void runFiltered()}
             >
-              {busy ? "Очистка…" : "Очистить выбранное"}
+              {busy ? tr("StorageSettings1429") : tr("StorageSettings1430")}
             </button>
             <button
               type="button"
               className="ghost"
               disabled={busy}
               onClick={() => {
-                if (window.confirm("Удалить все незащищённые медиафайлы? Сообщения останутся.")) {
+                if (window.confirm(tr("StorageSettings1431"))) {
                   void onClearAll();
                 }
               }}
             >
-              Очистить всё
+              {tr("StorageSettings1432")}
             </button>
           </div>
         </>

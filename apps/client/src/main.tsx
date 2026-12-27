@@ -1,4 +1,6 @@
 import React from "react";
+import { locale, subscribeLanguage } from './i18n.ts';
+import { invoke, isTauri } from './bridge';
 import ReactDOM from "react-dom/client";
 import { guestRoute } from "./guestLinks";
 import { PermissionHints } from "./components/PermissionPanel";
@@ -10,16 +12,26 @@ const isToast = new URLSearchParams(window.location.search).get("window") === "t
 if (isToast) document.documentElement.dataset.window = "toast";
 
 const root = ReactDOM.createRoot(document.getElementById("root") as HTMLElement);
+function render(view: () => React.ReactNode) {
+  const update = () => root.render(view());
+  subscribeLanguage(update);
+  update();
+}
 async function start() {
+  if (!isToast && isTauri()) {
+    const sync = () => invoke('set_ui_language', {locale: locale()}).catch(() => undefined);
+    subscribeLanguage(sync);
+    await sync();
+  }
   const guest = guestRoute(location);
   if (guest) {
     const { default: GuestCall } = await import("./components/GuestCall");
-    root.render(<><GuestCall {...guest} /><PermissionHints /></>);
+    render(() => <><GuestCall {...guest} /><PermissionHints /></>);
     return;
   }
   if (isToast) {
     const { default: ToastApp } = await import("./ToastApp");
-    root.render(<ToastApp />);
+    render(() => <ToastApp />);
     return;
   }
   const [{ default: App }, { default: PwaInstallHint }, { default: WebUpdateBanner }, { registerServiceWorker },
@@ -31,6 +43,6 @@ async function start() {
   diag.info("app", "start", { platform: platformLabel(), online: navigator.onLine });
   registerServiceWorker();
   installViewportSync();
-  root.render(<React.StrictMode><App /><PermissionHints /><PwaInstallHint /><WebUpdateBanner /></React.StrictMode>);
+  render(() => <React.StrictMode><App /><PermissionHints /><PwaInstallHint /><WebUpdateBanner /></React.StrictMode>);
 }
 void start();

@@ -1,3 +1,5 @@
+import LanguageSelect from "./LanguageSelect";
+import { t as tr } from "../i18n.ts";
 // Node selection: paste a setup link or an address, verify the signed node
 // identity, then pin it. The same card is used by the login screen and by the
 // «Сменить узел» action in settings.
@@ -38,7 +40,7 @@ interface VerifiedNode {
 function errorText(error: unknown): string {
   if (error instanceof NodeSetupError) return error.message;
   if (error instanceof Error) return error.message;
-  return String(error ?? "неизвестная ошибка");
+  return String(error ?? tr("NodeConnectScreen814"));
 }
 
 
@@ -102,7 +104,7 @@ export default function NodeConnectScreen({
     setBrowserOpenUrl(null);
     const text = (raw ?? input).trim();
     if (!text) {
-      setError("Введите адрес узла или вставьте ссылку настройки.");
+      setError(tr("NodeConnectScreen815"));
       return;
     }
     const setup = parseSetupLink(text) ?? (raw === undefined ? pendingSetup.current : null);
@@ -110,7 +112,7 @@ export default function NodeConnectScreen({
     const url = setup ? setup.url : parseNodeAddress(text);
     if (!url) {
       setError(
-        "Проверьте адрес узла. Для публичного узла требуется HTTPS.",
+        tr("NodeConnectScreen816"),
       );
       return;
     }
@@ -123,7 +125,7 @@ export default function NodeConnectScreen({
       const info = await fetchNodeInfo(url);
       if (setup && setup.nodeId !== info.node_id) {
         setError(
-          "Ссылка настройки выпущена для другого узла. Подключение заблокировано.",
+          tr("NodeConnectScreen817"),
         );
         return;
       }
@@ -187,12 +189,12 @@ export default function NodeConnectScreen({
     setScanError(null);
     const ctor = getBarcodeDetector();
     if (!navigator.mediaDevices?.getUserMedia) {
-      setScanError("Камера недоступна. Вставьте ссылку настройки вручную.");
+      setScanError(tr("NodeConnectScreen818"));
       return;
     }
     if (!ctor) {
       setScanError(
-        "Этот браузер не умеет распознавать QR-коды. Вставьте ссылку настройки вручную.",
+        tr("NodeConnectScreen819"),
       );
       return;
     }
@@ -204,7 +206,7 @@ export default function NodeConnectScreen({
       setScanning(true);
     } catch (error) {
       if (!isAccessError(error)) setScanError(
-        "Нет доступа к камере. Разрешите камеру в настройках или вставьте ссылку вручную.",
+        tr("NodeConnectScreen820"),
       );
     }
   }
@@ -251,7 +253,7 @@ export default function NodeConnectScreen({
       return;
     }
     if (result.relation === "changed" && !trustNew) {
-      setError("Подтвердите доверие новому ключу узла.");
+      setError(tr("NodeConnectScreen821"));
       return;
     }
     setBusy(true);
@@ -290,10 +292,11 @@ export default function NodeConnectScreen({
         <div className="login-brand">
           <BrandLogo size={44} />
           <div>
-            <h1>Подключение к узлу</h1>
+            <h1>{tr("NodeConnectScreen822")}</h1>
+            <LanguageSelect />
             <p className="muted small">
               {intro ??
-                "Отсканируйте QR-код в настройках «Связи» на ПК или введите адрес узла."}
+                tr("NodeConnectScreen823")}
             </p>
           </div>
         </div>
@@ -312,7 +315,7 @@ export default function NodeConnectScreen({
               }}
             >
               <label className="field">
-                <span className="muted small">Адрес или ссылка настройки</span>
+                <span className="muted small">{tr("NodeConnectScreen824")}</span>
                 <input
                   value={input}
                   onChange={(event) => {
@@ -323,7 +326,7 @@ export default function NodeConnectScreen({
                     setBrowserOpenUrl(null);
                   }}
                   disabled={busy}
-                  placeholder="192.168.0.188 или node.example.ru"
+                  placeholder={tr("NodeConnectScreen825")}
                   spellCheck={false}
                   autoCapitalize="none"
                   autoCorrect="off"
@@ -333,7 +336,7 @@ export default function NodeConnectScreen({
 
               <div className="node-connect-actions">
                 <button type="submit" className="primary" disabled={busy}>
-                  {busy ? "Проверяем узел…" : "Проверить узел"}
+                  {busy ? tr("NodeConnectScreen826") : tr("NodeConnectScreen827")}
                 </button>
                 <button
                   type="button"
@@ -341,7 +344,7 @@ export default function NodeConnectScreen({
                   disabled={busy || scanning}
                   onClick={() => void startScan()}
                 >
-                  Сканировать QR
+                  {tr("LanDevicePairing597")}
                 </button>
               </div>
 
@@ -349,10 +352,10 @@ export default function NodeConnectScreen({
                 <div className="node-scan">
                   <video ref={videoRef} muted playsInline />
                   <p className="muted small">
-                    Наведите камеру на QR-код узла.
+                    {tr("NodeConnectScreen828")}
                   </p>
                   <button type="button" className="ghost small-btn" onClick={stopScan}>
-                    Остановить камеру
+                    {tr("LanDevicePairing600")}
                   </button>
                 </div>
               )}
@@ -363,21 +366,21 @@ export default function NodeConnectScreen({
                 setInput(retry);
                 const setup = pendingSetup.current;
                 void check(setup ? buildSetupLink({ ...setup, url: retry }) : retry);
-              }}>Попробовать по HTTP (локальная сеть)</button>}
+              }}>{tr("NodeConnectScreen829")}</button>}
               {browserOpenUrl && !result && (
                 <button
                   type="button"
                   className="primary"
                   onClick={openWebVersion}
                 >
-                  Открыть веб-версию этого узла
+                  {tr("NodeConnectScreen830")}
                 </button>
               )}
             </form>
 
             <SshDeploy disabled={busy} onSetup={link => void check(buildSetupLink(link))} />
             <button type="button" className="ghost login-help" onClick={onClose}>
-              Назад
+              {tr("CreateServerWizard419")}
             </button>
           </div>
         )}
@@ -388,7 +391,7 @@ export default function NodeConnectScreen({
               <div>
                 <div className="node-card-name">{result.info.node_name}</div>
                 <div className="muted small">{result.url}</div>
-                {result.url.startsWith("http://") && <div className="muted small">Локальная сеть (без HTTPS)</div>}
+                {result.url.startsWith("http://") && <div className="muted small">{tr("NodeConnectScreen831")}</div>}
               </div>
               <span
                 className={
@@ -396,16 +399,16 @@ export default function NodeConnectScreen({
                 }
               >
                 {(publicPack?.policies?.registration_mode ?? result.info.registration_mode) === "open"
-                  ? "Открытая регистрация"
+                  ? tr("NodeConnectScreen832")
                   : (publicPack?.policies?.registration_mode ?? result.info.registration_mode) === "closed"
-                    ? "Регистрация закрыта"
-                    : "Только по приглашениям"}
+                    ? tr("NodeConnectScreen833")
+                    : tr("NodeConnectScreen834")}
               </span>
             </div>
             <NodePackSummary base={result.url} branding={publicPack?.branding} policies={publicPack?.policies} legal={result.info.legal} />
 
             <div className="node-fingerprint-row">
-              <span className="muted small">Отпечаток ключа</span>
+              <span className="muted small">{tr("NodeConnectScreen835")}</span>
               <span className="node-fingerprint">{result.info.fingerprint}</span>
             </div>
 
@@ -421,38 +424,34 @@ export default function NodeConnectScreen({
 
             {result.info.setup_required && (
               <div className="node-note">
-                На узле ещё нет администратора. После подключения вы создадите
-                первый аккаунт.
+                {tr("NodeConnectScreen836")}
               </div>
             )}
 
             {result.relation === "first" && (
               <div className="node-note">
-                Первое подключение. Сверьте отпечаток с экраном сервера — он
-                запомнится и будет проверяться дальше.
+                {tr("NodeConnectScreen837")}
               </div>
             )}
             {result.relation === "match" && (
               <div className="node-note ok">
-                Ключ совпадает с сохранённым — узел тот же.
+                {tr("NodeConnectScreen838")}
               </div>
             )}
             {result.relation === "changed" && (
               <div className="node-key-alert">
-                <strong>Внимание: ключ узла изменился.</strong>
+                <strong>{tr("NodeConnectScreen839")}</strong>
                 <p>
-                  Сохранённый отпечаток: <span className="node-fingerprint">
+                  {tr("NodeConnectScreen840")} <span className="node-fingerprint">
                     {pinned?.fingerprint ?? "—"}
                   </span>
                   <br />
-                  Новый отпечаток: <span className="node-fingerprint">
+                  {tr("NodeConnectScreen841")} <span className="node-fingerprint">
                     {result.info.fingerprint}
                   </span>
                 </p>
                 <p className="muted small">
-                  Это бывает после переустановки сервера, но так же выглядит и
-                  подмена узла. Продолжайте, только если вы сами сменили ключ на
-                  сервере.
+                  {tr("NodeConnectScreen842")}
                 </p>
                 <label className="node-trust">
                   <input
@@ -460,15 +459,15 @@ export default function NodeConnectScreen({
                     checked={trustNew}
                     onChange={(event) => setTrustNew(event.target.checked)}
                   />
-                  <span>Я доверяю новому ключу узла</span>
+                  <span>{tr("NodeConnectScreen843")}</span>
                 </label>
               </div>
             )}
 
             {browserOpenUrl && (
               <div className="node-note">
-                Веб-версия работает на самом узле. Откройте её по адресу{" "}
-                {browserOpenUrl}, чтобы подключиться к этому серверу.
+                {tr("NodeConnectScreen844")}{" "}
+                {browserOpenUrl}{tr("NodeConnectScreen845")}
               </div>
             )}
 
@@ -484,12 +483,12 @@ export default function NodeConnectScreen({
                 onClick={() => void confirm()}
               >
                 {busy
-                  ? "Подключаемся…"
+                  ? tr("NodeConnectScreen846")
                   : browserOpenUrl
-                    ? "Открыть веб-версию узла"
+                    ? tr("NodeConnectScreen847")
                     : result.relation === "changed"
-                      ? "Доверять и подключиться"
-                      : "Подключиться"}
+                      ? tr("NodeConnectScreen848")
+                      : tr("NodeConnectScreen849")}
               </button>
               <button
                 type="button"
@@ -501,7 +500,7 @@ export default function NodeConnectScreen({
                   setTrustNew(false);
                 }}
               >
-                Изменить адрес
+                {tr("NodeConnectScreen850")}
               </button>
             </div>
           </div>

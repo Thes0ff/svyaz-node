@@ -1,8 +1,13 @@
+import { t as tr, subscribeLanguage } from "../i18n.ts";
 // A single encrypted snapshot includes all ratchets, delivery cursors and exact
 // pending packets. No network or WASM work inside an IndexedDB transaction.
 type Row = { salt: Uint8Array; fence: string; revision: number; sealed: string; meta: string };
-export const lostWriter = "Право записи перешло в другую вкладку. Разблокируйте хранилище заново.";
-export const locked = "Хранилище закрыто. Проверьте локальный пароль и доверие к устройствам.";
+function makelostWriter() { return tr("ratchet1739"); }
+export let lostWriter = makelostWriter();
+subscribeLanguage(() => { lostWriter = makelostWriter(); });
+function makelocked() { return tr("ratchetStore1971"); }
+export let locked = makelocked();
+subscribeLanguage(() => { locked = makelocked(); });
 
 export function checkWriter(
   actual: Pick<Row, "revision" | "fence"> | undefined,
@@ -92,7 +97,7 @@ export class RatchetStore<M extends object> {
     });
   }
   unlock(password: string, init: object) {
-    if (password.length < 8) throw Error("Введите не менее 8 символов");
+    if (password.length < 8) throw Error(tr("ratchetStore1972"));
     return this.commit(init, () => {}, password);
   }
   commit<T>(request: object, apply: (draft: M, result: T) => void, password?: string): Promise<T> {

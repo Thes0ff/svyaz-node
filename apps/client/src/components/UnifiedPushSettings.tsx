@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "../bridge";
 import { errorMessage } from "../errorText";
@@ -49,13 +50,13 @@ export default function UnifiedPushSettings() {
     try {
       if (action === "enable" && (await requestAccess("notifications")) !== "granted") {
         reportPermissionError("notifications", "denied");
-        setMessage("Разрешите уведомления в настройках устройства.");
+        setMessage(tr("UnifiedPushSettings1468"));
         return;
       }
       const next = await run(action, distributor);
       setStatus(next);
       setSelected("");
-      if (action === "sendTestPush") setMessage("Проверка доставки отправлена.");
+      if (action === "sendTestPush") setMessage(tr("UnifiedPushSettings1469"));
     } catch (error) {
       if (action === "enable") setStatus((previous) => previous && { ...previous, state: "error" });
       if (action === "disable") await refresh();
@@ -67,32 +68,32 @@ export default function UnifiedPushSettings() {
   const distributors = status?.distributors ?? [];
   const choice = distributors.find((item) => item.id === selected)?.id;
 
-  return <section className="unified-push-compact" aria-label="Фоновые уведомления (UnifiedPush)">
+  return <section className="unified-push-compact" aria-label={tr("UnifiedPushSettings1470")}>
     <div className="unified-push-head">
-      <div className="setting-title">Фоновые уведомления (UnifiedPush)</div>
+      <div className="setting-title">{tr("UnifiedPushSettings1470")}</div>
       <span className={`unified-push-status state-${state}`} role="status">{unifiedPushLabel(status)}</span>
     </div>
     {state === "missing" && <p className="muted small unified-push-hint">
-      Для фоновой доставки установите дистрибьютор, например ntfy или NextPush.
+      {tr("UnifiedPushSettings1471")}
     </p>}
     {distributors.length > 1 && state !== "pending" && <label className="unified-push-select">
-      <select aria-label="Дистрибьютор" disabled={busy} value={choice ?? ""} onChange={(event) => setSelected(event.target.value)}>
-        <option value="">Выбрать дистрибьютор</option>
+      <select aria-label={tr("UnifiedPushSettings1472")} disabled={busy} value={choice ?? ""} onChange={(event) => setSelected(event.target.value)}>
+        <option value="">{tr("UnifiedPushSettings1473")}</option>
         {distributors.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select>
     </label>}
     <div className="unified-push-actions">
       {state === "missing" ? <button className="ghost small-btn" disabled={busy}
-        onClick={() => void act("listDistributors")}>Обновить</button> : null}
+        onClick={() => void act("listDistributors")}>{tr("MessageBubble794")}</button> : null}
       {status && (state === "connected" || state === "pending" || state === "error") ?
-        <button className="ghost small-btn" disabled={busy} onClick={() => void act("disable")}>Отключить</button> : null}
+        <button className="ghost small-btn" disabled={busy} onClick={() => void act("disable")}>{tr("BridgeSettings152")}</button> : null}
       {(state === "disabled" || state === "error" || (state === "connected" && choice)) &&
         <button className="primary small-btn" disabled={busy || !distributors.length}
           onClick={() => void act("enable", choice)}>
-          {state === "connected" ? "Сменить" : "Включить"}
+          {state === "connected" ? tr("UnifiedPushSettings1474") : tr("SecuritySettings1031")}
         </button>}
       {state === "connected" && <button className="ghost small-btn" disabled={busy}
-        onClick={() => void act("sendTestPush")}>Проверить доставку</button>}
+        onClick={() => void act("sendTestPush")}>{tr("UnifiedPushSettings1475")}</button>}
     </div>
     {message && <div className="muted small" role="status">{message}</div>}
   </section>;

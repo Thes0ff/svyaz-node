@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { formatBytes, formatTime } from "../format";
 import {
@@ -369,7 +370,7 @@ export default function Lightbox({
       className="lightbox"
       role="dialog"
       aria-modal="true"
-      aria-label="Просмотр фотографии"
+      aria-label={tr("Lightbox626")}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={(event) => finishGesture(event, false)}
@@ -388,28 +389,28 @@ export default function Lightbox({
               className="lightbox-save"
               onClick={() => onExport(item.message)}
             >
-              <Icon name="download" size={14} /> Сохранить
+              <Icon name="download" size={14} /> {tr("ChatInfoModal290")}
             </button>
           )}
           {onToggleProtect && item.message.media_state === "local" && (
             <button
               type="button"
               className="lightbox-save"
-              title="Защитить от очистки кэша"
+              title={tr("Lightbox627")}
               onClick={() => onToggleProtect(item.message, !item.message.media_protected)}
             >
               {item.message.media_protected ? (
                 <>
-                  <Icon name="shield" size={14} /> Снять защиту
+                  <Icon name="shield" size={14} /> {tr("Lightbox628")}
                 </>
               ) : (
                 <>
-                  <Icon name="shield" size={14} /> Защитить
+                  <Icon name="shield" size={14} /> {tr("Lightbox629")}
                 </>
               )}
             </button>
           )}
-          <button className="lightbox-close" onClick={onClose} aria-label="Закрыть просмотр">
+          <button className="lightbox-close" onClick={onClose} aria-label={tr("Lightbox630")}>
             <Icon name="x" size={18} />
           </button>
         </div>
@@ -418,7 +419,7 @@ export default function Lightbox({
         <img
           ref={imageRef}
           src={item.url}
-          alt="фото"
+          alt={tr("Lightbox631")}
           className="lightbox-image"
           draggable={false}
           onLoad={resetZoom}
@@ -431,8 +432,8 @@ export default function Lightbox({
       </div>
       <div className="lightbox-hint muted small">
         {window.matchMedia("(pointer: coarse)").matches
-          ? "Тап по фону — закрыть · двойной тап или щипок — масштаб"
-          : "Esc, клик по фону — закрыть · колесо или двойной клик — масштаб"}
+          ? tr("Lightbox632")
+          : tr("Lightbox633")}
       </div>
     </div>
   );

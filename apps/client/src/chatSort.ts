@@ -1,3 +1,4 @@
+import { locale } from "./i18n.ts";
 /**
  * Chat-list ordering and the per-chat “pin / archive” permissions.
  *
@@ -64,7 +65,7 @@ export function compareChats(a: SortableChat, b: SortableChat): number {
   const rank = chatRank(a) - chatRank(b);
   if (rank !== 0) return rank;
   if (a.last_message_at !== b.last_message_at) return b.last_message_at - a.last_message_at;
-  return a.title.localeCompare(b.title, "ru");
+  return a.title.localeCompare(b.title, locale());
 }
 
 export function sortChats<T extends SortableChat>(chats: readonly T[]): T[] {

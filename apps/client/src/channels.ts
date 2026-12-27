@@ -1,3 +1,4 @@
+import { t as tr, plural } from "./i18n.ts";
 // Pure rules for news channels. Kept DOM-free and dependency-free so the same
 // logic is unit-tested in Node (`tests/channelsUi.test.mjs`) and used by the UI.
 
@@ -6,18 +7,16 @@ import type { ChatView, MessageView } from "./types";
 /** Declension of «комментарий» for a count. */
 export function commentWord(count: number): string {
   const n = Math.abs(Math.trunc(count));
-  const mod100 = n % 100;
-  if (mod100 >= 11 && mod100 <= 14) return "комментариев";
-  const mod10 = n % 10;
-  if (mod10 === 1) return "комментарий";
-  if (mod10 >= 2 && mod10 <= 4) return "комментария";
-  return "комментариев";
+  const form = plural(n);
+  if (form === 'one') return tr("channels83");
+  if (form === 'few') return tr("channels84");
+  return tr("channels82");
 }
 
 /** Footer label under a channel post. Zero comments is the call to action. */
 export function commentsFooterLabel(count: number): string {
   const n = Math.max(0, Math.trunc(count));
-  if (n === 0) return "Прокомментировать";
+  if (n === 0) return tr("channels85");
   return `${n} ${commentWord(n)}`;
 }
 
@@ -30,13 +29,8 @@ export function commentsCountLabel(count: number): string {
 /** Declension of «подписчик» for the channel header. */
 export function subscriberLabel(count: number): string {
   const n = Math.abs(Math.trunc(count));
-  const mod100 = n % 100;
-  let word = "подписчиков";
-  if (mod100 < 11 || mod100 > 14) {
-    const mod10 = n % 10;
-    if (mod10 === 1) word = "подписчик";
-    else if (mod10 >= 2 && mod10 <= 4) word = "подписчика";
-  }
+  const form = plural(n);
+  const word = tr(form === 'one' ? 'channels87' : form === 'few' ? 'channels88' : 'channels86');
   return `${n} ${word}`;
 }
 

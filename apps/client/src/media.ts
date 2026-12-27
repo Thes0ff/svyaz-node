@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 // Cross-platform media helpers shared by the Tauri shell and the PWA.
 //
 // The relay only stores opaque `application/octet-stream` blobs, and the same
@@ -280,7 +281,7 @@ function friendlyFormat(mime: string | null | undefined): string {
   if (value.includes("wav")) return "WAV";
   if (value.includes("ogg")) return "OGG";
   if (value.includes("mpeg")) return "MP3";
-  return "этого файла";
+  return tr("media1632");
 }
 
 /**
@@ -293,32 +294,32 @@ export function describePlaybackFailure(
 ): { message: string; detail: string } {
   if (isPlaybackBlockedError(error)) {
     return {
-      message: "Нажмите ещё раз для воспроизведения",
-      detail: "iOS заблокировал автозапуск после расшифровки",
+      message: tr("media1633"),
+      detail: tr("media1634"),
     };
   }
   const mediaError = error as { code?: number; message?: string; name?: string } | null;
   const code = typeof mediaError?.code === "number" ? mediaError.code : null;
   if (code === 4) {
     return {
-      message: `Формат ${friendlyFormat(mime)} не поддерживается на этом устройстве`,
+      message: tr("media1635", { v0: friendlyFormat(mime) }),
       detail: "MEDIA_ERR_SRC_NOT_SUPPORTED (4)",
     };
   }
   if (code === 3) {
     return {
-      message: "Файл повреждён или запись прервалась",
+      message: tr("media1636"),
       detail: "MEDIA_ERR_DECODE (3)",
     };
   }
   if (code === 2) {
-    return { message: "Не удалось загрузить медиа", detail: "MEDIA_ERR_NETWORK (2)" };
+    return { message: tr("media1637"), detail: "MEDIA_ERR_NETWORK (2)" };
   }
   const name = mediaError?.name;
   if (name) {
-    return { message: `Не удалось воспроизвести (${name})`, detail: name };
+    return { message: tr("media1638", { v0: name }), detail: name };
   }
-  return { message: "Не удалось воспроизвести файл", detail: "unknown" };
+  return { message: tr("media1639"), detail: "unknown" };
 }
 
 // --- WAV fallback recorder --------------------------------------------------

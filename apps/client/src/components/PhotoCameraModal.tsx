@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // In-app photo camera for the Android `+` menu.
 //
 // A `<input type="file" accept="image/*" capture="environment">` is unreliable
@@ -266,7 +267,7 @@ export default function PhotoCameraModal({ onCaptured, onClose, onError }: Photo
       canvas.toBlob(
         (blob) => {
           if (!blob) {
-            const message = mediaErrorMessage(new Error("Пустой кадр"));
+            const message = mediaErrorMessage(new Error(tr("PhotoCameraModal896")));
             onError(message);
             return;
           }
@@ -310,14 +311,14 @@ export default function PhotoCameraModal({ onCaptured, onClose, onError }: Photo
       className="note-studio photo-studio"
       role="dialog"
       aria-modal="true"
-      aria-label="Камера"
+      aria-label={tr("CallOverlay190")}
     >
       <div className="note-studio-head">
         <span className="note-studio-brand">
           <span className="note-studio-brand-dot" />
-          Камера
+          {tr("CallOverlay190")}
         </span>
-        <button type="button" className="note-studio-close" aria-label="Закрыть" onClick={close}>
+        <button type="button" className="note-studio-close" aria-label={tr("CallStartModal216")} onClick={close}>
           <Icon name="x" size={20} />
         </button>
       </div>
@@ -332,12 +333,12 @@ export default function PhotoCameraModal({ onCaptured, onClose, onError }: Photo
             playsInline
             {...{ "webkit-playsinline": "true" }}
           />
-          {shot && <img className="photo-studio-shot" src={shot.url} alt="Снимок" />}
+          {shot && <img className="photo-studio-shot" src={shot.url} alt={tr("PhotoCameraModal897")} />}
           {phase === "loading" && <div className="note-studio-skeleton" />}
           {phase === "error" && (
             <div className="note-studio-error">
               <Icon name="alert" size={26} />
-              <strong>{error?.title ?? "Камера недоступна"}</strong>
+              <strong>{error?.title ?? tr("PhotoCameraModal898")}</strong>
               <span>{error?.hint}</span>
               <div className="note-studio-error-actions">
                 <button
@@ -347,10 +348,10 @@ export default function PhotoCameraModal({ onCaptured, onClose, onError }: Photo
                     setAttempt((value) => value + 1);
                   }}
                 >
-                  Повторить
+                  {tr("MessageBubble796")}
                 </button>
                 <button type="button" onClick={close}>
-                  Закрыть
+                  {tr("CallStartModal216")}
                 </button>
               </div>
             </div>
@@ -364,18 +365,18 @@ export default function PhotoCameraModal({ onCaptured, onClose, onError }: Photo
           <button
             type="button"
             className="note-studio-chip"
-            aria-label="Переснять"
-            title="Переснять"
+            aria-label={tr("PhotoCameraModal899")}
+            title={tr("PhotoCameraModal899")}
             onClick={retake}
           >
             <Icon name="refresh" size={20} />
           </button>
-          <span className="photo-studio-note">Отправить фото?</span>
+          <span className="photo-studio-note">{tr("PhotoCameraModal900")}</span>
           <button
             type="button"
             className="note-studio-send"
-            aria-label="Отправить фото"
-            title="Отправить"
+            aria-label={tr("PhotoCameraModal901")}
+            title={tr("ChannelComments242")}
             onClick={sendShot}
           >
             <Icon name="send-up" size={22} />
@@ -388,8 +389,8 @@ export default function PhotoCameraModal({ onCaptured, onClose, onError }: Photo
               <button
                 type="button"
                 className="note-studio-chip"
-                aria-label="Сменить камеру"
-                title="Сменить камеру"
+                aria-label={tr("CallOverlay204")}
+                title={tr("CallOverlay204")}
                 onClick={() => void flipCamera()}
               >
                 <Icon name="camera-flip" size={20} />
@@ -399,8 +400,8 @@ export default function PhotoCameraModal({ onCaptured, onClose, onError }: Photo
               <button
                 type="button"
                 className={`note-studio-chip${flashOn ? " is-on" : ""}`}
-                aria-label={facing === "user" ? "Подсветка" : "Вспышка"}
-                title={facing === "user" ? "Подсветка" : "Вспышка"}
+                aria-label={facing === "user" ? tr("PhotoCameraModal902") : tr("PhotoCameraModal903")}
+                title={facing === "user" ? tr("PhotoCameraModal902") : tr("PhotoCameraModal903")}
                 onClick={() => void toggleFlash()}
               >
                 <Icon name={flashOn ? "flash-off" : "flash"} size={20} />
@@ -410,8 +411,8 @@ export default function PhotoCameraModal({ onCaptured, onClose, onError }: Photo
           <button
             type="button"
             className="photo-studio-shutter"
-            aria-label="Снять фото"
-            title="Снять фото"
+            aria-label={tr("PhotoCameraModal904")}
+            title={tr("PhotoCameraModal904")}
             disabled={phase !== "ready" || Boolean(shot)}
             onClick={takePhoto}
           >

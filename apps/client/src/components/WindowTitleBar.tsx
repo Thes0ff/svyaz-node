@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 /**
  * Minimal Telegram-Desktop-style window header for the native desktop build.
  *
@@ -131,8 +132,8 @@ export default function WindowTitleBar() {
         <button
           type="button"
           className="window-titlebar-button"
-          aria-label="Свернуть"
-          title="Свернуть"
+          aria-label={tr("CallOverlay180")}
+          title={tr("CallOverlay180")}
           onClick={() => {
             void getCurrentWindow().minimize();
           }}
@@ -142,8 +143,8 @@ export default function WindowTitleBar() {
         <button
           type="button"
           className="window-titlebar-button"
-          aria-label={maximized ? "Восстановить" : "Развернуть"}
-          title={maximized ? "Восстановить" : "Развернуть"}
+          aria-label={maximized ? tr("WindowTitleBar1512") : tr("WindowTitleBar1513")}
+          title={maximized ? tr("WindowTitleBar1512") : tr("WindowTitleBar1513")}
           onClick={() => {
             void getCurrentWindow().toggleMaximize();
           }}
@@ -153,8 +154,8 @@ export default function WindowTitleBar() {
         <button
           type="button"
           className="window-titlebar-button close"
-          aria-label="Закрыть"
-          title="Закрыть"
+          aria-label={tr("CallStartModal216")}
+          title={tr("CallStartModal216")}
           // close() (not destroy()) so `CloseRequested` still runs the cold-tray
           // / active-call protection.
           onClick={() => {

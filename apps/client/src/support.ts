@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "./i18n.ts";
 // One place to change the project-support link and its wording. The UI never
 // navigates its own WebView to this URL: every entry point goes through
 // `openExternal` so Windows/Android hand the link to the system browser.
@@ -8,20 +9,27 @@ import { BOOSTY_URL } from "./projectLinks";
 // the URL itself lives in `projectLinks.ts` next to the repository links.
 export { BOOSTY_URL };
 
-export const SUPPORT_TITLE = "Наш Boosty";
+export let SUPPORT_TITLE = tr("support1826");
+subscribeLanguage(() => { SUPPORT_TITLE = tr("support1826"); });
 
-export const SUPPORT_TEXT =
-  "«Связь» — независимый проект: серверы, звонки и разработка живут на добровольную поддержку. Рекламы и платных подписок внутри мессенджера нет. Если «Связь» вам полезна, поддержите её на Boosty — это помогает выпускать обновления и держать связь стабильной.";
+function makeSUPPORT_TEXT() { return tr("support1827"); }
+export let SUPPORT_TEXT =
+  makeSUPPORT_TEXT();
+subscribeLanguage(() => { SUPPORT_TEXT = makeSUPPORT_TEXT(); });
 
-export const SUPPORT_CTA = "Перейти на Boosty";
+function makeSUPPORT_CTA() { return tr("support1828"); }
+export let SUPPORT_CTA = makeSUPPORT_CTA();
+subscribeLanguage(() => { SUPPORT_CTA = makeSUPPORT_CTA(); });
 
 /** Settings block: what the project page actually contains (no upsell, no ads). */
-export const BOOSTY_PERKS: string[] = [
-  "девлоги о разработке",
-  "ранние беты",
-  "темы оформления",
-  "Админ-пак: автобэкапы и мониторинг сервера",
-];
+function makeBOOSTY_PERKS(): string[] { return [
+  tr("support1829"),
+  tr("support1830"),
+  tr("support1831"),
+  tr("support1832"),
+]; }
+export let BOOSTY_PERKS: string[] = makeBOOSTY_PERKS();
+subscribeLanguage(() => { BOOSTY_PERKS = makeBOOSTY_PERKS(); });
 
 /** Open the support link in the external browser. */
 export function openSupportProject(): void {

@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Browser implementation of the messenger engine.
 //
 // This mirrors `crates/client-core/src/engine.rs`: the same HTTP endpoints, the
@@ -219,7 +220,7 @@ function errorText(error: unknown): string {
 }
 
 function isNoKeyError(message: string): boolean {
-  return message.includes("нет ключа");
+  return message.includes(tr("engine1898"));
 }
 
 function detectDeviceName(): string {
@@ -227,9 +228,9 @@ function detectDeviceName(): string {
   if (/iPhone/i.test(ua)) return "iPhone";
   if (/iPad/i.test(ua)) return "iPad";
   if (/Android/i.test(ua)) return "Android";
-  if (/Macintosh|Mac OS X/i.test(ua)) return "Mac (браузер)";
-  if (/Windows/i.test(ua)) return "Windows (браузер)";
-  return "Веб-браузер";
+  if (/Macintosh|Mac OS X/i.test(ua)) return tr("engine1899");
+  if (/Windows/i.test(ua)) return tr("engine1900");
+  return tr("engine1901");
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -273,7 +274,7 @@ export class WebEngine {
       } catch {
         vault.close();
         if (this.ratchet === vault) this.ratchet = undefined;
-        throw Error("Проверьте локальный пароль, ключ узла и поддержку v3.");
+        throw Error(tr("engine1902"));
       }
     }
     const v = this.ratchet;
@@ -284,14 +285,14 @@ export class WebEngine {
       if (!this.floor(chat) && view?.status === "lost") return { status: "legacy" };
       return view ?? { status: this.floor(chat) ? "locked" : "legacy" };
     }
-    if (!v) throw Error("Разблокируйте хранилище v3");
+    if (!v) throw Error(tr("engine1903"));
     try {
       if (action === "send") return await v.send(chat, value);
       if (action === "preview" || (action === "approve" && value)) return await v.vote(chat, value || undefined);
     } catch {
-      if (v.status(chat).status === "lost") throw Error("Право записи перешло в другую вкладку.");
+      if (v.status(chat).status === "lost") throw Error(tr("engine1904"));
     }
-    throw Error("Проверьте ключи устройств, цепочку переходов и поддержку v3/fed3.");
+    throw Error(tr("engine1905"));
   }
 
   private identity: Identity | null = null;
@@ -344,8 +345,8 @@ export class WebEngine {
 
   async selectNode(url: string, key: string): Promise<ProfileInfo> {
     await this.init();
-    if (!key || url !== this.api.base) throw new Error("Адрес узла не совпадает с базой API");
-    if (this.nodeKey && key !== this.nodeKey) throw new Error("Завершите предыдущую сессию");
+    if (!key || url !== this.api.base) throw new Error(tr("engine1906"));
+    if (this.nodeKey && key !== this.nodeKey) throw new Error(tr("engine1907"));
     this.nodeKey = key;
     if (!readSession(this.store.getSetting("session_v1"), url, key)) {
       await this.store.setSetting("session_v1", null);
@@ -410,17 +411,17 @@ export class WebEngine {
   }
 
   private requireMe(): UserDto {
-    if (!this.me) throw new Error("нужно войти в аккаунт");
+    if (!this.me) throw new Error(tr("db1896"));
     return this.me;
   }
 
   private requireIdentity(): Identity {
-    if (!this.identity) throw new Error("криптография ещё не готова");
+    if (!this.identity) throw new Error(tr("engine1908"));
     return this.identity;
   }
 
   private requireIdentityRoot(): Identity {
-    if (!this.identityRoot) throw new Error("корневой ключ личности ещё не готов");
+    if (!this.identityRoot) throw new Error(tr("engine1909"));
     return this.identityRoot;
   }
 
@@ -608,7 +609,7 @@ export class WebEngine {
       return;
     }
     if (legacy) [secret, publicKey, id] = await this.store.legacyDevice();
-    if (!id?.trim() || !secret) throw new Error("Отсутствует ключ или идентификатор устройства");
+    if (!id?.trim() || !secret) throw new Error(tr("engine1910"));
     const pair = await loadPair(secret, publicKey, crypto.derivePublic, crypto.generateIdentity);
     if (legacy || publicKey !== pair.public_b64) await this.store.saveKeyPair(secret, pair.public_b64, id);
     this.identity = pair;
@@ -1041,7 +1042,7 @@ export class WebEngine {
           const publicKey = String(data.public_key ?? "");
           const fingerprint = await crypto.fingerprint(publicKey).catch(() => "");
           this.emit({ type: "peer_key_changed", data: { user_id: userId, username, fingerprint } });
-          this.emitWarning(`${username} сменил ключ E2E — старые сообщения больше не читаются`);
+          this.emitWarning(tr("engine1911", { v0: username }));
           break;
         }
         case "call_incoming": {
@@ -1360,7 +1361,7 @@ export class WebEngine {
         merged += 1;
       }
       await this.api.delete(`/api/sync/history-bundle/${encodeURIComponent(bundle.id)}`).catch(() => undefined);
-      if (merged > 0) this.emit({ type: "log", data: { message: `история синхронизирована: ${merged}` } });
+      if (merged > 0) this.emit({ type: "log", data: { message: tr("engine1912", { v0: merged }) } });
       this.emitChats();
     } catch (error) {
       this.emit({ type: "log", data: { message: `history sync: ${errorText(error)}` } });
@@ -1645,7 +1646,7 @@ export class WebEngine {
     if (fetched.kind === "expired") {
       const expired = await this.store.finishDownload(base, { media_state: "expired" }, undefined, signal);
       if (!expired) return null;
-      this.emitWarning("Файл больше не доступен на сервере (истёк срок хранения).");
+      this.emitWarning(tr("engine1913"));
       return expired;
     }
     if (fetched.kind !== "ok") {
@@ -1659,7 +1660,7 @@ export class WebEngine {
       bytes = await crypto.decryptMedia(raw, payload.media_key_b64, payload.media_nonce_b64);
       const actual = await crypto.sha256(bytes);
       if (payload.media_plaintext_sha256 && payload.media_plaintext_sha256 !== actual) {
-        this.emitIntegrity(base.id, "хеш расшифрованного файла не совпадает");
+        this.emitIntegrity(base.id, tr("engine1914"));
         return null;
       }
       size = bytes.length;
@@ -1806,12 +1807,12 @@ export class WebEngine {
     try {
       const current = view.e2e_json != null ? JSON.parse(view.e2e_json) : null;
       if (current == null) {
-        if (view.encrypted || view.e2e_json != null) throw new Error("Нет конверта E2E");
+        if (view.encrypted || view.e2e_json != null) throw new Error(tr("engine1915"));
         return null;
       }
       const payload = await this.decryptPayload(view.chat_id, current);
       if (!payload?.media_key_b64 || !payload.media_nonce_b64) {
-        throw new Error("Повреждён ключ вложения");
+        throw new Error(tr("engine1916"));
       }
       return payload;
     } catch (error) {
@@ -1913,7 +1914,7 @@ export class WebEngine {
 
   async setMediaProtected(messageId: string, protectedFlag: boolean): Promise<StorageStats> {
     const message = this.store.message(messageId);
-    if (!message) throw new Error("сообщение не найдено");
+    if (!message) throw new Error(tr("engine1917"));
     await this.store.upsertMessage({ ...message, media_protected: protectedFlag });
     return this.storageStats();
   }
@@ -2032,7 +2033,7 @@ export class WebEngine {
 
   private async recipientsFor(chatId: string): Promise<crypto.Recipient[]> {
     if (this.floor(chatId) || await this.store.hasRatchetFloor(chatId)) {
-      throw Error("Для этого чата требуется E2EE v3");
+      throw Error(tr("engine1918"));
     }
     const me = this.requireMe();
     const identity = this.requireIdentity();
@@ -2084,11 +2085,11 @@ export class WebEngine {
     // Skip individual stale devices, never an entire recipient.
     if (!isSaved && (!peerWithKey || missingPeerKey)) {
       throw new Error(
-        "у получателя нет ни одного устройства с ключом E2E — попросите его войти в приложение",
+        tr("engine1919"),
       );
     }
     if (recipients.length === 0) {
-      throw new Error("в чате нет получателей с ключами E2E");
+      throw new Error(tr("engine1920"));
     }
     return recipients;
   }
@@ -2123,7 +2124,7 @@ export class WebEngine {
   ): Promise<MessageView> {
     const me = this.requireMe();
     const text = body.trim();
-    if (!text) throw new Error("пустое сообщение");
+    if (!text) throw new Error(tr("engine1921"));
     // The built-in «Объявления узла» channel is public: posts and comments travel
     // as plaintext, every other chat stays E2EE.
     const chat = this.store.chat(chatId);
@@ -2217,7 +2218,7 @@ export class WebEngine {
     caption: string | null,
   ): Promise<MessageView> {
     if (this.store.chat(chatId)?.is_official) {
-      throw new Error("вложения в комментариях официального канала пока недоступны");
+      throw new Error(tr("engine1922"));
     }
     return this.sendMedia(chatId, kind, filename, mime, bytes, durationMs, caption, null, postId);
   }
@@ -2394,7 +2395,7 @@ export class WebEngine {
     threadRootId: string | null = null,
   ): Promise<MessageView> {
     const me = this.requireMe();
-    if (bytes.length === 0) throw new Error("пустой файл");
+    if (bytes.length === 0) throw new Error(tr("engine1923"));
     // Photos are stripped of EXIF/GPS and re-encoded locally before the bytes
     // are encrypted with the recipient keys. Non-images fall back untouched.
     let mediaWidth: number | null = null;
@@ -2560,7 +2561,7 @@ export class WebEngine {
         this.emit({ type: "message_deleted", data: { chat_id: chatId, message_id: messageId } });
         this.emitChats();
         this.emitStorage();
-        throw new Error("загрузка отменена");
+        throw new Error(tr("App36"));
       }
       this.emitUpload(messageId, chatId, "failed", 0, total);
       const failed: StoredMessage = { ...(this.store.message(messageId) ?? local), status: "failed" };
@@ -2710,7 +2711,7 @@ export class WebEngine {
   async resumeUpload(messageId: string): Promise<MessageView> {
     this.requireMe();
     const record = await this.store.getUpload(messageId);
-    if (!record) throw new Error("нет незавершённой загрузки");
+    if (!record) throw new Error(tr("engine1924"));
     const total = record.ranges.reduce((sum, range) => sum + (range.end - range.start), 0);
     this.emitUploadFull(
       messageId,
@@ -2779,7 +2780,7 @@ export class WebEngine {
         this.emit({ type: "message_deleted", data: { chat_id: chatId, message_id: messageId } });
         this.emitChats();
         this.emitStorage();
-        throw new Error("загрузка отменена");
+        throw new Error(tr("App36"));
       }
       // Stop sibling PUTs before publishing the failed state. Late progress
       // must not replace the retry button after the first rejected frame.
@@ -2842,10 +2843,10 @@ export class WebEngine {
     }
     const currentStatus = status;
     if (!uploadId || !currentStatus) {
-      throw new Error("не удалось открыть сессию загрузки");
+      throw new Error(tr("engine1925"));
     }
     const complete = () => {
-      if (signal.aborted) throw new ApiFailure(0, "cancelled", "загрузка отменена");
+      if (signal.aborted) throw new ApiFailure(0, "cancelled", tr("App36"));
       this.uploads.delete(record.message_id);
       return this.api.post<MessageDto>(`/api/media/uploads/${uploadId}/complete`);
     };
@@ -2873,7 +2874,7 @@ export class WebEngine {
         const position = cursor;
         cursor += 1;
         if (position >= missing.length) return;
-        if (signal.aborted) throw new ApiFailure(0, "cancelled", "загрузка отменена");
+        if (signal.aborted) throw new ApiFailure(0, "cancelled", tr("App36"));
         const index = missing[position];
         const range = record.ranges[index];
         const bodyBytes = container.subarray(range.start, range.end);
@@ -2898,7 +2899,7 @@ export class WebEngine {
             if (!retryable || attempt >= 2 || signal.aborted) throw error;
             attempt += 1;
             await new Promise((resolve) => window.setTimeout(resolve, 200 * 3 ** attempt));
-            if (signal.aborted) throw new ApiFailure(0, "cancelled", "загрузка отменена");
+            if (signal.aborted) throw new ApiFailure(0, "cancelled", tr("App36"));
           }
         }
         if (signal.aborted) return;
@@ -2965,20 +2966,20 @@ export class WebEngine {
   async forwardMessage(messageId: string, targetChatId: string): Promise<MessageView> {
     const me = this.requireMe();
     const view = this.store.message(messageId);
-    if (!view) throw new Error("сообщение не найдено");
-    if (view.decrypt_error) throw new Error("нельзя переслать нерасшифрованное сообщение");
+    if (!view) throw new Error(tr("engine1917"));
+    if (view.decrypt_error) throw new Error(tr("engine1926"));
     if (view.kind === "call" || view.kind === "system") {
-      throw new Error("это сообщение нельзя переслать");
+      throw new Error(tr("engine1927"));
     }
-    const author = view.forwarded_from && view.forwarded_from !== "Вы"
+    const author = view.forwarded_from && view.forwarded_from !== tr("App26")
       ? view.forwarded_from
       : await this.senderDisplayName(view.chat_id, view.sender_id, me.id);
     if (view.kind === "media") {
       if (view.media_state !== "local") {
-        throw new Error("нельзя переслать медиа, которого нет в локальном кэше");
+        throw new Error(tr("engine1928"));
       }
       const record = await this.store.getMedia(messageId);
-      if (!record) throw new Error("файл недоступен");
+      if (!record) throw new Error(tr("engine1929"));
       const bytes = new Uint8Array(await record.blob.arrayBuffer());
       return this.sendMedia(
         targetChatId,
@@ -3003,7 +3004,7 @@ export class WebEngine {
     } catch {
       /* offline: generic label */
     }
-    return "пользователь";
+    return tr("engine1930");
   }
   // -- reading -------------------------------------------------------------
 
@@ -3139,7 +3140,7 @@ export class WebEngine {
 
   async downloadDeferredMedia(messageId: string): Promise<MediaPayload> {
     const view = this.store.message(messageId);
-    if (!view) throw new Error("сообщение не найдено");
+    if (!view) throw new Error(tr("engine1917"));
     const payload = await this.openMediaPayload(view);
     const dto = this.dtoFromView(view, null);
     const stored = await this.downloadMedia(dto, payload, view);
@@ -3182,18 +3183,18 @@ export class WebEngine {
   async editMessage(messageId: string, body: string): Promise<MessageView> {
     const me = this.requireMe();
     const text = body.trim();
-    if (!text) throw new Error("пустое сообщение");
+    if (!text) throw new Error(tr("engine1921"));
     const existing = this.store.message(messageId);
-    if (!existing) throw new Error("сообщение не найдено");
+    if (!existing) throw new Error(tr("engine1917"));
     const chat = this.store.chat(existing.chat_id);
     const isOfficial = chat?.is_channel === true && chat.is_official === true;
     const isAdmin = chat?.role === "admin";
     if (isOfficial) {
-      if (!isAdmin) throw new Error("редактировать посты канала может только администратор");
+      if (!isAdmin) throw new Error(tr("engine1931"));
     } else if (existing.sender_id !== me.id) {
-      throw new Error("редактировать можно только свои сообщения");
+      throw new Error(tr("engine1932"));
     }
-    if (existing.kind !== "text") throw new Error("это сообщение нельзя редактировать");
+    if (existing.kind !== "text") throw new Error(tr("engine1933"));
     let dto: MessageDto;
     let envelope: unknown = null;
     if (isOfficial) {
@@ -3224,9 +3225,9 @@ export class WebEngine {
   async deleteMessage(messageId: string, forEveryone: boolean): Promise<void> {
     this.requireMe();
     const existing = this.store.message(messageId);
-    if (!existing) throw new Error("сообщение не найдено");
+    if (!existing) throw new Error(tr("engine1917"));
     if (forEveryone) {
-      if(this.floor(existing.chat_id))throw Error('Для этого чата требуется E2EE v3');
+      if(this.floor(existing.chat_id))throw Error(tr("engine1918"));
       await this.api.delete(`/api/messages/${encodeURIComponent(messageId)}`);
     }
     // A group admin may wipe someone else's unread message: the badge must drop
@@ -3243,7 +3244,7 @@ export class WebEngine {
 
   async toggleReaction(messageId: string, emoji: string): Promise<ReactionDto[]> {
     const existing = this.store.message(messageId);
-    if(existing&&this.floor(existing.chat_id))throw Error('Для этого чата требуется E2EE v3');
+    if(existing&&this.floor(existing.chat_id))throw Error(tr("engine1918"));
     const reactions = await this.api.post<ReactionDto[]>(
       `/api/messages/${encodeURIComponent(messageId)}/reactions`,
       { emoji },
@@ -3271,7 +3272,7 @@ export class WebEngine {
 
   async setDisappearTtl(chatId: string, ttlSecs: number): Promise<ChatView> {
     const chat = this.store.chat(chatId);
-    if (!chat) throw new Error("чат не найден");
+    if (!chat) throw new Error(tr("engine1934"));
     const updated = { ...chat, disappear_ttl_secs: ttlSecs };
     await this.store.saveChat(updated);
     await this.store.purgeExpired(chatId);
@@ -3300,7 +3301,7 @@ export class WebEngine {
   async setChatArchived(chatId: string, archived: boolean): Promise<ChatView> {
     const chat = this.requireChat(chatId);
     if (chat.is_official && archived) {
-      throw new Error("Официальный канал нельзя отправить в архив");
+      throw new Error(tr("engine1935"));
     }
     const updated = { ...chat, is_archived: archived };
     await this.store.saveChat(updated);
@@ -3361,7 +3362,7 @@ export class WebEngine {
 
   private requireChat(chatId: string): ChatView {
     const chat = this.store.chat(chatId);
-    if (!chat) throw new Error("чат не найден");
+    if (!chat) throw new Error(tr("engine1934"));
     return chat;
   }
 
@@ -3429,7 +3430,7 @@ export class WebEngine {
       case "nodes": return this.api.get(nodes);
       case "add": return this.api.json(nodes, {method: "POST", body});
       case "remove": return this.api.json(nodes, {method: "DELETE", body});
-      default: throw new Error("Неизвестная команда моста");
+      default: throw new Error(tr("engine1936"));
     }
   }
 
@@ -3529,7 +3530,7 @@ export class WebEngine {
     const body: Record<string, unknown> = {};
     if (title !== null) body.title = title;
     if (description !== null) body.description = description;
-    if (Object.keys(body).length === 0) throw new Error("нечего обновлять");
+    if (Object.keys(body).length === 0) throw new Error(tr("engine1937"));
     const dto = await this.api.patch<ChatDto>(`/api/chats/${encodeURIComponent(chatId)}`, body);
     return this.storeChat(dto);
   }
@@ -3812,7 +3813,7 @@ export class WebEngine {
     const cached = this.avatarCache.get(key);
     if (cached) return cached;
     const response = await this.api.bytes(`/api/avatars/${encodeURIComponent(avatarId)}`);
-    if (!response.ok) throw new Error(`аватар: ${response.status}`);
+    if (!response.ok) throw new Error(tr("engine1938", { v0: response.status }));
     const bytes = new Uint8Array(await response.arrayBuffer());
     const mime = response.headers.get("content-type") ?? "image/jpeg";
     const url = crypto.bytesToDataUrl(bytes, mime);
@@ -3833,8 +3834,8 @@ export class WebEngine {
   async engineInfo(): Promise<ProfileInfo> {
     const identity = this.requireIdentity();
     return {
-      profile: "Веб-приложение",
-      profile_dir: "браузер (IndexedDB)",
+      profile: tr("engine1939"),
+      profile_dir: tr("engine1940"),
       server_url: this.api.base,
       username: this.me?.username ?? null,
       user_id: this.me?.id ?? null,
@@ -3906,7 +3907,7 @@ export class WebEngine {
     rootSecretB64: string | null = null,
     recovering = false,
   ): Promise<void> {
-    if (!deviceId.trim()) throw new Error("пустой идентификатор устройства");
+    if (!deviceId.trim()) throw new Error(tr("engine1941"));
     const publicB64 = await crypto.derivePublic(secretB64);
     const root = rootSecretB64 === null ? null : {
       secret_b64: rootSecretB64, public_b64: await crypto.deriveIdentityRootPublic(rootSecretB64),
@@ -4045,7 +4046,7 @@ export class WebEngine {
   async bindIdentity(): Promise<IdentityStatus> {
     const me = this.requireMe();
     const nodeId = await this.nodeId();
-    if (!nodeId) throw new Error("узел не сообщил свой идентификатор");
+    if (!nodeId) throw new Error(tr("engine1942"));
     const root = this.requireIdentityRoot();
     const timestamp = nowMs();
     const signature = await crypto.signIdentityBind(
@@ -4069,7 +4070,7 @@ export class WebEngine {
       if (bound !== this.identityRoot.public_b64) {
         this.emit({
           type: "log",
-          data: { message: "аккаунт уже привязан к другой переносимой личности" },
+          data: { message: tr("engine1943") },
         });
       }
       return;
@@ -4203,14 +4204,14 @@ export class WebEngine {
   async applyAccountSnapshot(snapshot: AccountSnapshotData): Promise<AccountSnapshotData> {
     this.lifetime.signal.throwIfAborted();
     if (!snapshot.identity_root_secret || !snapshot.identity_root_secret.trim()) {
-      throw new Error("в снимке нет корневого ключа личности");
+      throw new Error(tr("engine1944"));
     }
     const rootPublic = await crypto.deriveIdentityRootPublic(snapshot.identity_root_secret);
     this.lifetime.signal.throwIfAborted();
     if (!snapshot.identity_pubkey || !snapshot.identity_pubkey.trim()) {
       snapshot.identity_pubkey = rootPublic;
     } else if (snapshot.identity_pubkey.trim() !== rootPublic) {
-      throw new Error("корневой ключ снимка не совпадает с публичным ключом");
+      throw new Error(tr("engine1945"));
     }
     if (snapshot.identity_secret?.trim() && snapshot.device_id?.trim()) {
       await this.installIdentity(
@@ -4291,10 +4292,10 @@ export class WebEngine {
   ): Promise<MigrationCert> {
     const me = this.requireMe();
     const currentNodeId = await this.nodeId();
-    if (!currentNodeId) throw new Error("узел не сообщил свой идентификатор");
+    if (!currentNodeId) throw new Error(tr("engine1942"));
     const targetUser = newUsername.trim();
     const targetNode = newNodeId.trim();
-    if (!targetUser || !targetNode) throw new Error("укажите никнейм и узел назначения");
+    if (!targetUser || !targetNode) throw new Error(tr("engine1946"));
     let oldUsername: string;
     let oldNodeId: string;
     let baseSeq: number;
@@ -4305,7 +4306,7 @@ export class WebEngine {
         parseInt(this.store.getSetting("migration_old_migration_seq") ?? "0", 10) || 0;
       if (!storedUser || !storedNode) {
         throw new Error(
-          "на этом устройстве нет данных о прежнем аккаунте — сначала импортируйте снимок",
+          tr("engine1947"),
         );
       }
       oldUsername = storedUser;
@@ -4475,7 +4476,7 @@ export class WebEngine {
   }
 
   startCall(chatId: string, kind: string, inviteeIds: string[]): void {
-    if (inviteeIds.length === 0) throw new Error("выберите хотя бы одного участника");
+    if (inviteeIds.length === 0) throw new Error(tr("engine1948"));
     this.sendClientEvent("start_call", {
       chat_id: chatId,
       kind,
@@ -4493,7 +4494,7 @@ export class WebEngine {
       )
     ) {
       this.sendClientEvent("decline_call", { call_id: callId });
-      throw new Error("вы уже участвуете в другом звонке");
+      throw new Error(tr("engine1949"));
     }
     this.sendClientEvent("accept_call", { call_id: callId });
   }
@@ -4590,7 +4591,7 @@ export class WebEngine {
   // -- device sync bundle --------------------------------------------------
 
   async exportSyncBundle(passphrase: string): Promise<void> {
-    if (!this.me || !this.api.token) throw new Error("нужно войти в аккаунт");
+    if (!this.me || !this.api.token) throw new Error(tr("db1896"));
     const payload = {
       version: 1,
       exported_at: nowMs(),
@@ -4604,7 +4605,7 @@ export class WebEngine {
 
   async importSyncBundle(passphrase: string): Promise<number> {
     const bundle = await this.api.get<{ id: string; bundle: string } | null>("/api/sync/history-bundle");
-    if (!bundle) throw new Error("нет доступного пакета синхронизации (он живёт 15 минут)");
+    if (!bundle) throw new Error(tr("engine1950"));
     const json = await crypto.importSyncBundle(bundle.bundle, passphrase);
     const payload = JSON.parse(json) as { chats?: ChatView[]; messages?: StoredMessage[] };
     for (const chat of payload.chats ?? []) await this.store.saveChat(chat);
@@ -4627,8 +4628,8 @@ export class WebEngine {
     if (!record) {
       throw new Error(
         message?.media_state === "expired"
-          ? "файл больше недоступен"
-          : "файла нет в локальном кэше",
+          ? tr("engine1951")
+          : tr("engine1952"),
       );
     }
     const name = suggestedName.trim() || message?.media_name || `file-${messageId.slice(0, 8)}`;
@@ -4651,7 +4652,7 @@ export class WebEngine {
    */
   async downloadFile(messageId: string): Promise<DownloadedFile> {
     const message = this.store.message(messageId);
-    if (!message) throw new Error("Сообщение не найдено");
+    if (!message) throw new Error(tr("App43"));
     const total = message.media_size ?? 0;
     if (message.file_downloaded) {
       const cached = await this.store.getMedia(messageId);
@@ -4662,11 +4663,11 @@ export class WebEngine {
       }
     }
     if (message.media_state === "expired") {
-      throw new Error("Срок хранения файла на сервере истёк");
+      throw new Error(tr("MessageBubble800"));
     }
     const mediaId = message.media_id;
-    if (!mediaId) throw new Error("У сообщения нет вложения");
-    if (this.store.downloadAborts.has(messageId)) throw new Error("Файл уже скачивается");
+    if (!mediaId) throw new Error(tr("engine1953"));
+    if (this.store.downloadAborts.has(messageId)) throw new Error(tr("engine1954"));
 
     const controller = new AbortController();
     this.store.downloadAborts.set(messageId, controller);
@@ -4699,13 +4700,13 @@ export class WebEngine {
       let bytes = raw;
       if (payload) {
         if (!payload.media_key_b64 || !payload.media_nonce_b64) {
-          throw new Error("В сообщении нет ключа файла");
+          throw new Error(tr("engine1955"));
         }
         bytes = await crypto.decryptMedia(raw, payload.media_key_b64, payload.media_nonce_b64);
         if (payload.media_plaintext_sha256) {
           const digest = await crypto.sha256(bytes);
           if (digest !== payload.media_plaintext_sha256) {
-            throw new Error("Файл повреждён при передаче");
+            throw new Error(tr("engine1956"));
           }
         }
       }
@@ -4727,7 +4728,7 @@ export class WebEngine {
         file_saved_name:
           message.file_saved_name ?? payload?.media_file_name ?? message.media_name ?? `file-${messageId.slice(0, 8)}`,
       }, { message_id: messageId, media_id: mediaId, mime, size: bytes.length, blob }, controller.signal);
-      if (!updated) throw new Error("Загрузка отменена");
+      if (!updated) throw new Error(tr("engine1957"));
       await this.api.post(`/api/media/${encodeURIComponent(mediaId)}/delivered`).catch(() => undefined);
       this.emitStorage();
       const file = this.downloadedFileOf(updated, bytes.length, mime);
@@ -4736,7 +4737,7 @@ export class WebEngine {
     } catch (error) {
       if (controller.signal.aborted) {
         this.emitFileProgress(messageId, message.chat_id, "cancelled", received, total);
-        throw new Error("Загрузка отменена");
+        throw new Error(tr("engine1957"));
       }
       const text = errorText(error);
       if (/404|истёк/i.test(text)) {
@@ -4761,8 +4762,8 @@ export class WebEngine {
     if (!record) {
       throw new Error(
         message?.media_state === "expired"
-          ? "Файл больше недоступен на сервере"
-          : "Файл не найден на этом устройстве — скачайте его заново",
+          ? tr("engine1958")
+          : tr("engine1959"),
       );
     }
     const url = URL.createObjectURL(record.blob);
@@ -4788,7 +4789,7 @@ export class WebEngine {
   async saveDownloadedFile(messageId: string): Promise<void> {
     const record = await this.store.getMedia(messageId);
     const message = this.store.message(messageId);
-    if (!record) throw new Error("Файл не найден на этом устройстве — скачайте его заново");
+    if (!record) throw new Error(tr("engine1959"));
     const name = this.fileSavedName(message);
     const url = URL.createObjectURL(record.blob);
     const anchor = document.createElement("a");
@@ -4805,7 +4806,7 @@ export class WebEngine {
   async shareDownloadedFile(messageId: string): Promise<void> {
     const record = await this.store.getMedia(messageId);
     const message = this.store.message(messageId);
-    if (!record) throw new Error("Файл не найден на этом устройстве — скачайте его заново");
+    if (!record) throw new Error(tr("engine1959"));
     const name = this.fileSavedName(message);
     if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
       try {
@@ -4882,11 +4883,11 @@ export class WebEngine {
     try {
       response = await this.api.stream(path, signal);
     } catch (error) {
-      if (signal.aborted) throw new Error("Загрузка отменена");
+      if (signal.aborted) throw new Error(tr("engine1957"));
       throw error;
     }
-    if (response.status === 404) throw new Error("Срок хранения файла на сервере истёк");
-    if (!response.ok) throw new Error(`Не удалось скачать файл (HTTP ${response.status})`);
+    if (response.status === 404) throw new Error(tr("MessageBubble800"));
+    if (!response.ok) throw new Error(tr("engine1960", { v0: response.status }));
     const declared = Number(response.headers.get("Content-Length") ?? 0);
     const reader = response.body?.getReader();
     const parts: Uint8Array[] = [];
@@ -4897,7 +4898,7 @@ export class WebEngine {
         try {
           chunk = await reader.read();
         } catch (error) {
-          if (signal.aborted) throw new Error("Загрузка отменена");
+          if (signal.aborted) throw new Error(tr("engine1957"));
           throw error;
         }
         if (chunk.done) break;

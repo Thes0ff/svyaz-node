@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useState } from "react";
 import { stage5 } from "../stage5";
 import { guestLink } from "../guestLinks";
@@ -22,11 +23,11 @@ export default function GuestInvites({ roomId, serverUrl }: { roomId: string; se
       if (action === "create") {
         const { token, url } = await stage5<{ token: string; url: string }>("POST", path, { ttl_minutes: 60, max_uses: 1 });
         const address = serverUrl?.includes("/bridge/") ? guestLink(serverUrl, token) : url;
-        if (await copyToClipboard(address)) setMessage("Ссылка скопирована. Один вход в течение часа.");
+        if (await copyToClipboard(address)) setMessage(tr("GuestInvites575"));
         else setManual(address);
       } else if (action === "revoke" && id) {
         await stage5("DELETE", `${path}/${encodeURIComponent(id)}`);
-        setMessage("Ссылка отозвана");
+        setMessage(tr("GuestInvites576"));
       }
       setLinks(await stage5<Link[]>("GET", path));
     } catch (error) {
@@ -35,18 +36,18 @@ export default function GuestInvites({ roomId, serverUrl }: { roomId: string; se
   }
 
   return <section className="guest-invites">
-    <p role="note">Гости смогут слышать и видеть участников звонка. DTLS-SRTP защищает медиапоток только до SFU узла; сквозного шифрования между участниками нет.</p>
+    <p role="note">{tr("GuestInvites577")}</p>
     <button disabled={busy} onClick={() => void update("create")}>
-      Пригласить гостя
+      {tr("GuestInvites578")}
     </button>
     {links && <>
-      <button disabled={busy} onClick={() => { setLinks(null); setManual(""); setMessage(""); }}>Скрыть приглашения</button>
+      <button disabled={busy} onClick={() => { setLinks(null); setManual(""); setMessage(""); }}>{tr("GuestInvites579")}</button>
       {links.map(link => <div key={link.id}>
-        <span>{link.label || "Гость"} · до {new Date(link.expires_at).toLocaleString()} · входов: {link.use_count}/{link.max_uses ?? "∞"}</span>
-        <button disabled={busy} onClick={() => void update("revoke", link.id)}>Отозвать</button>
+        <span>{link.label || tr("GroupCallOverlay518")} {tr("GuestInvites580")} {new Date(link.expires_at).toLocaleString()} {tr("GuestInvites581")} {link.use_count}/{link.max_uses ?? "∞"}</span>
+        <button disabled={busy} onClick={() => void update("revoke", link.id)}>{tr("GuestInvites582")}</button>
       </div>)}
     </>}
-    {manual && <input readOnly aria-label="Ссылка для копирования" value={manual} onFocus={e => e.target.select()} />}
+    {manual && <input readOnly aria-label={tr("GuestInvites583")} value={manual} onFocus={e => e.target.select()} />}
     {message && <small role="status">{message}</small>}
   </section>;
 }

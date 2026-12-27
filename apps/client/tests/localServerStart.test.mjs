@@ -1,3 +1,4 @@
+import { russianSource } from './localizedSource.mjs';
 // Stage 1C frontend rules: the three first-run paths, the desktop-only gate and
 // the single Boosty source of truth.
 //
@@ -217,7 +218,7 @@ test("installer CLI and release assets match the release workflow contract", () 
 });
 
 test("the VPS wizard explains SSH, warns about IP-only HTTPS and never shows a placeholder command", () => {
-  const wizard = readFileSync(join(srcDir, "components/CreateServerWizard.tsx"), "utf8");
+  const wizard = russianSource(readFileSync(join(srcDir, "components/CreateServerWizard.tsx"), "utf8"));
   assert.match(wizard, /Подключитесь к серверу по SSH и выполните команду/);
   assert.match(wizard, /автоматический HTTPS не выпустится/);
   assert.match(wizard, /WebRTC/);
@@ -261,7 +262,7 @@ test("release missing-server copy is human and never mentions cargo build", () =
   assert.equal(dev.title, "Встроенный сервер не найден");
   assert.match(dev.text, /cargo build -p messeger-server/);
 
-  const read = (path) => readFileSync(join(srcDir, path), "utf8");
+  const read = (path) => russianSource(readFileSync(join(srcDir, path), "utf8"));
   const wizard = read("components/CreateServerWizard.tsx");
   assert.match(wizard, /missingServerMessage\(status\.is_dev_build\)/);
   assert.match(wizard, /Повторить проверку/);
@@ -350,13 +351,13 @@ test("stopped local server bar still shows for LAN URL, node_id match and data_d
   assert.equal(isNetworkConnectionError("connection refused"), true);
   assert.equal(isNetworkConnectionError("Неверный логин или пароль"), false);
 
-  const quickbar = readFileSync(join(srcDir, "components/LocalServerQuickBar.tsx"), "utf8");
+  const quickbar = russianSource(readFileSync(join(srcDir, "components/LocalServerQuickBar.tsx"), "utf8"));
   assert.match(quickbar, /3_500/);
   assert.match(quickbar, /LOCAL_SERVER_STATUS_EVENT/);
   assert.match(quickbar, /LOCAL_SERVER_RECHECK_EVENT/);
   assert.match(quickbar, /addEventListener\("focus"/);
   assert.match(quickbar, /pinnedNodeId/);
-  const login = readFileSync(join(srcDir, "components/LoginScreen.tsx"), "utf8");
+  const login = russianSource(readFileSync(join(srcDir, "components/LoginScreen.tsx"), "utf8"));
   assert.match(login, /pinnedNodeId=\{nodeId\}/);
 });
 
@@ -415,9 +416,9 @@ test("public access helpers explain internet, bridge, VPN and manual URLs", () =
   assert.equal(publicUrlInputState("ftp://example.org").ok, false);
   assert.equal(publicUrlInputState("chat.example.org").ok, false);
 
-  const wizard = readFileSync(join(srcDir, "components/CreateServerWizard.tsx"), "utf8");
-  const panel = readFileSync(join(srcDir, "components/LocalServerPanel.tsx"), "utf8");
-  const quickbar = readFileSync(join(srcDir, "components/LocalServerQuickBar.tsx"), "utf8");
+  const wizard = russianSource(readFileSync(join(srcDir, "components/CreateServerWizard.tsx"), "utf8"));
+  const panel = russianSource(readFileSync(join(srcDir, "components/LocalServerPanel.tsx"), "utf8"));
+  const quickbar = russianSource(readFileSync(join(srcDir, "components/LocalServerQuickBar.tsx"), "utf8"));
   assert.match(wizard, /LocalServerAccessBlock/);
   assert.match(panel, /LocalServerAccessBlock/);
   assert.match(quickbar, /Настроить сервер/);
@@ -580,8 +581,8 @@ test("bridge status and public link are human-readable and include a trailing sl
 });
 
 test("the external access block puts the bridge first and hides direct access by default", () => {
-  const component = readFileSync(join(srcDir, "components/LocalServerAccessBlock.tsx"), "utf8");
-  const bridge = readFileSync(join(srcDir, "components/BridgeSettings.tsx"), "utf8");
+  const component = russianSource(readFileSync(join(srcDir, "components/LocalServerAccessBlock.tsx"), "utf8"));
+  const bridge = russianSource(readFileSync(join(srcDir, "components/BridgeSettings.tsx"), "utf8"));
   assert.match(bridge, /Доступ из интернета \(для домашнего Wi-Fi не нужно\)/);
   assert.match(component, /<BridgeSection status=\{status.bridge_status\}>/);
   assert.match(component, /Доступ через узел-мост \(VPS\)/);
@@ -619,15 +620,15 @@ test("sidebar Boosty defaults to visible and only explicit false hides it", () =
 });
 
 test("sidebar uses the build flag and support links suppress referrers", () => {
-  const sidebar = readFileSync(join(srcDir, "components/Sidebar.tsx"), "utf8");
-  const support = readFileSync(join(srcDir, "components/SupportProject.tsx"), "utf8");
+  const sidebar = russianSource(readFileSync(join(srcDir, "components/Sidebar.tsx"), "utf8"));
+  const support = russianSource(readFileSync(join(srcDir, "components/SupportProject.tsx"), "utf8"));
   assert.match(sidebar, /showSidebarSupport = showBoostySidebar\(import\.meta\.env\.VITE_SHOW_BOOSTY_SIDEBAR\)/);
   assert.match(sidebar, /\{showSidebarSupport && \(/);
   assert.match(support, /target="_blank"\s+rel="noopener noreferrer"/);
 });
 
 test("settings consolidate Boosty and keep the local server panel free of promotion", () => {
-  const read = (path) => readFileSync(join(srcDir, path), "utf8");
+  const read = (path) => russianSource(readFileSync(join(srcDir, path), "utf8"));
   // Create-server: turnkey setup.
   assert.match(read("components/CreateServerWizard.tsx"), /Настроить сервер под ключ \(Boosty\)/);
   // Settings: devlogs, betas, themes, admin pack.

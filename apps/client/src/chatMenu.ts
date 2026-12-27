@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "./i18n.ts";
 /**
  * Chat context menu — item rules for the sidebar, free of DOM and React.
  *
@@ -74,26 +75,26 @@ export function isChatRead(chat: { unread?: number; marked_unread?: boolean }): 
 
 function archiveRow(chat: ChatMenuChat): ChatMenuItemDescriptor {
   return chat.is_archived
-    ? { id: "unarchive", label: "Убрать из архива", icon: "refresh" }
-    : { id: "archive", label: "Архивировать", icon: "archive" };
+    ? { id: "unarchive", label: tr("chatMenu97"), icon: "refresh" }
+    : { id: "archive", label: tr("chatMenu98"), icon: "archive" };
 }
 
 function pinRow(chat: ChatMenuChat): ChatMenuItemDescriptor {
   return chat.is_pinned_chat
-    ? { id: "unpin", label: "Открепить", icon: "pin" }
-    : { id: "pin", label: "Закрепить", icon: "pin" };
+    ? { id: "unpin", label: tr("chatMenu99"), icon: "pin" }
+    : { id: "pin", label: tr("chatMenu100"), icon: "pin" };
 }
 
 function muteRow(chat: ChatMenuChat): ChatMenuItemDescriptor {
   return chat.muted
-    ? { id: "unmute", label: "Включить уведомления", icon: "bell" }
-    : { id: "mute", label: "Выключить уведомления", icon: "bell-off" };
+    ? { id: "unmute", label: tr("chatMenu101"), icon: "bell" }
+    : { id: "mute", label: tr("chatMenu102"), icon: "bell-off" };
 }
 
 function readRow(chat: ChatMenuChat): ChatMenuItemDescriptor {
   return isChatRead(chat)
-    ? { id: "mark-unread", label: "Пометить как непрочитанное", icon: "mail" }
-    : { id: "mark-read", label: "Пометить как прочитанное", icon: "check-check" };
+    ? { id: "mark-unread", label: tr("chatMenu103"), icon: "mail" }
+    : { id: "mark-read", label: tr("chatMenu104"), icon: "check-check" };
 }
 
 /**
@@ -116,14 +117,14 @@ export function chatMenuItems(
   if (chat.kind === "saved") {
     return [
       pinRow(chat),
-      { id: "clear-history", label: "Очистить историю", icon: "eraser" },
+      { id: "clear-history", label: tr("chatMenu105"), icon: "eraser" },
     ];
   }
   const items: ChatMenuItemDescriptor[] = [archiveRow(chat), pinRow(chat), muteRow(chat), readRow(chat)];
   if (chat.kind === "group") {
     items.push({
       id: "leave-group",
-      label: "Покинуть группу",
+      label: tr("chatMenu106"),
       icon: "log-out",
       danger: true,
       separatorBefore: true,
@@ -132,12 +133,12 @@ export function chatMenuItems(
   }
   items.push({
     id: options.blocked ? "unblock" : "block",
-    label: options.blocked ? "Разблокировать" : "Заблокировать",
+    label: options.blocked ? tr("chatMenu107") : tr("chatMenu108"),
     icon: "ban",
     separatorBefore: true,
   });
-  items.push({ id: "clear-history", label: "Очистить историю", icon: "eraser" });
-  items.push({ id: "delete-chat", label: "Удалить чат", icon: "trash", danger: true });
+  items.push({ id: "clear-history", label: tr("chatMenu105"), icon: "eraser" });
+  items.push({ id: "delete-chat", label: tr("chatMenu109"), icon: "trash", danger: true });
   return items;
 }
 
@@ -146,12 +147,14 @@ export function chatMenuItems(
  * immediately; the dialog itself stays in the component so no DOM code lives
  * here.
  */
-export const CHAT_MENU_CONFIRM: Partial<Record<ChatMenuActionId, string>> = {
-  "clear-history": "Очистить историю этого чата? Сообщения исчезнут с этого устройства.",
+function makeCHAT_MENU_CONFIRM(): Partial<Record<ChatMenuActionId, string>> { return {
+  "clear-history": tr("chatMenu110"),
   "delete-chat":
-    "Удалить чат? История исчезнет с этого устройства. Чат вернётся, когда придёт новое сообщение.",
-  "leave-group": "Покинуть группу? Вы больше не сможете читать её сообщения.",
-};
+    tr("chatMenu111"),
+  "leave-group": tr("chatMenu112"),
+}; }
+export let CHAT_MENU_CONFIRM: Partial<Record<ChatMenuActionId, string>> = makeCHAT_MENU_CONFIRM();
+subscribeLanguage(() => { CHAT_MENU_CONFIRM = makeCHAT_MENU_CONFIRM(); });
 
 /** Rows that need a confirmation dialog. */
 export function chatMenuNeedsConfirm(id: ChatMenuActionId): boolean {
@@ -163,11 +166,11 @@ export function chatMenuPreview(chat: {
   last_message?: string | null;
 }): { icon?: IconName; text: string } {
   const text = (chat.last_message ?? "").trim();
-  if (!text) return { text: "Нет сообщений" };
-  if (text.startsWith("⚠")) return { icon: "alert", text: "Не расшифровано" };
-  if (text === "📞 Звонок") return { icon: "phone", text: "Звонок" };
-  if (text === "🔒 медиа") return { icon: "lock", text: "Медиа" };
-  if (text === "🔒 сообщение") return { icon: "lock", text: "Сообщение" };
-  if (text === "медиа") return { icon: "image", text: "Медиа" };
+  if (!text) return { text: tr("chatMenu113") };
+  if (text.startsWith("⚠")) return { icon: "alert", text: tr("chatMenu114") };
+  if (text === tr("chatMenu115")) return { icon: "phone", text: tr("App1") };
+  if (text === tr("chatMenu116")) return { icon: "lock", text: tr("chatMenu117") };
+  if (text === tr("chatMenu118")) return { icon: "lock", text: tr("chatMenu119") };
+  if (text === tr("chatMenu120")) return { icon: "image", text: tr("chatMenu117") };
   return { text: plainPreview(text) };
 }

@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useRef, useState } from "react";
 import { AutoHideTimer, ERROR_AUTO_HIDE_MS, ERROR_FADE_MS, isStickyError } from "../autoHide";
 import Icon from "./Icon";
@@ -47,7 +48,7 @@ export function ErrorBanner({ message, revision, onClose }: Props) {
       onMouseLeave={() => timerRef.current?.resume()}
     >
       <span className="error-banner-text">{message}</span>
-      <button type="button" className="error-banner-close" aria-label="Закрыть" onClick={onClose}>
+      <button type="button" className="error-banner-close" aria-label={tr("CallStartModal216")} onClick={onClose}>
         <Icon name="x" size={16} />
       </button>
     </div>

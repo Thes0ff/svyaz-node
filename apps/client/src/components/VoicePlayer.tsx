@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { claimPlayback, computeWaveform, fallbackWaveform, releasePlayback } from "../audio";
 import { formatDuration } from "../format";
@@ -108,7 +109,7 @@ export default function VoicePlayer({
         type="button"
         className="voice-toggle"
         onClick={() => void toggle()}
-        aria-label={playing ? "Пауза" : "Воспроизвести голосовое"}
+        aria-label={playing ? tr("AudioFilePlayer122") : tr("VoicePlayer1508")}
       >
         {playing ? <Icon name="pause" size={16} /> : <Icon name="play" size={16} />}
       </button>
@@ -118,7 +119,7 @@ export default function VoicePlayer({
           onClick={onWaveClick}
           role="slider"
           tabIndex={0}
-          aria-label="Перемотка голосового"
+          aria-label={tr("VoicePlayer1509")}
           aria-valuemin={0}
           aria-valuemax={Math.round(total)}
           aria-valuenow={Math.round(current)}
@@ -154,7 +155,7 @@ export default function VoicePlayer({
       <button
         type="button"
         className="voice-rate"
-        title="Скорость воспроизведения"
+        title={tr("VoicePlayer1510")}
         onClick={() => setRateIndex((index) => (index + 1) % RATES.length)}
       >
         {RATES[rateIndex]}x

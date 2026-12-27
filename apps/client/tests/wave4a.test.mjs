@@ -1,3 +1,4 @@
+import * as i18n from "../src/i18n.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -10,7 +11,7 @@ function load(name) {
   const exports = {};
   const mocks = { pageBridge: "", ApiFailure: Error, resolveMediaMime: () => "image/png",
     mergePeerPresenceState: () => ({}), diag: { warn() {} } };
-  new Function("exports", "require", js)(exports, () => mocks);
+  new Function("exports", "require", js)(exports, id => id.endsWith("/i18n.ts") ? i18n : mocks);
   return exports;
 }
 const { WebStore } = load("db");

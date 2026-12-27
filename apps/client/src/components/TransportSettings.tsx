@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import { invoke, isTauri, listen } from "../bridge";
 import type { EngineEvent, ProfileInfo, TransportMode, TransportSettings } from "../types";
@@ -90,10 +91,10 @@ export default function TransportSettingsCard() {
           <div className="settings-row">
             <div>
               <div className="setting-title">
-                <Icon name="shield" size={15} /> Веб-версия использует HTTPS
+                <Icon name="shield" size={15} /> {tr("TransportSettings1452")}
               </div>
               <div className="muted small">
-                В браузере доступен только обычный защищённый веб-транспорт.
+                {tr("TransportSettings1453")}
               </div>
             </div>
             <span className="transport-badge">HTTPS</span>
@@ -103,18 +104,18 @@ export default function TransportSettingsCard() {
             <div className="transport-active">
               <div>
                 <div className="setting-title">
-                  {settings ? transportStatusLine(settings, serverUrl) : "Проверка транспорта…"}
+                  {settings ? transportStatusLine(settings, serverUrl) : tr("TransportSettings1454")}
                 </div>
                 <div className="muted small">
                   {settings
                     ? protocolText(transportHint(settings))
-                    : "Определяем доступные способы подключения к серверу."}
+                    : tr("TransportSettings1455")}
                 </div>
               </div>
-              {settings && settings.active_transport !== "disconnected" && <span className="transport-badge">Активно сейчас</span>}
+              {settings && settings.active_transport !== "disconnected" && <span className="transport-badge">{tr("TransportSettings1456")}</span>}
             </div>
 
-            <div className="transport-modes" role="group" aria-label="Транспорт">
+            <div className="transport-modes" role="group" aria-label={tr("TransportSettings1457")}>
               {TRANSPORT_MODE_OPTIONS.map((option) => (
                 <button
                   key={option.value}
@@ -172,17 +173,15 @@ function BluetoothSettings() {
 
   return <div className="card transport-card">
     <label className="settings-row">
-      <span className="setting-title">Офлайн по Bluetooth (BLE) · экспериментально</span>
+      <span className="setting-title">{tr("TransportSettings1458")}</span>
       {android && <input type="checkbox" role="switch" checked={active}
         disabled={busy || status.state === "unsupported"} onChange={toggle} />}
     </label>
     <div className="muted small" role="status">
-      {android ? bleLabel(status) : "Пока доступен только в нативном приложении для Android. На iOS появится вместе с нативным приложением."}
+      {android ? bleLabel(status) : tr("TransportSettings1459")}
     </div>
     {android && <div className="muted small">
-      Только зашифрованный текст. Телефон также пересылает зашифрованные сообщения других людей рядом.
-      До полёта включите режим на обоих телефонах и откройте личный чат при наличии сети.
-      В режиме полёта снова включите Bluetooth, если авиакомпания разрешает.
+      {tr("TransportSettings1460")}
     </div>}
   </div>;
 }
@@ -213,34 +212,34 @@ export function HomeNodeSettings() {
 
   return (
     <div className="card transport-card">
-      <p className="muted small">Если основной узел недоступен, дома можно отправлять текст в личных чатах. Заранее откройте сведения E2E каждого чата. Ключи устройств действуют сутки, отзыв устройства может стать известен позже.</p>
+      <p className="muted small">{tr("TransportSettings1461")}</p>
       {settings?.nodes.map(node => (
         <div className="settings-row" key={node.node_id}>
           <label><input type="checkbox" checked={node.enabled} disabled={busy}
             onChange={() => void update(node.node_id, !node.enabled)} /> {node.name}<br />{node.base_url}</label>
-          <button type="button" className="btn" disabled={busy} onClick={() => void update(node.node_id, null)}>Удалить</button>
+          <button type="button" className="btn" disabled={busy} onClick={() => void update(node.node_id, null)}>{tr("BridgeSettings167")}</button>
         </div>
       ))}
       <LanDevicePairing onApproved={() => run()} />
       <details>
-      <summary>Привязать вручную</summary>
-      <p className="muted small">Передайте владельцу дома эту публичную привязку для SVYAZ_LAN_USERS:</p>
+      <summary>{tr("TransportSettings1462")}</summary>
+      <p className="muted small">{tr("TransportSettings1463")}</p>
       <code style={{ overflowWrap: "anywhere", userSelect: "all" }}>{settings?.binding}</code>
       <div className="settings-row">
-        <input aria-label="Адрес домашнего узла" placeholder="http://192.168.1.10:8443" disabled={busy}
+        <input aria-label={tr("TransportSettings1464")} placeholder="http://192.168.1.10:8443" disabled={busy}
           value={url} onChange={e => { setUrl(e.target.value); setProof(undefined); }} />
         <button type="button" className="btn" disabled={busy || !url.trim()} onClick={() => void run(async () => {
           setProof(undefined);
           setProof(await invoke<HomeProof>("lan_probe", { url: url.trim() }));
-        })}>Проверить</button>
+        })}>{tr("TransportSettings1465")}</button>
       </div>
       {proof && <div>
-        <p>{proof.node_name} · подпись верна. Сверьте отпечаток с домашним ПК: <strong>{proof.fingerprint}</strong></p>
+        <p>{proof.node_name} {tr("TransportSettings1466")} <strong>{proof.fingerprint}</strong></p>
         <button type="button" className="btn" disabled={busy} onClick={() => void run(async () => {
           await invoke("lan_add", { url: url.trim(), publicKey: proof.public_key });
           setUrl("");
           setProof(undefined);
-        })}>Отпечаток совпадает, доверять</button>
+        })}>{tr("TransportSettings1467")}</button>
       </div>}
       </details>
       {error && <p role="alert">{error}</p>}

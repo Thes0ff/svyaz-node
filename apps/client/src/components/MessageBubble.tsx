@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import {
   memo,
   useEffect,
@@ -59,12 +60,12 @@ function CallCard({ body }: { body: string | null }) {
   }
   const label =
     outcome === "missed"
-      ? "Пропущенный звонок"
+      ? tr("MessageBubble780")
       : outcome === "declined"
-        ? "Звонок отклонён"
+        ? tr("MessageBubble781")
         : outcome === "cancelled"
-          ? "Звонок отменён"
-          : "Звонок завершён";
+          ? tr("MessageBubble782")
+          : tr("GuestCall549");
   return (
     <div className={`call-card ${outcome === "missed" ? "missed" : ""}`}>
       <span className="call-card-icon">
@@ -160,20 +161,20 @@ function MessageBubble({
   const foot = (
     <div className="bubble-foot">
       {channel && (
-        <span className="channel-views" title="Просмотры">
+        <span className="channel-views" title={tr("MessageBubble783")}>
           <Icon name="eye" size={13} />
           <span>{m.views_count > 0 ? m.views_count : "—"}</span>
         </span>
       )}
-      {m.edited_at && <span className="edited-mark" title="Изменено">изм.</span>}
+      {m.edited_at && <span className="edited-mark" title={tr("MessageBubble784")}>{tr("MessageBubble785")}</span>}
       <span>{formatTime(m.created_at)}</span>
       {m.status === "ble_pending" && (
-        <span title="Ожидает синхронизации с узлом">Bluetooth · ждёт синхронизации</span>
+        <span title={tr("MessageBubble786")}>{tr("MessageBubble787")}</span>
       )}
       {mine && !channel && m.status !== "ble_pending" && (
         <span
           className={`status ${peerReadSeq && m.seq > 0 && peerReadSeq >= m.seq ? "read" : ""}`}
-          title={peerReadSeq && m.seq > 0 && peerReadSeq >= m.seq ? "Прочитано" : "Отправлено"}
+          title={peerReadSeq && m.seq > 0 && peerReadSeq >= m.seq ? tr("MessageBubble788") : tr("MessageBubble789")}
         >
           {m.status === "sending" ? (
             <Icon name="clock" size={12} />
@@ -232,7 +233,7 @@ function MessageBubble({
               type="button"
               className="reply-quote"
               onClick={() => m.reply_to_message_id && onJumpTo(m.reply_to_message_id)}
-              title="Перейти к сообщению"
+              title={tr("ChatInfoModal302")}
             >
               <span className="reply-author">{replyPreview.author}</span>
               <span className="reply-text">{replyPreview.text}</span>
@@ -241,25 +242,24 @@ function MessageBubble({
 
           {m.forwarded_from && (
             <div className="forwarded-mark">
-              <Icon name="forward" size={12} /> {m.forwarded_from === "Вы"
-                ? (mine ? "Переслано от вас" : "Переслано")
-                : `Переслано от ${m.forwarded_from}`}
+              <Icon name="forward" size={12} /> {m.forwarded_from === tr("App26")
+                ? (mine ? tr("MessageBubble790") : tr("MessageBubble791"))
+                : tr("MessageBubble792", { v0: m.forwarded_from })}
             </div>
           )}
 
           {m.requires_update ? (
             <div className="update-required">
               <div className="update-required-text">
-                <Icon name="alert" size={14} /> В вашей версии эта функция недоступна,
-                требуется обновить приложение
+                <Icon name="alert" size={14} /> {tr("MessageBubble793")}
               </div>
               <button type="button" className="ghost small-btn" onClick={onRequestUpdate}>
-                Обновить
+                {tr("MessageBubble794")}
               </button>
             </div>
           ) : m.decrypt_error ? (
             <div className="integrity-error">
-              <Icon name="alert" size={14} /> Не удалось расшифровать сообщение
+              <Icon name="alert" size={14} /> {tr("MessageBubble795")}
               <div className="muted small">{m.decrypt_error}</div>
             </div>
           ) : isMedia ? (
@@ -303,14 +303,14 @@ function MessageBubble({
                     className="upload-resume"
                     onClick={() => onResumeUpload(m)}
                   >
-                    Повторить
+                    {tr("MessageBubble796")}
                   </button>
                 ) : onCancelUpload ? (
                   <button
                     type="button"
                     className="upload-cancel"
-                    title="Отменить отправку"
-                    aria-label="Отменить отправку"
+                    title={tr("MessageBubble797")}
+                    aria-label={tr("MessageBubble797")}
                     onClick={() => onCancelUpload(m)}
                   >
                     <Icon name="x" size={12} />
@@ -341,7 +341,7 @@ function MessageBubble({
                     key={reaction.emoji}
                     type="button"
                     className={`reaction-pill ${own ? "own" : ""}`}
-                    title={own ? "Убрать реакцию" : "Поставить реакцию"}
+                    title={own ? tr("MessageBubble798") : tr("MessageActionMenu777")}
                     onClick={() => onReact(m, reaction.emoji)}
                   >
                     <span>{reaction.emoji}</span>
@@ -423,7 +423,7 @@ export function FileCard({
   return (
     <div className={`file-card phase-${transfer.phase}`}>
       {m.media_protected && (
-        <span className="media-shield" title="Защищено от очистки">
+        <span className="media-shield" title={tr("ChatInfoModal301")}>
           <Icon name="shield" size={13} />
         </span>
       )}
@@ -432,8 +432,8 @@ export function FileCard({
           <Icon name={fileIcon(m.media_mime)} size={20} />
         </div>
         <div className="file-meta">
-          <div className="file-name" title={m.media_name ?? "файл"}>
-            {m.media_name ?? "файл"}
+          <div className="file-name" title={m.media_name ?? tr("MessageBubble799")}>
+            {m.media_name ?? tr("MessageBubble799")}
           </div>
           <div className="file-sub">
             <span>{transfer.status}</span>
@@ -508,12 +508,12 @@ function MediaContent({
   if (media?.preview && media.url) {
     const note =
       m.media_state === "expired"
-        ? "Срок хранения файла на сервере истёк"
+        ? tr("MessageBubble800")
         : m.media_state === "evicted"
-          ? "Удалено из локального кэша"
+          ? tr("MessageBubble801")
           : m.media_state === "deferred"
-            ? "Фото не загружено автоматически"
-            : "Фото не загружено";
+            ? tr("MessageBubble802")
+            : tr("MessageBubble803");
     const canFetch =
       m.media_state !== "expired" && m.media_state !== "local";
     return (
@@ -531,12 +531,12 @@ function MediaContent({
               });
             }
           }}
-          title="Открыть превью"
+          title={tr("MessageBubble804")}
         >
           <img
             className="media-photo media-photo-preview"
             src={media.url}
-            alt="превью фото"
+            alt={tr("MessageBubble805")}
             loading="lazy"
             decoding="async"
           />
@@ -549,7 +549,7 @@ function MediaContent({
               className="ghost small-btn"
               onClick={() => onDownloadDeferred(m)}
             >
-              <Icon name="download" size={14} /> Загрузить
+              <Icon name="download" size={14} /> {tr("MessageBubble806")}
             </button>
           )}
         </div>
@@ -563,11 +563,11 @@ function MediaContent({
           <Icon name="cloud" size={16} />
         </span>
         <span>
-          {m.media_kind === "file" ? "Файл" : "Медиа"} не загружено автоматически
+          {m.media_kind === "file" ? tr("App7") : tr("chatMenu117")} {tr("MessageBubble807")}
         </span>
         {m.media_size ? <span className="muted small">{formatBytes(m.media_size)}</span> : null}
         <button type="button" className="ghost small-btn" onClick={() => onDownloadDeferred(m)}>
-          <Icon name="download" size={14} /> Загрузить
+          <Icon name="download" size={14} /> {tr("MessageBubble806")}
         </button>
       </div>
     );
@@ -578,7 +578,7 @@ function MediaContent({
         <span className="evicted-icon">
           <Icon name="clock" size={16} />
         </span>
-        <span>Срок хранения файла на сервере истёк</span>
+        <span>{tr("MessageBubble800")}</span>
       </div>
     );
   }
@@ -590,8 +590,8 @@ function MediaContent({
         </span>
         <span>
           {m.media_kind === "file"
-            ? "Файл удалён из локального кэша"
-            : "Медиа удалено из локального кэша"}
+            ? tr("MessageBubble808")
+            : tr("MessageBubble809")}
         </span>
         {m.media_size ? <span className="muted small">{formatBytes(m.media_size)}</span> : null}
       </div>
@@ -600,22 +600,22 @@ function MediaContent({
   if (m.media_state === "pending") {
     return (
       <div className="media-loading">
-        <Icon name="lock" size={14} /> Расшифровка медиа…
+        <Icon name="lock" size={14} /> {tr("MessageBubble810")}
       </div>
     );
   }
   if (!media || media.status === "loading") {
-    return <div className="media-loading">Загрузка медиа…</div>;
+    return <div className="media-loading">{tr("MessageBubble811")}</div>;
   }
   if (media.status !== "local" || !media.url) {
-    return <div className="media-loading">Медиа недоступно</div>;
+    return <div className="media-loading">{tr("MessageBubble812")}</div>;
   }
   switch (m.media_kind) {
     case "photo":
       return (
         <>
           {m.media_protected && (
-            <span className="media-shield" title="Защищено от очистки">
+            <span className="media-shield" title={tr("ChatInfoModal301")}>
               <Icon name="shield" size={13} />
             </span>
           )}
@@ -632,12 +632,12 @@ function MediaContent({
               });
             }
           }}
-          title="Открыть фото"
+          title={tr("ChatInfoModal266")}
         >
           <img
             className="media-photo"
             src={media.url}
-            alt="фото"
+            alt={tr("Lightbox631")}
             loading="lazy"
             decoding="async"
           />
@@ -681,7 +681,7 @@ function MediaContent({
     default:
       return (
         <a className="media-file" href={media.url} download={m.id}>
-          <Icon name="paperclip" size={14} /> Скачать файл{" "}
+          <Icon name="paperclip" size={14} /> {tr("MessageBubble813")}{" "}
           {media.size ? `(${formatBytes(media.size)})` : ""}
         </a>
       );

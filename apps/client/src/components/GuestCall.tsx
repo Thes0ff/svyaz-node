@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createSdpQueue, normalizeIceServers, parseOfferSlots, slotTransceiverIndex } from "../groupCall";
 import type { IceServerConfig } from "../types";
@@ -51,13 +52,13 @@ export default function GuestCall({ base, token }: { base: string; token: string
 
   const endpoint = (path: string) => {
     const address = parseNodeAddress(base);
-    if (!address) throw new Error("Для публичного узла требуется HTTPS.");
+    if (!address) throw new Error(tr("GuestCall543"));
     return `${address}${path}`;
   };
   const request = async <T,>(path: string, init?: RequestInit): Promise<T> => {
     const response = await fetch(endpoint(path), { ...init, redirect: "error" });
     if (!response.ok) {
-      throw new Error('Гостевой доступ недоступен');
+      throw new Error(tr("GuestCall544"));
     }
     return response.json() as Promise<T>;
   };
@@ -68,7 +69,7 @@ export default function GuestCall({ base, token }: { base: string; token: string
       if (disposed) return;
       setRoom(info);
     }).catch(() => {
-      if (!disposed) setError("Не удалось загрузить звонок. Проверьте приглашение и соединение.");
+      if (!disposed) setError(tr("GuestCall545"));
     });
     void request<{ branding?: { logo_url?: string | null } }>("/api/node/info").then((node) => {
       if (disposed) return;
@@ -145,7 +146,7 @@ export default function GuestCall({ base, token }: { base: string; token: string
       setCameraOn(stream.getVideoTracks().length > 0);
     } catch (reason) {
       const reported = isAccessError(reason);
-      if (!reported) setError("Не удалось получить доступ к микрофону или камере");
+      if (!reported) setError(tr("GuestCall546"));
     }
   };
 
@@ -187,7 +188,7 @@ export default function GuestCall({ base, token }: { base: string; token: string
         }
       };
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === "failed") setError("Не удалось установить защищённое медиасоединение");
+        if (pc.connectionState === "failed") setError(tr("GuestCall547"));
       };
       ws.onopen = () => {
         ws.send(JSON.stringify({ token: result.token }));
@@ -226,23 +227,23 @@ export default function GuestCall({ base, token }: { base: string; token: string
             ws.send(JSON.stringify({ type: "group_call_sdp", data: { chat_id: result.room_id, sdp: answer.sdp ?? "", kind: "answer" } }));
             setJoined(true);
             setBusy(false);
-          }).catch(() => { if (wsRef.current === ws) { cleanup(true); setError("Не удалось согласовать медиапоток"); } });
+          }).catch(() => { if (wsRef.current === ws) { cleanup(true); setError(tr("GuestCall548")); } });
         } else if (event.type === "group_call_ice" && typeof data.candidate === "string") {
           const candidate = data.candidate;
           void queue.run(() => pc.addIceCandidate({ candidate, sdpMLineIndex: 0 })).catch(() => undefined);
         } else if (event.type === "group_call_ended" || event.type === "group_call_error") {
-          setError(event.type === "group_call_ended" ? "Звонок завершён" : "Не удалось войти в звонок");
+          setError(event.type === "group_call_ended" ? tr("GuestCall549") : tr("GuestCall550"));
           cleanup(false);
         } else if (event.type === "error") {
-          setError("Гостевой доступ к звонку отклонён");
+          setError(tr("GuestCall551"));
           cleanup(false);
         }
       };
-      ws.onerror = () => setError("Соединение с узлом прервано");
-      ws.onclose = () => { if (wsRef.current === ws) { cleanup(false); setError("Соединение с узлом закрыто"); } };
+      ws.onerror = () => setError(tr("GuestCall552"));
+      ws.onclose = () => { if (wsRef.current === ws) { cleanup(false); setError(tr("GuestCall553")); } };
     } catch (reason) {
       cleanup(false);
-      if (!isAccessError(reason)) setError("Не удалось подключиться к звонку. Проверьте приглашение и соединение.");
+      if (!isAccessError(reason)) setError(tr("GuestCall554"));
     }
   };
 
@@ -271,35 +272,35 @@ export default function GuestCall({ base, token }: { base: string; token: string
         const cameraSlot = pcRef.current?.getTransceivers()[cameraIndex.current];
         if (cameraSlot) await cameraSlot.sender.replaceTrack(track);
         setCameraOn(true); setLocalStream(new MediaStream(localRef.current.getTracks()));
-      } catch (error) { if (!isAccessError(error)) setError("Не удалось включить камеру"); return; }
+      } catch (error) { if (!isAccessError(error)) setError(tr("GuestCall555")); return; }
     }
     wsRef.current?.send(JSON.stringify({ type: "group_call_state", data: { chat_id: activeRoom.current, muted: null, camera_on: !cameraOn, screen_sharing: null, audio_level: null } }));
   };
 
-  const title = room?.node_name || "Гостевой звонок";
+  const title = room?.node_name || tr("GuestCall556");
   return <main style={{ height: "100dvh", overflow: "auto", boxSizing: "border-box", padding: 24, display: "grid", placeItems: "center", color: "#fff", background: "radial-gradient(ellipse at top, #203b72, #101827 65%)", fontFamily: "system-ui, sans-serif" }}>
     <section style={{ width: "min(100%, 720px)", textAlign: "center" }}>
       {logoUrl && <img src={logoUrl} alt="" onError={() => setLogoUrl("")} style={{ width: 64, height: 64, objectFit: "contain", borderRadius: 16 }} />}
-      <h1 style={{ margin: "16px 0 4px" }}>Гостевой звонок</h1><p style={{ opacity: .75, marginTop: 0 }}>{title}</p>
-      <p role="note" style={{ padding: 12, border: "1px solid #ffc85770", borderRadius: 12, background: "#ffc85712", color: "#ffe2a0", fontSize: 13 }}>Гостевой доступ к звонку не обеспечивает сквозное шифрование. Сервер имеет доступ к аудио и видео.</p>
+      <h1 style={{ margin: "16px 0 4px" }}>{tr("GuestCall556")}</h1><p style={{ opacity: .75, marginTop: 0 }}>{title}</p>
+      <p role="note" style={{ padding: 12, border: "1px solid #ffc85770", borderRadius: 12, background: "#ffc85712", color: "#ffe2a0", fontSize: 13 }}>{tr("GuestCall557")}</p>
       {error && <p role="alert" style={{ color: "#ffb4ab" }}>{error}</p>}
-      {!room ? <p>Проверяем приглашение…</p> : !room.guest_calls_enabled ? <p>Гостевые звонки отключены на этом узле.</p> : !room.active ? <p>Это приглашение больше не действует.</p> : <>
+      {!room ? <p>{tr("GuestCall558")}</p> : !room.guest_calls_enabled ? <p>{tr("GuestCall559")}</p> : !room.active ? <p>{tr("GuestCall560")}</p> : <>
         <div style={{ position: "relative", minHeight: 240, display: "grid", placeItems: "center", borderRadius: 24, background: "#070d18", overflow: "hidden", margin: "24px 0" }}>
-          {cameraOn && localStream ? <video ref={videoRef} autoPlay muted playsInline style={{ width: "100%", maxHeight: 420, objectFit: "cover", transform: "scaleX(-1)" }} /> : <div style={{ opacity: .8 }}>Предпросмотр микрофона{joined ? " · участник звонка" : " · можно подключиться без камеры"}</div>}
-          {joined && <span style={{ position: "absolute", top: 12, left: 12, background: "#111c", borderRadius: 99, padding: "7px 12px" }}>Гость · {name}</span>}
+          {cameraOn && localStream ? <video ref={videoRef} autoPlay muted playsInline style={{ width: "100%", maxHeight: 420, objectFit: "cover", transform: "scaleX(-1)" }} /> : <div style={{ opacity: .8 }}>{tr("GuestCall561")}{joined ? tr("GuestCall562") : tr("GuestCall563")}</div>}
+          {joined && <span style={{ position: "absolute", top: 12, left: 12, background: "#111c", borderRadius: 99, padding: "7px 12px" }}>{tr("GuestCall564")} {name}</span>}
         </div>
         {!joined ? <form onSubmit={join} style={{ display: "grid", gap: 14, maxWidth: 420, margin: "auto" }}>
-          <label style={{ textAlign: "left" }}>Имя для звонка<input aria-label="Имя для звонка" value={name} onChange={(e) => setName(e.target.value)} required maxLength={48} autoComplete="name" style={{ display: "block", width: "100%", boxSizing: "border-box", marginTop: 6, padding: 12, borderRadius: 10, border: "1px solid #ffffff40", background: "#101827", color: "white", font: "inherit" }} /></label>
+          <label style={{ textAlign: "left" }}>{tr("GuestCall565")}<input aria-label={tr("GuestCall565")} value={name} onChange={(e) => setName(e.target.value)} required maxLength={48} autoComplete="name" style={{ display: "block", width: "100%", boxSizing: "border-box", marginTop: 6, padding: 12, borderRadius: 10, border: "1px solid #ffffff40", background: "#101827", color: "white", font: "inherit" }} /></label>
           <div style={{ display: "flex", justifyContent: "center", gap: 10, flexWrap: "wrap" }}>
-            <button type="button" style={buttonStyle} onClick={() => void startPreview(cameraOn)}>Проверить микрофон</button>
-            <button type="button" style={buttonStyle} onClick={() => void startPreview(!cameraOn)}>{cameraOn ? "Выключить камеру" : "Предпросмотр камеры"}</button>
-            {localStream && <meter ref={meter} aria-label="Уровень микрофона" max={0.3} />}
-            <button type="submit" disabled={busy || !name.trim()} style={{ ...buttonStyle, background: "#3569ed", borderColor: "transparent" }}>{busy ? "Подключаем…" : "Войти в звонок"}</button>
+            <button type="button" style={buttonStyle} onClick={() => void startPreview(cameraOn)}>{tr("AudioSettingsCard137")}</button>
+            <button type="button" style={buttonStyle} onClick={() => void startPreview(!cameraOn)}>{cameraOn ? tr("CallOverlay202") : tr("GuestCall566")}</button>
+            {localStream && <meter ref={meter} aria-label={tr("AudioSettingsCard138")} max={0.3} />}
+            <button type="submit" disabled={busy || !name.trim()} style={{ ...buttonStyle, background: "#3569ed", borderColor: "transparent" }}>{busy ? tr("GuestCall567") : tr("GuestCall568")}</button>
           </div>
         </form> : <div style={{ display: "flex", justifyContent: "center", gap: 12 }}>
-          <button type="button" style={buttonStyle} onClick={toggleMic}>{micOn ? "Выключить микрофон" : "Включить микрофон"}</button>
-          <button type="button" style={buttonStyle} onClick={() => void toggleCamera()}>{cameraOn ? "Выключить камеру" : "Включить камеру"}</button>
-          <button type="button" style={{ ...buttonStyle, background: "#a52828" }} onClick={() => cleanup(true)}>Выйти</button>
+          <button type="button" style={buttonStyle} onClick={toggleMic}>{micOn ? tr("CallOverlay200") : tr("CallOverlay201")}</button>
+          <button type="button" style={buttonStyle} onClick={() => void toggleCamera()}>{cameraOn ? tr("CallOverlay202") : tr("CallOverlay203")}</button>
+          <button type="button" style={{ ...buttonStyle, background: "#a52828" }} onClick={() => cleanup(true)}>{tr("CallOverlay210")}</button>
         </div>}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginTop: 16 }}>
         {participants.map((participant) => {
@@ -307,15 +308,15 @@ export default function GuestCall({ base, token }: { base: string; token: string
           return <article key={participant.peer_id} style={{ position: "relative", minHeight: 140, overflow: "hidden", borderRadius: 16, background: "#070d18", display: "grid", placeItems: "center" }}>
             {participant.camera_on && stream?.getVideoTracks().length ? <video autoPlay muted playsInline ref={(element) => { if (element && element.srcObject !== stream) element.srcObject = stream; }} style={{ width: "100%", height: "100%", maxHeight: 260, objectFit: "cover" }} /> : <span>{participant.display_name}</span>}
             {stream && <audio autoPlay playsInline ref={(element) => { if (element && element.srcObject !== stream) element.srcObject = stream; }} />}
-            <span style={{ position: "absolute", left: 8, bottom: 8, background: "#111c", borderRadius: 99, padding: "5px 9px" }}>{participant.display_name}{participant.user_id.startsWith("guest:") ? " · гость" : ""}</span>
+            <span style={{ position: "absolute", left: 8, bottom: 8, background: "#111c", borderRadius: 99, padding: "5px 9px" }}>{participant.display_name}{participant.user_id.startsWith("guest:") ? tr("GuestCall569") : ""}</span>
           </article>;
         })}
       </div>
          {legal && <details style={{ marginTop: 8, textAlign: "left", opacity: .8, fontSize: 13 }}>
-           <summary style={{ cursor: "pointer", textAlign: "center" }}>Условия использования и политика конфиденциальности{legal.version ? ` (ред. ${legal.version})` : ""}</summary>
-           {legal.terms_markdown && <><strong>Условия использования</strong><p style={{ whiteSpace: "pre-wrap" }}>{legal.terms_markdown}</p></>}
-           {legal.privacy_markdown && <><strong>Политика конфиденциальности</strong><p style={{ whiteSpace: "pre-wrap" }}>{legal.privacy_markdown}</p></>}
-           {legal.contact && <p style={{ opacity: .8 }}>Контакт оператора: {legal.contact}</p>}
+           <summary style={{ cursor: "pointer", textAlign: "center" }}>{tr("GuestCall570")}{legal.version ? tr("GuestCall571", { v0: legal.version }) : ""}</summary>
+           {legal.terms_markdown && <><strong>{tr("GuestCall572")}</strong><p style={{ whiteSpace: "pre-wrap" }}>{legal.terms_markdown}</p></>}
+           {legal.privacy_markdown && <><strong>{tr("GuestCall573")}</strong><p style={{ whiteSpace: "pre-wrap" }}>{legal.privacy_markdown}</p></>}
+           {legal.contact && <p style={{ opacity: .8 }}>{tr("GuestCall574")} {legal.contact}</p>}
          </details>}
       </>}
     </section>

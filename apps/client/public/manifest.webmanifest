@@ -1,8 +1,8 @@
 {
-  "name": "Связь",
-  "short_name": "Связь",
-  "description": "Связь — защищённый мессенджер: переписка, файлы и звонки.",
-  "lang": "ru",
+  "name": "Svyaz",
+  "short_name": "Svyaz",
+  "description": "Svyaz — secure messaging, file sharing and calls.",
+  "lang": "en",
   "dir": "ltr",
   "id": "./svyaz-node",
   "start_url": "./",

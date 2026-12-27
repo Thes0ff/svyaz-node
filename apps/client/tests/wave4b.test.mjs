@@ -1,3 +1,4 @@
+import * as i18n from "../src/i18n.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -7,7 +8,7 @@ function load(path, mocks, globals = {}) {
   const source = readFileSync(new URL(`../src/${path}.ts`, import.meta.url), "utf8");
   const js = ts.transpile(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 });
   const exports = {};
-  new Function("exports", "require", ...Object.keys(globals), js)(exports, () => mocks, ...Object.values(globals));
+  new Function("exports", "require", ...Object.keys(globals), js)(exports, id => id.endsWith("/i18n.ts") ? i18n : mocks, ...Object.values(globals));
   return exports;
 }
 

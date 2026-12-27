@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 // Self-hosted node identity: signature verification, the `svyaz-node://setup`
 // link parser and the trust-on-first-use pin.
 //
@@ -32,7 +33,7 @@ export const PINNED_NODE_KEY = "svyaz-node-pinned" + pageBridge;
 
 export function socketUrl(base: string): string {
   const address = parseNodeAddress(base);
-  if (!address) throw new Error("Проверьте адрес узла. Для публичного узла требуется HTTPS.");
+  if (!address) throw new Error(tr("NodeConnectScreen816"));
   const root = address.replace(/^http/, "ws");
   return `${root}/ws`;
 }
@@ -260,7 +261,7 @@ function hex32(words: Uint32Array, count: number): string {
 /** BLAKE3-256 of a single chunk (input up to 1024 bytes). */
 export function blake3Hex(input: Uint8Array): string {
   if (input.length > 1024) {
-    throw new Error("blake3: только однократные чанки (≤1024 байт)");
+    throw new Error(tr("nodeSetup1657"));
   }
   const blocks = Math.max(1, Math.ceil(input.length / 64));
   let cv = Uint32Array.from(BLAKE3_IV);
@@ -279,7 +280,7 @@ export function blake3Hex(input: Uint8Array): string {
     }
     cv = blake3Compress(cv, words, 0, length, flags).slice(0, 8);
   }
-  throw new Error("blake3: пустой ввод");
+  throw new Error(tr("nodeSetup1658"));
 }
 
 // -- base32/base64 ----------------------------------------------------------
@@ -406,7 +407,7 @@ async function verifyEd25519(
   if (!subtle) {
     throw new NodeSetupError(
       "unsupported",
-      "Это устройство не умеет проверять подпись узла (нет WebCrypto).",
+      tr("nodeSetup1659"),
     );
   }
   let key: CryptoKey;
@@ -417,7 +418,7 @@ async function verifyEd25519(
   } catch {
     throw new NodeSetupError(
       "unsupported",
-      "Это устройство не поддерживает Ed25519. Обновите браузер или приложение.",
+      tr("nodeSetup1660"),
     );
   }
   try {
@@ -438,7 +439,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readCapabilities(raw: unknown): NodeCapabilities {
   if (!isRecord(raw)) {
-    throw new NodeSetupError("bad_response", "Узел вернул некорректный список возможностей.");
+    throw new NodeSetupError("bad_response", tr("nodeSetup1661"));
   }
   return {
     sfu: raw.sfu === true,
@@ -451,18 +452,18 @@ function readCapabilities(raw: unknown): NodeCapabilities {
 /** Validate the response shape before anything is hashed or verified. */
 export function normalizeNodeInfo(raw: unknown): NodeInfo {
   if (!isRecord(raw)) {
-    throw new NodeSetupError("bad_response", "Узел вернул некорректный ответ.");
+    throw new NodeSetupError("bad_response", tr("nodeSetup1662"));
   }
   const text = (key: string): string => {
     const value = raw[key];
     if (typeof value !== "string" || !value.trim()) {
-      throw new NodeSetupError("bad_response", "Узел вернул неполный ответ.");
+      throw new NodeSetupError("bad_response", tr("nodeSetup1663"));
     }
     return value;
   };
   const timestamp = raw.timestamp;
   if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) {
-    throw new NodeSetupError("bad_response", "Узел вернул некорректное время ответа.");
+    throw new NodeSetupError("bad_response", tr("nodeSetup1664"));
   }
   const mode = raw.registration_mode === "open" || raw.registration_mode === "closed" ? raw.registration_mode : "invite_only";
   return {
@@ -497,32 +498,32 @@ export async function verifyNodeInfo(
 ): Promise<NodeInfo> {
   const publicKey = base64ToBytes(info.public_key);
   if (!publicKey || publicKey.length !== 32) {
-    throw new NodeSetupError("bad_key", "Узел вернул некорректный публичный ключ.");
+    throw new NodeSetupError("bad_key", tr("nodeSetup1665"));
   }
   const signature = base64ToBytes(info.signature);
   if (!signature || signature.length !== 64) {
-    throw new NodeSetupError("bad_signature", "Узел вернул некорректную подпись.");
+    throw new NodeSetupError("bad_signature", tr("nodeSetup1666"));
   }
   if (!NODE_ID_RE.test(info.node_id)) {
-    throw new NodeSetupError("node_id_mismatch", "Узел вернул некорректный идентификатор.");
+    throw new NodeSetupError("node_id_mismatch", tr("nodeSetup1667"));
   }
   if (nodeIdForPublicKey(publicKey) !== info.node_id) {
     throw new NodeSetupError(
       "node_id_mismatch",
-      "Идентификатор узла не соответствует его ключу. Подключение заблокировано.",
+      tr("nodeSetup1668"),
     );
   }
   if (fingerprintForPublicKey(publicKey) !== info.fingerprint.toUpperCase()) {
     throw new NodeSetupError(
       "fingerprint_mismatch",
-      "Отпечаток узла не соответствует его ключу. Подключение заблокировано.",
+      tr("nodeSetup1669"),
     );
   }
   const payload = utf8(signingPayload(info));
   if (!(await verifyEd25519(publicKey, signature, payload))) {
     throw new NodeSetupError(
       "bad_signature",
-      "Подпись узла недействительна: ответ подменён или повреждён.",
+      tr("nodeSetup1670"),
     );
   }
   if (info.branding || info.policies || info.profile_signature) {
@@ -538,15 +539,15 @@ export async function verifyNodeInfo(
     ].join("\n");
     if (!info.policies || !info.branding || !proof || proof.length !== 64 ||
         !(await verifyEd25519(publicKey, proof, utf8(payload)))) {
-      throw new NodeSetupError("bad_signature", "Подпись настроек узла недействительна.");
+      throw new NodeSetupError("bad_signature", tr("nodeSetup1671"));
     }
   }
   const now = options.now ?? Date.now();
   if (Math.abs(now - info.timestamp) > NODE_CLOCK_SKEW_MS) {
     throw new NodeSetupError(
       "clock_skew",
-      "Время на устройстве и на узле расходится больше чем на 10 минут. " +
-        "Проверьте часы и повторите подключение.",
+      tr("nodeSetup1672") +
+        tr("nodeSetup1673"),
     );
   }
   return { ...info, fingerprint: info.fingerprint.toUpperCase() };
@@ -559,7 +560,7 @@ function nativeShell(): boolean {
 /** Fixed public endpoints only. Native requests never cross the WebView's mixed-content boundary. */
 export async function nodeDocument(base: string, document: "info" | "legal", timeoutMs: number): Promise<Response> {
   const url = parseNodeAddress(base);
-  if (!url) throw new NodeSetupError("bad_response", "Проверьте адрес. Для публичного узла требуется HTTPS.");
+  if (!url) throw new NodeSetupError("bad_response", tr("localServerModel1607"));
   try {
     if (nativeShell()) {
       const { invoke } = await import("@tauri-apps/api/core");
@@ -572,8 +573,8 @@ export async function nodeDocument(base: string, document: "info" | "legal", tim
     });
   } catch {
     throw new NodeSetupError("network", isLocalOrPrivateHost(new URL(url).hostname)
-      ? "Узел недоступен. Проверьте, что телефон и ПК в одном Wi-Fi, VPN отключён и порт 8088 на ПК открыт."
-      : "Узел недоступен. Проверьте адрес и подключение к интернету.");
+      ? tr("nodeSetup1674")
+      : tr("nodeSetup1675"));
   }
 }
 
@@ -587,15 +588,15 @@ export async function fetchNodeInfo(
     throw new NodeSetupError(
       "http",
       response.status === 404
-        ? "По этому адресу нет узла «Связь» (нет /api/node/info)."
-        : `Узел ответил ошибкой ${response.status}.`,
+        ? tr("nodeSetup1676")
+        : tr("nodeSetup1677", { v0: response.status }),
     );
   }
   let raw: unknown;
   try {
     raw = await response.json();
   } catch {
-    throw new NodeSetupError("bad_response", "Узел вернул не JSON.");
+    throw new NodeSetupError("bad_response", tr("nodeSetup1678"));
   }
   return verifyNodeInfoPayload(parseNodeAddress(baseUrl)!, raw, { now: options.now });
 }
@@ -616,11 +617,11 @@ export async function verifyNodeInfoPayload(
   try {
     pathname = new URL(base).pathname;
   } catch {
-    throw new NodeSetupError("bad_response", "Некорректный адрес узла.");
+    throw new NodeSetupError("bad_response", tr("nodeSetup1679"));
   }
   const expected = bridgePath(pathname);
   if (expected && expected !== `/bridge/${info.node_id}`) {
-    throw new NodeSetupError("node_id_mismatch", "Идентификатор домашнего узла не совпадает с адресом моста.");
+    throw new NodeSetupError("node_id_mismatch", tr("nodeSetup1680"));
   }
   return verifyNodeInfo(info, { now: options.now ?? Date.now() });
 }
@@ -855,40 +856,40 @@ export function claimProblem(error: unknown): ClaimProblem {
   if (status === 409) {
     return {
       message:
-        "Узел уже настроен: администратор создан. Войдите с существующим аккаунтом.",
+        tr("nodeSetup1681"),
       action: "login",
     };
   }
   if (status === 410) {
     return {
       message:
-        "Ссылка настройки уже использована. На сервере выполните " +
-        "svyaz-server --print-setup и отсканируйте новую ссылку.",
+        tr("nodeSetup1682") +
+        tr("nodeSetup1683"),
       action: "stay",
     };
   }
   if (status === 403) {
     return {
       message:
-        "Ссылка настройки недействительна или истекла. На сервере выполните " +
-        "svyaz-server --print-setup и отсканируйте новую ссылку.",
+        tr("nodeSetup1684") +
+        tr("nodeSetup1683"),
       action: "stay",
     };
   }
   if (status === 429) {
     return {
-      message: failure.message || "Слишком много попыток. Подождите и повторите.",
+      message: failure.message || tr("nodeSetup1685"),
       action: "stay",
     };
   }
   if (status === 0) {
     return {
-      message: failure.message || "Нет связи с узлом. Проверьте адрес и сеть.",
+      message: failure.message || tr("nodeSetup1686"),
       action: "stay",
     };
   }
   return {
-    message: failure.message || "Не удалось создать администратора.",
+    message: failure.message || tr("nodeSetup1687"),
     action: "stay",
   };
 }
@@ -897,13 +898,13 @@ export function claimProblem(error: unknown): ClaimProblem {
 export function capabilityLabel(name: string): string {
   switch (name) {
     case "sfu":
-      return "Групповые звонки";
+      return tr("nodeSetup1688");
     case "turn":
-      return "Звонки через NAT";
+      return tr("nodeSetup1689");
     case "quic":
-      return "Быстрый транспорт";
+      return tr("nodeSetup1690");
     case "announcements":
-      return "Объявления узла";
+      return tr("nodeSetup1691");
     default:
       return name;
   }

@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // «Доступ из других сетей и городов»: the bridge is the primary scenario for
 // home nodes behind CGNAT, while manual white-IP / VPN / UPnP setup lives in a
 // collapsible «Для продвинутых» section. Shared by the pre-login modal, the
@@ -95,19 +96,19 @@ export default function LocalServerAccessBlock({
     }
     await savePatch(
       { public_url: publicState.value },
-      publicState.value ? "Внешний адрес сохранён" : "Внешний адрес очищен",
+      publicState.value ? tr("LocalServerAccessBlock634") : tr("LocalServerAccessBlock635"),
     );
   }
 
   async function clearPublic() {
-    if (await savePatch({ public_url: null }, "Ручной внешний адрес очищен")) {
+    if (await savePatch({ public_url: null }, tr("LocalServerAccessBlock636"))) {
       setPublicDraft("");
     }
   }
 
   async function useVpn(url: string) {
     setPublicDraft(url);
-    await savePatch({ public_url: url }, `Адрес ${vpnNetworkName(url)} сохранён как внешний`);
+    await savePatch({ public_url: url }, tr("LocalServerAccessBlock637", { v0: vpnNetworkName(url) }));
   }
 
   async function saveBridge(disconnect = false) {
@@ -118,7 +119,7 @@ export default function LocalServerAccessBlock({
     const value = disconnect ? null : bridgeState.value;
     const ok = await savePatch(
       { bridge_upstream_url: value },
-      value ? "Узел-мост сохранён, узел перезапускается" : "Узел-мост отключён",
+      value ? tr("LocalServerAccessBlock638") : tr("LocalServerAccessBlock639"),
     );
     if (ok) setBridgeDraft(value ?? "");
   }
@@ -127,7 +128,7 @@ export default function LocalServerAccessBlock({
     const next = !status.config.upnp_enabled;
     await savePatch(
       { upnp_enabled: next },
-      next ? "UPnP включён, узел перезапускается" : "UPnP выключен, узел перезапускается",
+      next ? tr("LocalServerAccessBlock640") : tr("LocalServerAccessBlock641"),
     );
   }
 
@@ -135,10 +136,9 @@ export default function LocalServerAccessBlock({
     <div className="local-access-solution local-access-bridge">
       {bridgeClient || (
         <>
-          <div className="setting-title">Доступ через узел-мост (VPS)</div>
+          <div className="setting-title">{tr("LocalServerAccessBlock642")}</div>
           <p className="muted small">
-            Работает за CGNAT и без проброса портов на роутере. Сразу выдаёт HTTPS-ссылку для браузера и
-            звонков.
+            {tr("LocalServerAccessBlock643")}
           </p>
 
           <div
@@ -152,7 +152,7 @@ export default function LocalServerAccessBlock({
           </div>
 
           <label className="field">
-            <span className="muted small">HTTPS-адрес узла-моста (VPS)</span>
+            <span className="muted small">{tr("LocalServerAccessBlock644")}</span>
             <input
               value={bridgeDraft}
               onChange={(event) => {
@@ -177,7 +177,7 @@ export default function LocalServerAccessBlock({
               disabled={busy || !bridgeState.ok || !bridgeDirty || !bridgeState.value}
               onClick={() => void saveBridge(false)}
             >
-              {busy ? "Сохраняем…" : savedBridge ? "Сохранить узел-мост" : "Подключить узел-мост"}
+              {busy ? tr("ChatInfoModal270") : savedBridge ? tr("LocalServerAccessBlock645") : tr("LocalServerAccessBlock646")}
             </button>
             {savedBridge && (
               <button
@@ -186,7 +186,7 @@ export default function LocalServerAccessBlock({
                 disabled={busy}
                 onClick={() => void saveBridge(true)}
               >
-                Отключить мост
+                {tr("LocalServerAccessBlock647")}
               </button>
             )}
           </div>
@@ -194,30 +194,28 @@ export default function LocalServerAccessBlock({
           {nodeId ? (
             <>
               <div className="node-fingerprint-row local-node-id-row">
-                <span className="muted small">Node ID этого узла</span>
+                <span className="muted small">{tr("LocalServerAccessBlock648")}</span>
                 <code className="node-fingerprint local-node-id">{nodeId}</code>
                 <button type="button" className="ghost small-btn" onClick={() => void copy(nodeId)}>
-                  {copied === nodeId ? "Скопировано" : "Скопировать Node ID"}
+                  {copied === nodeId ? tr("CreateServerWizard443") : tr("LocalServerAccessBlock649")}
                 </button>
               </div>
               <p className="muted small">
-                Передайте этот ID администратору моста, если на мосту включён список разрешённых узлов.
+                {tr("LocalServerAccessBlock650")}
               </p>
             </>
           ) : (
             <p className="muted small">
-              Node ID появится после первого запуска узла. Запустите узел на этом ПК, затем вернитесь сюда,
-              чтобы скопировать ID для администратора моста.
+              {tr("LocalServerAccessBlock651")}
             </p>
           )}
         </>
       )}
       {conflict && (
         <div className="node-note warn">
-          <strong>Указан и узел-мост, и ручной внешний адрес.</strong>
+          <strong>{tr("LocalServerAccessBlock652")}</strong>
           <p className="muted small">
-            Для CGNAT лучше оставить только мост: старый ручной адрес может подменять публичную HTTPS-ссылку в
-            приглашениях.
+            {tr("LocalServerAccessBlock653")}
           </p>
           <div className="node-connect-actions">
             <button
@@ -226,7 +224,7 @@ export default function LocalServerAccessBlock({
               disabled={busy}
               onClick={() => void clearPublic()}
             >
-              Очистить ручной адрес
+              {tr("LocalServerAccessBlock654")}
             </button>
           </div>
         </div>
@@ -234,11 +232,11 @@ export default function LocalServerAccessBlock({
 
       {publicBridgeLink && (
         <div className="local-access-result">
-          <div className="setting-title">Публичная HTTPS-ссылка готова</div>
+          <div className="setting-title">{tr("LocalServerAccessBlock655")}</div>
           <div className="address-copy-row">
             <code>{publicBridgeLink}</code>
             <button type="button" className="ghost small-btn" onClick={() => void copy(publicBridgeLink)}>
-              {copied === publicBridgeLink ? "Скопировано" : "Копировать ссылку"}
+              {copied === publicBridgeLink ? tr("CreateServerWizard443") : tr("LocalServerAccessBlock656")}
             </button>
           </div>
         </div>
@@ -247,7 +245,7 @@ export default function LocalServerAccessBlock({
   );
 
   return (
-    <section className="local-access-block" aria-label="Доступ из других сетей и городов">
+    <section className="local-access-block" aria-label={tr("LocalServerAccessBlock657")}>
       {standalone ? bridge : <BridgeSection status={status.bridge_status}>{bridge}</BridgeSection>}
 
       <div className="local-access-advanced">
@@ -257,16 +255,16 @@ export default function LocalServerAccessBlock({
           aria-expanded={advancedOpen}
           onClick={() => setAdvancedOpen((open) => !open)}
         >
-          <span>Для продвинутых: прямой доступ (белый IP, проброс портов, UPnP)</span>
+          <span>{tr("LocalServerAccessBlock658")}</span>
           <span aria-hidden="true">{advancedOpen ? "▾" : "▸"}</span>
         </button>
 
         {advancedOpen && (
           <div className="local-access-advanced-body">
             <div className="node-note warn">
-              <strong>Прямой доступ — только для белого IP.</strong>
+              <strong>{tr("LocalServerAccessBlock659")}</strong>
               <p className="muted small">
-                Он не работает за CGNAT. Для доступа из интернета нужны HTTPS и открытый порт на роутере.
+                {tr("LocalServerAccessBlock660")}
               </p>
             </div>
 
@@ -280,7 +278,7 @@ export default function LocalServerAccessBlock({
                   <div className="address-copy-row">
                     <code>{access.url}</code>
                     <button type="button" className="ghost small-btn" onClick={() => void copy(access.url!)}>
-                      {copied === access.url ? "Скопировано" : "Копировать"}
+                      {copied === access.url ? tr("CreateServerWizard443") : tr("CreateServerWizard444")}
                     </button>
                   </div>
                 )}
@@ -288,9 +286,9 @@ export default function LocalServerAccessBlock({
             )}
 
             <div className="local-access-subsection">
-              <div className="setting-title">Указать внешний адрес вручную</div>
+              <div className="setting-title">{tr("LocalServerAccessBlock661")}</div>
               <label className="field">
-                <span className="muted small">Белый IP или адрес Radmin / Hamachi / Tailscale</span>
+                <span className="muted small">{tr("LocalServerAccessBlock662")}</span>
                 <input
                   value={publicDraft}
                   onChange={(event) => {
@@ -317,27 +315,26 @@ export default function LocalServerAccessBlock({
                   onClick={() => void savePublic()}
                 >
                   {busy
-                    ? "Сохраняем…"
+                    ? tr("ChatInfoModal270")
                     : publicState.value
-                      ? "Сохранить внешний адрес"
-                      : "Очистить внешний адрес"}
+                      ? tr("LocalServerAccessBlock663")
+                      : tr("LocalServerAccessBlock664")}
                 </button>
               </div>
             </div>
 
             <div className="settings-row">
               <div>
-                <div className="setting-title">Автоматический проброс портов (UPnP)</div>
+                <div className="setting-title">{tr("LocalServerAccessBlock665")}</div>
                 <div className="muted small">
-                  Узел попробует открыть порты на роутере сам. Работает только при белом IP или корректном
-                  UPnP; за CGNAT всё равно нужен узел-мост.
+                  {tr("LocalServerAccessBlock666")}
                 </div>
               </div>
               <button
                 type="button"
                 className={`switch${status.config.upnp_enabled ? " on" : ""}`}
                 aria-pressed={status.config.upnp_enabled}
-                aria-label="Переключить UPnP"
+                aria-label={tr("LocalServerAccessBlock667")}
                 disabled={busy}
                 onClick={() => void toggleUpnp()}
               >
@@ -347,13 +344,13 @@ export default function LocalServerAccessBlock({
 
             {vpnUrls.length > 0 && (
               <div className="local-access-subsection">
-                <div className="setting-title">Готовые адреса виртуальных сетей</div>
+                <div className="setting-title">{tr("LocalServerAccessBlock668")}</div>
                 {vpnUrls.map((url) => (
                   <div className="address-copy-row" key={url}>
                     <span className="muted small">{vpnNetworkName(url)}</span>
                     <code>{url}</code>
                     <button type="button" className="ghost small-btn" onClick={() => void copy(url)}>
-                      {copied === url ? "Скопировано" : "Копировать"}
+                      {copied === url ? tr("CreateServerWizard443") : tr("CreateServerWizard444")}
                     </button>
                     <button
                       type="button"
@@ -361,7 +358,7 @@ export default function LocalServerAccessBlock({
                       disabled={busy || savedPublic === url}
                       onClick={() => void useVpn(url)}
                     >
-                      Использовать как внешний адрес
+                      {tr("LocalServerAccessBlock669")}
                     </button>
                   </div>
                 ))}
@@ -372,7 +369,7 @@ export default function LocalServerAccessBlock({
       </div>
 
       <p className="muted small">
-        Изменение адреса, порта или моста сохраняется в local_server.json и перезапускает запущенный узел.
+        {tr("LocalServerAccessBlock670")}
       </p>
       {notice && <div className="node-note ok">{notice}</div>}
       {error && <div className="login-error">{error}</div>}

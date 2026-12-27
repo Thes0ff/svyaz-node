@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // «Создать свой сервер»: three honest 1C paths.
 //
 //   1. «Запустить на этом ПК» — desktop only. Starts the bundled node, shows the
@@ -62,10 +63,9 @@ export default function CreateServerWizard({
         <div className="login-brand">
           <BrandLogo size={44} />
           <div>
-            <h1>Создать свой сервер</h1>
+            <h1>{tr("CreateServerWizard408")}</h1>
             <p className="muted small">
-              Узел — это отдельный сервер «Связи»: своя база, свои ключи, свой
-              адрес.
+              {tr("CreateServerWizard409")}
             </p>
           </div>
         </div>
@@ -76,7 +76,7 @@ export default function CreateServerWizard({
             className="ghost login-help create-back"
             onClick={() => setMode("choose")}
           >
-            ← Другой способ
+            {tr("CreateServerWizard410")}
           </button>
         )}
 
@@ -92,11 +92,11 @@ export default function CreateServerWizard({
                 <Icon name="folder" size={20} />
               </span>
               <span className="start-card-body">
-                <span className="start-card-title">Запустить на этом ПК</span>
+                <span className="start-card-title">{tr("CreateServerWizard411")}</span>
                 <span className="muted small">
                   {desktop
-                    ? "Узел уже входит в приложение. Запустите его здесь и подключите телефон по QR-коду в той же Wi-Fi сети."
-                    : "Доступно в приложении для компьютера: на телефоне узел не запускается."}
+                    ? tr("CreateServerWizard412")
+                    : tr("CreateServerWizard413")}
                 </span>
               </span>
             </button>
@@ -106,9 +106,9 @@ export default function CreateServerWizard({
                 <Icon name="globe" size={20} />
               </span>
               <span className="start-card-body">
-                <span className="start-card-title">Развернуть на своём VPS</span>
+                <span className="start-card-title">{tr("CreateServerWizard414")}</span>
                 <span className="muted small">
-                  Три шага: адрес сервера, одна команда установки, подключение.
+                  {tr("CreateServerWizard415")}
                 </span>
               </span>
             </button>
@@ -118,9 +118,9 @@ export default function CreateServerWizard({
                 <Icon name="heart" size={20} />
               </span>
               <span className="start-card-body">
-                <span className="start-card-title">Не хочу разбираться сам</span>
+                <span className="start-card-title">{tr("CreateServerWizard416")}</span>
                 <span className="muted small">
-                  Настроим сервер под ключ: адрес, сертификат, обновления и бэкапы.
+                  {tr("CreateServerWizard417")}
                 </span>
               </span>
             </button>
@@ -137,14 +137,14 @@ export default function CreateServerWizard({
         {mode === "vps" && <>
           {isTauri() && !isIos()
             ? <SshDeploy onSetup={link => onConnectSetup(buildSetupLink(link), true)} />
-            : <p className="muted small">Автоматическая установка по SSH доступна в Desktop и Android.</p>}
+            : <p className="muted small">{tr("CreateServerWizard418")}</p>}
           <VpsSetup onConnectAddress={onConnectAddress} />
         </>}
         {mode === "boosty" && <TurnkeySetup />}
 
         {mode === "choose" && (
           <button type="button" className="ghost login-help" onClick={onBack}>
-            Назад
+            {tr("CreateServerWizard419")}
           </button>
         )}
       </div>
@@ -250,7 +250,7 @@ function LocalServerSetup({
 
   return (
     <div className="node-card create-local">
-      {!status && <p className="muted small">Проверяем локальный узел…</p>}
+      {!status && <p className="muted small">{tr("CreateServerWizard420")}</p>}
 
       {status && !status.available && missing && (
         <div className="node-note warn">
@@ -263,7 +263,7 @@ function LocalServerSetup({
               disabled={checking}
               onClick={() => void retryCheck()}
             >
-              {checking ? "Проверяем…" : "Повторить проверку"}
+              {checking ? tr("CallOverlay193") : tr("CreateServerWizard421")}
             </button>
           </div>
           {error && <div className="login-error">{error}</div>}
@@ -279,18 +279,18 @@ function LocalServerSetup({
               </div>
               <div className="muted small">
                 {status.running
-                  ? `работает · порт ${status.config.port} · ${formatUptime(status.uptime_secs)}`
-                  : "остановлен"}
+                  ? tr("CreateServerWizard422", { v0: status.config.port, v1: formatUptime(status.uptime_secs) })
+                  : tr("CreateServerWizard423")}
               </div>
             </div>
             <span className={status.running ? "node-badge open" : "node-badge"}>
-              {status.running ? "Узел запущен" : "Остановлен"}
+              {status.running ? tr("CreateServerWizard424") : tr("CreateServerWizard425")}
             </span>
           </div>
 
           {status.running && status.lan_urls.length > 0 && (
             <div className="node-fingerprint-row">
-              <span className="muted small">Адрес в этой сети</span>
+              <span className="muted small">{tr("CreateServerWizard426")}</span>
               <span className="node-fingerprint">{status.lan_urls[0]}</span>
             </div>
           )}
@@ -310,17 +310,16 @@ function LocalServerSetup({
 
           {status.running && status.setup_required && qr && (
             <div className="local-qr">
-              <img src={qr} alt="QR-код настройки узла" width={220} height={220} />
+              <img src={qr} alt={tr("CreateServerWizard427")} width={220} height={220} />
               <p className="muted small">
-                Откройте «Связь» на телефоне в той же Wi-Fi сети и отсканируйте
-                код — он создаёт первого администратора узла.
+                {tr("CreateServerWizard428")}
               </p>
             </div>
           )}
 
           {status.running && !status.setup_required && (
             <div className="node-note ok">
-              На этом узле уже есть администратор. Подключитесь со своим аккаунтом.
+              {tr("CreateServerWizard429")}
             </div>
           )}
 
@@ -335,7 +334,7 @@ function LocalServerSetup({
                 disabled={busy}
                 onClick={() => void run("start")}
               >
-                {busy ? "Запускаем…" : "Запустить узел"}
+                {busy ? tr("CreateServerWizard430") : tr("CreateServerWizard431")}
               </button>
             ) : (
               <>
@@ -347,7 +346,7 @@ function LocalServerSetup({
                     else if (status.lan_urls[0]) onConnectAddress(status.lan_urls[0]);
                   }}
                 >
-                  Подключиться к этому узлу
+                  {tr("CreateServerWizard432")}
                 </button>
                 <button
                   type="button"
@@ -355,13 +354,13 @@ function LocalServerSetup({
                   disabled={busy}
                   onClick={() => void run("stop")}
                 >
-                  Остановить
+                  {tr("CreateServerWizard433")}
                 </button>
               </>
             )}
           </div>
           <p className="muted small">
-            Данные узла: {formatBytes(status.data_bytes)} в{" "}
+            {tr("CreateServerWizard434")} {formatBytes(status.data_bytes)} {tr("CreateServerWizard435")}{" "}
             <code>{status.data_dir}</code>
           </p>
         </>
@@ -383,10 +382,9 @@ function VpsSetup({ onConnectAddress }: { onConnectAddress: (url: string) => voi
     <div className="vps-setup">
       <ol className="vps-steps">
         <li>
-          <strong>Адрес сервера.</strong> Домен или IP вашего VPS (Ubuntu или
-          Debian).
+          <strong>{tr("CreateServerWizard436")}</strong> {tr("CreateServerWizard437")}
           <label className="field">
-            <span className="muted small">Адрес узла</span>
+            <span className="muted small">{tr("CreateServerWizard438")}</span>
             <input
               value={domain}
               onChange={(event) => {
@@ -402,16 +400,14 @@ function VpsSetup({ onConnectAddress }: { onConnectAddress: (url: string) => voi
           </label>
           {domain.trim() !== "" && !origin && (
             <div className="login-error">
-              Адрес должен быть доменом или IP без пробелов, например
-              chat.example.com.
+              {tr("CreateServerWizard439")}
             </div>
           )}
         </li>
 
         <li>
-          <strong>Одна команда на сервере.</strong> Ставит сервис, каталог данных
-          и печатает QR первой настройки.
-          <p className="muted small">Подключитесь к серверу по SSH и выполните команду</p>
+          <strong>{tr("CreateServerWizard440")}</strong> {tr("CreateServerWizard441")}
+          <p className="muted small">{tr("CreateServerWizard442")}</p>
           {command ? (
             <div className="command-row">
               <code>{command}</code>
@@ -422,31 +418,28 @@ function VpsSetup({ onConnectAddress }: { onConnectAddress: (url: string) => voi
                   void copyToClipboard(command).then((ok) => setCopied(ok));
                 }}
               >
-                {copied ? "Скопировано" : "Копировать"}
+                {copied ? tr("CreateServerWizard443") : tr("CreateServerWizard444")}
               </button>
             </div>
           ) : (
             <p className="muted small">
-              Введите корректный домен или IPv4-адрес, чтобы получить команду установки.
+              {tr("CreateServerWizard445")}
             </p>
           )}
           {target?.kind === "ip" && (
             <p className="muted small">
-              Без домена с A-записью автоматический HTTPS не выпустится, и звонки в
-              браузере (WebRTC) работать не будут — нужен домен.
+              {tr("CreateServerWizard446")}
             </p>
           )}
           {origin && (
             <p className="muted small">
-              Скрипт установки скачивается из репозитория проекта. Команда сама скачает
-              свежий релиз, настроит HTTPS, SFU и TURN и выведет ссылку настройки с QR-кодом.
+              {tr("CreateServerWizard447")}
             </p>
           )}
         </li>
 
         <li>
-          <strong>Подключение.</strong> Когда сервер ответит, подключитесь к нему
-          и создайте первого администратора.
+          <strong>{tr("CreateServerWizard448")}</strong> {tr("CreateServerWizard449")}
           <div className="node-connect-actions">
             <button
               type="button"
@@ -456,7 +449,7 @@ function VpsSetup({ onConnectAddress }: { onConnectAddress: (url: string) => voi
                 if (origin) onConnectAddress(origin);
               }}
             >
-              Подключиться к узлу
+              {tr("CreateServerWizard450")}
             </button>
             {origin && (
               <button
@@ -464,7 +457,7 @@ function VpsSetup({ onConnectAddress }: { onConnectAddress: (url: string) => voi
                 className="ghost"
                 onClick={() => openExternal(`${origin}/download`)}
               >
-                Открыть страницу узла
+                {tr("CreateServerWizard451")}
               </button>
             )}
           </div>
@@ -479,20 +472,17 @@ function VpsSetup({ onConnectAddress }: { onConnectAddress: (url: string) => voi
 function TurnkeySetup() {
   return (
     <div className="node-card">
-      <div className="setting-title">Настроить сервер под ключ (Boosty)</div>
+      <div className="setting-title">{tr("CreateServerWizard452")}</div>
       <p className="muted small">
-        Если не хочется трогать терминал: на Boosty проекта есть уровень, где
-        узел поднимают за вас — домен, сертификат, обновления и резервные копии.
-        Это не подписка внутри мессенджера, а отдельная поддержка разработки.
+        {tr("CreateServerWizard453")}
       </p>
       <div className="node-connect-actions">
         <SupportProjectLink className="support-cta">
-          Настроить сервер под ключ (Boosty)
+          {tr("CreateServerWizard452")}
         </SupportProjectLink>
       </div>
       <p className="muted small">
-        Ссылка открывается в системном браузере. «Связь» ничего не покупает и не
-        передаёт ваш аккаунт автоматически.
+        {tr("CreateServerWizard454")}
       </p>
     </div>
   );

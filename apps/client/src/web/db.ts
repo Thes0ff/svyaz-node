@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // IndexedDB persistence for the browser build.
 //
 // The native client keeps SQLite; the PWA keeps the same logical rows in
@@ -131,12 +132,12 @@ function openDatabase(name: string): Promise<IDBDatabase> {
 /** Preview line shown in the chat list, mirroring the native SQL CASE. */
 export function previewOf(message: StoredMessage | undefined): string | null {
   if (!message || message.deleted) return null;
-  if (message.status === "failed") return "Не отправлено";
-  if (message.decrypt_error) return "⚠ не расшифровано";
-  if (message.kind === "call") return "📞 Звонок";
+  if (message.status === "failed") return tr("db1894");
+  if (message.decrypt_error) return tr("db1895");
+  if (message.kind === "call") return tr("chatMenu115");
   if (message.body && message.body !== "") return message.body;
-  if (message.media_id) return message.encrypted ? "🔒 медиа" : "медиа";
-  return message.encrypted ? "🔒 сообщение" : null;
+  if (message.media_id) return message.encrypted ? tr("chatMenu116") : tr("chatMenu120");
+  return message.encrypted ? tr("chatMenu118") : null;
 }
 
 export class WebStore {
@@ -144,7 +145,7 @@ export class WebStore {
   private profile!: IDBDatabase;
 
   private get db(): IDBDatabase {
-    if (!this.history) throw new Error("нужно войти в аккаунт");
+    if (!this.history) throw new Error(tr("db1896"));
     return this.history;
   }
 
@@ -163,7 +164,7 @@ export class WebStore {
   }
 
   async openHistory(name: string): Promise<void> {
-    if (this.history) throw new Error("История уже открыта");
+    if (this.history) throw new Error(tr("db1897"));
     const db = await openDatabase(name);
     this.history = db;
     const [chats, messages, blocked] = await Promise.all([
@@ -973,15 +974,15 @@ export class WebStore {
 function kindLabel(kind: string): string {
   switch (kind) {
     case "photo":
-      return "Фото";
+      return tr("App2");
     case "video":
     case "video_note":
-      return "Видео";
+      return tr("App3");
     case "voice":
-      return "Голосовые";
+      return tr("ChatInfoModal253");
     case "audio":
-      return "Аудио";
+      return tr("App6");
     default:
-      return "Файлы";
+      return tr("ChatInfoModal252");
   }
 }

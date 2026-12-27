@@ -341,7 +341,7 @@ test("the old per-bubble menu button is gone and the overlay is mounted once", (
   }
 
   assert.ok(
-    !read("MessageBubble.tsx").includes("MessageActionMenu"),
+    !/\bMessageActionMenu\b/.test(read("MessageBubble.tsx")),
     "a bubble must not own a menu",
   );
   assert.equal(read("ChatView.tsx").split("<MessageActionMenu").length - 1, 1);

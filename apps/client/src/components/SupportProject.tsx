@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect } from "react";
 import type { ReactNode } from "react";
 import { BOOSTY_URL } from "../projectLinks";
@@ -72,7 +73,7 @@ export default function SupportProjectModal({
         <div className="modal-head">
           <BrandLogo size={36} />
           <h3>{SUPPORT_TITLE}</h3>
-          <button type="button" className="icon" onClick={onClose} aria-label="Закрыть">
+          <button type="button" className="icon" onClick={onClose} aria-label={tr("CallStartModal216")}>
             <Icon name="x" size={18} />
           </button>
         </div>
@@ -80,7 +81,7 @@ export default function SupportProjectModal({
         <div className="support-actions">
           <SupportProjectLink />
           <button type="button" className="ghost" onClick={onClose}>
-            Закрыть
+            {tr("CallStartModal216")}
           </button>
         </div>
       </div>

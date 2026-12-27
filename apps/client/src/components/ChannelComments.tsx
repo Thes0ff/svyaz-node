@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { commentsCountLabel } from "../channels";
 import { formatTime } from "../format";
@@ -24,19 +25,19 @@ type RequestMenu = (
 export function mediaLabel(message: MessageView): string {
   switch (message.media_kind) {
     case "photo":
-      return "Фото";
+      return tr("App2");
     case "video":
-      return "Видео";
+      return tr("App3");
     case "video_note":
-      return "Видеосообщение";
+      return tr("App4");
     case "voice":
-      return "Голосовое сообщение";
+      return tr("App5");
     case "audio":
-      return "Аудио";
+      return tr("App6");
     case "file":
-      return message.media_name || "Файл";
+      return message.media_name || tr("App7");
     default:
-      return "Вложение";
+      return tr("ChannelComments223");
   }
 }
 
@@ -81,7 +82,7 @@ function PostCard({
         <span className="comments-post-channel">{chat.title}</span>
       </div>
       {post.kind === "media" && media?.status === "local" && post.media_kind === "photo" && (
-        <img className="comments-post-photo" src={media.url} alt="вложение поста" />
+        <img className="comments-post-photo" src={media.url} alt={tr("ChannelComments224")} />
       )}
       {post.kind === "media" && post.media_kind === "file" ? (
         <FileCard m={post} view={fileTransfer} onAction={onFileAction} />
@@ -97,7 +98,7 @@ function PostCard({
           <Icon name="eye" size={14} />
           {post.views_count > 0 ? post.views_count : "—"}
         </span>
-        {post.edited_at && <span className="edited-mark">изменено</span>}
+        {post.edited_at && <span className="edited-mark">{tr("ChannelComments225")}</span>}
         <span>{formatTime(post.created_at)}</span>
       </div>
     </article>
@@ -135,7 +136,7 @@ function CommentRow({
       <div className="comment-head">
         <span className="comment-author">{author}</span>
         <span className="comment-time">
-          {comment.edited_at ? "изменено · " : ""}
+          {comment.edited_at ? tr("ChannelComments226") : ""}
           {formatTime(comment.created_at)}
         </span>
       </div>
@@ -149,8 +150,8 @@ function CommentRow({
       ) : (
         <MediaLine message={comment} />
       )}
-      {comment.status === "sending" && <span className="comment-pending">отправляется…</span>}
-      {comment.status === "failed" && <span className="comment-pending failed">не отправлено</span>}
+      {comment.status === "sending" && <span className="comment-pending">{tr("ChannelComments227")}</span>}
+      {comment.status === "failed" && <span className="comment-pending failed">{tr("ChannelComments228")}</span>}
     </div>
   );
 }
@@ -250,7 +251,7 @@ export default function ChannelComments({
           allowEdit: false,
         }),
         meId,
-        author: m.is_mine ? "Вы" : names.get(m.sender_id) ?? "Участник",
+        author: m.is_mine ? tr("App26") : names.get(m.sender_id) ?? tr("CallOverlay173"),
         selectionText,
       });
     },
@@ -323,7 +324,7 @@ export default function ChannelComments({
     try {
       const ok = await onSendText(body);
       if (ok) setText("");
-      else setError("Не удалось отправить комментарий");
+      else setError(tr("ChannelComments229"));
     } catch (err) {
       setError(String(err));
     } finally {
@@ -338,7 +339,7 @@ export default function ChannelComments({
     try {
       const ok = await onSendMedia(files, text.trim());
       if (ok) setText("");
-      else setError("Не удалось отправить вложение");
+      else setError(tr("ChannelComments230"));
     } catch (err) {
       setError(String(err));
     } finally {
@@ -347,25 +348,25 @@ export default function ChannelComments({
   }
 
   return (
-    <div className="comments-screen" role="dialog" aria-modal="true" aria-label="Комментарии">
+    <div className="comments-screen" role="dialog" aria-modal="true" aria-label={tr("ChannelComments231")}>
       <header className="comments-head">
         <button
           type="button"
           className="icon comments-back"
           onClick={onClose}
-          aria-label="Назад к каналу"
+          aria-label={tr("ChannelComments232")}
         >
           <Icon name="chevron-left" size={22} />
         </button>
         <div className="comments-head-text">
-          <span className="comments-title">Комментарии</span>
+          <span className="comments-title">{tr("ChannelComments231")}</span>
           <span className="comments-subtitle">{commentsCountLabel(count)}</span>
         </div>
         <button
           type="button"
           className="icon comments-close"
           onClick={onClose}
-          aria-label="Закрыть комментарии"
+          aria-label={tr("ChannelComments233")}
         >
           <Icon name="x" size={20} />
         </button>
@@ -388,14 +389,14 @@ export default function ChannelComments({
             onClick={onLoadOlder}
             disabled={loadingMore}
           >
-            {loadingMore ? "Загрузка…" : "Показать более ранние"}
+            {loadingMore ? tr("ChannelComments234") : tr("ChannelComments235")}
           </button>
         )}
         {loading && comments.length === 0 ? (
-          <div className="comments-empty muted">Загрузка комментариев…</div>
+          <div className="comments-empty muted">{tr("ChannelComments236")}</div>
         ) : comments.length === 0 ? (
           <div className="comments-empty muted">
-            {disabled ? "Комментарии отключены" : "Пока нет комментариев — напишите первым."}
+            {disabled ? tr("ChannelComments237") : tr("ChannelComments238")}
           </div>
         ) : (
           comments.map((comment) => (
@@ -404,8 +405,8 @@ export default function ChannelComments({
               comment={comment}
               author={
                 comment.sender_id === meId
-                  ? "Вы"
-                  : names.get(comment.sender_id) ?? "Участник"
+                  ? tr("App26")
+                  : names.get(comment.sender_id) ?? tr("CallOverlay173")
               }
               fileTransfer={fileTransfers?.[comment.id]}
               highlight={highlightId === comment.id}
@@ -428,14 +429,14 @@ export default function ChannelComments({
               });
             }}
           >
-            Открыть вложение поста
+            {tr("ChannelComments239")}
           </button>
         )}
       </div>
 
       {disabled ? (
         <div className="comments-disabled">
-          <Icon name="comment" size={16} /> Комментарии отключены
+          <Icon name="comment" size={16} /> {tr("ChannelComments237")}
         </div>
       ) : (
         <div className="comments-composer">
@@ -453,8 +454,8 @@ export default function ChannelComments({
           <button
             type="button"
             className="icon comments-attach"
-            title="Прикрепить файл"
-            aria-label="Прикрепить файл"
+            title={tr("ChannelComments240")}
+            aria-label={tr("ChannelComments240")}
             onClick={() => fileRef.current?.click()}
             disabled={sending}
           >
@@ -465,7 +466,7 @@ export default function ChannelComments({
             rows={1}
             value={text}
             maxLength={4000}
-            placeholder="Комментарий…"
+            placeholder={tr("ChannelComments241")}
             onChange={(event) => setText(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter" && !event.shiftKey) {
@@ -477,8 +478,8 @@ export default function ChannelComments({
           <button
             type="button"
             className="comments-send"
-            title="Отправить"
-            aria-label="Отправить комментарий"
+            title={tr("ChannelComments242")}
+            aria-label={tr("ChannelComments243")}
             onClick={() => void submit()}
             disabled={sending || !text.trim()}
           >

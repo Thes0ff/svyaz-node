@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import type { CallKind, E2eMemberInfo } from "../types";
 import Icon from "./Icon";
@@ -57,15 +58,15 @@ export default function CallStartModal({
   const count = selected.size;
   const label =
     kind === "video"
-      ? `Начать видеозвонок (${count})`
-      : `Начать аудиозвонок (${count})`;
+      ? tr("CallStartModal213", { v0: count })
+      : tr("CallStartModal214", { v0: count });
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal call-start" onClick={(event) => event.stopPropagation()}>
         <div className="modal-head">
-          <h3>Позвонить в «{chatTitle}»</h3>
-          <button className="icon" onClick={onClose} title="Закрыть">
+          <h3>{tr("CallStartModal215")}{chatTitle}»</h3>
+          <button className="icon" onClick={onClose} title={tr("CallStartModal216")}>
             <Icon name="x" size={18} />
           </button>
         </div>
@@ -76,32 +77,32 @@ export default function CallStartModal({
             onClick={() => setKind("audio")}
             type="button"
           >
-            <Icon name="phone" size={15} /> Аудио
+            <Icon name="phone" size={15} /> {tr("App6")}
           </button>
           <button
             className={`seg ${kind === "video" ? "on" : ""}`}
             onClick={() => setKind("video")}
             type="button"
           >
-            <Icon name="video-cam" size={15} /> Видео
+            <Icon name="video-cam" size={15} /> {tr("App3")}
           </button>
         </div>
 
         <div className="call-pick-head">
-          <span className="muted small">Кого пригласить в звонок</span>
+          <span className="muted small">{tr("CallStartModal217")}</span>
           <div className="call-pick-actions">
             <button className="link" type="button" onClick={selectAll}>
-              {allSelected ? "Все выбраны" : "Выбрать всех"}
+              {allSelected ? tr("CallStartModal218") : tr("CallStartModal219")}
             </button>
             <button className="link" type="button" onClick={selectNone} disabled={count === 0}>
-              Снять всех
+              {tr("CallStartModal220")}
             </button>
           </div>
         </div>
 
         <div className="call-members">
           {members.length === 0 && (
-            <div className="muted small">В группе пока нет других участников.</div>
+            <div className="muted small">{tr("CallStartModal221")}</div>
           )}
           {members.map((member) => (
             <label key={member.user_id} className="call-member">
@@ -119,7 +120,7 @@ export default function CallStartModal({
         </div>
 
         <div className="call-pick-foot">
-          <span className="muted small">Выбрано: {count}</span>
+          <span className="muted small">{tr("CallStartModal222")} {count}</span>
           <button
             className="primary"
             type="button"

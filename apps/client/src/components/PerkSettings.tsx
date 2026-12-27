@@ -1,3 +1,5 @@
+import { locale } from "../i18n.ts";
+import { t as tr } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import { invoke } from "../bridge";
 import { copyToClipboard } from "../logExport";
@@ -19,19 +21,19 @@ function Thanks() {
 
   return (
     <div className="support-card perk-thanks">
-      <p className="small">Спасибо всем, кто помогает развивать «Связь»! Поддержка добровольная. Значки меняют только оформление, все функции доступны каждому.</p>
+      <p className="small">{tr("PerkSettings856")}</p>
       <ul className="perk-levels small">
         {levels.map(level => <li key={level.tier}>
           <PerkBadge user={{ perk_tier: level.tier }} /> {level.label} — {level.description}
         </li>)}
       </ul>
-      <strong>Нас поддержали</strong>
+      <strong>{tr("PerkSettings857")}</strong>
       {names?.length ? (
         <ul className="perk-names small">
           {names.map((name, i) => <li key={i}><bdi>{name}</bdi></li>)}
         </ul>
-      ) : <p className="small muted" role="status">{failed ? "Не удалось загрузить список. Откройте раздел ещё раз." :
-        names ? "В ленте пока нет опубликованных имён." : "Загружаем список…"}</p>}
+      ) : <p className="small muted" role="status">{failed ? tr("PerkSettings858") :
+        names ? tr("PerkSettings859") : tr("PerkSettings860")}</p>}
     </div>
   );
 }
@@ -61,33 +63,33 @@ export default function PerkSettings({ me, onUpdate }: { me: UserDto; onUpdate: 
 
   return (
     <section className="card support-card perk-settings">
-      <div className="setting-title">Значок поддержки</div>
+      <div className="setting-title">{tr("PerkSettings861")}</div>
       <div role="status" className="small">
-        {level ? <><PerkBadge user={me} /> {level.label} · {me.perk_expires_at == null ? "бессрочно" :
-          `до ${new Date(me.perk_expires_at).toLocaleString("ru-RU")}`}</> : "Нет активного значка"}
+        {level ? <><PerkBadge user={me} /> {level.label} · {me.perk_expires_at == null ? tr("PerkSettings862") :
+          tr("PerkSettings863", { v0: new Date(me.perk_expires_at).toLocaleString(locale()) })}</> : tr("PerkSettings864")}
       </div>
-      <p className="small muted">Чтобы получить персональный токен, отправьте свой ID автору проекта на Boosty.</p>
+      <p className="small muted">{tr("PerkSettings865")}</p>
       <div className="perk-actions">
         <code>{me.id}</code>
         <button type="button" className="ghost small-btn" onClick={async () => {
-          setCopyStatus(await copyToClipboard(me.id) ? "ID скопирован" : "Выделите ID и скопируйте вручную.");
-        }}>Скопировать</button>
+          setCopyStatus(await copyToClipboard(me.id) ? tr("PerkSettings866") : tr("PerkSettings867"));
+        }}>{tr("BridgeSettings149")}</button>
         {copyStatus && <span role="status" className="small muted">{copyStatus}</span>}
       </div>
       <form className="support-card" onSubmit={event => { event.preventDefault(); void submit(token); }}>
         <label className="field compact">
-          <span className="small muted">Токен значка</span>
+          <span className="small muted">{tr("PerkSettings868")}</span>
           <input value={token} placeholder="svyaz-perk-1…" autoComplete="off" spellCheck={false}
             autoCapitalize="none" disabled={busy} onChange={event => { setToken(event.target.value); setError(""); }} />
         </label>
         <div className="perk-actions">
-          <button type="submit" className="primary" disabled={busy}>Активировать</button>
-          {level && <button type="button" className="ghost" disabled={busy} onClick={() => void submit(null)}>Сбросить значок</button>}
+          <button type="submit" className="primary" disabled={busy}>{tr("PerkSettings869")}</button>
+          {level && <button type="button" className="ghost" disabled={busy} onClick={() => void submit(null)}>{tr("PerkSettings870")}</button>}
         </div>
         {error && <div role="alert" className="error small">{error}</div>}
       </form>
       <details onToggle={event => setOpen(event.currentTarget.open)}>
-        <summary className="setting-title">Благодарности</summary>
+        <summary className="setting-title">{tr("PerkSettings871")}</summary>
         {open && <Thanks />}
       </details>
     </section>

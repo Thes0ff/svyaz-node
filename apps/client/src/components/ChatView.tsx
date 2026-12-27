@@ -1,3 +1,5 @@
+import { locale } from "../i18n.ts";
+import { t as tr } from "../i18n.ts";
 import { RatchetPanel, SecureComposer, useRatchet } from './RatchetPanel';
 import { ratchetLabels } from '../ratchet';
 import {
@@ -74,39 +76,39 @@ export interface SearchState {
 }
 
 function formatLastSeen(ms: number | null): string {
-  if (!ms) return "был(а) в сети недавно";
+  if (!ms) return tr("ChatView306");
   const diff = Date.now() - ms;
-  if (diff < 60_000) return "был(а) в сети только что";
-  if (diff < 3_600_000) return `был(а) в сети ${Math.floor(diff / 60_000)} мин назад`;
+  if (diff < 60_000) return tr("ChatView307");
+  if (diff < 3_600_000) return tr("ChatView308", { v0: Math.floor(diff / 60_000) });
   const d = new Date(ms);
   const today = new Date();
   const sameDay =
     d.getFullYear() === today.getFullYear() &&
     d.getMonth() === today.getMonth() &&
     d.getDate() === today.getDate();
-  if (sameDay) return `был(а) в сети сегодня в ${formatTime(ms)}`;
-  return `был(а) в сети ${d.toLocaleDateString("ru-RU", {
+  if (sameDay) return tr("ChatView309", { v0: formatTime(ms) });
+  return tr("ChatView310", { v0: d.toLocaleDateString(locale(), {
     day: "numeric",
     month: "long",
-  })}`;
+  }) });
 }
 
 function previewOf(m: MessageView): string {
   if (m.kind === "text" || m.kind === "system") return plainPreview(m.body);
-  if (m.kind === "call") return "Звонок";
+  if (m.kind === "call") return tr("App1");
   switch (m.media_kind) {
     case "photo":
-      return "Фото";
+      return tr("App2");
     case "video":
-      return "Видео";
+      return tr("App3");
     case "video_note":
-      return "Видеосообщение";
+      return tr("App4");
     case "voice":
-      return "Голосовое сообщение";
+      return tr("App5");
     case "audio":
-      return "Аудио";
+      return tr("App6");
     default:
-      return m.media_name ?? "Файл";
+      return m.media_name ?? tr("App7");
   }
 }
 
@@ -442,8 +444,8 @@ export default function ChatView({
     (m: MessageView): ReplyPreview | null => {
       if (!m.reply_to_message_id) return null;
       const target = byId.get(m.reply_to_message_id);
-      if (!target) return { author: "Сообщение", text: "удалено" };
-      const author = target.is_mine ? "Вы" : names.get(target.sender_id) ?? "Участник";
+      if (!target) return { author: tr("chatMenu119"), text: tr("ChatView311") };
+      const author = target.is_mine ? tr("App26") : names.get(target.sender_id) ?? tr("CallOverlay173");
       return { author, text: previewOf(target) };
     },
     [byId, names],
@@ -546,7 +548,7 @@ export default function ChatView({
             (chat.is_official ? chat.role === "admin" : m.is_mine),
         }),
         meId,
-        author: m.is_mine ? "Вы" : names.get(m.sender_id) ?? "Участник",
+        author: m.is_mine ? tr("App26") : names.get(m.sender_id) ?? tr("CallOverlay173"),
         media: media[m.id],
         selectionText,
       });
@@ -922,27 +924,27 @@ export default function ChatView({
   let subtitle: string;
   const peerStatus = isSaved || isGroup || isChannel ? null : chatPresenceStatus(chat);
   if (home) {
-    subtitle = isSaved || isGroup || isChannel ? "нужен основной узел" : "локальный узел · только текст";
+    subtitle = isSaved || isGroup || isChannel ? tr("ChatView312") : tr("ChatView313");
   } else if (isSaved) {
     // «Избранное» has exactly one member — the owner. A presence line would be
     // meaningless, so the subtitle explains what the chat is for instead.
-    subtitle = "Личные заметки и файлы";
+    subtitle = tr("ChatView314");
   } else if (typingLabel) {
     subtitle = typingLabel;
   } else if (connectionState === "server_outdated") {
-    subtitle = "узел устарел — попросите владельца обновить сервер";
+    subtitle = tr("ChatView315");
   } else if (connectionState === "client_outdated") {
-    subtitle = "обновите приложение";
+    subtitle = tr("ChatView316");
   } else if (!online) {
-    subtitle = "ожидание сервера…";
+    subtitle = tr("ChatView317");
   } else if (isChannel) {
-    subtitle = memberCount > 0 ? subscriberLabel(memberCount) : "канал";
+    subtitle = memberCount > 0 ? subscriberLabel(memberCount) : tr("ChatView318");
   } else if (isGroup) {
-    subtitle = memberCount > 0 ? `${memberCount} участников` : "группа";
+    subtitle = memberCount > 0 ? tr("ChatView319", { v0: memberCount }) : tr("App49");
   } else if (peerStatus === "online") {
-    subtitle = "в сети";
+    subtitle = tr("ChatView320");
   } else if (peerStatus === "away") {
-    subtitle = "нет на месте";
+    subtitle = tr("ChatView321");
   } else {
     subtitle = formatLastSeen(chat.peer_last_seen_at);
   }
@@ -950,7 +952,7 @@ export default function ChatView({
   return (
     <>
       <header className="chat-head">
-        <button className="icon back" title="К списку чатов" onClick={onBack} aria-label="К списку чатов">
+        <button className="icon back" title={tr("ChatView322")} onClick={onBack} aria-label={tr("ChatView322")}>
           <Icon name="chevron-left" size={22} />
         </button>
         {canEditAvatar ? (
@@ -958,7 +960,7 @@ export default function ChatView({
             <button
               type="button"
               className="small-avatar chat-head-avatar-btn avatar-editable"
-              title="Сменить аватар группы"
+              title={tr("ChatView323")}
               onClick={() => avatarInputRef.current?.click()}
             >
               <Avatar
@@ -983,7 +985,7 @@ export default function ChatView({
               <button
                 type="button"
                 className="avatar-remove"
-                title="Удалить аватар группы"
+                title={tr("ChatView324")}
                 onClick={onDeleteChatAvatar}
               >
                 <Icon name="x" size={12} />
@@ -1002,11 +1004,11 @@ export default function ChatView({
         <button
           className="chat-head-main"
           onClick={isChannel ? onOpenGroupInfo : onOpenInfo}
-          title={isChannel ? "Информация о канале" : "Информация о чате: участники и медиа"}
+          title={isChannel ? tr("ChatView325") : tr("ChatView326")}
         >
           <span className="chat-title">
             {isChannel && (
-              <span className="chat-head-channel" title="Новостной канал" aria-hidden="true">
+              <span className="chat-head-channel" title={tr("ChatView327")} aria-hidden="true">
                 <Icon name="megaphone" size={13} />
               </span>
             )}
@@ -1014,37 +1016,37 @@ export default function ChatView({
             {chat.peer_node_id && (
               <span
                 className="chat-head-node"
-                title={`Собеседник на узле ${chat.peer_node_name || chat.peer_node_id}`}
+                title={tr("ChatView328", { v0: chat.peer_node_name || chat.peer_node_id })}
               >
                 <Icon name="globe" size={11} />
                 <span className="chat-head-node-label">
-                  {chat.peer_node_name || "другой узел"}
+                  {chat.peer_node_name || tr("ChatView329")}
                 </span>
               </span>
             )}
             {!chat.peer_node_id && chat.owner_node_id && (
               <span
                 className="chat-head-node"
-                title={`Владелец группы: ${chat.owner_node_name || chat.owner_node_id}`}
+                title={tr("ChatView330", { v0: chat.owner_node_name || chat.owner_node_id })}
               >
                 <Icon name="globe" size={11} />
                 <span className="chat-head-node-label">
-                  {chat.owner_node_name || "другой узел"}
+                  {chat.owner_node_name || tr("ChatView329")}
                 </span>
               </span>
             )}
             {chat.is_official ? (
               <span
                 className="chat-head-official"
-                title="Официальный канал Связи"
-                aria-label="Официальный канал"
+                title={tr("ChatView331")}
+                aria-label={tr("ChatView332")}
               >
                 <Icon name="badge-check" size={14} />
               </span>
             ) : (
               <span
                 className="chat-head-lock"
-                title="Переписка защищена сквозным шифрованием"
+                title={tr("ChatInfoModal304")}
                 aria-hidden="true"
               >
                 <Icon name="lock" size={12} />
@@ -1061,20 +1063,20 @@ export default function ChatView({
         </button>
         <div className="chat-head-actions">
           {eligible && (
-            <button className="icon" title="Сквозное шифрование v3" onClick={() => secure.show(true)}>v3</button>
+            <button className="icon" title={tr("ChatView333")} onClick={() => secure.show(true)}>v3</button>
           )}
           <button
             className={`icon search-head-btn ${search.open ? "active" : ""}`}
-            title="Поиск по сообщениям"
-            aria-label="Поиск по сообщениям"
+            title={tr("ChatView334")}
+            aria-label={tr("ChatView334")}
             onClick={search.open ? search.onClose : search.onOpen}
           >
             <Icon name="search" size={19} />
           </button>
           <button
             className={`icon mute-head-btn ${chat.muted ? "active" : ""}`}
-            title={chat.muted ? "Включить уведомления" : "Отключить уведомления"}
-            aria-label={chat.muted ? "Включить уведомления" : "Отключить уведомления"}
+            title={chat.muted ? tr("chatMenu101") : tr("ChatView335")}
+            aria-label={chat.muted ? tr("chatMenu101") : tr("ChatView335")}
             onClick={onToggleMute}
           >
             <Icon name={chat.muted ? "bell-off" : "bell"} size={19} />
@@ -1083,8 +1085,8 @@ export default function ChatView({
             <>
               <button
                 className="icon call-head-btn"
-                title="Аудиозвонок"
-                aria-label="Аудиозвонок"
+                title={tr("ChatView336")}
+                aria-label={tr("ChatView336")}
                 onClick={onCallAudio}
                 disabled={!online || inCall}
               >
@@ -1092,8 +1094,8 @@ export default function ChatView({
               </button>
               <button
                 className="icon call-head-btn"
-                title="Видеозвонок"
-                aria-label="Видеозвонок"
+                title={tr("ChatView337")}
+                aria-label={tr("ChatView337")}
                 onClick={onCallVideo}
                 disabled={!online || inCall}
               >
@@ -1104,8 +1106,8 @@ export default function ChatView({
           {groupCallHeaderVisible(chat, groupCallState) && (
             <button
               className="icon group-call-head-btn"
-              title="Групповой звонок"
-              aria-label="Групповой звонок"
+              title={tr("App25")}
+              aria-label={tr("App25")}
               onClick={() => onStartGroupCall?.()}
             >
               <Icon name="users" size={20} />
@@ -1114,8 +1116,8 @@ export default function ChatView({
           {isGroup && (
             <button
               className="icon group-info-btn"
-              title="Информация о группе и участниках"
-              aria-label="Информация о группе"
+              title={tr("ChatView338")}
+              aria-label={tr("ChatView339")}
               onClick={onOpenGroupInfo}
             >
               <Icon name="info" size={19} />
@@ -1125,8 +1127,8 @@ export default function ChatView({
             <button
               type="button"
               className="icon chat-menu-btn"
-              title="Ещё"
-              aria-label="Ещё"
+              title={tr("ChatView340")}
+              aria-label={tr("ChatView340")}
               aria-expanded={menuOpen}
               onClick={() => setMenuOpen((value) => !value)}
             >
@@ -1143,7 +1145,7 @@ export default function ChatView({
                     else search.onOpen();
                   }}
                 >
-                  <Icon name="search" size={18} /> Поиск
+                  <Icon name="search" size={18} /> {tr("ChatView341")}
                 </button>
                 <button
                   type="button"
@@ -1154,7 +1156,7 @@ export default function ChatView({
                   }}
                 >
                   <Icon name={chat.muted ? "bell" : "bell-off"} size={18} />
-                  {chat.muted ? "Включить звук" : "Без звука"}
+                  {chat.muted ? tr("ChatView342") : tr("ChatView343")}
                 </button>
                 <button
                   type="button"
@@ -1165,7 +1167,7 @@ export default function ChatView({
                     else onOpenInfo();
                   }}
                 >
-                  <Icon name="info" size={18} /> {isChannel ? "О канале" : "Информация"}
+                  <Icon name="info" size={18} /> {isChannel ? tr("ChatView344") : tr("ChatView345")}
                 </button>
                 {isGroup && (
                   <button
@@ -1176,7 +1178,7 @@ export default function ChatView({
                       onOpenGroupInfo();
                     }}
                   >
-                    <Icon name="users" size={18} /> Участники
+                    <Icon name="users" size={18} /> {tr("ChatInfoModal292")}
                   </button>
                 )}
                 {isGroup && (
@@ -1188,7 +1190,7 @@ export default function ChatView({
                       onStartGroupCall?.();
                     }}
                   >
-                    <Icon name="phone" size={18} /> Групповой звонок
+                    <Icon name="phone" size={18} /> {tr("App25")}
                   </button>
                 )}
               </div>
@@ -1204,17 +1206,17 @@ export default function ChatView({
               autoFocus
               value={search.query}
               onChange={(event) => search.onQuery(event.target.value)}
-              placeholder={search.allChats ? "Поиск по всем чатам…" : "Поиск в этом чате…"}
+              placeholder={search.allChats ? tr("ChatView346") : tr("ChatView347")}
             />
             <label className="search-scope">
               <input type="checkbox" checked={search.allChats} onChange={search.onToggleAll} />
-              все чаты
+              {tr("ChatView348")}
             </label>
             <button
               type="button"
               className="icon"
               onClick={search.onClose}
-              aria-label="Закрыть поиск"
+              aria-label={tr("ChatView349")}
             >
               <Icon name="x" size={18} />
             </button>
@@ -1222,7 +1224,7 @@ export default function ChatView({
           {search.query.trim() && (
             <div className="search-results">
               {search.hits.length === 0 && !search.busy && (
-                <div className="muted small search-empty">Ничего не найдено</div>
+                <div className="muted small search-empty">{tr("ChatView350")}</div>
               )}
               {search.hits.map((hit) => (
                 <button
@@ -1248,7 +1250,7 @@ export default function ChatView({
           </span>
           <span className="group-call-banner-text">{groupCallBannerText(groupCallCount)}</span>
           <button type="button" className="group-call-join" onClick={() => onJoinGroupCall?.()}>
-            Присоединиться
+            {tr("ChatView351")}
           </button>
         </div>
       )}
@@ -1258,7 +1260,7 @@ export default function ChatView({
           type="button"
           className="pinned-bar"
           onClick={() => onJumpTo(pinnedMessage.id)}
-          title="Перейти к закреплённому"
+          title={tr("ChatView352")}
         >
           <span className="pinned-icon">
             <Icon name="pin" size={15} />
@@ -1266,15 +1268,15 @@ export default function ChatView({
           <span className="pinned-body">
             <span className="pinned-author">
               {pinnedMessage.is_mine
-                ? "Вы"
-                : names.get(pinnedMessage.sender_id) ?? "Участник"}
+                ? tr("App26")
+                : names.get(pinnedMessage.sender_id) ?? tr("CallOverlay173")}
             </span>
             <span className="pinned-text">{previewOf(pinnedMessage)}</span>
           </span>
           <span
             className="pinned-close"
             role="button"
-            title="Открепить"
+            title={tr("chatMenu99")}
             onClick={(event) => {
               event.stopPropagation();
               onUnpin();
@@ -1289,8 +1291,7 @@ export default function ChatView({
         <div className="migration-notice" role="status">
           <Icon name="shield" size={14} />
           <span>
-            Собеседник переехал на узел <strong>{migrationNotice}</strong> —
-            криптографическая подпись личности подтверждена
+            {tr("ChatView353")} <strong>{migrationNotice}</strong> {tr("ChatView354")}
           </span>
         </div>
       )}
@@ -1301,9 +1302,9 @@ export default function ChatView({
             <div className="messages-empty muted">
               {isChannel
                 ? chat.role === "admin"
-                  ? "В канале пока нет постов — опубликуйте первый."
-                  : "В канале пока нет постов."
-                : "Сообщений пока нет — напишите первым."}
+                  ? tr("ChatView355")
+                  : tr("ChatView356")
+                : tr("ChatView357")}
             </div>
           )}
           <MemoMessageFeed
@@ -1336,7 +1337,7 @@ export default function ChatView({
           {secure.view.rows?.map(row => (
             <div key={row.id} style={{ padding: "6px 14px", textAlign: row.mine ? "right" : "left", overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>
               <small className="muted">
-                {row.mine ? "Вы" : isGroup ? `Устройство ${row.sender.slice(0, 8)}` : "Собеседник"} · v3
+                {row.mine ? tr("App26") : isGroup ? tr("ChatView358", { v0: row.sender.slice(0, 8) }) : tr("ChatView359")} · v3
               </small><br />{row.body}
             </div>
           ))}
@@ -1344,9 +1345,9 @@ export default function ChatView({
         {showJump && (
           <button
             className="jump-btn"
-            title="Вниз к новым сообщениям"
+            title={tr("ChatView360")}
             onClick={goToTail}
-            aria-label="Вниз к новым сообщениям"
+            aria-label={tr("ChatView360")}
           >
             <Icon name="arrow-down" size={20} />
             {chat.unread > 0 && <span className="jump-badge">{chat.unread}</span>}
@@ -1355,12 +1356,11 @@ export default function ChatView({
       </div>
 
       {chat.request_state === "incoming_request" ? (
-        <div className="request-card" role="region" aria-label="Запрос на переписку">
+        <div className="request-card" role="region" aria-label={tr("ChatView361")}>
           <div className="request-card-text">
-            <strong className="request-card-title">Запрос на переписку</strong>
+            <strong className="request-card-title">{tr("ChatView361")}</strong>
             <span className="muted small">
-              {chat.title} хочет написать вам. Пока вы не примете запрос, в чате
-              доступно только одно сообщение — без медиа и звонков.
+              {chat.title} {tr("ChatView362")}
             </span>
           </div>
           <div className="request-card-actions">
@@ -1370,7 +1370,7 @@ export default function ChatView({
               disabled={busy}
               onClick={() => void onAcceptRequest()}
             >
-              Принять
+              {tr("ToastApp50")}
             </button>
             <button
               type="button"
@@ -1378,7 +1378,7 @@ export default function ChatView({
               disabled={busy}
               onClick={() => void onDeclineRequest(false)}
             >
-              Отклонить
+              {tr("ToastApp51")}
             </button>
             <button
               type="button"
@@ -1386,7 +1386,7 @@ export default function ChatView({
               disabled={busy}
               onClick={() => void onDeclineRequest(true)}
             >
-              Заблокировать
+              {tr("chatMenu108")}
             </button>
           </div>
         </div>
@@ -1400,15 +1400,14 @@ export default function ChatView({
             onClick={onToggleMute}
           >
             <Icon name={chat.muted ? "bell" : "bell-off"} size={18} />
-            {chat.muted ? "Включить уведомления" : "Выключить уведомления"}
+            {chat.muted ? tr("chatMenu101") : tr("chatMenu102")}
           </button>
         </div>
       ) : (
         <>
         {chat.request_state === "outgoing_request" && (
           <div className="request-pending-hint">
-            Запрос отправлен. Пока собеседник не примет его, можно отправить
-            только одно сообщение — без медиа и звонков.
+            {tr("ChatView363")}
           </div>
         )}
         <Composer
@@ -1417,12 +1416,12 @@ export default function ChatView({
           uploadMiB={uploadMiB}
           busy={busy}
           replyTo={replyTo}
-          placeholder={isChannel ? "Опубликовать пост…" : undefined}
+          placeholder={isChannel ? tr("ChatView364") : undefined}
           replyAuthor={
             replyTo
               ? replyTo.is_mine
-                ? "Вы"
-                : names.get(replyTo.sender_id) ?? "Участник"
+                ? tr("App26")
+                : names.get(replyTo.sender_id) ?? tr("CallOverlay173")
               : undefined
           }
           onCancelReply={onCancelReply}

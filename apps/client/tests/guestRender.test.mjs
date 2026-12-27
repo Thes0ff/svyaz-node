@@ -1,3 +1,4 @@
+import { russianSource } from './localizedSource.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -29,8 +30,8 @@ test("GuestCall renders a self-contained guest join screen", async () => {
   assert.match(html, /Гостевой звонок/);
   assert.match(html, /Проверяем приглашение/);
   assert.match(html, /Гостевой звонок/);
-  assert.match(source, /Имя для звонка/);
-  assert.match(source, /Войти в звонок/);
+  assert.match(russianSource(source), /Имя для звонка/);
+  assert.match(russianSource(source), /Войти в звонок/);
   assert.match(source, /guest\/calls/);
   assert.match(source, /guest\/rooms/);
   assert.match(source, /guest:/);
@@ -39,7 +40,7 @@ test("GuestCall renders a self-contained guest join screen", async () => {
 });
 
 test("guest invitations warn the inviter that guests can access call media", () => {
-  const source = readFileSync(join(client, "src/components/GuestInvites.tsx"), "utf8");
+  const source = russianSource(readFileSync(join(client, "src/components/GuestInvites.tsx"), "utf8"));
   assert.match(source, /Гости смогут слышать и видеть участников/);
   assert.match(source, /DTLS-SRTP/);
 });

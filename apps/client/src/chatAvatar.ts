@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 // Group-avatar rules shared by the modal, the chat header and the list rows.
 //
 // DOM-free and dependency-free so the Node test runner can import it directly.
@@ -51,12 +52,12 @@ export const AVATAR_INPUT_MAX_BYTES = 20 * 1024 * 1024;
 export function avatarFileProblem(
   file: { type?: string; size?: number } | null | undefined,
 ): string | null {
-  if (!file) return "Файл не выбран";
+  if (!file) return tr("chatAvatar89");
   const type = (file.type ?? "").toLowerCase();
-  if (type && !type.startsWith("image/")) return "Выберите изображение";
+  if (type && !type.startsWith("image/")) return tr("chatAvatar90");
   const size = typeof file.size === "number" ? file.size : 0;
-  if (size <= 0) return "Файл пустой или недоступен";
-  if (size > AVATAR_INPUT_MAX_BYTES) return "Фото больше 20 МБ — выберите меньше";
+  if (size <= 0) return tr("chatAvatar91");
+  if (size > AVATAR_INPUT_MAX_BYTES) return tr("chatAvatar92");
   return null;
 }
 

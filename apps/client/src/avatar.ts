@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 // Client-side avatar preparation: 512×512 JPEG. The relay only ever receives
 // the sanitized JPEG (metadata stripped and re-compressed to ≤120 KiB by the
 // engine), so the original photo never leaves the device.
@@ -15,7 +16,7 @@ function loadImage(file: File): Promise<HTMLImageElement> {
     };
     image.onerror = () => {
       URL.revokeObjectURL(url);
-      reject(new Error("не удалось прочитать изображение"));
+      reject(new Error(tr("avatar72")));
     };
     image.src = url;
   });
@@ -37,7 +38,7 @@ export async function prepareAvatar(file: File): Promise<string> {
   canvas.width = SIZE;
   canvas.height = SIZE;
   const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("canvas недоступен");
+  if (!ctx) throw new Error(tr("avatar73"));
   // Center-crop to a square, then scale down.
   const side = Math.min(image.width, image.height);
   const sx = (image.width - side) / 2;
@@ -50,9 +51,9 @@ export async function prepareAvatar(file: File): Promise<string> {
     quality -= 0.1;
     blob = encodeJpeg(canvas, quality);
   }
-  if (!blob) throw new Error("не удалось сжать изображение");
+  if (!blob) throw new Error(tr("avatar74"));
   if (blob.size > MAX_AVATAR_BYTES) {
-    throw new Error("не удалось сжать изображение — выберите другое фото");
+    throw new Error(tr("avatar75"));
   }
   const buffer = new Uint8Array(await blob.arrayBuffer());
   let binary = "";

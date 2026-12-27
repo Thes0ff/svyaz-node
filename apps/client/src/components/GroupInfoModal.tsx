@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import { invoke } from "../bridge";
 import type {
@@ -191,7 +192,7 @@ export default function GroupInfoModal({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Информация о группе"
+      aria-label={tr("ChatView339")}
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -199,14 +200,14 @@ export default function GroupInfoModal({
       <div className="modal group-modal">
         <div className="modal-head">
           <h3>
-            {isChannel ? "Канал" : "Группа"} · {members.length || "…"}
+            {isChannel ? tr("GroupInfoModal521") : tr("GroupInfoModal522")} · {members.length || "…"}
             {chat.is_official && (
-              <span className="official-inline" title="Официальный канал">
+              <span className="official-inline" title={tr("ChatView332")}>
                 <Icon name="badge-check" size={14} />
               </span>
             )}
           </h3>
-          <button className="icon" onClick={onClose} aria-label="Закрыть">
+          <button className="icon" onClick={onClose} aria-label={tr("CallStartModal216")}>
             <Icon name="x" size={18} />
           </button>
         </div>
@@ -214,16 +215,15 @@ export default function GroupInfoModal({
         {chat.owner_node_id && (
           <div className="group-federation">
             <span className="node-badge">
-              <Icon name="globe" size={12} /> Федеративная группа
+              <Icon name="globe" size={12} /> {tr("GroupInfoModal523")}
             </span>
             <div className="muted small">
-              Владелец группы: {chat.owner_node_name || chat.owner_node_id}
+              {tr("GroupInfoModal524")} {chat.owner_node_name || chat.owner_node_id}
             </div>
             {federation && !federation.reachable && (
               <div className="notice small">
-                Узел-владелец сейчас недоступен. Новые сообщения и изменения будут отправлены
-                автоматически, когда он вернётся в сеть.
-                {federation.pending_events > 0 && ` Ожидает: ${federation.pending_events}.`}
+                {tr("GroupInfoModal525")}
+                {federation.pending_events > 0 && tr("GroupInfoModal526", { v0: federation.pending_events })}
               </div>
             )}
           </div>
@@ -235,10 +235,10 @@ export default function GroupInfoModal({
               value={title}
               onChange={(event) => setTitle(event.target.value)}
               maxLength={80}
-              placeholder={isChannel ? "Название канала" : "Название группы"}
+              placeholder={isChannel ? tr("CreateGroupModal395") : tr("CreateGroupModal396")}
             />
             <button type="submit" disabled={busy || !titleChanged}>
-              Переименовать
+              {tr("GroupInfoModal527")}
             </button>
           </form>
         ) : (
@@ -246,7 +246,7 @@ export default function GroupInfoModal({
             {chat.title}
             {chat.is_official && (
               <span className="muted small official-note">
-                Официальный канал — название и оформление управляются Связью.
+                {tr("GroupInfoModal528")}
               </span>
             )}
           </div>
@@ -256,16 +256,16 @@ export default function GroupInfoModal({
           <div className="channel-settings-block">
             <div className="settings-row">
               <div>
-                <div className="setting-title">Комментарии под постами</div>
+                <div className="setting-title">{tr("GroupInfoModal529")}</div>
                 <div className="muted small">
-                  Разрешить участникам обсуждать публикации в отдельной ветке.
+                  {tr("GroupInfoModal530")}
                 </div>
               </div>
               <button
                 type="button"
                 role="switch"
                 aria-checked={chat.comments_enabled}
-                aria-label="Комментарии под постами"
+                aria-label={tr("GroupInfoModal529")}
                 className={`switch ${chat.comments_enabled ? "on" : ""}`}
                 disabled={channelBusy}
                 onClick={() => void toggleComments(!chat.comments_enabled)}
@@ -281,9 +281,9 @@ export default function GroupInfoModal({
           <div className="chat-info-invites">
             <div className="settings-row">
               <div>
-                <div className="setting-title">Участники</div>
+                <div className="setting-title">{tr("ChatInfoModal292")}</div>
                 <div className="muted small">
-                  Приглашённые вступят в группу только после подтверждения.
+                  {tr("ChatInfoModal293")}
                 </div>
               </div>
               <button
@@ -291,7 +291,7 @@ export default function GroupInfoModal({
                 className="small-btn"
                 onClick={() => setInviteOpen((value) => !value)}
               >
-                {inviteOpen ? "Свернуть" : "+ Пригласить участников"}
+                {inviteOpen ? tr("CallOverlay180") : tr("ChatInfoModal294")}
               </button>
             </div>
             {inviteOpen && (
@@ -311,7 +311,7 @@ export default function GroupInfoModal({
                     }}
                     disabled={inviteBusy}
                   >
-                    Отмена
+                    {tr("ChatInfoModal289")}
                   </button>
                   <button
                     type="button"
@@ -319,7 +319,7 @@ export default function GroupInfoModal({
                     disabled={inviteBusy || inviteSelected.length === 0}
                     onClick={() => void sendInvites()}
                   >
-                    {inviteBusy ? "Приглашаем…" : `Пригласить (${inviteSelected.length})`}
+                    {inviteBusy ? tr("ChatInfoModal295") : tr("ChatInfoModal296", { v0: inviteSelected.length })}
                   </button>
                 </div>
               </div>
@@ -327,7 +327,7 @@ export default function GroupInfoModal({
             {inviteError && <div className="error small">{inviteError}</div>}
             {invites.length > 0 && (
               <div className="pending-invites">
-                <div className="setting-title">Ожидают ответа ({invites.length})</div>
+                <div className="setting-title">{tr("ChatInfoModal297")}{invites.length})</div>
                 {invites.map((invite) => (
                   <div className="pending-invite-row" key={invite.id}>
                     <Avatar
@@ -348,7 +348,7 @@ export default function GroupInfoModal({
                       disabled={inviteBusy}
                       onClick={() => void cancelInvite(invite.id)}
                     >
-                      Отменить
+                      {tr("ChatInfoModal298")}
                     </button>
                   </div>
                 ))}
@@ -359,7 +359,7 @@ export default function GroupInfoModal({
 
         <div className="e2e-list">
           {members.length === 0 && (
-            <div className="muted small">Список участников пока недоступен — сервер офлайн.</div>
+            <div className="muted small">{tr("GroupInfoModal531")}</div>
           )}
           {members.map((member) => {
             const self = member.user_id === meId || member.is_me;
@@ -374,10 +374,10 @@ export default function GroupInfoModal({
                 />
                 <span className="e2e-name">
                   {member.username}<PerkBadge user={member} />
-                  {member.is_me ? " (вы)" : ""}
+                  {member.is_me ? tr("ChatInfoModal272") : ""}
                   {member.role === "admin" && (
-                    <span className="e2e-role" title="Администратор группы">
-                      Админ
+                    <span className="e2e-role" title={tr("GroupInfoModal532")}>
+                      {tr("GroupInfoModal533")}
                     </span>
                   )}
                 </span>
@@ -387,7 +387,7 @@ export default function GroupInfoModal({
                       type="button"
                       className="mini-btn"
                       disabled={busy}
-                      title={member.role === "admin" ? "Снять администратора" : "Сделать админом"}
+                      title={member.role === "admin" ? tr("GroupInfoModal534") : tr("GroupInfoModal535")}
                       onClick={() =>
                         void onSetRole(
                           member.user_id,
@@ -395,15 +395,15 @@ export default function GroupInfoModal({
                         )
                       }
                     >
-                      {member.role === "admin" ? "−админ" : "+админ"}
+                      {member.role === "admin" ? tr("GroupInfoModal536") : tr("GroupInfoModal537")}
                     </button>
                     <button
                       type="button"
                       className="mini-btn danger"
                       disabled={busy}
-                      title="Исключить из группы"
+                      title={tr("GroupInfoModal538")}
                       onClick={() => {
-                        if (window.confirm(`Исключить ${member.username} из группы?`)) {
+                        if (window.confirm(tr("GroupInfoModal539", { v0: member.username }))) {
                           void onKick(member.user_id);
                         }
                       }}
@@ -418,8 +418,7 @@ export default function GroupInfoModal({
         </div>
 
         <p className="muted small e2e-note">
-          После изменения состава новые сообщения защищены для обновлённого списка
-          участников.
+          {tr("GroupInfoModal540")}
         </p>
 
         <div className="group-leave-row">
@@ -430,14 +429,14 @@ export default function GroupInfoModal({
             onClick={() => {
               if (
                 window.confirm(
-                  "Выйти из группы? Вы перестанете получать новые сообщения и сможете вернуться только по приглашению.",
+                  tr("GroupInfoModal541"),
                 )
               ) {
                 void onLeave();
               }
             }}
           >
-            Выйти из группы
+            {tr("GroupInfoModal542")}
           </button>
         </div>
       </div>

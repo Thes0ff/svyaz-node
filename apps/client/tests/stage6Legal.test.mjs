@@ -1,3 +1,4 @@
+import { russianSource } from './localizedSource.mjs';
 // Stage 6: the node legal documents are plain data and are rendered as React
 // nodes, so a hostile operator body cannot inject HTML, script or a
 // `javascript:` link. The registration consent gate is checked in the source
@@ -15,7 +16,7 @@ import {
 } from "../src/legalText.ts";
 
 const root = new URL("../src/", import.meta.url);
-const source = (path) => readFileSync(new URL(path, root), "utf8");
+const source = (path) => russianSource(readFileSync(new URL(path, root), "utf8"));
 
 test("markdown keeps raw HTML as text, never as markup", () => {
   const blocks = parseLegalMarkdown("<script>alert(1)</script>");

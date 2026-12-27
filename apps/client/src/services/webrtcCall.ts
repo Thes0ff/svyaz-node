@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // P2P WebRTC mesh for one call room.
 //
 // The relay only carries signalling (SDP + ICE strings) and room membership; all
@@ -386,7 +387,7 @@ export class WebRtcCall {
       this.emitMediaState();
       this.emit();
     } catch (err) {
-      if (!isAccessError(err)) this.handlers.onError(`Микрофон: ${String(err)}`);
+      if (!isAccessError(err)) this.handlers.onError(tr("webrtcCall1751", { v0: String(err) }));
     } finally {
       this.switchingMicrophone = false;
     }
@@ -419,7 +420,7 @@ export class WebRtcCall {
       this.emitMediaState();
       this.emit();
     } catch (err) {
-      if (!isAccessError(err)) this.handlers.onError(`Камера: ${String(err)}`);
+      if (!isAccessError(err)) this.handlers.onError(tr("webrtcCall1752", { v0: String(err) }));
     } finally {
       this.switchingCamera = false;
     }
@@ -531,7 +532,7 @@ export class WebRtcCall {
     } catch (err) {
       this.screenStarting = false;
       if (isCaptureCancelled(err)) return;
-      this.handlers.onError(`Трансляция экрана: ${String(err)}`);
+      this.handlers.onError(tr("webrtcCall1753", { v0: String(err) }));
       return;
     }
     if (!stream || this.stopped) {
@@ -545,7 +546,7 @@ export class WebRtcCall {
       for (const t of stream.getTracks()) t.stop();
       stopNative?.();
       this.screenStarting = false;
-      this.handlers.onError("Не удалось получить видеопоток экрана");
+      this.handlers.onError(tr("webrtcCall1754"));
       return;
     }
     this.screenStream = stream;
@@ -705,12 +706,12 @@ export class WebRtcCall {
             this.localStream = null;
           }
           if (!permissionReported) this.handlers.onError(
-            `Камера недоступна (${String(err)}). Звонок продолжится без вашего видео.`,
+            tr("webrtcCall1755", { v0: String(err) }),
           );
         } else {
           this.localStream = null;
           if (!permissionReported) this.handlers.onError(
-            `Микрофон недоступен (${String(err)}). Вы будете только слушать.`,
+            tr("webrtcCall1756", { v0: String(err) }),
           );
         }
       }
@@ -728,7 +729,7 @@ export class WebRtcCall {
       const timer = window.setTimeout(() => {
         if (settled) return;
         settled = true;
-        reject(new Error("устройство не ответило"));
+        reject(new Error(tr("webrtcCall1757")));
       }, MEDIA_TIMEOUT_MS);
       capture.then(
         (stream) => {
@@ -886,7 +887,7 @@ export class WebRtcCall {
         }
         if (renegotiate) await this.negotiate(peerId);
       } catch (err) {
-        this.handlers.onError(`Экран: ${String(err)}`);
+        this.handlers.onError(tr("webrtcCall1758", { v0: String(err) }));
       }
     }
   }

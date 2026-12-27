@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Owns one group-call SFU session for the local user.
 //
 // Unlike a 1-on-1 call the browser never offers: the SFU always sends the
@@ -192,7 +193,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
   const [chatId, setChatId] = useState<string | null>(null);
   const [participants, setParticipants] = useState<GroupCallParticipant[]>([]);
   const secure = useRef<CallSecurity | null>(null);
-  const [security, setSecurity] = useState('Проверяем устройства');
+  const [security, setSecurity] = useState(tr("useGroupCall1560"));
   const [streams, setStreams] = useState<Record<number, MediaStream>>({});
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [micOn, setMicOn] = useState(true);
@@ -280,7 +281,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
     generation.current++;
     secure.current?.close();
     secure.current = null;
-    setSecurity('Проверяем устройства');
+    setSecurity(tr("useGroupCall1560"));
     stateRef.current = "idle";
     clearOfferTimer();
     clearNativeIceTimer();
@@ -492,7 +493,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           clearOfferTimer();
           setState("active");
         } else if (pc.connectionState === "failed") {
-          setError("Не удалось подключиться к групповому звонку");
+          setError(tr("useGroupCall1561"));
           finish(true);
         }
       };
@@ -505,7 +506,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       clearOfferTimer();
       offerTimerRef.current = window.setTimeout(() => {
         if (stateRef.current !== "active") {
-          setError("Сервер не ответил на запрос группового звонка");
+          setError(tr("useGroupCall1562"));
           finish(true);
         }
       }, 15_000);
@@ -541,11 +542,11 @@ export function useGroupCall(meId: string | null): GroupCallController {
           ((event.state === "disconnected" || event.state === "closed") &&
             !nativeConnectedRef.current)
         ) {
-          fallbackRef.current("соединение не установлено");
+          fallbackRef.current(tr("useCall1552"));
         }
         break;
       case "error":
-        fallbackRef.current(event.message || "ошибка нативного движка");
+        fallbackRef.current(event.message || tr("useCall1553"));
         break;
       case "audio_level":
         break;
@@ -572,7 +573,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       transportRef.current = "webrtc";
       setTransport("webrtc");
       setError(
-        `Нативный аудиодвижок не подключился (${reason}). Переключаемся на WebRTC.`,
+        tr("useCall1554", { v0: reason }),
       );
       const target = chatRef.current;
       if (!target) return;
@@ -619,7 +620,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
         nativeFallbackRef.current = true;
         transportRef.current = "webrtc";
         setTransport("webrtc");
-        setError("Нативный аудиодвижок не запустился. Переключаемся на WebRTC.");
+        setError(tr("useGroupCall1563"));
         await joinWebRtc(target, iceServers, false);
         return;
       }
@@ -632,7 +633,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       nativeRef.current = handle;
       nativeIceTimerRef.current = window.setTimeout(() => {
         if (!nativeConnectedRef.current) {
-          void fallbackFromNative("не удалось установить ICE за 7 секунд");
+          void fallbackFromNative(tr("useCall1555"));
         }
       }, 7_000);
 
@@ -658,7 +659,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       clearOfferTimer();
       offerTimerRef.current = window.setTimeout(() => {
         if (stateRef.current !== "active") {
-          setError("Сервер не ответил на запрос группового звонка");
+          setError(tr("useGroupCall1562"));
           finish(true);
         }
       }, 15_000);
@@ -703,7 +704,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           await frames.init();
           if (attempt !== generation.current) return;
         } else {
-          if (!window.confirm(`${guestWarning}. Продолжить?`)) { teardown(); setState('idle'); return; }
+          if (!window.confirm(tr("useGroupCall1564", { v0: guestWarning }))) { teardown(); setState('idle'); return; }
           setSecurity(guestWarning);
         }
         let fromServer = [] as IceConfigResponse["ice_servers"];
@@ -780,11 +781,11 @@ export function useGroupCall(meId: string | null): GroupCallController {
         setState("idle");
         if (isAccessError(reason)) return;
         const message =
-          reason instanceof Error ? reason.message : "Не удалось начать групповой звонок";
+          reason instanceof Error ? reason.message : tr("useGroupCall1565");
         setError(
           /Permission|NotAllowed|Security/i.test(message)
-            ? "Нет доступа к микрофону. Разрешите его в настройках"
-            : requiresProtection ? unsupported : "Не удалось подключиться к групповому звонку. Проверьте соединение и доступ к группе.",
+            ? tr("useGroupCall1566")
+            : requiresProtection ? unsupported : tr("useGroupCall1567"),
         );
       }
     },
@@ -833,7 +834,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
 
   const toggleCamera = useCallback(async () => {
     if (transportRef.current === "native") {
-      setError("Видео доступно в режиме WebRTC");
+      setError(tr("GroupCallOverlay519"));
       return;
     }
     // Double-tapping the camera button used to open two getUserMedia streams
@@ -869,7 +870,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
         return;
       }
       const track = media.getVideoTracks()[0];
-      if (!track) throw new Error("Камера недоступна");
+      if (!track) throw new Error(tr("PhotoCameraModal898"));
       cameraTrackRef.current = track;
       const transceiver = pc.getTransceivers()[slotTransceiverIndex(slotsRef.current, "camera")];
       if (transceiver) {
@@ -895,7 +896,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       cameraTrackRef.current = null;
       publishLocalStream(null);
       setCameraOn(false);
-      if (!isAccessError(error)) setError("Не удалось включить камеру");
+      if (!isAccessError(error)) setError(tr("GuestCall555"));
     } finally {
       cameraBusyRef.current = false;
     }
@@ -980,7 +981,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
             if (handle) {
               void handle
                 .applySdp("offer", e.data.sdp)
-                .catch(() => setError("Не удалось обработать предложение сервера"));
+                .catch(() => setError(tr("useGroupCall1568")));
             } else {
               pendingNativeOfferRef.current = e.data.sdp;
             }
@@ -988,7 +989,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           }
           void handleOffer(e.data.chat_id, e.data.sdp).catch(() => {
             if (secure.current) { finish(true); setError(paused); return; }
-            setError("Не удалось обработать предложение сервера");
+            setError(tr("useGroupCall1568"));
           });
           break;
         }
@@ -1016,7 +1017,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           publishActiveCalls();
           if (chatRef.current === target) {
             finish(false);
-            setError("Групповой звонок завершён");
+            setError(tr("useGroupCall1569"));
           }
           break;
         }
@@ -1025,7 +1026,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           // SFU). Stop waiting immediately instead of letting the 15 s join
           // timeout report «Сервер не ответил» for a clear server refusal.
           if (stateRef.current === "idle") break;
-          const message = e.data.message || "Групповые звонки недоступны в этом чате";
+          const message = e.data.message || tr("useGroupCall1570");
           setError(secure.current || message.includes('<') ? unsupported : message);
           finish(false);
           break;

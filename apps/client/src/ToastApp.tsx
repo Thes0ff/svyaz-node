@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 /**
  * Telegram-style desktop toast overlay.
  *
@@ -102,14 +103,14 @@ function ToastCard({
               className="toast-accept"
               onClick={() => onCallAction(toast, "accept")}
             >
-              Принять
+              {tr("ToastApp50")}
             </button>
             <button
               type="button"
               className="toast-decline"
               onClick={() => onCallAction(toast, "decline")}
             >
-              Отклонить
+              {tr("ToastApp51")}
             </button>
           </div>
         )}
@@ -117,7 +118,7 @@ function ToastCard({
       <button
         type="button"
         className="toast-close"
-        aria-label="Закрыть уведомление"
+        aria-label={tr("ToastApp52")}
         onClick={(event) => {
           event.stopPropagation();
           onDismiss(toast.id);

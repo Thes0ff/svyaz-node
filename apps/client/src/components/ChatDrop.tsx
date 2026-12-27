@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useLayoutEffect, useRef, useState } from "react";
 import { dropZones, externalFiles, isVisual, makeZip, validateFiles, zoneAt, type DropZone } from "../chatDrop";
 import { MAX_UPLOAD_MIB } from "../pack";
@@ -65,12 +66,12 @@ export default function ChatDrop({ uploadMiB, onAttach }: {
       clearTimeout(messageTimer);
       try {
         if (Array.from(data.items).some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
-          throw new Error("Папки прикрепить нельзя. Выберите файлы внутри папки.");
+          throw new Error(tr("ChatDrop244"));
         }
         const files = Array.from(data.files);
         if (zone === "zip") {
           packing = true;
-          setMessage("Создаём ZIP-архив…");
+          setMessage(tr("ChatDrop245"));
           const zip = await makeZip(files, limit, signal);
           if (signal.aborted) return;
           onAttach([zip], true);
@@ -82,7 +83,7 @@ export default function ChatDrop({ uploadMiB, onAttach }: {
       } catch (error) {
         if (signal.aborted) return;
         setMessage(error instanceof Error && !(error instanceof DOMException)
-          ? error.message : "Не удалось прочитать файлы. Проверьте доступ и повторите попытку.");
+          ? error.message : tr("ChatDrop246"));
         messageTimer = window.setTimeout(() => setMessage(""), 6000);
       } finally {
         packing = false;
@@ -114,9 +115,9 @@ export default function ChatDrop({ uploadMiB, onAttach }: {
       {hover?.zones.map(zone => (
         <div key={zone} className={`chat-drop-zone${zone === hover.active ? " active" : ""}`}>
           {zone === "media" ? <ImageIcon size={34} /> : zone === "zip" ? <b>ZIP</b> : <FileIcon size={34} />}
-          <strong>{zone === "media" ? "Перетащите сюда фото или видео" : "Перетащите сюда файлы"}</strong>
-          <span>{zone === "media" ? "для отправки как медиа" : zone === "zip"
-            ? "для отправки в виде ZIP-архива" : "для отправки без сжатия"}</span>
+          <strong>{zone === "media" ? tr("ChatDrop247") : tr("ChatDrop248")}</strong>
+          <span>{zone === "media" ? tr("ChatDrop249") : zone === "zip"
+            ? tr("ChatDrop250") : tr("ChatDrop251")}</span>
         </div>
       ))}
       {message && <div className="chat-drop-message" role="status">{message}</div>}

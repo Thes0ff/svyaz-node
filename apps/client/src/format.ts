@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 import { locale, t } from './i18n.ts';
 
 export function formatBytes(bytes: number): string {
@@ -52,7 +53,7 @@ export function formatDay(ms: number): string {
 export function fileToBase64(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error("не удалось прочитать файл"));
+    reader.onerror = () => reject(new Error(tr("format1544")));
     reader.onload = () => {
       const result = String(reader.result ?? "");
       const idx = result.indexOf("base64,");
@@ -85,7 +86,7 @@ export function plainPreview(raw: string | null | undefined): string {
 }
 
 export function formatFingerprint(value: string | null | undefined): string {
-  if (!value) return "ключ ещё не опубликован";
+  if (!value) return tr("format1545");
   const clean = value.replace(/\s+/g, "");
   const groups = clean.match(/.{1,4}/g) ?? [clean];
   return groups.slice(0, 8).join(" ");

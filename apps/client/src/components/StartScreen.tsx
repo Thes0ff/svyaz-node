@@ -1,3 +1,5 @@
+import LanguageSelect from "./LanguageSelect";
+import { t as tr } from "../i18n.ts";
 // First-run landing: three honest paths into «Связь» (stage 1C).
 //
 // It is shown only when nothing is known yet — no session, no pinned node and
@@ -34,10 +36,10 @@ export default function StartScreen({
         <div className="login-brand">
           <BrandLogo size={48} />
           <div>
-            <h1>Связь</h1>
+            <h1>{tr("App9")}</h1>
+            <LanguageSelect />
             <p className="muted small">
-              Лёгкий мессенджер со своим узлом: переписка, файлы и звонки без
-              чужого облака.
+              {tr("StartScreen1409")}
             </p>
           </div>
         </div>
@@ -71,8 +73,7 @@ export default function StartScreen({
         </div>
 
         <p className="muted small start-foot">
-          Узел — это ваш сервер. Сообщения шифруются на устройствах, а сервер
-          видит только маршрутизацию.
+          {tr("StartScreen1410")}
         </p>
       </div>
     </div>

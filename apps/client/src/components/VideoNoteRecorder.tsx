@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Full-screen “studio” recorder for video circles (video notes).
 //
 // The camera never feeds `MediaRecorder` directly: the live picture is drawn on
@@ -617,7 +618,7 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
           }
         },
       });
-      if (!result.ok) showFlipNotice(result.error ?? "Не удалось переключить камеру");
+      if (!result.ok) showFlipNotice(result.error ?? tr("VideoNoteRecorder1498"));
       await refreshCameras();
     } finally {
       flippingRef.current = false;
@@ -781,7 +782,7 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
       className={`note-studio${ringLight ? " ring-light" : ""}${locked ? " is-locked" : ""}`}
       role="dialog"
       aria-modal="true"
-      aria-label="Запись видеокружка"
+      aria-label={tr("VideoNoteRecorder1499")}
       onContextMenu={(event) => event.preventDefault()}
       {...{
         onSelectStart: (event: { preventDefault: () => void }) => event.preventDefault(),
@@ -790,12 +791,12 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
       <div className="note-studio-head">
         <span className="note-studio-brand">
           <span className="note-studio-brand-dot" />
-          Кружок
+          {tr("VideoNoteRecorder1500")}
         </span>
         <button
           type="button"
           className="note-studio-close"
-          aria-label="Закрыть"
+          aria-label={tr("CallStartModal216")}
           onClick={cancel}
         >
           <Icon name="x" size={20} />
@@ -836,20 +837,20 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
             {phase === "sending" && (
               <div className="note-studio-sending">
                 <span className="note-studio-spinner" />
-                Отправляем…
+                {tr("LanDevicePairing598")}
               </div>
             )}
             {phase === "error" && (
               <div className="note-studio-error">
                 <Icon name="alert" size={26} />
-                <strong>{error?.title ?? "Камера недоступна"}</strong>
+                <strong>{error?.title ?? tr("PhotoCameraModal898")}</strong>
                 <span>{error?.hint}</span>
                 <div className="note-studio-error-actions">
                   <button type="button" onClick={retry}>
-                    Повторить
+                    {tr("MessageBubble796")}
                   </button>
                   <button type="button" onClick={onPickFile}>
-                    Из файла
+                    {tr("VideoNoteRecorder1501")}
                   </button>
                 </div>
               </div>
@@ -858,7 +859,7 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
               <button
                 type="button"
                 className="note-studio-volume"
-                aria-label={previewMuted ? "Включить звук" : "Выключить звук"}
+                aria-label={previewMuted ? tr("ChatView342") : tr("VideoNoteRecorder1502")}
                 onClick={() => setPreviewMuted((value) => !value)}
               >
                 <Icon name={previewMuted ? "volume-x" : "volume-2"} size={18} />
@@ -879,7 +880,7 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
         </div>
         {phase === "paused" && !previewPlayable && (
           <div className="note-studio-preview-hint">
-            Предпросмотр недоступен — продолжите запись или отправьте
+            {tr("VideoNoteRecorder1503")}
           </div>
         )}
         {flipNotice && (
@@ -896,7 +897,7 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
               <button
                 type="button"
                 className="note-studio-chip danger"
-                aria-label="Удалить"
+                aria-label={tr("BridgeSettings167")}
                 onClick={discardRecording}
               >
                 <Icon name="trash" size={20} />
@@ -915,7 +916,7 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
               <button
                 type="button"
                 className="note-studio-chip"
-                aria-label="Дописать"
+                aria-label={tr("VideoNoteRecorder1504")}
                 onClick={resumeRecording}
               >
                 <Icon name="video-note" size={20} />
@@ -923,7 +924,7 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
               <button
                 type="button"
                 className="note-studio-send"
-                aria-label="Отправить"
+                aria-label={tr("ChannelComments242")}
                 onClick={sendNow}
               >
                 <Icon name="send-up" size={22} />
@@ -938,8 +939,8 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
                   <button
                     type="button"
                     className={`note-studio-chip${switching ? " is-switching" : ""}`}
-                    aria-label="Сменить камеру"
-                    title="Сменить камеру"
+                    aria-label={tr("CallOverlay204")}
+                    title={tr("CallOverlay204")}
                     disabled={flipState.disabled}
                     onClick={() => void flipCamera()}
                   >
@@ -949,8 +950,8 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
                 <button
                   type="button"
                   className={`note-studio-chip${flash ? " is-on" : ""}`}
-                  aria-label="Подсветка"
-                  title="Подсветка"
+                  aria-label={tr("PhotoCameraModal902")}
+                  title={tr("PhotoCameraModal902")}
                   onClick={() => void toggleFlash()}
                 >
                   <Icon name={flash ? "flash-off" : "flash"} size={20} />
@@ -965,7 +966,7 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
                     className="note-studio-cancel-link"
                     onClick={discardRecording}
                   >
-                    Отмена
+                    {tr("ChatInfoModal289")}
                   </button>
                 ) : (
                   <span
@@ -976,7 +977,7 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
                     }}
                   >
                     <Icon name="chevron-left" size={14} />
-                    Влево — отмена
+                    {tr("Composer373")}
                   </span>
                 )}
               </div>
@@ -994,15 +995,15 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
                   <span className="note-studio-lock-badge">
                     <Icon name="lock" size={15} />
                   </span>
-                  <span>Вверх — закрепить</span>
+                  <span>{tr("VideoNoteRecorder1505")}</span>
                 </div>
               )}
               {locked && phase === "recording" && (
                 <button
                   type="button"
                   className="note-studio-chip large"
-                  aria-label="Пауза"
-                  title="Пауза"
+                  aria-label={tr("AudioFilePlayer122")}
+                  title={tr("AudioFilePlayer122")}
                   onClick={pauseRecording}
                 >
                   <Icon name="pause" size={22} />
@@ -1012,8 +1013,8 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
                 <button
                   type="button"
                   className="note-studio-chip large"
-                  aria-label="Продолжить"
-                  title="Продолжить"
+                  aria-label={tr("ForgotPasswordModal508")}
+                  title={tr("ForgotPasswordModal508")}
                   onClick={resumeRecording}
                 >
                   <Icon name="play" size={22} />
@@ -1023,8 +1024,8 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
                 <button
                   type="button"
                   className="note-studio-send"
-                  aria-label="Отправить"
-                  title="Отправить"
+                  aria-label={tr("ChannelComments242")}
+                  title={tr("ChannelComments242")}
                   onClick={sendNow}
                 >
                   <Icon name="send-up" size={24} />
@@ -1033,8 +1034,8 @@ const VideoNoteRecorder = forwardRef<VideoNoteRecorderHandle, Props>(function Vi
                 <button
                   type="button"
                   className="note-studio-record"
-                  aria-label="Остановить и отправить"
-                  title="Нажмите, чтобы остановить и отправить"
+                  aria-label={tr("VideoNoteRecorder1506")}
+                  title={tr("VideoNoteRecorder1507")}
                   onClick={stopFromButton}
                 >
                   <span />

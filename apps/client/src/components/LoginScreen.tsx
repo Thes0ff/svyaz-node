@@ -1,3 +1,5 @@
+import LanguageSelect from "./LanguageSelect";
+import { t as tr } from "../i18n.ts";
 import BrandLogo from "./BrandLogo";
 import NodePackSummary from "./NodePackSummary";
 import { LegalChoices, LegalLinks } from "./LegalDocuments";
@@ -27,11 +29,11 @@ export interface InviteCheck {
  */
 export function retryAfterSeconds(message: string | null): number | null {
   if (!message) return null;
-  const match = /Повторите через (\d+)\s*(с|мин)/i.exec(message);
+  const match = /(?:Повторите через|retry in|try again in) (\d+)\s*(с|мин|s|min)/i.exec(message);
   if (!match) return null;
   const value = Number.parseInt(match[1], 10);
   if (!Number.isFinite(value) || value <= 0) return null;
-  return match[2].toLowerCase() === "мин" ? value * 60 : value;
+  return /^(мин|min)$/i.test(match[2]) ? value * 60 : value;
 }
 
 /** Local countdown driven by a 429 message; zero means “no cooldown”. */
@@ -61,9 +63,9 @@ export function waitLabel(seconds: number): string {
   if (seconds >= 60) {
     const minutes = Math.floor(seconds / 60);
     const rest = seconds % 60;
-    return rest ? `${minutes} мин ${rest} с` : `${minutes} мин`;
+    return rest ? tr("LoginScreen738", { v0: minutes, v1: rest }) : tr("LoginScreen739", { v0: minutes });
   }
-  return `${seconds} с`;
+  return tr("LoginScreen740", { v0: seconds });
 }
 
 export default function LoginScreen({
@@ -156,22 +158,22 @@ export default function LoginScreen({
           <div className="login-brand">
             <BrandLogo size={52} />
             <div>
-              <h1>Двухфакторная защита</h1>
+              <h1>{tr("LoginScreen741")}</h1>
+            <LanguageSelect />
               <p className="muted">
-                Введите шестизначный код из приложения-аутентификатора или один из
-                резервных кодов.
+                {tr("LoginScreen742")}
               </p>
             </div>
           </div>
 
           <form onSubmit={onTwoFactorSubmit} className="login-form">
             <label className="field">
-              <span className="muted small">Код подтверждения</span>
+              <span className="muted small">{tr("LoginScreen743")}</span>
               <input
                 ref={codeRef}
                 value={twoFactorCode}
                 onChange={(event) => onTwoFactorCode(event.target.value)}
-                placeholder="123456 или XXXX-XXXX"
+                placeholder={tr("LoginScreen744")}
                 inputMode="numeric"
                 autoComplete="one-time-code"
                 spellCheck={false}
@@ -185,13 +187,13 @@ export default function LoginScreen({
               className="primary login-submit"
               disabled={busy || cooldown > 0}
             >
-              {busy ? "Проверяем…" : cooldown > 0 ? `Подождите ${waitLabel(cooldown)}` : "Войти"}
+              {busy ? tr("CallOverlay193") : cooldown > 0 ? tr("ForgotPasswordModal497", { v0: waitLabel(cooldown) }) : tr("LoginScreen745")}
             </button>
 
             {error && <div className="login-error">{error}</div>}
 
             <button type="button" className="ghost" onClick={onTwoFactorCancel}>
-              Назад
+              {tr("CreateServerWizard419")}
             </button>
           </form>
         </div>
@@ -205,22 +207,23 @@ export default function LoginScreen({
         <div className="login-brand">
           <BrandLogo size={52} />
           <div>
-            <h1>{branding?.display_name || "Связь"}</h1>
-            <p className="muted">{branding?.description || "Простой и безопасный мессенджер"}</p>
+            <h1>{branding?.display_name || tr("App9")}</h1>
+            <LanguageSelect />
+            <p className="muted">{branding?.description || tr("LoginScreen746")}</p>
           </div>
         </div>
         <NodePackSummary base={nodeUrl} branding={branding} policies={policies} legal={legal} />
 
         <div className="login-node">
-          <span className="muted small">Узел</span>
-          <span className="login-node-name">{nodeName || "Узел Связь"}</span>
+          <span className="muted small">{tr("LoginScreen747")}</span>
+          <span className="login-node-name">{nodeName || tr("LoginScreen748")}</span>
           {nodeFingerprint ? (
-            <span className="node-fingerprint" title="Отпечаток ключа узла">
+            <span className="node-fingerprint" title={tr("LoginScreen749")}>
               {nodeFingerprint}
             </span>
           ) : (
-            <span className="muted small" title="Ключ узла ещё не подтверждён">
-              не подтверждён
+            <span className="muted small" title={tr("LoginScreen750")}>
+              {tr("LoginScreen751")}
             </span>
           )}
           <button
@@ -228,7 +231,7 @@ export default function LoginScreen({
             className="login-node-change"
             onClick={onChangeNode}
           >
-            {nodeFingerprint ? "Сменить узел" : "Подключить узел"}
+            {nodeFingerprint ? tr("LoginScreen752") : tr("LoginScreen753")}
           </button>
         </div>
 
@@ -238,7 +241,7 @@ export default function LoginScreen({
           onServerChanged={onLocalServerChanged}
         />
 
-        <div className="segmented auth-tabs" role="tablist" aria-label="Вход или регистрация">
+        <div className="segmented auth-tabs" role="tablist" aria-label={tr("LoginScreen754")}>
           {!registrationClosed && <button
             type="button"
             role="tab"
@@ -246,7 +249,7 @@ export default function LoginScreen({
             className={!registering ? "active" : ""}
             onClick={() => onMode("login")}
           >
-            Вход
+            {tr("LoginScreen755")}
           </button>}
           <button
             type="button"
@@ -255,19 +258,19 @@ export default function LoginScreen({
             className={registering ? "active" : ""}
             onClick={() => onMode("register")}
           >
-            Регистрация
+            {tr("LoginScreen756")}
           </button>
         </div>
 
         <form onSubmit={onSubmit} className="login-form">
           <label className="field">
-            <span className="muted small">Никнейм</span>
+            <span className="muted small">{tr("ForgotPasswordModal490")}</span>
             <span className="input-icon-wrap">
               <UserIcon size={18} className="input-icon" />
               <input
                 value={loginName}
                 onChange={(event) => onLoginName(event.target.value)}
-                placeholder={registering ? "например, alice_01" : "ваш никнейм"}
+                placeholder={registering ? tr("LoginScreen757") : tr("LoginScreen758")}
                 spellCheck={false}
                 autoCapitalize="none"
                 autoCorrect="off"
@@ -277,21 +280,21 @@ export default function LoginScreen({
           </label>
 
           <label className="field">
-            <span className="muted small">Пароль</span>
+            <span className="muted small">{tr("LoginScreen759")}</span>
             <div className="password-field input-icon-wrap">
               <LockIcon size={18} className="input-icon" />
               <input
                 type={showPassword ? "text" : "password"}
                 value={password}
                 onChange={(event) => onPassword(event.target.value)}
-                placeholder={registering ? "минимум 8 символов" : "••••••••"}
+                placeholder={registering ? tr("ForgotPasswordModal494") : "••••••••"}
                 autoComplete={registering ? "new-password" : "current-password"}
               />
               <button
                 type="button"
                 className="ghost password-toggle"
-                aria-label={showPassword ? "Скрыть пароль" : "Показать пароль"}
-                title={showPassword ? "Скрыть пароль" : "Показать пароль"}
+                aria-label={showPassword ? tr("LoginScreen760") : tr("LoginScreen761")}
+                title={showPassword ? tr("LoginScreen760") : tr("LoginScreen761")}
                 onClick={() => setShowPassword((value) => !value)}
               >
                 {showPassword ? <EyeOffIcon size={18} /> : <EyeIcon size={18} />}
@@ -302,32 +305,32 @@ export default function LoginScreen({
           {registering && (
             <>
               <label className="field">
-                <span className="muted small">Повторите пароль</span>
+                <span className="muted small">{tr("LoginScreen762")}</span>
                 <input
                   type={showPassword ? "text" : "password"}
                   value={confirmPassword}
                   onChange={(event) => onConfirmPassword(event.target.value)}
-                  placeholder="ещё раз"
+                  placeholder={tr("LoginScreen763")}
                   autoComplete="new-password"
                 />
               </label>
 
               <label className="field">
-                <span className="muted small">Отображаемое имя (необязательно)</span>
+                <span className="muted small">{tr("LoginScreen764")}</span>
                 <input
                   value={displayName}
                   onChange={(event) => onDisplayName(event.target.value)}
-                  placeholder="как вас показывать в чатах"
+                  placeholder={tr("LoginScreen765")}
                 />
               </label>
 
               {inviteRequired && (
                 <label className="field">
-                  <span className="muted small">Пригласительная ссылка</span>
+                  <span className="muted small">{tr("LoginScreen766")}</span>
                   <input
                     value={inviteCode}
                     onChange={(event) => onInviteCode(event.target.value)}
-                    placeholder="Вставьте ссылку или код"
+                    placeholder={tr("LoginScreen767")}
                     spellCheck={false}
                     autoCapitalize="none"
                     autoCorrect="off"
@@ -342,12 +345,12 @@ export default function LoginScreen({
                     }
                   >
                     {inviteCheck.state === "checking"
-                      ? "Проверяем ссылку…"
+                      ? tr("LoginScreen768")
                       : inviteCheck.state === "valid"
-                        ? "Приглашение действительно"
+                        ? tr("LoginScreen769")
                         : inviteCheck.state === "invalid"
-                          ? inviteCheck.message || "Ссылка недействительна"
-                          : "Этот сервер принимает новых участников по приглашению."}
+                          ? inviteCheck.message || tr("LoginScreen770")
+                          : tr("LoginScreen771")}
                   </span>
                 </label>
               )}
@@ -369,23 +372,23 @@ export default function LoginScreen({
             disabled={busy || cooldown > 0 || (registering && Boolean(legal?.require_acceptance) && (legal?.version ?? 0) > 0 && !acceptedAll(legal, checks))}
           >
             {busy
-              ? "Подключение…"
+              ? tr("BridgeSettings141")
               : cooldown > 0
-                ? `Подождите ${waitLabel(cooldown)}`
+                ? tr("ForgotPasswordModal497", { v0: waitLabel(cooldown) })
                 : registering
-                  ? "Создать аккаунт"
-                  : "Войти"}
+                  ? tr("LoginScreen772")
+                  : tr("LoginScreen745")}
           </button>
 
           {error && <div className="login-error">{error}</div>}
 
           {!registering && (
             <button type="button" className="ghost login-help" onClick={onForgotPassword}>
-              Забыли пароль?
+              {tr("LoginScreen773")}
             </button>
           )}
           <button type="button" className="login-feedback-link" onClick={() => setFeedbackOpen(true)}>
-            Жалобы и предложения
+            {tr("FeedbackModal471")}
           </button>
           <a
             className="login-feedback-link login-download-link"
@@ -400,7 +403,7 @@ export default function LoginScreen({
               }
             }}
           >
-            Скачать приложение
+            {tr("LoginScreen774")}
           </a>
         </form>
       </div>

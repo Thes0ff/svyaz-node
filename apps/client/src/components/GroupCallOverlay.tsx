@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Full-screen (and collapsible) UI for a group call over the SFU.
 //
 // The SFU forwards every other participant’s microphone and camera into
@@ -153,7 +154,7 @@ export default function GroupCallOverlay({
             type="button"
             className="group-call-strip-main"
             onClick={onToggleMinimize}
-            title="Развернуть групповой звонок"
+            title={tr("GroupCallOverlay513")}
           >
             <span className="call-strip-pulse" />
             <span className="group-call-strip-title">{title}</span>
@@ -164,8 +165,8 @@ export default function GroupCallOverlay({
           <button
             type="button"
             className="group-call-strip-end"
-            title="Выйти из звонка"
-            aria-label="Выйти из звонка"
+            title={tr("CallOverlay211")}
+            aria-label={tr("CallOverlay211")}
             onClick={onLeave}
           >
             <Icon name="phone-off" size={20} />
@@ -178,22 +179,22 @@ export default function GroupCallOverlay({
   return (
     <>
       {audioSinks}
-      <div className="group-call" role="dialog" aria-label="Групповой звонок">
+      <div className="group-call" role="dialog" aria-label={tr("App25")}>
         <header className="group-call-head">
           <div className="group-call-head-text">
             <span className="group-call-title">{title}</span>
             <span className="group-call-state">
               {joining
-                ? "Подключение…"
+                ? tr("BridgeSettings141")
                 : `${remote.length + 1} ${participantsWord(remote.length + 1)}`}
             </span>
             <span className="group-call-state" role="status">{security}</span>
-            {security.startsWith('Сквозное') && <details className="group-call-state">
-              <summary>Подтверждённые устройства v3</summary>
+            {security.startsWith(tr("GroupCallOverlay514")) && <details className="group-call-state">
+              <summary>{tr("GroupCallOverlay515")}</summary>
               {participants.map(p => <div key={p.peer_id}>{p.display_name} · {p.device_id}</div>)}
             </details>}
             {ownerNodeName ? (
-              <span className="group-call-state" title="Узел, который ведёт медиасервер звонка">
+              <span className="group-call-state" title={tr("GroupCallOverlay516")}>
                 SFU: {ownerNodeName}
               </span>
             ) : null}
@@ -202,11 +203,11 @@ export default function GroupCallOverlay({
             className={`group-call-engine${transport === "native" ? " native" : ""}`}
             title={
               transport === "native"
-                ? "Звук идёт через нативный движок устройства"
-                : "Звук идёт через WebRTC в браузере"
+                ? tr("CallOverlay183")
+                : tr("GroupCallOverlay517")
             }
           >
-            {transport === "native" ? "Нативный" : "WebRTC"}
+            {transport === "native" ? tr("CallOverlay185") : "WebRTC"}
           </span>
         </header>
 
@@ -218,12 +219,12 @@ export default function GroupCallOverlay({
               <TileVideo stream={localStream} mirrored />
             ) : (
               <span className="group-call-avatar">
-                <span className="group-call-initials">Вы</span>
+                <span className="group-call-initials">{tr("App26")}</span>
               </span>
             )}
             <span className="group-call-name">
               {!micOn && <Icon name="mic-off" size={13} />}
-              Вы
+              {tr("App26")}
             </span>
           </div>
 
@@ -249,7 +250,7 @@ export default function GroupCallOverlay({
                 <span className="group-call-name">
                   {participant.muted && <Icon name="mic-off" size={13} />}
                   {participant.screen_sharing && <Icon name="screen-share" size={13} />}
-                  {participant.user_id.startsWith("guest:") && <strong className="guest-mark">Гость</strong>}
+                  {participant.user_id.startsWith("guest:") && <strong className="guest-mark">{tr("GroupCallOverlay518")}</strong>}
                   {participant.display_name}
                 </span>
               </div>
@@ -262,8 +263,8 @@ export default function GroupCallOverlay({
             type="button"
             className={`group-call-btn${micOn ? "" : " off"}`}
             onClick={onToggleMic}
-            title={micOn ? "Выключить микрофон" : "Включить микрофон"}
-            aria-label={micOn ? "Выключить микрофон" : "Включить микрофон"}
+            title={micOn ? tr("CallOverlay200") : tr("CallOverlay201")}
+            aria-label={micOn ? tr("CallOverlay200") : tr("CallOverlay201")}
           >
             <Icon name={micOn ? "mic" : "mic-off"} size={22} />
           </button>
@@ -274,17 +275,17 @@ export default function GroupCallOverlay({
             disabled={transport === "native"}
             title={
               transport === "native"
-                ? "Видео доступно в режиме WebRTC"
+                ? tr("GroupCallOverlay519")
                 : cameraOn
-                  ? "Выключить камеру"
-                  : "Включить камеру"
+                  ? tr("CallOverlay202")
+                  : tr("CallOverlay203")
             }
             aria-label={
               transport === "native"
-                ? "Видео доступно в режиме WebRTC"
+                ? tr("GroupCallOverlay519")
                 : cameraOn
-                  ? "Выключить камеру"
-                  : "Включить камеру"
+                  ? tr("CallOverlay202")
+                  : tr("CallOverlay203")
             }
           >
             <Icon name={cameraOn ? "video-cam" : "video-off"} size={22} />
@@ -293,8 +294,8 @@ export default function GroupCallOverlay({
             type="button"
             className="group-call-btn"
             onClick={onToggleMinimize}
-            title="Свернуть"
-            aria-label="Свернуть звонок"
+            title={tr("CallOverlay180")}
+            aria-label={tr("GroupCallOverlay520")}
           >
             <Icon name="chevron-down" size={22} />
           </button>
@@ -302,8 +303,8 @@ export default function GroupCallOverlay({
             type="button"
             className="group-call-btn end"
             onClick={onLeave}
-            title="Выйти из звонка"
-            aria-label="Выйти из звонка"
+            title={tr("CallOverlay211")}
+            aria-label={tr("CallOverlay211")}
           >
             <Icon name="phone-off" size={24} />
           </button>

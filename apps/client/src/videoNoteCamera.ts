@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "./i18n.ts";
 // Front ↔ back camera switching for the video-note studio.
 //
 // The studio never feeds the recorder from the camera directly: the picture is
@@ -164,8 +165,12 @@ export interface CameraSwitchResult {
   error?: string;
 }
 
-const SWITCH_FAILED = "Не удалось переключить камеру — используется прежняя";
-const SWITCH_FAILED_HARD = "Не удалось переключить камеру";
+function makeSWITCH_FAILED() { return tr("cameraSwitch1749"); }
+let SWITCH_FAILED = makeSWITCH_FAILED();
+subscribeLanguage(() => { SWITCH_FAILED = makeSWITCH_FAILED(); });
+function makeSWITCH_FAILED_HARD() { return tr("VideoNoteRecorder1498"); }
+let SWITCH_FAILED_HARD = makeSWITCH_FAILED_HARD();
+subscribeLanguage(() => { SWITCH_FAILED_HARD = makeSWITCH_FAILED_HARD(); });
 
 function stopStream(stream: CameraStream | null | undefined): void {
   if (!stream) return;

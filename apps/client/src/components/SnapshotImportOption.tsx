@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useState } from "react";
 import { invoke } from "../bridge";
 import { errorMessage } from "../errorText";
@@ -36,11 +37,11 @@ export default function SnapshotImportOption({
   async function submit() {
     setError(null);
     if (!fileText.trim()) {
-      setError("Выберите файл снимка");
+      setError(tr("SecuritySettings949"));
       return;
     }
     if (!secret.trim()) {
-      setError(mode === "password" ? "Введите пароль" : "Введите ключ восстановления");
+      setError(mode === "password" ? tr("App28") : tr("SecuritySettings939"));
       return;
     }
     setBusy(true);
@@ -73,16 +74,15 @@ export default function SnapshotImportOption({
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
-        Переезжаю с другого узла — импортировать снимок
+        {tr("SnapshotImportOption1347")}
       </button>
       {open && (
         <div className="snapshot-import-body">
           <p className="muted small">
-            Загрузите зашифрованный снимок прежнего аккаунта до создания нового:
-            корневой ключ личности, устройство и контакты будут перенесены.
+            {tr("SnapshotImportOption1348")}
           </p>
           <label className="field compact">
-            <span className="muted small">Файл снимка</span>
+            <span className="muted small">{tr("SecuritySettings953")}</span>
             <input
               type="file"
               accept=".json,.svyazsnapshot,application/json"
@@ -90,25 +90,25 @@ export default function SnapshotImportOption({
             />
             {fileName && <span className="muted small">{fileName}</span>}
           </label>
-          <div className="segmented" role="group" aria-label="Способ расшифровки снимка">
+          <div className="segmented" role="group" aria-label={tr("SnapshotImportOption1349")}>
             <button
               type="button"
               className={mode === "password" ? "active" : ""}
               onClick={() => setMode("password")}
             >
-              Пароль
+              {tr("LoginScreen759")}
             </button>
             <button
               type="button"
               className={mode === "recovery" ? "active" : ""}
               onClick={() => setMode("recovery")}
             >
-              Ключ восстановления
+              {tr("SecuritySettings945")}
             </button>
           </div>
           <label className="field compact">
             <span className="muted small">
-              {mode === "password" ? "Пароль шифрования" : "Личный ключ восстановления"}
+              {mode === "password" ? tr("SecuritySettings955") : tr("ForgotPasswordModal492")}
             </span>
             <input
               type={mode === "password" ? "password" : "text"}
@@ -124,16 +124,16 @@ export default function SnapshotImportOption({
           {error && <div className="login-error">{error}</div>}
           {snapshot && (
             <div className="snapshot-import-status muted small" role="status">
-              Снимок импортирован: {snapshot.old_username || "аккаунт"} ·{" "}
-              {snapshot.old_node_id || "прежний узел"}
+              {tr("SnapshotImportOption1350")} {snapshot.old_username || tr("SnapshotImportOption1351")} ·{" "}
+              {snapshot.old_node_id || tr("SnapshotImportOption1352")}
             </div>
           )}
           <div className="modal-actions">
             <button type="button" className="ghost small-btn" disabled={busy} onClick={() => setOpen(false)}>
-              Скрыть
+              {tr("CallOverlay199")}
             </button>
             <button type="button" className="primary small-btn" disabled={busy} onClick={() => void submit()}>
-              {busy ? "Расшифровываем…" : "Импортировать снимок"}
+              {busy ? tr("SecuritySettings956") : tr("SecuritySettings951")}
             </button>
           </div>
         </div>

@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useRef, useState } from "react";
 import { isTauri } from "../bridge";
 import { captureMedia, isAccessError } from "../permissions";
@@ -44,7 +45,7 @@ export default function LanDevicePairing({ onApproved }: { onApproved: () => Pro
         if (next.status === "approved") {
           activeSessionId.current = null;
           try { await onApprovedRef.current(); }
-          catch (reason) { if (active) setError(`Устройство подключено, но список не обновлён: ${String(reason)}`); }
+          catch (reason) { if (active) setError(tr("LanDevicePairing588", { v0: String(reason) })); }
         } else if (next.status !== "pending") {
           activeSessionId.current = null;
         }
@@ -91,7 +92,7 @@ export default function LanDevicePairing({ onApproved }: { onApproved: () => Pro
       try {
         const value = (await detector.detect(element!))[0]?.rawValue;
         if (active && value) {
-          if (value.length > MAX_PAIR_CODE_LENGTH) setError("Слишком длинный QR-код");
+          if (value.length > MAX_PAIR_CODE_LENGTH) setError(tr("LanDevicePairing589"));
           else setCode(value);
           stopCamera();
           return;
@@ -106,7 +107,7 @@ export default function LanDevicePairing({ onApproved }: { onApproved: () => Pro
   async function beginScan() {
     setError("");
     if (!navigator.mediaDevices?.getUserMedia || !getBarcodeDetector()) {
-      setError("Сканирование QR недоступно в этом браузере. Вставьте код вручную."); return;
+      setError(tr("LanDevicePairing590")); return;
     }
     try {
       const camera = await captureMedia({ video: { facingMode: "environment" }, audio: false });
@@ -117,7 +118,7 @@ export default function LanDevicePairing({ onApproved }: { onApproved: () => Pro
       stream.current = camera;
       setScanning(true);
     } catch (reason) {
-      if (!isAccessError(reason)) setError("Не удалось открыть камеру. Проверьте разрешение на камеру.");
+      if (!isAccessError(reason)) setError(tr("LanDevicePairing591"));
     }
   }
 
@@ -156,21 +157,21 @@ export default function LanDevicePairing({ onApproved }: { onApproved: () => Pro
   }
 
   if (!isTauri()) return null;
-  return <section className="card" aria-label="Привязка устройства к домашнему резерву">
-    <div className="setting-title">Привязать по QR</div>
+  return <section className="card" aria-label={tr("LanDevicePairing592")}>
+    <div className="setting-title">{tr("LanDevicePairing593")}</div>
     {!session && <>
-    <p className="muted small">Отсканируйте или вставьте код с домашнего ПК. После отправки сверьте код безопасности с оператором.</p>
-    <label className="field"><span className="muted small">Код подключения</span><input value={code} maxLength={MAX_PAIR_CODE_LENGTH} onChange={event => { setCode(event.target.value); setError(""); }} placeholder="Отсканируйте или вставьте код" spellCheck={false} /></label>
+    <p className="muted small">{tr("LanDevicePairing594")}</p>
+    <label className="field"><span className="muted small">{tr("LanDevicePairing595")}</span><input value={code} maxLength={MAX_PAIR_CODE_LENGTH} onChange={event => { setCode(event.target.value); setError(""); }} placeholder={tr("LanDevicePairing596")} spellCheck={false} /></label>
     <div className="node-connect-actions">
-      <button type="button" className="ghost small-btn" disabled={busy || scanning} onClick={() => void beginScan()}>Сканировать QR</button>
-      <button type="button" className="primary small-btn" disabled={!code.trim() || busy || !!session} onClick={() => void submit()}>{busy ? "Отправляем…" : "Отправить запрос"}</button>
+      <button type="button" className="ghost small-btn" disabled={busy || scanning} onClick={() => void beginScan()}>{tr("LanDevicePairing597")}</button>
+      <button type="button" className="primary small-btn" disabled={!code.trim() || busy || !!session} onClick={() => void submit()}>{busy ? tr("LanDevicePairing598") : tr("LanDevicePairing599")}</button>
     </div>
-    {scanning && <div><video ref={video} muted playsInline style={{width: "100%", maxHeight: 280}} /><button type="button" className="ghost small-btn" onClick={stopCamera}>Остановить камеру</button></div>}
+    {scanning && <div><video ref={video} muted playsInline style={{width: "100%", maxHeight: 280}} /><button type="button" className="ghost small-btn" onClick={stopCamera}>{tr("LanDevicePairing600")}</button></div>}
     </>}
     {session && <div className="node-note">
-      <p>После отправки сверьте с оператором код безопасности <strong className="node-fingerprint">{session.sas}</strong> для пользователя <strong>{session.user_id}</strong>.</p>
-      <p className="muted small">{session.status === "pending" ? "Ожидаем подтверждения…" : session.status === "approved" ? `Устройство подключено · пользователь ${session.user_id}` : session.status === "rejected" ? "Запрос отклонён" : "Срок запроса истёк"}</p>
-      {session.status === "pending" ? <button type="button" className="ghost small-btn" onClick={() => void cancel()}>Отменить запрос</button> : <button type="button" className="ghost small-btn" onClick={reset}>Начать заново</button>}
+      <p>{tr("LanDevicePairing601")} <strong className="node-fingerprint">{session.sas}</strong> {tr("LanDevicePairing602")} <strong>{session.user_id}</strong>.</p>
+      <p className="muted small">{session.status === "pending" ? tr("LanDevicePairing603") : session.status === "approved" ? tr("LanDevicePairing604", { v0: session.user_id }) : session.status === "rejected" ? tr("LanDevicePairing605") : tr("LanDevicePairing606")}</p>
+      {session.status === "pending" ? <button type="button" className="ghost small-btn" onClick={() => void cancel()}>{tr("LanDevicePairing607")}</button> : <button type="button" className="ghost small-btn" onClick={reset}>{tr("LanDevicePairing608")}</button>}
     </div>}
     {error && <div className="login-error" role="alert">{error}</div>}
   </section>;

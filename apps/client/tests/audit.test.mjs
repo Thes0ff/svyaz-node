@@ -1,3 +1,4 @@
+import { russianSource } from './localizedSource.mjs';
 // Unit tests for the 0.1.3 audit helpers: diagnostic log sanitizing, WebSocket
 // backoff, upload progress labels, the error banner auto-hide timer and the
 // front/back camera switch sequence. Node strips the TypeScript types natively.
@@ -162,7 +163,7 @@ test("errorMessage strips the raw Error prefix", () => {
 });
 
 test("admin access list exposes ban/unban through node_management", () => {
-  const settings = readFileSync(new URL("../src/components/SettingsScreen.tsx", import.meta.url), "utf8");
+  const settings = russianSource(readFileSync(new URL("../src/components/SettingsScreen.tsx", import.meta.url), "utf8"));
   assert.match(settings, /\"Забанить\"|Забанить/);
   assert.match(settings, /Разбанить/);
   assert.match(settings, /admin\/users\//);

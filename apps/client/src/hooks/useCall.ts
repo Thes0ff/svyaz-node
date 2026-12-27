@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Orchestrates one call room for the current user.
 //
 // Responsibilities:
@@ -223,7 +224,7 @@ export function useCall(
       if (reason === "ended_by_admin" && current) {
         const mine = current.participants.find((p) => p.user_id === meRef.current);
         if (mine?.role !== "admin") {
-          noticeRef.current?.("Администратор завершил звонок");
+          noticeRef.current?.(tr("useCall1551"));
         }
       }
       cancelCallNotification(callId);
@@ -382,16 +383,16 @@ export function useCall(
             clearNativeIceTimer();
             setTransport("native");
           } else if (event.state === "failed") {
-            nativeFallbackFnRef.current(callId, "соединение не установлено");
+            nativeFallbackFnRef.current(callId, tr("useCall1552"));
           } else if (
             (event.state === "disconnected" || event.state === "closed") &&
             !nativeConnectedRef.current
           ) {
-            nativeFallbackFnRef.current(callId, "соединение не установлено");
+            nativeFallbackFnRef.current(callId, tr("useCall1552"));
           }
           break;
         case "error":
-          nativeFallbackFnRef.current(callId, event.message || "ошибка нативного движка");
+          nativeFallbackFnRef.current(callId, event.message || tr("useCall1553"));
           break;
         case "audio_level":
           break;
@@ -419,7 +420,7 @@ export function useCall(
       void invoke("set_call_active", { active: true }).catch(() => undefined);
       setTransport("webrtc");
       setError(
-        `Нативный аудиодвижок не подключился (${reason}). Переключаемся на WebRTC.`,
+        tr("useCall1554", { v0: reason }),
       );
       // Re-run the mesh reconciliation, now with `nativeFallback` set.
       setNativeEpoch((value) => value + 1);
@@ -459,7 +460,7 @@ export function useCall(
         nativeRef.current = handle;
         nativeIceTimerRef.current = window.setTimeout(() => {
           if (!nativeConnectedRef.current && nativeCallIdRef.current === callId) {
-            nativeFallbackFnRef.current(callId, "не удалось установить ICE за 7 секунд");
+            nativeFallbackFnRef.current(callId, tr("useCall1555"));
           }
         }, 7_000);
         void invoke("set_call_media_state", {
@@ -471,7 +472,7 @@ export function useCall(
       } catch (reason) {
         nativeFallbackFnRef.current(
           callId,
-          reason instanceof Error ? reason.message : "движок не запустился",
+          reason instanceof Error ? reason.message : tr("useCall1556"),
         );
       }
     },
@@ -510,7 +511,7 @@ export function useCall(
             const caller = e.data.call.participants.find(
               (p) => p.user_id === e.data.call.initiator_id,
             );
-            const callerName = caller?.username ?? "Входящий звонок";
+            const callerName = caller?.username ?? tr("useCall1557");
             const isVideo = e.data.call.kind === "video";
             // Android's CallsPlugin receives the event directly from Rust.
             if (!isNativeAndroid()) {
@@ -524,7 +525,7 @@ export function useCall(
                   id: `call-${callId}`,
                   chatId,
                   title: callerName,
-                  body: isVideo ? "Видеозвонок" : "Входящий звонок",
+                  body: isVideo ? tr("ChatView337") : tr("useCall1557"),
                   kind: "call",
                   callId,
                   isVideo,
@@ -544,7 +545,7 @@ export function useCall(
           // (`remote_node_unreachable`, `request_pending`, ...). Drop whatever
           // local room was ringing and tell the user instead of leaving a stuck
           // overlay until the ring timeout.
-          const message = e.data.message || "Не удалось дозвониться до собеседника";
+          const message = e.data.message || tr("useCall1558");
           noticeRef.current?.(message);
           setError(message);
           const current = callRef.current;
@@ -578,7 +579,7 @@ export function useCall(
             if (signal.type === "offer" || signal.type === "answer") {
               void native
                 .applySdp(signal.type, signal.data.sdp)
-                .catch(() => setError("Не удалось обработать сигнал звонка"));
+                .catch(() => setError(tr("useCall1559")));
             } else if (signal.type === "ice_candidate") {
               void native.addIce(signal.data.candidate).catch(() => undefined);
             }
@@ -887,7 +888,7 @@ export function useCall(
 
   const toggleCamera = useCallback(() => {
     if (transport === "native") {
-      setError("Видео доступно в режиме WebRTC");
+      setError(tr("GroupCallOverlay519"));
       return;
     }
     const rtc = rtcRef.current;
@@ -947,7 +948,7 @@ export function useCall(
 
   const toggleScreenShare = useCallback(async () => {
     if (transport === "native") {
-      setError("Экран доступен в режиме WebRTC");
+      setError(tr("CallOverlay205"));
       return;
     }
     const rtc = rtcRef.current;

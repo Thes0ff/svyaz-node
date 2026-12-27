@@ -1,3 +1,4 @@
+import { russianSource } from './localizedSource.mjs';
 // Stage 4A frontend contract: portable identity and cryptographic migration.
 //
 // The heavy crypto and wire scenarios are covered by the Rust crypto,
@@ -15,7 +16,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = join(here, "..", "src");
 
 function read(relativePath) {
-  return readFileSync(join(srcDir, relativePath), "utf8");
+  return russianSource(readFileSync(join(srcDir, relativePath), "utf8"));
 }
 
 test("SecuritySettings exposes the portable identity card and migration wizard", () => {

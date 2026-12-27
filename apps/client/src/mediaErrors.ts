@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 // Human-readable reasons for a failed `getUserMedia` call.
 //
 // Shared by the voice recorder in the composer and the full-screen video-note
@@ -16,36 +17,36 @@ export function mediaErrorInfo(error: unknown): MediaErrorInfo {
   const name = (error as { name?: string } | null)?.name ?? "";
   if (typeof window !== "undefined" && window.isSecureContext === false) {
     return {
-      title: "Камера и микрофон работают только по HTTPS",
-      hint: "Откройте «Связь» по HTTPS-адресу вашего сервера.",
+      title: tr("mediaErrors1640"),
+      hint: tr("mediaErrors1641"),
     };
   }
   if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
     return {
-      title: "Камера недоступна в этом браузере",
-      hint: "Обновите браузер или откройте «Связь» в приложении.",
+      title: tr("mediaErrors1642"),
+      hint: tr("mediaErrors1643"),
     };
   }
   if (name === "NotAllowedError" || name === "SecurityError") {
     return {
-      title: "Нет доступа к камере и микрофону",
-      hint: "Разрешите камеру и микрофон в настройках браузера.",
+      title: tr("mediaErrors1644"),
+      hint: tr("mediaErrors1645"),
     };
   }
   if (name === "NotFoundError" || name === "OverconstrainedError") {
     return {
-      title: "Камера или микрофон не найдены",
-      hint: "Проверьте, что устройство подключено, и повторите.",
+      title: tr("mediaErrors1646"),
+      hint: tr("mediaErrors1647"),
     };
   }
   if (name === "NotReadableError") {
     return {
-      title: "Камера занята другим приложением",
-      hint: "Закройте другое приложение с камерой и повторите.",
+      title: tr("mediaErrors1648"),
+      hint: tr("mediaErrors1649"),
     };
   }
   return {
-    title: "Не удалось включить камеру",
+    title: tr("GuestCall555"),
     hint: error instanceof Error ? error.message : String(error),
   };
 }

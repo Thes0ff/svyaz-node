@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import type { CallDto } from "../types";
 import Icon from "./Icon";
 
@@ -19,7 +20,7 @@ export default function IncomingCallModal({
   const others = call.participants.filter(
     (p) => p.user_id !== meId && p.user_id !== call.initiator_id,
   );
-  const kindLabel = call.kind === "video" ? "Видеозвонок" : "Аудиозвонок";
+  const kindLabel = call.kind === "video" ? tr("ChatView337") : tr("ChatView336");
 
   return (
     <div className="modal-backdrop call-incoming-backdrop">
@@ -28,33 +29,33 @@ export default function IncomingCallModal({
           {initiator ? initiator.username.slice(0, 1).toUpperCase() : "?"}
         </div>
         <div className="call-incoming-kind">{kindLabel}</div>
-        <h2 className="call-incoming-name">{initiator?.username ?? "Звонок"}</h2>
-        {groupTitle && <div className="muted small">Группа «{groupTitle}»</div>}
+        <h2 className="call-incoming-name">{initiator?.username ?? tr("App1")}</h2>
+        {groupTitle && <div className="muted small">{tr("IncomingCallModal584")}{groupTitle}»</div>}
         {call.peer_node_name ? (
           <div
             className="muted small federation-mark"
-            title="Узел собеседника в федерации"
+            title={tr("CallOverlay187")}
           >
-            Узел: {call.peer_node_name}
+            {tr("IncomingCallModal585")} {call.peer_node_name}
           </div>
         ) : null}
         {others.length > 0 && (
           <div className="muted small">
-            Также приглашены: {others.map((p) => p.username).join(", ")}
+            {tr("IncomingCallModal586")} {others.map((p) => p.username).join(", ")}
           </div>
         )}
         <div className="call-incoming-actions">
-          <button className="call-btn decline" onClick={onDecline} title="Отклонить">
+          <button className="call-btn decline" onClick={onDecline} title={tr("ToastApp51")}>
             <Icon name="phone-off" size={22} />
-            <span>Отклонить</span>
+            <span>{tr("ToastApp51")}</span>
           </button>
-          <button className="call-btn accept" onClick={onAccept} title="Ответить">
+          <button className="call-btn accept" onClick={onAccept} title={tr("IncomingCallModal587")}>
             <Icon name={call.kind === "video" ? "video-cam" : "phone"} size={22} />
-            <span>Ответить</span>
+            <span>{tr("IncomingCallModal587")}</span>
           </button>
         </div>
         <div className="muted tiny call-incoming-secure">
-          <Icon name="lock" size={12} /> Защищённый звонок
+          <Icon name="lock" size={12} /> {tr("CallOverlay182")}
         </div>
       </div>
     </div>

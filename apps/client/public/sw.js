@@ -11,7 +11,7 @@
 const VERSION = "svyaz-node-1.1.0";
 const SHELL_CACHE = `${VERSION}-shell`;
 const ASSET_CACHE = `${VERSION}-assets`;
-const SHELL_FILES = ["/", "/manifest.webmanifest", "/icons/icon-192.png?v=1.1.0"];
+const SHELL_FILES = ["/", "/manifest.webmanifest", "/manifest.ru.webmanifest", "/icons/icon-192.png?v=1.1.0"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -40,6 +40,9 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("message", (event) => {
+  if (event.data?.type === 'language' && ['ru','en'].includes(event.data.locale)) {
+    event.waitUntil(caches.open(SHELL_CACHE).then(cache => cache.put('/.ui-language', new Response(event.data.locale))));
+  }
   if (event.data && event.data.type === "skip-waiting") void self.skipWaiting();
 });
 
@@ -115,15 +118,20 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(cacheFirst(request));
     return;
   }
-  if (url.pathname === "/manifest.webmanifest" || url.pathname.startsWith("/icons/")) {
+  if (SHELL_FILES.includes(url.pathname) || url.pathname.startsWith("/icons/")) {
     event.respondWith(cacheFirst(request).catch(() => fetch(request)));
   }
 });
 
-function pushText(kind) {
+async function pushText(kind, data) {
+  const saved = await caches.match('/.ui-language').then(r => r?.text()).catch(() => undefined);
+  const ru = /^ru/i.test(saved || self.navigator.language);
   if (kind === "call") {
-    return { title: "Связь — Входящий звонок", body: "Откройте приложение, чтобы ответить." };
+    const title = data.has_video ? (ru ? 'Входящий видеозвонок' : 'Incoming video call') : (ru ? 'Входящий звонок' : 'Incoming call');
+    const body = ru ? 'Откройте приложение, чтобы ответить.' : 'Open the app to answer.';
+    return { title: `${ru ? 'Связь' : 'Svyaz'} — ${title}`, body: data.caller_name ? `${data.caller_name} · ${body}` : body };
   }
+  if (!ru) return {title: 'Svyaz — New message', body: 'Open the app to read it.'};
   return { title: "Связь — Новое сообщение", body: "Откройте приложение, чтобы прочитать." };
 }
 
@@ -155,13 +163,9 @@ self.addEventListener("push", (event) => {
 
   const isCall = type === "call_incoming" || data.kind === "call";
   const kind = isCall ? "call" : typeof data.kind === "string" ? data.kind : "message";
-  const fallback = pushText(kind);
-  const title = typeof data.title === "string" && data.title ? data.title : fallback.title;
-  const body = typeof data.body === "string" && data.body ? data.body : fallback.body;
   const tag =
     typeof data.tag === "string" && data.tag ? data.tag : isCall && callId ? `call-${callId}` : chatId || kind;
   const options = {
-    body,
     icon: "/icons/icon-192.png?v=1.1.0",
     badge: "/icons/icon-192.png?v=1.1.0",
     tag,
@@ -178,7 +182,8 @@ self.addEventListener("push", (event) => {
   if (isCall) options.vibrate = CALL_VIBRATION;
   event.waitUntil(
     (async () => {
-      await self.registration.showNotification(title, options);
+      const {title, body} = await pushText(kind, data);
+      await self.registration.showNotification(title, {...options, body});
       if (self.navigator && typeof self.navigator.setAppBadge === "function") {
         await self.navigator.setAppBadge(1).catch(() => undefined);
       }

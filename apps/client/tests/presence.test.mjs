@@ -1,3 +1,4 @@
+import { russianSource } from './localizedSource.mjs';
 // Presence regression tests.
 //
 // The chat header used to fall back to “был(а) в сети … назад” while the peer
@@ -52,7 +53,7 @@ test("missing timestamps keep the explicit flag and a monotonic clock", () => {
 });
 
 test("the sidebar keeps exactly one connection indicator", () => {
-  const sidebar = readFileSync(join(client, "src/components/Sidebar.tsx"), "utf8");
+  const sidebar = russianSource(readFileSync(join(client, "src/components/Sidebar.tsx"), "utf8"));
   assert.match(sidebar, /profile-presence/, "the avatar-corner badge stays");
   assert.doesNotMatch(sidebar, /conn-dot/, "no second dot before the status text");
 
@@ -100,7 +101,7 @@ test("a stale snapshot cannot flip online to away or back", () => {
 });
 
 test("the UI renders a green, an orange and a hidden dot", () => {
-  const sidebar = readFileSync(join(client, "src/components/Sidebar.tsx"), "utf8");
+  const sidebar = russianSource(readFileSync(join(client, "src/components/Sidebar.tsx"), "utf8"));
   assert.match(
     sidebar,
     /peerStatus !== "offline"/,
@@ -108,7 +109,7 @@ test("the UI renders a green, an orange and a hidden dot", () => {
   );
   assert.match(sidebar, /peerStatus === "away" \? "away" : ""/, "away uses the orange dot");
 
-  const chatView = readFileSync(join(client, "src/components/ChatView.tsx"), "utf8");
+  const chatView = russianSource(readFileSync(join(client, "src/components/ChatView.tsx"), "utf8"));
   assert.match(chatView, /subtitle = "в сети"/, "online subtitle");
   assert.match(chatView, /subtitle = "нет на месте"/, "away subtitle");
   assert.match(chatView, /subtitle = formatLastSeen\(chat\.peer_last_seen_at\)/, "offline subtitle");

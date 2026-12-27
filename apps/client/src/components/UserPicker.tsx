@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "../bridge";
 import type { DirectorySearchResult, UserSearchResult } from "../types";
@@ -28,7 +29,7 @@ export default function UserPicker({
   onChange,
   existingMemberIds,
   pendingInviteUserIds,
-  placeholder = "Поиск по имени или @никнейму",
+  placeholder = tr("UserPicker1487"),
 }: {
   selected: UserSearchResult[];
   onChange: (next: UserSearchResult[]) => void;
@@ -108,13 +109,13 @@ export default function UserPicker({
               {user.display_name || user.username}
               <span className="muted small"> @{user.username}</span>
               {user.node_id && (
-                <span className="node-badge" title={`Узел ${user.node_name || user.node_id}`}>
-                  {user.node_name || "узел"}
+                <span className="node-badge" title={tr("UserPicker1488", { v0: user.node_name || user.node_id })}>
+                  {user.node_name || tr("UserPicker1489")}
                 </span>
               )}
               <button
                 type="button"
-                aria-label={`Убрать ${user.username}`}
+                aria-label={tr("UserPicker1490", { v0: user.username })}
                 onClick={() => onChange(selected.filter((item) => item.user_id !== user.user_id))}
               >
                 <Icon name="x" size={12} />
@@ -136,19 +137,19 @@ export default function UserPicker({
           onChange={(event) => setQuery(event.target.value)}
         />
         {query && (
-          <button type="button" className="icon" aria-label="Очистить" onClick={() => setQuery("")}>
+          <button type="button" className="icon" aria-label={tr("Composer377")} onClick={() => setQuery("")}>
             <Icon name="x" size={14} />
           </button>
         )}
       </div>
 
-      {!query.trim() && <div className="muted small user-picker-caption">Недавние контакты</div>}
+      {!query.trim() && <div className="muted small user-picker-caption">{tr("UserPicker1491")}</div>}
 
       <div className="user-picker-results">
-        {loading && <div className="muted small">Поиск…</div>}
+        {loading && <div className="muted small">{tr("UserPicker1492")}</div>}
         {!loading && results.length === 0 && !hint && (
           <div className="muted small">
-            {query.trim() ? "Никого не нашли." : "Пока нет недавних контактов — начните вводить имя."}
+            {query.trim() ? tr("UserPicker1493") : tr("UserPicker1494")}
           </div>
         )}
         {hint && <div className="error small">{hint}</div>}
@@ -177,17 +178,17 @@ export default function UserPicker({
                   <span className="muted small">
                     @{user.username}
                     {user.node_id && (
-                      <span className="node-badge" title={`Узел ${user.node_name || user.node_id}`}>
-                        {user.node_name || "другой узел"}
+                      <span className="node-badge" title={tr("UserPicker1488", { v0: user.node_name || user.node_id })}>
+                        {user.node_name || tr("ChatView329")}
                       </span>
                     )}
                   </span>
                 </span>
                 <span className="user-picker-state">
                   {isMember ? (
-                    "Уже в группе"
+                    tr("UserPicker1495")
                   ) : isPending ? (
-                    "Приглашён"
+                    tr("UserPicker1496")
                   ) : isPicked ? (
                     <Icon name="check" size={14} />
                   ) : (

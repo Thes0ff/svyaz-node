@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 // Independent release manifest (`latest.json`) shared by the desktop updater,
 // the Android build and the admin "check node updates" card.
 //
@@ -51,7 +52,7 @@ export const PWA_RELEASE_API = RELEASES_PAGE_URL.replace("https://github.com/", 
 
 export function webReleaseInfo(release: { tag_name?: unknown }, current: string): AppUpdateInfo {
   const latest = parseManifestVersion(release.tag_name);
-  if (!latest) throw new Error("Не удалось определить версию релиза");
+  if (!latest) throw new Error(tr("updateFeed1860"));
   return {
     current, latest, available: compareVersions(latest, current) > 0,
     notes: "", pubDate: null, url: DEFAULT_RELEASES_PAGE, sha256: "", releasePage: DEFAULT_RELEASES_PAGE,
@@ -70,20 +71,20 @@ export async function verifyReleaseManifest(
   const decode = (value: string) => Uint8Array.from(atob(value.trim()), (c) => c.charCodeAt(0));
   const key = await crypto.subtle.importKey("raw", decode(publicKey), "Ed25519", false, ["verify"]);
   if (!(await crypto.subtle.verify("Ed25519", key, decode(signature), sums))) {
-    throw new Error("Недействительная подпись списка контрольных сумм");
+    throw new Error(tr("updateFeed1861"));
   }
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", manifest));
   const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
   const entries = new TextDecoder("utf-8", { fatal: true }).decode(sums)
     .split(/\r?\n/).filter((line) => line.endsWith("  latest.json"));
   if (entries.length !== 1 || entries[0].toLowerCase() !== `${hash}  latest.json`) {
-    throw new Error("Контрольная сумма latest.json отсутствует или не совпадает");
+    throw new Error(tr("updateFeed1862"));
   }
 }
 
 /** Custom PWA feeds must serve all three files over CORS. */
 export async function fetchWebManifest(url: string): Promise<string> {
-  if (!isSafeUpdateUrl(url, true)) throw new Error("Недопустимый адрес ленты обновлений");
+  if (!isSafeUpdateUrl(url, true)) throw new Error(tr("updateFeed1863"));
   async function read(file: URL, limit: number) {
     const response = await fetch(file, { cache: "no-store", credentials: "omit", redirect: "error" });
     if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
@@ -95,7 +96,7 @@ export async function fetchWebManifest(url: string): Promise<string> {
       if (done) return bytes.slice(0, size);
       if (size + value.length > limit) {
         await reader.cancel();
-        throw new Error("Файл ленты обновлений слишком большой");
+        throw new Error(tr("updateFeed1864"));
       }
       bytes.set(value, size);
       size += value.length;

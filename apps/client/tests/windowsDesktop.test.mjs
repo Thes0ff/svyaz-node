@@ -1,3 +1,4 @@
+import { russianSource } from './localizedSource.mjs';
 // Login autostart is a Windows-desktop feature: it writes a per-user `HKCU`
 // registry value, which only exists in the native Tauri build on Windows. The
 // browser/PWA engine and Android must never show the switch (and the web command
@@ -12,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { isWindowsDesktop } from "../src/windowsDesktop.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const settings = readFileSync(join(root, "src/components/SettingsScreen.tsx"), "utf8");
+const settings = russianSource(readFileSync(join(root, "src/components/SettingsScreen.tsx"), "utf8"));
 const commands = readFileSync(join(root, "src/web/commands.ts"), "utf8");
 
 test("autostart setting is visible only on the native Windows desktop", () => {

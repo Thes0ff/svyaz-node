@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   chatPassesFilter,
@@ -75,12 +76,12 @@ function Highlight({ text, needle }: { text: string; needle: string }) {
  */
 function previewOf(raw: string | null): { icon?: IconName; text: string } {
   const text = (raw ?? "").trim();
-  if (!text) return { text: "нет сообщений" };
-  if (text.startsWith("⚠")) return { icon: "alert", text: "Не расшифровано" };
-  if (text === "📞 Звонок") return { icon: "phone", text: "Звонок" };
-  if (text === "🔒 медиа") return { icon: "lock", text: "Медиа" };
-  if (text === "🔒 сообщение") return { icon: "lock", text: "Сообщение" };
-  if (text === "медиа") return { icon: "image", text: "Медиа" };
+  if (!text) return { text: tr("Sidebar1310") };
+  if (text.startsWith("⚠")) return { icon: "alert", text: tr("chatMenu114") };
+  if (text === tr("chatMenu115")) return { icon: "phone", text: tr("App1") };
+  if (text === tr("chatMenu116")) return { icon: "lock", text: tr("chatMenu117") };
+  if (text === tr("chatMenu118")) return { icon: "lock", text: tr("chatMenu119") };
+  if (text === tr("chatMenu120")) return { icon: "image", text: tr("chatMenu117") };
   return { text: plainPreview(text) };
 }
 
@@ -148,7 +149,7 @@ const ChatRow = memo(
         {!isGroup && peerStatus !== "offline" && (
           <span
             className={`online-dot ${peerStatus === "away" ? "away" : ""}`}
-            title={peerStatus === "away" ? "нет на месте" : "в сети"}
+            title={peerStatus === "away" ? tr("ChatView321") : tr("ChatView320")}
           />
         )}
       </div>
@@ -160,7 +161,7 @@ const ChatRow = memo(
           {chat.is_channel && (
             <span
               className={`channel-mark${chat.is_official ? " official" : ""}`}
-              title={chat.is_official ? "Официальный канал" : "Новостной канал"}
+              title={chat.is_official ? tr("ChatView332") : tr("ChatView327")}
             >
               <Icon name={chat.is_official ? "badge-check" : "megaphone"} size={13} />
             </span>
@@ -168,7 +169,7 @@ const ChatRow = memo(
           {chat.peer_node_id && (
             <span
               className="federation-mark"
-              title={`Собеседник на узле: ${chat.peer_node_name || chat.peer_node_id}`}
+              title={tr("Sidebar1311", { v0: chat.peer_node_name || chat.peer_node_id })}
             >
               <Icon name="globe" size={12} />
             </span>
@@ -176,18 +177,18 @@ const ChatRow = memo(
           {!chat.peer_node_id && chat.owner_node_id && (
             <span
               className="federation-mark"
-              title={`Федеративная группа · владелец: ${chat.owner_node_name || chat.owner_node_id}`}
+              title={tr("Sidebar1312", { v0: chat.owner_node_name || chat.owner_node_id })}
             >
               <Icon name="globe" size={12} />
             </span>
           )}
           {fixed && (
-            <span className="pin-mark" title={chat.is_official ? "Всегда сверху" : "Закреплён"}>
+            <span className="pin-mark" title={chat.is_official ? tr("Sidebar1313") : tr("Sidebar1314")}>
               <Icon name="pin" size={13} />
             </span>
           )}
           {chat.muted && (
-            <span className="muted-mark" title="Без звука">
+            <span className="muted-mark" title={tr("ChatView343")}>
               <Icon name="bell-off" size={13} />
             </span>
           )}
@@ -196,8 +197,8 @@ const ChatRow = memo(
           ) : manualUnread ? (
             <span
               className="unread-badge manual-dot"
-              title="Непрочитанное"
-              aria-label="Непрочитанное"
+              title={tr("Sidebar1315")}
+              aria-label={tr("Sidebar1315")}
             />
           ) : null}
         </div>
@@ -205,11 +206,11 @@ const ChatRow = memo(
           <div className="chat-preview typing">{typing}</div>
         ) : chat.draft ? (
           <div className="chat-preview">
-            <span className="chat-preview-text">Черновик: {chat.draft}</span>
+            <span className="chat-preview-text">{tr("Sidebar1316")} {chat.draft}</span>
           </div>
         ) : (
           <div className="chat-preview">
-            {ownPrefix && <span className="chat-preview-you">Вы:</span>}
+            {ownPrefix && <span className="chat-preview-you">{tr("Sidebar1317")}</span>}
             {preview.icon && (
               <span className="chat-preview-icon">
                 <Icon name={preview.icon} size={14} />
@@ -420,10 +421,10 @@ export default function Sidebar({
   const outdated = connectionState === "server_outdated" || connectionState === "client_outdated";
   const connState = outdated ? "offline" : online ? "online" : networkUp ? "connecting" : "offline";
   const connLabel = connectionState === "server_outdated"
-    ? "узел устарел — попросите владельца обновить сервер"
+    ? tr("ChatView315")
     : connectionState === "client_outdated"
-      ? "обновите приложение"
-      : home ? "на связи · дома по Wi-Fi" : online ? "на связи" : networkUp ? "подключение…" : "нет сети";
+      ? tr("ChatView316")
+      : home ? tr("Sidebar1318") : online ? tr("Sidebar1319") : networkUp ? tr("Sidebar1320") : tr("Sidebar1321");
   const savedPreview = previewOf(savedChat?.last_message ?? null);
   const showSidebarSupport = showBoostySidebar(import.meta.env.VITE_SHOW_BOOSTY_SIDEBAR);
 
@@ -479,8 +480,8 @@ export default function Sidebar({
           <button
             type="button"
             className={`icon-btn ${composeOpen ? "accent" : ""}`}
-            title="Написать"
-            aria-label="Написать"
+            title={tr("Sidebar1322")}
+            aria-label={tr("Sidebar1322")}
             aria-expanded={composeOpen}
             onClick={() => {
               if (composeOpen) closeCompose();
@@ -492,8 +493,8 @@ export default function Sidebar({
           <button
             type="button"
             className="icon-btn"
-            title="Настройки"
-            aria-label="Настройки"
+            title={tr("SettingsScreen1237")}
+            aria-label={tr("SettingsScreen1237")}
             onClick={onSettings}
           >
             <Icon name="settings" size={19} />
@@ -504,7 +505,7 @@ export default function Sidebar({
       {composeOpen && (
         <>
           <div className="compose-pop-backdrop" onClick={closeCompose} aria-hidden="true" />
-          <div className="compose-pop" role="menu" aria-label="Новый чат">
+          <div className="compose-pop" role="menu" aria-label={tr("Sidebar1323")}>
             <button
               type="button"
               className={`compose-pop-item ${composeMode === "direct" ? "active" : ""}`}
@@ -513,7 +514,7 @@ export default function Sidebar({
               <span className="icon-badge kind-photo">
                 <Icon name="user-plus" size={16} />
               </span>
-              Новый личный чат
+              {tr("Sidebar1324")}
             </button>
             <button
               type="button"
@@ -526,7 +527,7 @@ export default function Sidebar({
               <span className="icon-badge kind-audio">
                 <Icon name="users" size={16} />
               </span>
-              Новая группа
+              {tr("CreateGroupModal390")}
             </button>
             {composeMode === "direct" && (
               <form className="compose-direct" onSubmit={submit}>
@@ -534,13 +535,13 @@ export default function Sidebar({
                   ref={peerInputRef}
                   value={peer}
                   onChange={(event) => setPeer(event.target.value)}
-                  placeholder="Никнейм или никнейм@узел"
+                  placeholder={tr("Sidebar1325")}
                   spellCheck={false}
                   autoCapitalize="none"
-                  aria-label="Никнейм собеседника или никнейм@узел"
+                  aria-label={tr("Sidebar1326")}
                 />
                 <button type="submit" className="primary" disabled={busy || !peer.trim()}>
-                  Начать
+                  {tr("Sidebar1327")}
                 </button>
               </form>
             )}
@@ -550,7 +551,7 @@ export default function Sidebar({
 
       {invites.length > 0 && (
         <div className="sidebar-invites">
-          <div className="sidebar-invites-head">Приглашения в группы ({invites.length})</div>
+          <div className="sidebar-invites-head">{tr("Sidebar1328")}{invites.length})</div>
           {invites.map((invite) => (
             <div className="sidebar-invite" key={invite.id}>
               <div className="sidebar-invite-main">
@@ -558,7 +559,7 @@ export default function Sidebar({
                 <div className="muted small">
                   {invite.inviter_display_name || invite.inviter_username} ·{" "}
                   {invite.member_count}{" "}
-                  {invite.member_count === 1 ? "участник" : "участников"}
+                  {invite.member_count === 1 ? tr("App16") : tr("CallOverlay186")}
                 </div>
               </div>
               <div className="sidebar-invite-actions">
@@ -575,7 +576,7 @@ export default function Sidebar({
                     }
                   }}
                 >
-                  Принять
+                  {tr("ToastApp50")}
                 </button>
                 <button
                   type="button"
@@ -590,7 +591,7 @@ export default function Sidebar({
                     }
                   }}
                 >
-                  Отклонить
+                  {tr("ToastApp51")}
                 </button>
               </div>
             </div>
@@ -607,9 +608,9 @@ export default function Sidebar({
             aria-expanded={requestsOpen}
           >
             <span className="sidebar-requests-label">
-              <Icon name="user-plus" size={15} /> Запросы ({requestChats.length})
+              <Icon name="user-plus" size={15} /> {tr("Sidebar1329")}{requestChats.length})
             </span>
-            <span className="muted small">{requestsOpen ? "Свернуть" : "Показать"}</span>
+            <span className="muted small">{requestsOpen ? tr("CallOverlay180") : tr("Sidebar1330")}</span>
           </button>
           {requestsOpen &&
             requestChats.map((chat) => (
@@ -634,17 +635,17 @@ export default function Sidebar({
         <input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="Поиск"
+          placeholder={tr("ChatView341")}
           spellCheck={false}
           autoCapitalize="none"
-          aria-label="Глобальный поиск"
+          aria-label={tr("Sidebar1331")}
         />
         {query && (
           <button
             type="button"
             className="icon-btn sidebar-search-clear"
-            title="Очистить"
-            aria-label="Очистить поиск"
+            title={tr("Composer377")}
+            aria-label={tr("Sidebar1332")}
             onClick={() => setQuery("")}
           >
             <Icon name="x" size={14} />
@@ -655,10 +656,10 @@ export default function Sidebar({
       <div className="chat-filters">
         {(
           [
-            ["all", "Все"],
-            ["direct", "Личные"],
-            ["groups", "Группы"],
-            ["archive", "Архив"],
+            ["all", tr("Sidebar1333")],
+            ["direct", tr("Sidebar1334")],
+            ["groups", tr("Sidebar1335")],
+            ["archive", tr("Sidebar1336")],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -698,21 +699,21 @@ export default function Sidebar({
             }
           }}
           {...savedGesture}
-          title="Личные заметки и пересланные сообщения"
+          title={tr("Sidebar1337")}
         >
           <div className="avatar saved-avatar">
             <Icon name="bookmark" size={20} />
           </div>
           <div className="chat-meta">
             <div className="chat-title-row">
-              <span className="chat-title">Избранное</span>
+              <span className="chat-title">{tr("Sidebar1338")}</span>
               {savedChat && savedChat.unread > 0 && (
                 <span className="unread-badge">{savedChat.unread}</span>
               )}
             </div>
             <div className="chat-preview">
               {savedChat?.draft ? (
-                <span className="chat-preview-text">Черновик: {savedChat.draft}</span>
+                <span className="chat-preview-text">{tr("Sidebar1316")} {savedChat.draft}</span>
               ) : savedChat?.last_message ? (
                 <>
                   {savedPreview.icon && (
@@ -723,7 +724,7 @@ export default function Sidebar({
                   <span className="chat-preview-text">{savedPreview.text}</span>
                 </>
               ) : (
-                <span className="chat-preview-text">Сохраните здесь заметки и файлы</span>
+                <span className="chat-preview-text">{tr("Sidebar1339")}</span>
               )}
             </div>
           </div>
@@ -748,10 +749,10 @@ export default function Sidebar({
         {visibleChats.length === 0 && (
           <div className="chat-list-empty">
             {needle
-              ? "Чаты с таким названием не найдены."
+              ? tr("Sidebar1340")
               : filter === "archive"
-                ? "Архив пуст."
-                : "Чатов пока нет. Нажмите «+», чтобы начать переписку."}
+                ? tr("Sidebar1341")
+                : tr("Sidebar1342")}
           </div>
         )}
       </div>
@@ -761,7 +762,7 @@ export default function Sidebar({
           {directoryHits.length > 0 && (
             <div className="sidebar-directory">
               <div className="sidebar-results-head">
-                <span>В других узлах сети</span>
+                <span>{tr("Sidebar1343")}</span>
                 {directorySearching && <span className="muted small">…</span>}
               </div>
               {directoryHits.map((row) => (
@@ -770,7 +771,7 @@ export default function Sidebar({
                   className="sidebar-directory-row"
                   key={row.canonical_address}
                   onClick={() => void onCreateChat(row.canonical_address)}
-                  title={`Написать ${row.canonical_address}`}
+                  title={tr("Sidebar1344", { v0: row.canonical_address })}
                 >
                   <span className="sidebar-directory-name">
                     @{row.username}
@@ -779,18 +780,18 @@ export default function Sidebar({
                       : ""}
                   </span>
                   <span className="node-badge">
-                    {row.node_name || "другой узел"} · {row.node_fingerprint}
+                    {row.node_name || tr("ChatView329")} · {row.node_fingerprint}
                   </span>
                 </button>
               ))}
             </div>
           )}
           <div className="sidebar-results-head">
-            <span>Сообщения</span>
+            <span>{tr("Sidebar1345")}</span>
             {searching && <span className="muted small">…</span>}
           </div>
           {!searching && hits.length === 0 && directoryHits.length === 0 && (
-            <div className="muted small">Ничего не найдено.</div>
+            <div className="muted small">{tr("Sidebar1346")}</div>
           )}
           {hits.map((hit) => (
             <button
@@ -798,7 +799,7 @@ export default function Sidebar({
               className="sidebar-hit"
               key={hit.message_id}
               onClick={() => onJumpToHit(hit)}
-              title="Перейти к сообщению"
+              title={tr("ChatInfoModal302")}
             >
               <div className="sidebar-hit-chat">{hit.chat_title}</div>
               <div className="sidebar-hit-snippet">

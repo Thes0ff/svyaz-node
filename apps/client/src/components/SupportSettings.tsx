@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "../i18n.ts";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { invoke } from "../bridge";
 import { diag } from "../diagnostics";
@@ -6,11 +7,13 @@ import { copyToClipboard, downloadText, exportDiagLog } from "../logExport";
 import type { FeedbackKind, FeedbackReportDto } from "../types";
 import FeedbackModal from "./FeedbackModal";
 
-const KIND_LABEL: Record<FeedbackKind, string> = {
-  bug: "Ошибка",
-  suggestion: "Предложение",
-  complaint: "Жалоба",
-};
+function makeKIND_LABEL(): Record<FeedbackKind, string> { return {
+  bug: tr("BridgeSettings144"),
+  suggestion: tr("FeedbackModal468"),
+  complaint: tr("FeedbackModal469"),
+}; }
+let KIND_LABEL: Record<FeedbackKind, string> = makeKIND_LABEL();
+subscribeLanguage(() => { KIND_LABEL = makeKIND_LABEL(); });
 
 function subscribeDiag(listener: () => void): () => void {
   return diag.subscribe(listener);
@@ -39,7 +42,7 @@ export function DiagnosticsPanel() {
 
   async function copy() {
     const ok = await copyToClipboard(await exportDiagLog());
-    setNotice(ok ? "Логи скопированы" : "Не удалось скопировать");
+    setNotice(ok ? tr("SupportSettings1433") : tr("SupportSettings1434"));
   }
 
   async function download() {
@@ -49,37 +52,36 @@ export function DiagnosticsPanel() {
 
   return (
     <div className="card">
-      <div className="setting-title">Диагностика и логи</div>
+      <div className="setting-title">{tr("SupportSettings1435")}</div>
       <p className="muted small">
-        Технический журнал последних {entries.length} событий: сеть, подключение, ошибки. Переписки,
-        пароли и ключи в него не попадают.
+        {tr("SupportSettings1436")} {entries.length} {tr("SupportSettings1437")}
       </p>
       <div className="row-actions">
         <button type="button" onClick={() => setOpen((v) => !v)}>
-          {open ? "Скрыть" : "Показать"}
+          {open ? tr("CallOverlay199") : tr("Sidebar1330")}
         </button>
         <button type="button" onClick={() => void copy()}>
-          Скопировать логи
+          {tr("SupportSettings1438")}
         </button>
         <button type="button" onClick={() => void download()}>
-          Скачать лог
+          {tr("SupportSettings1439")}
         </button>
         <button
           type="button"
           className="danger"
           onClick={() => {
             diag.clear();
-            setNotice("Журнал очищен");
+            setNotice(tr("SupportSettings1440"));
           }}
         >
-          Очистить
+          {tr("Composer377")}
         </button>
       </div>
       {notice && <p className="muted small">{notice}</p>}
       {open && (
         <pre className="diag-view">
           {entries.length === 0
-            ? "Журнал пуст"
+            ? tr("SupportSettings1441")
             : entries
                 .slice(-200)
                 .map(
@@ -98,10 +100,10 @@ export function FeedbackCard() {
   const [open, setOpen] = useState(false);
   return (
     <div className="card">
-      <div className="setting-title">Жалобы и предложения</div>
-      <p className="muted small">Сообщите об ошибке или предложите улучшение — обращение получит администратор.</p>
+      <div className="setting-title">{tr("FeedbackModal471")}</div>
+      <p className="muted small">{tr("SupportSettings1442")}</p>
       <button type="button" onClick={() => setOpen(true)}>
-        Написать
+        {tr("Sidebar1322")}
       </button>
       <FeedbackModal open={open} onClose={() => setOpen(false)} />
     </div>
@@ -140,37 +142,37 @@ export function AdminFeedback() {
   return (
     <div className="card">
       <div className="slider-head">
-        <span className="setting-title">Обращения пользователей</span>
-        <strong>{fresh} новых</strong>
+        <span className="setting-title">{tr("SupportSettings1443")}</span>
+        <strong>{fresh} {tr("SupportSettings1444")}</strong>
       </div>
       {error && <p className="error small">{error}</p>}
-      {reports.length === 0 && !error && <p className="muted small">Обращений пока нет.</p>}
+      {reports.length === 0 && !error && <p className="muted small">{tr("SupportSettings1445")}</p>}
       <div className="feedback-list">
         {reports.map((r) => (
           <div key={r.id} className={`feedback-item${r.status === "resolved" ? " resolved" : ""}`}>
             <div className="feedback-item-head">
               <strong>{KIND_LABEL[r.kind] ?? r.kind}</strong>
               <span className="muted small">
-                {new Date(r.created_at).toLocaleString()} · {r.username ?? "без входа"}
+                {new Date(r.created_at).toLocaleString()} · {r.username ?? tr("SupportSettings1446")}
                 {r.platform ? ` · ${r.platform}` : ""}
                 {r.app_version ? ` · ${r.app_version}` : ""}
               </span>
             </div>
             <div className="feedback-item-text">{r.text}</div>
-            {r.contact && <div className="muted small">Контакт: {r.contact}</div>}
+            {r.contact && <div className="muted small">{tr("SupportSettings1447")} {r.contact}</div>}
             <div className="row-actions">
               {r.logs && (
                 <button type="button" onClick={() => setExpanded(expanded === r.id ? null : r.id)}>
-                  {expanded === r.id ? "Скрыть логи" : "Логи"}
+                  {expanded === r.id ? tr("SupportSettings1448") : tr("SupportSettings1449")}
                 </button>
               )}
               {r.status === "new" ? (
                 <button type="button" onClick={() => void setStatus(r.id, "resolved")}>
-                  Решено
+                  {tr("SupportSettings1450")}
                 </button>
               ) : (
                 <button type="button" onClick={() => void setStatus(r.id, "new")}>
-                  Открыть снова
+                  {tr("SupportSettings1451")}
                 </button>
               )}
             </div>

@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useRef, useState } from "react";
 import { claimPlayback, releasePlayback } from "../audio";
 import { formatDuration } from "../format";
@@ -55,7 +56,7 @@ export default function AudioFilePlayer({
     setCurrent(value);
   }
 
-  const title = fileName?.trim() || "Аудиофайл";
+  const title = fileName?.trim() || tr("AudioFilePlayer121");
   const progress = duration > 0 ? Math.min(100, (current / duration) * 100) : 0;
 
   return (
@@ -86,8 +87,8 @@ export default function AudioFilePlayer({
         type="button"
         className="audio-play"
         onClick={toggle}
-        aria-label={playing ? "Пауза" : "Воспроизвести"}
-        title={playing ? "Пауза" : "Воспроизвести"}
+        aria-label={playing ? tr("AudioFilePlayer122") : tr("AudioFilePlayer123")}
+        title={playing ? tr("AudioFilePlayer122") : tr("AudioFilePlayer123")}
       >
         {playing ? <Icon name="pause" size={16} /> : <Icon name="play" size={16} />}
       </button>
@@ -104,7 +105,7 @@ export default function AudioFilePlayer({
             value={Math.min(current, duration || 0)}
             onChange={seek}
             style={{ "--audio-progress": `${progress}%` } as React.CSSProperties}
-            aria-label="Позиция воспроизведения"
+            aria-label={tr("AudioFilePlayer124")}
           />
           <div className="audio-times muted small">
             <span>{formatDuration(Math.floor((current || 0) * 1000))}</span>
@@ -113,7 +114,7 @@ export default function AudioFilePlayer({
         </div>
         <div className="audio-sub muted small">
           {mime ?? "audio"}
-          {sizeBytes ? ` · ${Math.max(1, Math.round(sizeBytes / 1024))} КБ` : ""}
+          {sizeBytes ? tr("AudioFilePlayer125", { v0: Math.max(1, Math.round(sizeBytes / 1024)) }) : ""}
         </div>
       </div>
     </div>

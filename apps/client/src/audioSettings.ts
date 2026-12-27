@@ -1,3 +1,4 @@
+import { t as tr } from "./i18n.ts";
 // Pure helpers for «Звук и голос» (stage 3A).
 //
 // The section is fed by two different worlds: the native shell returns real
@@ -35,11 +36,11 @@ export function backendLabel(backend: AudioBackendKind | string | null | undefin
     case "aaudio":
       return "AAudio";
     case "web":
-      return "Браузер";
+      return tr("audioSettings53");
     case "mock":
-      return "Демо";
+      return tr("audioSettings54");
     default:
-      return "Неизвестно";
+      return tr("audioSettings55");
   }
 }
 
@@ -47,20 +48,20 @@ export function backendLabel(backend: AudioBackendKind | string | null | undefin
 export function backendDescription(backend: AudioBackendKind | string | null | undefined): string {
   switch (backend) {
     case "wasapi":
-      return "Системный звук Windows. Шумоподавление работает на этом устройстве.";
+      return tr("audioSettings56");
     case "aaudio":
-      return "Системный звук Android. Шумоподавление работает на этом устройстве.";
+      return tr("audioSettings57");
     case "web":
-      return "Звук браузера: устройства выбирает система, звук остаётся на устройстве.";
+      return tr("audioSettings58");
     case "mock":
-      return "Демо-движок без реального микрофона.";
+      return tr("audioSettings59");
     default:
-      return "Аудиодвижок недоступен.";
+      return tr("audioSettings60");
   }
 }
 
 function fallbackName(side: AudioSide): string {
-  return side === "input" ? "Микрофон по умолчанию" : "Динамики по умолчанию";
+  return side === "input" ? tr("audioSettings61") : tr("audioSettings62");
 }
 
 /** A synthetic row that exists even on platforms with no device enumeration. */
@@ -97,7 +98,7 @@ export function normalizeDeviceList(
     seen.add(id);
     result.push({
       id,
-      name: device.name?.trim() || (side === "input" ? "Микрофон" : "Устройство вывода"),
+      name: device.name?.trim() || (side === "input" ? tr("audioSettings63") : tr("audioSettings64")),
       is_default: Boolean(device.is_default),
       kind: side,
     });
@@ -186,21 +187,21 @@ export function isSpeech(vad: number): boolean {
 }
 
 export function speechLabel(vad: number): string {
-  return isSpeech(vad) ? "Речь" : "Тишина";
+  return isSpeech(vad) ? tr("audioSettings65") : tr("audioSettings66");
 }
 
 /** Text next to the meter; keeps the bar and the label on the same numbers. */
 export function meterText(level: AudioLevel | null | undefined): string {
-  if (!level) return "Уровень: —";
-  const speech = isSpeech(level.vad) ? " · речь" : "";
-  return `Уровень ${levelPercent(level.rms)}%${speech}`;
+  if (!level) return tr("audioSettings67");
+  const speech = isSpeech(level.vad) ? tr("audioSettings68") : "";
+  return tr("audioSettings69", { v0: levelPercent(level.rms), v1: speech });
 }
 
 /** Hint under the «Слышать себя» checkbox. */
 export function loopbackHint(loopback: boolean): string {
   return loopback
-    ? "Звук с микрофона идёт в динамики. Наденьте наушники, иначе будет эхо."
-    : "Слышать себя выключено — оценивайте голос по шкале.";
+    ? tr("audioSettings70")
+    : tr("audioSettings71");
 }
 
 /** The default device already has a localized name. */

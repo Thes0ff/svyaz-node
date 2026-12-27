@@ -1,3 +1,4 @@
+import { t as tr, subscribeLanguage } from "./i18n.ts";
 // Matches messeger_shared::MAX_UPLOAD_MIB (whole encrypted container).
 export const MAX_UPLOAD_MIB = 32768;
 
@@ -68,23 +69,25 @@ export const DEFAULT_BRANDING: Branding = {
   logo_url: "", support_url: "", support_label: "",
 };
 
-export const PACK_PRESETS = [
+function makePACK_PRESETS() { return [
   {
-    id: "private", label: "Семейный / личный", preview: "Приглашения · небольшие лимиты · гостевые звонки",
+    id: "private", label: tr("pack1692"), preview: tr("pack1693"),
     legal: { require_acceptance: false },
     policies: { registration_mode: "invite_only", guest_calls_enabled: true, official_news_enabled: true, max_upload_mb: 25, media_retention_days: 90, max_users: 20, federation_policy: "disabled" },
   },
   {
-    id: "community", label: "Игровое сообщество", preview: "Открытая или приглашённая регистрация · увеличенная загрузка · гостевые звонки",
+    id: "community", label: tr("pack1694"), preview: tr("pack1695"),
     legal: { require_acceptance: false },
     policies: { registration_mode: "invite_only", guest_calls_enabled: true, official_news_enabled: true, max_upload_mb: 100, media_retention_days: 180, max_users: 500, federation_policy: "allowlist" },
   },
   {
-    id: "open", label: "Публичный узел", preview: "Открытая регистрация · ограниченная загрузка и хранение · открытая федерация · согласие с документами",
+    id: "open", label: tr("SettingsScreen1087"), preview: tr("pack1696"),
     legal: { require_acceptance: true },
     policies: { registration_mode: "open", guest_calls_enabled: false, official_news_enabled: true, max_upload_mb: 25, media_retention_days: 30, max_users: null, federation_policy: "open" },
   },
-] as const;
+] as const; }
+export let PACK_PRESETS = makePACK_PRESETS();
+subscribeLanguage(() => { PACK_PRESETS = makePACK_PRESETS(); });
 
 const DEFAULT_POLICIES: Policies = {
   registration_mode: "invite_only", guest_calls_enabled: true, official_news_enabled: true, max_upload_mb: 25,
@@ -145,7 +148,7 @@ export function presetRequiresLegal(id: string): boolean {
 }
 
 export function policySummary(value: Partial<Policies>): string {
-  const registration = value.registration_mode === "open" ? "Открытая регистрация" : value.registration_mode === "closed" ? "Регистрация закрыта" : "Регистрация по приглашениям";
-  const federation = value.federation_policy === "open" ? "Открытая федерация" : value.federation_policy === "allowlist" ? "Федерация по списку" : value.federation_policy === "blocklist" ? "Федерация с блок-листом" : "Федерация отключена";
+  const registration = value.registration_mode === "open" ? tr("NodeConnectScreen832") : value.registration_mode === "closed" ? tr("NodeConnectScreen833") : tr("pack1697");
+  const federation = value.federation_policy === "open" ? tr("pack1698") : value.federation_policy === "allowlist" ? tr("pack1699") : value.federation_policy === "blocklist" ? tr("pack1700") : tr("pack1701");
   return `${registration} · ${federation}`;
 }

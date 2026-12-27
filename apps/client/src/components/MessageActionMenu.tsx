@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 /**
  * The single message action menu of a chat.
  *
@@ -73,19 +74,19 @@ const REACTION_ICON: Record<string, IconName> = {
 function mediaTitle(message: MessageView): string {
   switch (message.media_kind) {
     case "photo":
-      return "Фото";
+      return tr("App2");
     case "video":
-      return "Видео";
+      return tr("App3");
     case "video_note":
-      return "Видеосообщение";
+      return tr("App4");
     case "voice":
-      return "Голосовое сообщение";
+      return tr("App5");
     case "audio":
-      return "Аудио";
+      return tr("App6");
     case "file":
-      return message.media_name || "Файл";
+      return message.media_name || tr("App7");
     default:
-      return "Вложение";
+      return tr("ChannelComments223");
   }
 }
 
@@ -102,7 +103,7 @@ function PreviewBody({ message, media }: { message: MessageView; media?: LoadedM
     if (message.media_kind === "photo" && media?.status === "local" && media.url) {
       return (
         <>
-          <img className="msg-menu-preview-photo" src={media.url} alt="вложение" />
+          <img className="msg-menu-preview-photo" src={media.url} alt={tr("MessageActionMenu775")} />
           {caption}
         </>
       );
@@ -121,7 +122,7 @@ function PreviewBody({ message, media }: { message: MessageView; media?: LoadedM
     return (
       <div className="msg-menu-preview-media">
         <Icon name="phone" size={18} />
-        <span>Звонок</span>
+        <span>{tr("App1")}</span>
       </div>
     );
   }
@@ -383,7 +384,7 @@ export default function MessageActionMenu({
         className={`msg-menu-reactions${expanded ? " expanded" : ""}`}
         data-msg-menu
         role="group"
-        aria-label="Быстрые реакции"
+        aria-label={tr("MessageActionMenu776")}
         style={
           reactionsStyle
             ? {
@@ -403,7 +404,7 @@ export default function MessageActionMenu({
               key={emoji}
               type="button"
               className={`msg-menu-reaction${own ? " own" : ""}`}
-              title="Поставить реакцию"
+              title={tr("MessageActionMenu777")}
               onClick={() => toggleReaction(emoji)}
             >
               {emoji}
@@ -414,8 +415,8 @@ export default function MessageActionMenu({
           <button
             type="button"
             className={`msg-menu-reaction expand${expanded ? " open" : ""}`}
-            title={expanded ? "Свернуть реакции" : "Все реакции"}
-            aria-label={expanded ? "Свернуть реакции" : "Все реакции"}
+            title={expanded ? tr("MessageActionMenu778") : tr("MessageActionMenu779")}
+            aria-label={expanded ? tr("MessageActionMenu778") : tr("MessageActionMenu779")}
             onClick={() => setExpanded((value) => !value)}
           >
             <Icon name="chevron-down" size={18} />

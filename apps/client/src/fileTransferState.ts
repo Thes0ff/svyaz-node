@@ -1,3 +1,5 @@
+import { locale } from "./i18n.ts";
+import { t as tr } from "./i18n.ts";
 // Attachment transfer states — one honest machine for every platform.
 //
 // A file bubble must never claim something that is not true, and a button must
@@ -92,7 +94,7 @@ export interface PlatformHints {
 const MB = 1024 * 1024;
 
 function mb(bytes: number): string {
-  return (Math.max(0, bytes) / MB).toFixed(1).replace(".", ",");
+  return (Math.max(0, bytes) / MB).toLocaleString(locale(), {minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: false});
 }
 
 function finite(value: unknown): number {
@@ -113,8 +115,8 @@ export function transferPercent(received: number, total: number): number {
 export function formatTransferProgress(received: number, total: number): string {
   const seen = finite(received);
   const size = finite(total);
-  if (size <= 0) return `${mb(seen)} МБ`;
-  return `${mb(seen)} / ${mb(size)} МБ · ${transferPercent(seen, size)}%`;
+  if (size <= 0) return tr("fileTransferState1517", { v0: mb(seen) });
+  return tr("fileTransferState1518", { v0: mb(seen), v1: mb(size), v2: transferPercent(seen, size) });
 }
 
 /** Where the file goes on this device, as shown in the UI. */
@@ -122,13 +124,13 @@ export function storageLocation(platform: FilePlatform): string {
   switch (platform) {
     case "windows":
     case "desktop":
-      return "Загрузки → Связь";
+      return tr("fileTransferState1519");
     case "android":
-      return "Папка «Связь» в памяти устройства";
+      return tr("fileTransferState1520");
     case "ios":
-      return "Файлы → Связь";
+      return tr("fileTransferState1521");
     default:
-      return "Хранилище браузера";
+      return tr("fileTransferState1522");
   }
 }
 
@@ -143,13 +145,13 @@ export function platformSecondAction(platform: FilePlatform): FileActionButton {
   switch (platform) {
     case "windows":
     case "desktop":
-      return { action: "reveal", label: "Открыть папку" };
+      return { action: "reveal", label: tr("fileTransferState1523") };
     case "android":
-      return { action: "share", label: "Поделиться" };
+      return { action: "share", label: tr("fileTransferState1524") };
     case "ios":
-      return { action: "share", label: "В Файлы" };
+      return { action: "share", label: tr("fileTransferState1525") };
     default:
-      return { action: "save", label: "Сохранить" };
+      return { action: "save", label: tr("ChatInfoModal290") };
   }
 }
 
@@ -189,11 +191,11 @@ function uploadView(input: FileTransferInput): FileTransferView | null {
       received: sent,
       total,
       progress: null,
-      status: `Не удалось отправить · ${mb(sent)} / ${mb(total)} МБ`,
+      status: tr("fileTransferState1526", { v0: mb(sent), v1: mb(total) }),
       primary: {
         action: "resume_upload",
-        label: "Повторить",
-        hint: "Продолжит с места обрыва",
+        label: tr("MessageBubble796"),
+        hint: tr("fileTransferState1527"),
       },
       secondary: null,
       savedName: null,
@@ -207,8 +209,8 @@ function uploadView(input: FileTransferInput): FileTransferView | null {
       received: sent,
       total,
       progress: stage === "uploading" ? formatTransferProgress(sent, total) : null,
-      status: stage === "encrypting" ? "Шифрование…" : "Отправка на сервер…",
-      primary: { action: "cancel_upload", label: "Отменить" },
+      status: stage === "encrypting" ? tr("fileTransferState1528") : tr("fileTransferState1529"),
+      primary: { action: "cancel_upload", label: tr("ChatInfoModal298") },
       secondary: null,
       savedName: null,
       error: null,
@@ -232,11 +234,11 @@ function downloadView(input: FileTransferInput): FileTransferView | null {
       received,
       total,
       progress: null,
-      status: "Не удалось скачать файл",
-      primary: { action: "download", label: "Повторить" },
+      status: tr("fileTransferState1530"),
+      primary: { action: "download", label: tr("MessageBubble796") },
       secondary: null,
       savedName: null,
-      error: download.error ?? "Проверьте соединение и попробуйте снова",
+      error: download.error ?? tr("fileTransferState1531"),
     };
   }
   return {
@@ -245,8 +247,8 @@ function downloadView(input: FileTransferInput): FileTransferView | null {
     received,
     total,
     progress: formatTransferProgress(received, total),
-    status: stage === "decrypting" ? "Расшифровка…" : "Скачивание…",
-    primary: { action: "cancel_download", label: "Отменить" },
+    status: stage === "decrypting" ? tr("fileTransferState1532") : tr("fileTransferState1533"),
+    primary: { action: "cancel_download", label: tr("ChatInfoModal298") },
     secondary: null,
     savedName: null,
     error: null,
@@ -274,7 +276,7 @@ export function resolveFileTransfer(
       received: 0,
       total: finite(input.mediaSize),
       progress: null,
-      status: "Срок хранения файла на сервере истёк",
+      status: tr("MessageBubble800"),
       primary: null,
       secondary: null,
       savedName: null,
@@ -288,7 +290,7 @@ export function resolveFileTransfer(
       received: 0,
       total: finite(input.mediaSize),
       progress: null,
-      status: "Файл недоступен",
+      status: tr("fileTransferState1534"),
       primary: null,
       secondary: null,
       savedName: null,
@@ -307,8 +309,8 @@ export function resolveFileTransfer(
       received: finite(input.mediaSize),
       total: finite(input.mediaSize),
       progress: null,
-      status: "Сохранено на устройстве",
-      primary: { action: "open", label: "Открыть" },
+      status: tr("fileTransferState1535"),
+      primary: { action: "open", label: tr("LegalDocuments623") },
       secondary: platformSecondAction(platform),
       savedName,
       error: null,
@@ -321,8 +323,8 @@ export function resolveFileTransfer(
     received: 0,
     total: finite(input.mediaSize),
     progress: null,
-    status: "Файл на сервере",
-    primary: { action: "download", label: "Скачать" },
+    status: tr("fileTransferState1536"),
+    primary: { action: "download", label: tr("fileTransferState1537") },
     secondary: null,
     savedName,
     error: null,

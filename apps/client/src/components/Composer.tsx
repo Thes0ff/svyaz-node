@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import ChatDrop from "./ChatDrop";
 import { attachSurface, mediaKindForFile, readAttachEnv } from "../attach";
@@ -135,7 +136,7 @@ export default function Composer({
   draft,
   draftKey,
   onSaveDraft,
-  placeholder = "Сообщение",
+  placeholder = tr("chatMenu119"),
 }: {
   allowDrop: boolean;
   uploadMiB?: number;
@@ -362,12 +363,12 @@ export default function Composer({
     if (voiceRef.current) return;
     if (typeof window !== "undefined" && !window.isSecureContext) {
       onError(
-        "Камера и микрофон работают только по HTTPS. Откройте «Связь» по HTTPS-адресу вашего сервера.",
+        tr("Composer365"),
       );
       return;
     }
     if (!navigator.mediaDevices?.getUserMedia) {
-      onError("Запись звука недоступна в этом браузере.");
+      onError(tr("Composer366"));
       return;
     }
     setVoiceStarting(true);
@@ -382,7 +383,7 @@ export default function Composer({
       });
     } catch (error) {
       setVoiceStarting(false);
-      if (!isAccessError(error)) onError(`Микрофон недоступен: ${mediaErrorMessage(error)}`);
+      if (!isAccessError(error)) onError(tr("Composer367", { v0: mediaErrorMessage(error) }));
       return;
     }
     // The permission dialog or a slow device can outlive the hold: a stream that
@@ -420,7 +421,7 @@ export default function Composer({
         stream.getTracks().forEach((track) => track.stop());
         setVoicePhase("idle");
         setVoiceStarting(false);
-        onError(`Микрофон недоступен: ${mediaErrorMessage(error)}`);
+        onError(tr("Composer367", { v0: mediaErrorMessage(error) }));
         return;
       }
       capture.wav = wav;
@@ -484,7 +485,7 @@ export default function Composer({
     voiceCancelledRef.current = false;
     if (!blob || blob.size === 0) {
       if (mode !== "discard" && !cancelled) {
-        onError("Запись получилась пустой — попробуйте ещё раз.");
+        onError(tr("Composer368"));
       }
       setVoicePhase("idle");
       setVoiceElapsed(0);
@@ -970,14 +971,14 @@ export default function Composer({
       : replyTo.kind === "system"
         ? replyTo.body ?? ""
         : replyTo.media_kind === "photo"
-          ? "Фото"
+          ? tr("App2")
           : replyTo.media_kind === "video"
-            ? "Видео"
+            ? tr("App3")
             : replyTo.media_kind === "video_note"
-              ? "Видеосообщение"
+              ? tr("App4")
               : replyTo.media_kind === "voice"
-                ? "Голосовое"
-                : replyTo.media_name ?? "Файл"
+                ? tr("Composer369")
+                : replyTo.media_name ?? tr("App7")
     : "";
 
   const slide = gesture.active && !voiceLocked ? cancelSlide(gesture.dx) : 0;
@@ -1002,8 +1003,8 @@ export default function Composer({
         <button
           type="button"
           className={`composer-emoji ${emojiOpen ? "active" : ""}`}
-          title="Эмодзи"
-          aria-label="Эмодзи"
+          title={tr("Composer370")}
+          aria-label={tr("Composer370")}
           onClick={() => {
             setEmojiOpen((value) => !value);
             setAttachOpen(false);
@@ -1020,7 +1021,7 @@ export default function Composer({
     return (
       <>
         <span className="rec-dot" />
-        <span className="voice-locked-label">Готовим микрофон…</span>
+        <span className="voice-locked-label">{tr("Composer371")}</span>
       </>
     );
   }
@@ -1039,7 +1040,7 @@ export default function Composer({
           ))}
         </span>
         {voiceLocked ? (
-          <span className="voice-locked-label">Запись закреплена</span>
+          <span className="voice-locked-label">{tr("Composer372")}</span>
         ) : (
           <span
             className="voice-cancel-hint"
@@ -1049,7 +1050,7 @@ export default function Composer({
             }}
           >
             <Icon name="chevron-left" size={14} />
-            Влево — отмена
+            {tr("Composer373")}
           </span>
         )}
       </>
@@ -1062,7 +1063,7 @@ export default function Composer({
         <button
           type="button"
           className="voice-preview-play"
-          aria-label={voicePlaying ? "Пауза" : "Прослушать"}
+          aria-label={voicePlaying ? tr("AudioFilePlayer122") : tr("Composer374")}
           onClick={toggleVoicePlayback}
         >
           <Icon name={voicePlaying ? "pause" : "play"} size={18} />
@@ -1100,14 +1101,14 @@ export default function Composer({
             <Icon name="reply" size={16} />
           </span>
           <div className="reply-plate-body">
-            <span className="reply-plate-author">{replyAuthor ?? "Сообщение"}</span>
+            <span className="reply-plate-author">{replyAuthor ?? tr("chatMenu119")}</span>
             <span className="reply-plate-text">{replyPreviewText}</span>
           </div>
           <button
             type="button"
             className="reply-plate-cancel"
             onClick={onCancelReply}
-            aria-label="Отменить ответ"
+            aria-label={tr("Composer375")}
           >
             <CloseIcon size={14} />
           </button>
@@ -1140,7 +1141,7 @@ export default function Composer({
                 type="button"
                 className="attach-remove"
                 onClick={() => removeAttachment(item.id)}
-                aria-label="Убрать вложение"
+                aria-label={tr("Composer376")}
               >
                 <CloseIcon size={12} />
               </button>
@@ -1156,7 +1157,7 @@ export default function Composer({
               setAttachments([]);
             }}
           >
-            Очистить
+            {tr("Composer377")}
           </button>
         </div>
       )}
@@ -1166,8 +1167,8 @@ export default function Composer({
           <button
             type="button"
             className={`composer-icon-btn ${attachOpen ? "active" : ""}`}
-            title="Прикрепить"
-            aria-label="Прикрепить"
+            title={tr("Composer378")}
+            aria-label={tr("Composer378")}
             aria-expanded={surface === "ios" ? undefined : attachOpen}
             onClick={() => {
               // iOS: one synchronous click in the same user gesture, straight
@@ -1197,7 +1198,7 @@ export default function Composer({
                   }}
                 >
                   <Icon name="camera" size={20} />
-                  <span>Камера</span>
+                  <span>{tr("CallOverlay190")}</span>
                 </button>
               )}
               <button
@@ -1209,7 +1210,7 @@ export default function Composer({
                 }}
               >
                 <ImageIcon size={20} />
-                <span>Фото и видео</span>
+                <span>{tr("Composer379")}</span>
               </button>
               <button
                 type="button"
@@ -1220,7 +1221,7 @@ export default function Composer({
                 }}
               >
                 <FileIcon size={20} />
-                <span>Файл</span>
+                <span>{tr("App7")}</span>
               </button>
               <button
                 type="button"
@@ -1231,7 +1232,7 @@ export default function Composer({
                 }}
               >
                 <MusicIcon size={20} />
-                <span>Аудио / музыка</span>
+                <span>{tr("Composer380")}</span>
               </button>
             </div>
           )}
@@ -1256,8 +1257,8 @@ export default function Composer({
             <button
               type="button"
               className="composer-icon-btn"
-              aria-label="Удалить запись"
-              title="Удалить"
+              aria-label={tr("Composer381")}
+              title={tr("BridgeSettings167")}
               onClick={discardVoicePreview}
             >
               <Icon name="trash" size={20} />
@@ -1265,8 +1266,8 @@ export default function Composer({
             <button
               type="button"
               className="send-round"
-              aria-label="Отправить голосовое"
-              title="Отправить"
+              aria-label={tr("Composer382")}
+              title={tr("ChannelComments242")}
               onClick={() => void sendVoicePreview()}
             >
               <Icon name="send-up" size={20} />
@@ -1277,8 +1278,8 @@ export default function Composer({
             <button
               type="button"
               className="composer-icon-btn"
-              aria-label="Удалить запись"
-              title="Удалить"
+              aria-label={tr("Composer381")}
+              title={tr("BridgeSettings167")}
               onClick={cancelVoiceNow}
             >
               <Icon name="trash" size={20} />
@@ -1286,8 +1287,8 @@ export default function Composer({
             <button
               type="button"
               className="composer-icon-btn"
-              aria-label="Прослушать перед отправкой"
-              title="Прослушать"
+              aria-label={tr("Composer383")}
+              title={tr("Composer374")}
               onClick={() => void finishVoice("preview")}
             >
               <Icon name="play" size={20} />
@@ -1295,15 +1296,15 @@ export default function Composer({
             <button
               type="button"
               className="send-round"
-              aria-label="Отправить голосовое"
-              title="Отправить"
+              aria-label={tr("Composer382")}
+              title={tr("ChannelComments242")}
               onClick={() => void finishVoice("send")}
             >
               <Icon name="send-up" size={20} />
             </button>
           </div>
         ) : hasOutgoing && voicePhase === "idle" && !voiceStarting ? (
-          <button type="submit" className="send-round" aria-label="Отправить" disabled={busy}>
+          <button type="submit" className="send-round" aria-label={tr("ChannelComments242")} disabled={busy}>
             <SendIcon size={20} />
           </button>
         ) : (
@@ -1311,8 +1312,8 @@ export default function Composer({
             type="button"
             className={`record-toggle${gesture.active ? " is-arming" : ""}`}
             data-mode={recordMode}
-            title={recordMode === "voice" ? "Голосовое сообщение" : "Видеокружок"}
-            aria-label={recordMode === "voice" ? "Голосовое сообщение" : "Видеокружок"}
+            title={recordMode === "voice" ? tr("App5") : tr("ChatInfoModal258")}
+            aria-label={recordMode === "voice" ? tr("App5") : tr("ChatInfoModal258")}
             disabled={busy || voicePhase === "sending" || voiceStarting}
             onPointerDown={onRecordPointerDown}
             onPointerMove={onRecordPointerMove}
@@ -1344,7 +1345,7 @@ export default function Composer({
           }}
         >
           <Icon name="lock" size={13} />
-          Вверх
+          {tr("Composer384")}
         </span>
       )}
 

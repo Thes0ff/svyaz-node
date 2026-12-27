@@ -1,10 +1,13 @@
+import { t as tr, subscribeLanguage } from "./i18n.ts";
 import type { Perk, UserDto } from "./types";
 
-export const levels = [
-  { tier: "spark", label: "Искра", mark: "✦", description: "золотая звезда" },
-  { tier: "beacon", label: "Маяк", mark: "◉", description: "бирюзовый огонь" },
-  { tier: "architect", label: "Архитектор Связи", mark: "◆", description: "фиолетовый ромб" },
-] as const;
+function makelevels() { return [
+  { tier: "spark", label: tr("perks1702"), mark: "✦", description: tr("perks1703") },
+  { tier: "beacon", label: tr("perks1704"), mark: "◉", description: tr("perks1705") },
+  { tier: "architect", label: tr("perks1706"), mark: "◆", description: tr("perks1707") },
+] as const; }
+export let levels = makelevels();
+subscribeLanguage(() => { levels = makelevels(); });
 
 export function activePerk(user?: Perk | null, now = Date.now()) {
   if (!user || !(user.perk_expires_at == null || user.perk_expires_at > now)) return null;
@@ -46,8 +49,12 @@ export function watchExpiry(end: number, notify: () => void) {
   };
 }
 
-const empty = "Введите токен для активации значка.";
-const invalid = "Проверьте формат и подпись токена. Скопируйте его целиком.";
+function makeempty() { return tr("perks1708"); }
+let empty = makeempty();
+subscribeLanguage(() => { empty = makeempty(); });
+function makeinvalid() { return tr("perks1709"); }
+let invalid = makeinvalid();
+subscribeLanguage(() => { invalid = makeinvalid(); });
 
 // Only an explicit reset (null) can send the empty string to set_perk.
 export async function changePerk(input: string | null, send: (token: string) => Promise<UserDto>) {
@@ -63,21 +70,21 @@ export function perkError(error: unknown, token: string, id: string) {
   if (message === empty || message === invalid) return message;
   const status = (error as { status?: number } | null)?.status;
   if (status === 404 || status === 405 || /\b40[45]\b|not_found/.test(message)) {
-    return "Этот сервер не поддерживает значки. Попросите администратора обновить его.";
+    return tr("perks1710");
   }
-  if (/PERK_(SIGNING_)?PUBKEY_B64/.test(message)) return "Проверка токенов отключена. Администратору нужно настроить публичный ключ.";
+  if (/PERK_(SIGNING_)?PUBKEY_B64/.test(message)) return tr("perks1711");
   if (/Токен недействителен/i.test(message) || status === 400) {
     // The node returns one generic refusal. Unverified claims are hints only.
     try {
       const body = token.trim().split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
       const bytes = Uint8Array.from(atob(body), c => c.charCodeAt(0));
       const claims = JSON.parse(new TextDecoder().decode(bytes));
-      if (claims.subject != null && claims.subject !== id) return "ID в токене не совпадает с вашим ID.";
-      if (typeof claims.expires_at === "number" && claims.expires_at <= Date.now()) return "Срок действия токена истёк.";
+      if (claims.subject != null && claims.subject !== id) return tr("perks1712");
+      if (typeof claims.expires_at === "number" && claims.expires_at <= Date.now()) return tr("perks1713");
     } catch { return invalid; }
     return invalid;
   }
-  return "Не удалось изменить значок. Проверьте соединение и повторите попытку.";
+  return tr("perks1714");
 }
 
 export function supporterNames(value: unknown): string[] {

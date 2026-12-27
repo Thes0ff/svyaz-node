@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import BrandLogo from "./BrandLogo";
 import {
@@ -40,11 +41,11 @@ export default function PwaInstallHint() {
     <div className="pwa-hint" role="status">
       <BrandLogo size={40} className="pwa-hint-logo" />
       <div className="pwa-hint-text">
-        <strong>Установить «Связь»</strong>
+        <strong>{tr("PwaInstallHint910")}</strong>
         <span className="muted small">
           {ios
-            ? "Откройте «Поделиться» → «На экран «Домой»». Так приходят уведомления и работает полноэкранный режим."
-            : "Добавьте приложение на главный экран — так удобнее и работают уведомления."}
+            ? tr("PwaInstallHint911")
+            : tr("PwaInstallHint912")}
         </span>
       </div>
       <div className="pwa-hint-actions">
@@ -57,7 +58,7 @@ export default function PwaInstallHint() {
               setVisible(false);
             }}
           >
-            Установить
+            {tr("PwaInstallHint913")}
           </button>
         )}
         <button
@@ -68,7 +69,7 @@ export default function PwaInstallHint() {
             setVisible(false);
           }}
         >
-          {ios ? "Понятно" : "Позже"}
+          {ios ? tr("PwaInstallHint914") : tr("LegalDocuments625")}
         </button>
       </div>
     </div>

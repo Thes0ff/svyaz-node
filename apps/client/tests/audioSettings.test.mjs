@@ -1,3 +1,4 @@
+import { russianSource } from './localizedSource.mjs';
 // «Звук и голос» (stage 3A): normalisation, fallback and meter rules.
 //
 // The native shell and the PWA produce different device shapes, so all screens
@@ -33,14 +34,14 @@ import {
 } from "../src/audioSettings.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const settingsScreen = readFileSync(
+const settingsScreen = russianSource(readFileSync(
   join(root, "src/components/SettingsScreen.tsx"),
   "utf8",
-);
-const audioCard = readFileSync(
+));
+const audioCard = russianSource(readFileSync(
   join(root, "src/components/AudioSettingsCard.tsx"),
   "utf8",
-);
+));
 const commands = readFileSync(join(root, "src/web/commands.ts"), "utf8");
 const webAudio = readFileSync(join(root, "src/web/audio.ts"), "utf8");
 

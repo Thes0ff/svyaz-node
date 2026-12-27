@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import BrandLogo from "./BrandLogo";
 import { invoke, listen } from "../bridge";
@@ -65,7 +66,7 @@ export function UpdatePanel({
       const saved = await invoke<string>("download_update", { release });
       setPath(saved);
       setStep("ready");
-      setStatus("Готово");
+      setStatus(tr("FeedbackModal473"));
     } catch (err) {
       setError(errorMessage(err));
       setStep("idle");
@@ -81,10 +82,10 @@ export function UpdatePanel({
       ).MessegerApk;
       if (bridge?.installApk) {
         bridge.installApk(path);
-        setStatus("Открыт системный установщик");
+        setStatus(tr("UpdateModal1476"));
       } else {
         await invoke("install_update", { path });
-        setStatus("Установщик запущен");
+        setStatus(tr("UpdateModal1477"));
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -123,7 +124,7 @@ export function UpdatePanel({
     return (
       <div className="update-panel">
         <p className="muted small">
-          Новая версия {release.version} доступна в TestFlight.
+          {tr("UpdateModal1478")} {release.version} {tr("UpdateModal1479")}
         </p>
         <div className="profile-actions">
           <button
@@ -131,11 +132,11 @@ export function UpdatePanel({
             className="primary"
             onClick={() => void invoke("open_external", { url: release.testflight_url })}
           >
-            Открыть TestFlight
+            {tr("UpdateModal1480")}
           </button>
           {showSkip && (
             <button type="button" className="ghost" onClick={onSkip}>
-              Пропустить
+              {tr("SecuritySettings977")}
             </button>
           )}
         </div>
@@ -151,14 +152,14 @@ export function UpdatePanel({
       className="ghost"
       onClick={() => seamless ? void openExternal(DEFAULT_RELEASES_PAGE, setError) : void openDownloadPage()}
     >
-      Скачать вручную
+      {tr("SettingsScreen1236")}
     </button>
   );
 
   return (
     <div className="update-panel">
       <div className="muted small">
-        Доступна версия {release.version}{release.size ? ` · ${formatBytes(release.size)}` : ""} · sha256{" "}
+        {tr("SettingsScreen1232")} {release.version}{release.size ? ` · ${formatBytes(release.size)}` : ""} · sha256{" "}
         {release.sha256.slice(0, 12)}…
       </div>
       {release.notes && <p className="muted small">{release.notes}</p>}
@@ -170,18 +171,18 @@ export function UpdatePanel({
             className="primary"
             onClick={() => void (seamless ? startSeamless() : download())}
           >
-            {seamless ? (error ? "Повторить" : "Установить") : "Скачать обновление"}
+            {seamless ? (error ? tr("MessageBubble796") : tr("PwaInstallHint913")) : tr("UpdateModal1481")}
           </button>
           {showSkip && (
             <button type="button" className="ghost" onClick={onSkip}>
-              Пропустить
+              {tr("SecuritySettings977")}
             </button>
           )}
         </div>
       )}
 
-      {step === "checking" && <div className="muted small">Проверка…</div>}
-      {step === "verifying" && <div className="muted small">Проверка целостности…</div>}
+      {step === "checking" && <div className="muted small">{tr("PinLockOverlay909")}</div>}
+      {step === "verifying" && <div className="muted small">{tr("UpdateModal1482")}</div>}
 
       {step === "downloading" && (
         <div className="update-progress">
@@ -189,8 +190,8 @@ export function UpdatePanel({
             <div className="update-progress-fill" style={{ width: `${percent ?? 0}%` }} />
           </div>
           <div className="muted small">
-            Загрузка{percent !== null ? ` (${percent}%)` : ""} · {formatBytes(downloaded)}
-            {total > 0 ? ` из ${formatBytes(total)}` : ""}
+            {tr("UpdateModal1483")}{percent !== null ? ` (${percent}%)` : ""} · {formatBytes(downloaded)}
+            {total > 0 ? tr("UpdateModal1484", { v0: formatBytes(total) }) : ""}
           </div>
         </div>
       )}
@@ -200,14 +201,14 @@ export function UpdatePanel({
           <div className="update-progress-track">
             <div className="update-progress-fill" style={{ width: "100%" }} />
           </div>
-          <div className="muted small">Установка и перезапуск…</div>
+          <div className="muted small">{tr("UpdateModal1485")}</div>
         </div>
       )}
 
       {step === "ready" && (
         <div className="profile-actions">
           <button type="button" className="primary" onClick={() => void install()}>
-            Установить
+            {tr("PwaInstallHint913")}
           </button>
         </div>
       )}
@@ -236,7 +237,7 @@ export default function UpdateModal({
       <div className="modal update-modal">
         <div className="modal-head">
           <BrandLogo size={36} />
-          <h3>Обновите приложение</h3>
+          <h3>{tr("UpdateModal1486")}</h3>
         </div>
         <UpdatePanel release={release} showSkip onSkip={onSkip} />
       </div>

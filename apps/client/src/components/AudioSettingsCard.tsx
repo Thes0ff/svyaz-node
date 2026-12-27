@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 import { useEffect, useRef, useState } from "react";
 import {
   DEFAULT_DEVICE_ID,
@@ -70,7 +71,7 @@ export default function AudioSettingsCard() {
 
     void listen<string>("audio_error", (event) => {
       if (stopped) return;
-      setError(event.payload || "Не удалось открыть микрофон.");
+      setError(event.payload || tr("AudioSettingsCard126"));
       setTesting(false);
       setLevel(null);
     }).then((stop) => {
@@ -213,19 +214,19 @@ export default function AudioSettingsCard() {
 
   return (
     <>
-      <h3 className="section-title">Звук и голос</h3>
+      <h3 className="section-title">{tr("AudioSettingsCard127")}</h3>
       <div className="card audio-card device-settings-card">
         <div className="setting-title call-card-title">
           <span className="icon-badge kind-call">
             <Icon name="headphones" size={16} />
           </span>
-          Микрофон и динамики
+          {tr("AudioSettingsCard128")}
           {devices && <span className="audio-backend-badge">{backendLabel(devices.backend)}</span>}
         </div>
         <p className="muted small">{backendDescription(devices?.backend)}</p>
 
         <label className="audio-field">
-          <span>Микрофон</span>
+          <span>{tr("audioSettings63")}</span>
           <select
             value={settings?.input_device_id ?? DEFAULT_DEVICE_ID}
             disabled={busy || !settings}
@@ -240,7 +241,7 @@ export default function AudioSettingsCard() {
         </label>
 
         <label className="audio-field">
-          <span>Динамики</span>
+          <span>{tr("AudioSettingsCard129")}</span>
           <select
             value={settings?.output_device_id ?? DEFAULT_DEVICE_ID}
             disabled={busy || !settings}
@@ -259,11 +260,10 @@ export default function AudioSettingsCard() {
         <div className="audio-switch-row">
           <div>
             <div className="setting-title">
-              <Icon name="sparkles" size={15} /> Подавление шума
+              <Icon name="sparkles" size={15} /> {tr("AudioSettingsCard130")}
             </div>
             <p className="muted small">
-              Убирает гул, улицу и эхо комнаты. Работает на этом устройстве — запись уходит собеседнику уже
-              очищенной.
+              {tr("AudioSettingsCard131")}
             </p>
           </div>
           <button
@@ -284,11 +284,10 @@ export default function AudioSettingsCard() {
           <div className="audio-switch-row">
             <div>
               <div className="setting-title">
-                <Icon name="headphones" size={15} /> Нативный аудиодвижок (бета)
+                <Icon name="headphones" size={15} /> {tr("AudioSettingsCard132")}
               </div>
               <p className="muted small">
-                Обрабатывает звук внутри приложения: меньше задержка и стабильнее связь. Применяется к новым
-                аудиозвонкам; если движок не подключится, звонок сам переключится на WebRTC.
+                {tr("AudioSettingsCard133")}
               </p>
             </div>
             <button
@@ -307,7 +306,7 @@ export default function AudioSettingsCard() {
         <div className="audio-actions">
           <button type="button" className="ghost" disabled={refreshing} onClick={() => void refresh()}>
             <Icon name="refresh" size={16} />
-            {refreshing ? "Обновляем…" : "Обновить список"}
+            {refreshing ? tr("AudioSettingsCard134") : tr("AudioSettingsCard135")}
           </button>
           <button
             type="button"
@@ -315,7 +314,7 @@ export default function AudioSettingsCard() {
             onClick={() => (testing ? void stopTest() : void startTest(loopback))}
           >
             <Icon name={testing ? "mic-off" : "mic"} size={16} />
-            {testing ? "Остановить проверку" : "Проверить микрофон"}
+            {testing ? tr("AudioSettingsCard136") : tr("AudioSettingsCard137")}
           </button>
         </div>
         {testing && (
@@ -323,7 +322,7 @@ export default function AudioSettingsCard() {
             <div
               className="audio-meter"
               role="meter"
-              aria-label="Уровень микрофона"
+              aria-label={tr("AudioSettingsCard138")}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={percent}
@@ -342,7 +341,7 @@ export default function AudioSettingsCard() {
                 checked={loopback}
                 onChange={(event) => void chooseLoopback(event.target.checked)}
               />
-              Слышать себя
+              {tr("AudioSettingsCard139")}
             </label>
             <p className="muted small">{loopbackHint(loopback)}</p>
           </div>

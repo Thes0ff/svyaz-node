@@ -1,3 +1,4 @@
+import { t as tr } from "../i18n.ts";
 // Local app lock. The PIN never leaves the device: only an Argon2id hash is
 // stored in the profile SQLite, and the overlay simply gates the UI on launch.
 
@@ -26,7 +27,7 @@ export default function PinLockOverlay({ onUnlock }: { onUnlock: () => void }) {
       if (ok) {
         onUnlock();
       } else {
-        setError("Неверный ПИН-код");
+        setError(tr("PinLockOverlay905"));
         setPin("");
         inputRef.current?.focus();
       }
@@ -38,13 +39,13 @@ export default function PinLockOverlay({ onUnlock }: { onUnlock: () => void }) {
   }
 
   return (
-    <div className="pin-lock" role="dialog" aria-modal="true" aria-label="Разблокировка">
+    <div className="pin-lock" role="dialog" aria-modal="true" aria-label={tr("PinLockOverlay906")}>
       <div className="pin-lock-card">
         <div className="pin-lock-icon">
           <Icon name="lock" size={26} />
         </div>
-        <h2>Приложение заблокировано</h2>
-        <p className="muted small">Введите ПИН-код, чтобы продолжить.</p>
+        <h2>{tr("PinLockOverlay907")}</h2>
+        <p className="muted small">{tr("PinLockOverlay908")}</p>
         <input
           ref={inputRef}
           className="pin-lock-input"
@@ -80,7 +81,7 @@ export default function PinLockOverlay({ onUnlock }: { onUnlock: () => void }) {
         </div>
         {error && <div className="login-error">{error}</div>}
         <button className="primary" disabled={busy || pin.length < 4} onClick={() => void submit()}>
-          {busy ? "Проверка…" : "Разблокировать"}
+          {busy ? tr("PinLockOverlay909") : tr("chatMenu107")}
         </button>
       </div>
     </div>
