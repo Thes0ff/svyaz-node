@@ -158,6 +158,7 @@ async fn invite_only_bootstrap_links_and_admin_access() {
     // The browser landing page offers the app deep link and the copy button.
     let page = client
         .get(format!("{base}/invite/{}", created.code))
+        .header("Accept-Language", "ru")
         .send()
         .await
         .expect("invite page");
@@ -269,6 +270,7 @@ async fn invite_only_bootstrap_links_and_admin_access() {
     assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
     let page = client
         .get(format!("{base}/invite/{}", created.code))
+        .header("Accept-Language", "ru")
         .send()
         .await
         .expect("revoked page")

@@ -11,11 +11,11 @@
 use crate::db::PushToken;
 use base64::Engine as _;
 use p256::ecdsa::{
-    Signature, SigningKey, VerifyingKey,
     signature::{Signer, Verifier},
+    Signature, SigningKey, VerifyingKey,
 };
 use p256::pkcs8::DecodePrivateKey;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -94,7 +94,11 @@ impl PushKind {
 
 /// The exact JSON sent to Apple. Deliberately boring: no text, no names.
 pub fn blind_payload(kind: PushKind, chat_id: &str) -> Value {
-    let (title, body) = if crate::setup::language_is_russian() {
+    localized_payload(kind, chat_id, crate::setup::language_is_russian())
+}
+
+fn localized_payload(kind: PushKind, chat_id: &str, ru: bool) -> Value {
+    let (title, body) = if ru {
         (
             "Связь",
             if kind == PushKind::Call {
@@ -282,8 +286,12 @@ impl Apns {
                 return;
             }
         };
-        let body = blind_payload(kind, chat_id).to_string();
         for device in tokens.iter().filter(|token| token.platform == "ios") {
+            let ru = device
+                .language
+                .as_deref()
+                .map_or_else(crate::setup::language_is_russian, |s| s == "ru");
+            let body = localized_payload(kind, chat_id, ru).to_string();
             if device.token.trim().is_empty() {
                 continue;
             }
@@ -300,7 +308,7 @@ impl Apns {
                 .header("apns-topic", &inner.bundle_id)
                 .header("apns-push-type", "alert")
                 .header("apns-priority", "10")
-                .body(body.clone())
+                .body(body)
                 .send()
                 .await;
             match response {

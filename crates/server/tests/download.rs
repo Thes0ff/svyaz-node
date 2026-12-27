@@ -94,6 +94,7 @@ async fn download_page_without_releases_shows_stubs_and_iphone_steps() {
         .expect("spawn");
     let resp = client()
         .get(format!("http://{addr}/download"))
+        .header("Accept-Language", "ru")
         .header("user-agent", WINDOWS_UA)
         .send()
         .await
@@ -153,6 +154,7 @@ async fn download_page_lists_published_releases_with_sha_and_order() {
 
     let html = c
         .get(format!("{base}/download"))
+        .header("Accept-Language", "ru")
         .header("user-agent", ANDROID_UA)
         .send()
         .await
@@ -175,6 +177,7 @@ async fn download_page_lists_published_releases_with_sha_and_order() {
 
     let iphone = c
         .get(format!("{base}/download"))
+        .header("Accept-Language", "ru")
         .header("user-agent", IPHONE_UA)
         .send()
         .await
@@ -277,6 +280,7 @@ async fn download_page_csp_is_self_contained() {
         .expect("spawn");
     let resp = client()
         .get(format!("http://{addr}/download"))
+        .header("Accept-Language", "ru")
         .send()
         .await
         .expect("page");

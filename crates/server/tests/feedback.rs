@@ -72,7 +72,10 @@ async fn send(
     token: Option<&str>,
     body: &FeedbackRequest,
 ) -> reqwest::Response {
-    let mut req = client.post(format!("{base}/api/feedback")).json(body);
+    let mut req = client
+        .post(format!("{base}/api/feedback"))
+        .header("Accept-Language", "en")
+        .json(body);
     if let Some(token) = token {
         req = req.bearer_auth(token);
     }
@@ -278,7 +281,7 @@ async fn feedback_is_rate_limited_per_ip() {
     assert!(body["message"]
         .as_str()
         .unwrap_or("")
-        .contains("Слишком много попыток"));
+        .contains("Too many attempts"));
 
     handle.abort();
 }

@@ -1,7 +1,8 @@
 //! HTTP API + WebSocket endpoint.
 
 use crate::apns::PushKind;
-use crate::auth::{AttemptKind, client_ip, human_retry, valid_account_username, validate_password};
+pub(crate) mod language;
+use crate::auth::{client_ip, human_retry, valid_account_username, validate_password, AttemptKind};
 use crate::call::CallError;
 use crate::db::{DbError, DbResult, FederationPeer, MediaUploadRow};
 use crate::fed_calls::RemoteDevice;
@@ -17,11 +18,11 @@ use crate::federation::{
 };
 use crate::relay::{AcceptMedia, AcceptPreview, ByteRange, RetentionMode};
 use crate::security;
-use crate::{AppState, ServerConfig, policies, setup};
+use crate::{policies, setup, AppState, ServerConfig};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, OriginalUri, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -30,37 +31,36 @@ use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use messeger_media_sfu::sfu::{Admission, SdpKind, SfuCommand, SfuHandle};
 use messeger_shared::{
-    AddMemberRequest, AdminRecoveryCodeResponse, AdminUserDto, ApiErrorBody, AvatarUploadResponse,
-    BackupCodesResponse, BindIdentityRequest, BlockedUserDto, CallKind, CallParticipantDto,
-    CallParticipantState, CallSignal, ChangePasswordRequest, ChannelViewCount, ChannelViewsRequest,
-    ChannelViewsResponse, ChatDto, ChatKind, ChatMemberDevice, ChatMemberKey, ChatMemberRole,
-    ClearChatHistoryRequest, ClientEvent, CreateChatRequest, CreateGroupChatRequest,
-    CreateInviteRequest, CreateInvitesRequest, DM_PRIVACY_CONTACTS_ONLY, DM_PRIVACY_TRUSTED_NODES,
-    DataDirDiskStats, DeclineRequest, DeliveredResponse, DirectoryEntry, DirectorySearchResult,
-    DirectoryStatus, E2eEnvelope, EditMessageRequest, EditOfficialNewsRequest,
-    FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT,
-    FederatedUserInfo, FederatedUserKeys, FeedbackCreated, FeedbackReportDto, FeedbackRequest,
-    FeedbackStatusRequest, GroupCallInfo, GroupFederationStatus, GroupInviteDto, GroupInviteInfo,
-    GroupInviteStatus, IceConfigResponse, IceServerConfig, IdentityBackupDto,
-    IdentityBackupRequest, IdentityStatus, InviteCodeInfo, InviteValidation, LoginChallenge,
-    LoginRequest, LoginResponse, LoginTwoFactorRequest, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS,
+    now_ms, AddMemberRequest, AdminRecoveryCodeResponse, AdminUserDto, ApiErrorBody,
+    AvatarUploadResponse, BackupCodesResponse, BindIdentityRequest, BlockedUserDto, CallKind,
+    CallParticipantDto, CallParticipantState, CallSignal, ChangePasswordRequest, ChannelViewCount,
+    ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatKind, ChatMemberDevice, ChatMemberKey,
+    ChatMemberRole, ClearChatHistoryRequest, ClientEvent, CreateChatRequest,
+    CreateGroupChatRequest, CreateInviteRequest, CreateInvitesRequest, DataDirDiskStats,
+    DeclineRequest, DeliveredResponse, DirectoryEntry, DirectorySearchResult, DirectoryStatus,
+    E2eEnvelope, EditMessageRequest, EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys,
+    FeedbackCreated, FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
+    GroupFederationStatus, GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse,
+    IceServerConfig, IdentityBackupDto, IdentityBackupRequest, IdentityStatus, InviteCodeInfo,
+    InviteValidation, LoginChallenge, LoginRequest, LoginResponse, LoginTwoFactorRequest,
     MediaInfo, MediaKind, MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus,
     MessageDeletionDto, MessageDto, MessageKind, MigrateInRequest, MigrateInResponse,
     MigrateOutRequest, MigrateOutResponse, MigrationCert, MigrationNodeStatus, NodeCapabilities,
     NodeInfoResponse, NodeSettings, OfficialNewsRequest, OfficialNewsResponse,
     PasswordConfirmRequest, PinMessageRequest, PowParamsResponse, PowStamp, PresenceStatus,
     PreviewUploadResponse, PrivacySettings, ProbeMigrationNodeRequest, PublishDeviceKeyRequest,
-    PushTokenRequest, QUICK_REACTIONS, REQUEST_STATE_INCOMING, REQUEST_STATE_NONE,
-    REQUEST_STATE_OUTGOING, RebindDeviceRequest, RecoverWithAdminCodeRequest,
-    RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
-    Registration, ReleaseInfo, ResolveUserRequest, SERVER_VERSION, SecurityStatus,
-    SendReactionRequest, SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo,
-    SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest, StoragePruneResult, StorageStats,
-    SyncBundleDto, SyncBundleRequest, TURN_TTL_SECS, TotpEnableRequest, TotpEnableResponse,
-    TotpSetupResponse, TransportInfo, UpdateChannelSettingsRequest, UpdateChatRequest,
-    UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest, UserDto,
-    UserSearchResult, VapidPublicKeyResponse, WebPushSubscribeRequest, WebPushSubscribeResponse,
-    now_ms,
+    PushTokenRequest, RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest,
+    RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult, Registration, ReleaseInfo,
+    ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
+    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
+    StoragePruneResult, StorageStats, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
+    TotpEnableResponse, TotpSetupResponse, TransportInfo, UpdateChannelSettingsRequest,
+    UpdateChatRequest, UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest,
+    UserDto, UserSearchResult, VapidPublicKeyResponse, WebPushSubscribeRequest,
+    WebPushSubscribeResponse, DM_PRIVACY_CONTACTS_ONLY, DM_PRIVACY_TRUSTED_NODES,
+    FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES,
+    MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS, REQUEST_STATE_INCOMING, REQUEST_STATE_NONE,
+    REQUEST_STATE_OUTGOING, SERVER_VERSION, TURN_TTL_SECS,
 };
 use serde::Deserialize;
 use sha1::Sha1;
@@ -403,8 +403,13 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
         && path != "/download"
         && path != "/apps"
         && !path.starts_with("/invite/");
-    let mut response = next.run(req).await;
+    let ru = language::preference(req.headers())
+        .map_or_else(setup::language_is_russian, |lang| lang == "ru");
+    let mut response = language::RUSSIAN.scope(ru, next.run(req)).await;
     let headers = response.headers_mut();
+    if is_invite_page || path == "/" || path.starts_with("/api/") {
+        headers.append(header::VARY, HeaderValue::from_static("Accept-Language"));
+    }
     // JSON is UTF-8 by definition, but Windows PowerShell 5.1 and some proxies
     // fall back to CP1252/Latin-1 unless the charset is explicit (Cyrillic node
     // names then arrive as mojibake).
@@ -502,19 +507,7 @@ pub struct ApiError {
 
 impl ApiError {
     pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        let message = message.into();
-        let message = if crate::setup::language_is_russian()
-            || !message
-                .chars()
-                .any(|ch| ('\u{0400}'..='\u{04ff}').contains(&ch))
-        {
-            message
-        } else {
-            // API error codes are the stable machine-readable contract. Keep
-            // the response shape and code intact while avoiding Russian-only
-            // prose for clients that default to English.
-            format!("Request failed ({code}).")
-        };
+        let message = language::message(code, message.into());
         Self {
             status,
             code,
@@ -548,7 +541,11 @@ impl ApiError {
         let mut err = Self::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
-            format!("Слишком много попыток. Повторите через {wait}"),
+            if language::russian() {
+                format!("Слишком много попыток. Повторите через {wait}")
+            } else {
+                format!("Too many attempts. Try again in {} s", retry_after.max(1))
+            },
         );
         err.retry_after = Some(retry_after.max(1));
         err
@@ -7871,9 +7868,14 @@ async fn set_push_token(
     if device_id.trim().is_empty() {
         return Err(ApiError::internal("session has no device id"));
     }
-    state
-        .db
-        .set_push_token(&device_id, &me.id, &platform, token, req.sandbox)?;
+    state.db.set_push_token_with_language(
+        &device_id,
+        &me.id,
+        &platform,
+        token,
+        req.sandbox,
+        language::preference(&headers),
+    )?;
     info!(
         "[push] registered user={} device={} platform={} sandbox={}",
         me.username, device_id, platform, req.sandbox
@@ -9130,16 +9132,24 @@ fn web_not_found() -> Response {
 
 /// Minimal, self-contained landing page for a server without a configured PWA.
 fn node_landing_page(node_name: &str) -> Response {
+    use language::label;
+    let lang = label("ru", "en");
+    let title = label("Узел Связь работает", "Svyaz node is running");
+    let name = label("Имя узла", "Node name");
+    let version_label = label("Версия", "Version");
+    let instruction = label("Чтобы войти и начать переписку, откройте приложение «Связь» на Android или ПК и укажите адрес из строки браузера. На телефоне можно отсканировать QR-код из настроек приложения на ПК.", "Open Svyaz on Android or desktop and enter the address from your browser. On your phone you can also scan the QR code in desktop settings.");
+    let security = label("Локальный HTTP не обеспечивает защищённое соединение для веб-чата. Чтобы открыть чат в браузере, подключитесь по HTTPS через узел-мост.", "Local HTTP does not provide a secure connection for web chat. To chat in a browser, connect over HTTPS through a bridge node.");
+    let download = label("Скачать приложение «Связь»", "Download Svyaz");
     let node_name = html_escape(node_name);
     let version = env!("CARGO_PKG_VERSION");
     let html = format!(
         r#"<!doctype html>
-<html lang="ru">
+<html lang="{lang}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Узел Связь работает</title>
+  <title>{title}</title>
   <style>
     :root {{ color-scheme: light dark; font-family: system-ui, sans-serif; }}
     body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f3f5f8; color: #17202b; }}
@@ -9152,11 +9162,11 @@ fn node_landing_page(node_name: &str) -> Response {
   </style>
 </head>
 <body><main>
-  <h1>Узел Связь работает</h1>
-  <p>Имя узла: <strong>{node_name}</strong><br><span class="muted">Версия {version}</span></p>
-  <p>Чтобы войти и начать переписку, откройте приложение «Связь» на Android или ПК и укажите адрес из строки браузера. На телефоне можно отсканировать QR-код из настроек приложения на ПК.</p>
-  <p>Локальный HTTP не обеспечивает защищённое соединение для веб-чата. Чтобы открыть чат в браузере, подключитесь по HTTPS через узел-мост.</p>
-  <p><a href="https://github.com/Thes0ff/svyaz-node/releases/latest">Скачать приложение «Связь»</a></p>
+  <h1>{title}</h1>
+  <p>{name}: <strong>{node_name}</strong><br><span class="muted">{version_label} {version}</span></p>
+  <p>{instruction}</p>
+  <p>{security}</p>
+  <p><a href="https://github.com/Thes0ff/svyaz-node/releases/latest">{download}</a></p>
 </main></body>
 </html>"#
     );
@@ -9303,7 +9313,10 @@ async fn invite_page(
                 (header::RETRY_AFTER, "60"),
                 (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
             ],
-            "Слишком много запросов. Повторите через минуту.",
+            language::label(
+                "Слишком много запросов. Повторите через минуту.",
+                "Too many requests. Try again in a minute.",
+            ),
         )
             .into_response();
     }
@@ -9315,6 +9328,14 @@ async fn invite_page(
         messeger_shared::DEEP_LINK_SCHEME
     ));
     let valid = problem.is_none();
+    use language::label;
+    let lang = label("ru", "en");
+    let brand = label("Связь", "Svyaz");
+    let copy_label = label("Скопировать ссылку-приглашение", "Copy invitation link");
+    let copied = label("Скопировано", "Copied");
+    let open = label("Открыть в приложении", "Open in app");
+    let download_label = label("Скачать приложение", "Download app");
+    let flight_label = label("Открыть в TestFlight", "Open in TestFlight");
 
     let download = if valid {
         load_manifest(&state)
@@ -9324,7 +9345,7 @@ async fn invite_page(
             .max_by_key(|release| release.uploaded_at)
             .map(|release| {
                 format!(
-                    "<a class=\"btn ghost\" href=\"/api/releases/download/{}\">Скачать приложение</a>",
+                    "<a class=\"btn ghost\" href=\"/api/releases/download/{}\">{download_label}</a>",
                     html_escape(&release.filename)
                 )
             })
@@ -9344,7 +9365,7 @@ async fn invite_page(
             .max()
             .map(|url| {
                 format!(
-                    "<a class=\"btn ghost\" href=\"{}\">Открыть в TestFlight</a>",
+                    "<a class=\"btn ghost\" href=\"{}\">{flight_label}</a>",
                     html_escape(&url)
                 )
             })
@@ -9356,37 +9377,42 @@ async fn invite_page(
     // A browser build can be used without installing anything: the button
     // carries the invite code into the PWA, which asks for it after login.
     let web_app = if valid && state.config.web_dir.is_some() {
-        format!(
-            "<a class=\"btn\" href=\"/?invite={code}\">Открыть «Связь» на iPhone (веб-приложение)</a>\
-             <p class=\"hint\">На iPhone откройте ссылку в Safari и добавьте «Связь» на экран «Домой» — приложение будет работать как обычное.</p>"
-        )
+        let ios = label(
+            "Открыть «Связь» на iPhone (веб-приложение)",
+            "Open Svyaz on iPhone (web app)",
+        );
+        let hint = label("На iPhone откройте ссылку в Safari и добавьте «Связь» на экран «Домой» — приложение будет работать как обычное.", "On iPhone, open the link in Safari and add Svyaz to your Home Screen.");
+        format!("<a class=\"btn\" href=\"/?invite={code}\">{ios}</a><p class=\"hint\">{hint}</p>")
     } else {
         String::new()
     };
 
     let (headline, hint, actions) = if valid {
         (
-            "Вас пригласили в Связь".to_string(),
-            "Надёжный мессенджер без рекламы. Откройте приглашение в приложении или скопируйте ссылку.".to_string(),
+            label("Вас пригласили в Связь", "You’re invited to Svyaz").to_string(),
+            label("Надёжный мессенджер без рекламы. Откройте приглашение в приложении или скопируйте ссылку.", "Reliable ad-free messaging. Open the invitation in the app or copy the link.").to_string(),
             format!(
-                "<a class=\"btn\" href=\"{deep_link}\">Открыть в приложении</a>\
-                 <button class=\"btn ghost\" id=\"copy\" data-copy=\"{invite_url}\">Скопировать ссылку-приглашение</button>\
+                "<a class=\"btn\" href=\"{deep_link}\">{open}</a>\
+                 <button class=\"btn ghost\" id=\"copy\" data-copy=\"{invite_url}\">{copy_label}</button>\
                  {download}\n                 {testflight}\n                 {web_app}"
             ),
         )
     } else {
         (
-            "Приглашение недействительно".to_string(),
-            problem.unwrap_or_else(|| "Ссылка больше не работает".into()),
+            label("Приглашение недействительно", "Invalid invitation").to_string(),
+            language::message(
+                "gone",
+                problem.unwrap_or_else(|| "Ссылка больше не работает".into()),
+            ),
             String::new(),
         )
     };
 
     let html = format!(
         r#"<!doctype html>
-<html lang="ru"><head><meta charset="utf-8">
+<html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Связь</title>
+<title>{brand}</title>
 <style>
   :root {{ color-scheme: dark; }}
   * {{ box-sizing: border-box; }}
@@ -9415,7 +9441,7 @@ async fn invite_page(
 <script>
   const copy = document.getElementById('copy');
   if (copy) copy.addEventListener('click', async () => {{
-    try {{ await navigator.clipboard.writeText(copy.dataset.copy); copy.textContent = 'Скопировано'; }}
+    try {{ await navigator.clipboard.writeText(copy.dataset.copy); copy.textContent = '{copied}'; }}
     catch (e) {{ copy.textContent = copy.dataset.copy; }}
   }});
 </script>
@@ -9458,7 +9484,7 @@ async fn download_page(
     headers: HeaderMap,
     Query(query): Query<DownloadQuery>,
 ) -> Response {
-    use crate::download_page::{Platform, render_download_page};
+    use crate::download_page::{render_download_page, Platform};
     let detected = query
         .p
         .as_deref()

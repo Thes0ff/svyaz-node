@@ -21,15 +21,17 @@ use messeger_shared::{SERVER_VERSION, SETUP_DEEP_LINK_PREFIX};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{Db, DbResult};
-use crate::node::{NodeIdentity, render_qr_terminal};
-use crate::{ServerConfig, security};
+use crate::node::{render_qr_terminal, NodeIdentity};
+use crate::{security, ServerConfig};
 
 /// Server-side language selection. Unknown or absent values safely fall back to
 /// English; Russian is opt-in for operator-facing setup output and push alerts.
 pub fn language_is_russian() -> bool {
     std::env::var("SVYAZ_LANG")
+        .or_else(|_| std::env::var("LC_ALL"))
+        .or_else(|_| std::env::var("LANG"))
         .ok()
-        .is_some_and(|language| language.eq_ignore_ascii_case("ru"))
+        .is_some_and(|language| language.to_ascii_lowercase().starts_with("ru"))
 }
 
 /// Lifetime of the bootstrap link.
@@ -328,7 +330,11 @@ fn url_host(raw: &str) -> Option<&str> {
         Some(rest) => rest.split(']').next().unwrap_or(rest),
         None => authority.split(':').next().unwrap_or(authority),
     };
-    if host.is_empty() { None } else { Some(host) }
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
 }
 
 /// Print the first-run banner: node identity, setup link and the QR code.
@@ -427,7 +433,11 @@ pub fn already_setup_message() -> &'static str {
 /// Terminal block for a node that needs setup but whose token could not be
 /// persisted (e.g. a read-only data dir).
 pub fn token_error_message(error: &dyn std::fmt::Display) -> String {
-    format!("Не удалось подготовить ссылку настройки: {error}")
+    if language_is_russian() {
+        format!("Не удалось подготовить ссылку настройки: {error}")
+    } else {
+        format!("Could not prepare setup link: {error}")
+    }
 }
 
 #[cfg(test)]
@@ -481,7 +491,12 @@ mod tests {
         };
         let base = resolve_base_url(&local);
         assert_eq!(base, "http://127.0.0.1:8443");
-        assert_eq!(banner_hint(&local, &base), Some(AUTO_ADDRESS_HINT));
+        let hint = if language_is_russian() {
+            AUTO_ADDRESS_HINT
+        } else {
+            AUTO_ADDRESS_HINT_EN
+        };
+        assert_eq!(banner_hint(&local, &base), Some(hint));
 
         // A Docker bridge address is private as well: the published port alone
         // does not make the container-side IP reachable from outside.
@@ -491,7 +506,7 @@ mod tests {
         };
         let base = resolve_base_url(&container);
         assert_eq!(base, "http://172.17.0.2:8443");
-        assert_eq!(banner_hint(&container, &base), Some(AUTO_ADDRESS_HINT));
+        assert_eq!(banner_hint(&container, &base), Some(hint));
 
         // An explicit public URL (`SVYAZ_PUBLIC_URL`) is trusted and removes the
         // hint; the link is built from it.
@@ -542,10 +557,9 @@ mod tests {
         assert!(db.claim_setup("", "admin", None, "hash", None, 2).is_err());
         db.claim_setup(&hash, "admin", None, "hash", None, 2)
             .unwrap();
-        assert!(
-            db.claim_setup(&hash, "other", None, "hash", None, 3)
-                .is_err()
-        );
+        assert!(db
+            .claim_setup(&hash, "other", None, "hash", None, 3)
+            .is_err());
         assert!(issue_token(&db, 4).unwrap().is_none());
     }
 

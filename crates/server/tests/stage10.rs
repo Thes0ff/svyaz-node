@@ -77,6 +77,7 @@ async fn login_raw(
 ) -> reqwest::Response {
     let mut req = client
         .post(format!("{base}/api/auth/login"))
+        .header("Accept-Language", "ru")
         .json(&LoginRequest {
             identity_pubkey: None,
             identity_bind_timestamp: None,
@@ -177,6 +178,7 @@ async fn submit_code(
 ) -> reqwest::Response {
     client
         .post(format!("{base}/api/auth/login/2fa"))
+        .header("Accept-Language", "ru")
         .json(&serde_json::json!({ "challenge_token": challenge, "code": code }))
         .send()
         .await
@@ -945,6 +947,7 @@ async fn ios_testflight_release_is_registered_without_a_binary() {
         .expect("invite json");
     let page = client
         .get(format!("{base}/invite/{}", invite.code))
+        .header("Accept-Language", "ru")
         .send()
         .await
         .expect("invite page");

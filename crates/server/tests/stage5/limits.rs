@@ -91,6 +91,7 @@ async fn storage_limits_round_trip_and_reject_invalid_fields() {
     ] {
         let response = client
             .patch(format!("{base}/api/admin/{route}"))
+            .header("Accept-Language", "ru")
             .bearer_auth(&token)
             .json(&patch)
             .send()

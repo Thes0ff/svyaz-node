@@ -55,7 +55,12 @@ fn latest<'a>(releases: &'a [ReleaseInfo], platform: &str) -> Option<&'a Release
         .max_by_key(|release| release.uploaded_at)
 }
 
+use crate::api::language::{label, russian};
+
 fn format_size(bytes: u64) -> String {
+    if !russian() {
+        return format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0));
+    }
     format!("{:.1} МБ", bytes as f64 / (1024.0 * 1024.0)).replace('.', ",")
 }
 
@@ -89,6 +94,9 @@ pub fn format_date(uploaded_at_ms: i64) -> String {
         "декабря",
     ];
     let (year, month, day) = civil_from_days(uploaded_at_ms.div_euclid(86_400_000));
+    if !russian() {
+        return format!("{year:04}-{month:02}-{day:02}");
+    }
     format!("{day} {} {year}", MONTHS[(month - 1) as usize])
 }
 
@@ -158,15 +166,18 @@ const STEP_ADD: &str = r##"<svg class="i" viewBox="0 0 24 24" fill="none" stroke
 const STEP_BELL: &str = r##"<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 21h4"/></svg>"##;
 
 fn release_block(release: Option<&ReleaseInfo>, label: &str, memo: &str) -> String {
+    use crate::api::language::label as local;
     let Some(release) = release else {
+        let missing = local("Релиз ещё не опубликован.", "No release published yet.");
+        let soon = local("Скоро будет доступно", "Coming soon");
         return format!(
-            "<p class=\"meta\">Релиз ещё не опубликован.</p>\
-             <span class=\"btn disabled\" role=\"status\">Скоро будет доступно</span>\
+            "<p class=\"meta\">{missing}</p>\
+             <span class=\"btn disabled\" role=\"status\">{soon}</span>\
              <p class=\"hint\">{}</p>",
             esc(memo)
         );
     };
-    let mut meta = format!("Версия {}", esc(&release.version));
+    let mut meta = format!("{} {}", local("Версия", "Version"), esc(&release.version));
     if release.size > 0 {
         meta.push_str(&format!(" · {}", format_size(release.size)));
     }
@@ -191,15 +202,54 @@ fn release_block(release: Option<&ReleaseInfo>, label: &str, memo: &str) -> Stri
 }
 
 fn card(id: &str, icon: &str, title: &str, primary: bool, order: usize, body: &str) -> String {
+    let badge = label("Для вашего устройства", "For your device");
     format!(
         "<section class=\"card{primary}\" id=\"{id}\" style=\"order:{order}\">\
-         <div class=\"card-head\">{icon}<h2>{title}</h2><span class=\"badge\">Для вашего устройства</span></div>\
+         <div class=\"card-head\">{icon}<h2>{title}</h2><span class=\"badge\">{badge}</span></div>\
          {body}</section>",
         primary = if primary { " primary" } else { "" },
     )
 }
 
 fn ios_body(base: &str, testflight: Option<&str>) -> String {
+    if !russian() {
+        let mut html = String::from("<p class=\"meta\">Install directly from Safari without the App Store.</p><a class=\"btn\" href=\"/\">Open Svyaz in Safari</a><ol class=\"steps\">");
+        for (index, (icon, step)) in [
+            (
+                STEP_SAFARI,
+                format!("Open <b>{base}</b> in Safari, outside any other app’s built-in browser."),
+            ),
+            (
+                STEP_SHARE,
+                "Tap Share (the square with an arrow pointing up).".to_owned(),
+            ),
+            (
+                STEP_ADD,
+                "Choose Add to Home Screen and tap Add.".to_owned(),
+            ),
+            (
+                STEP_BELL,
+                "Open Svyaz from your Home Screen and allow notifications for messages and calls."
+                    .to_owned(),
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            html.push_str(&format!(
+                "<li><span class=\"n\">{}</span>{icon}<p>{step}</p></li>",
+                index + 1
+            ));
+        }
+        html.push_str("</ol>");
+        if let Some(url) = testflight {
+            html.push_str(&format!(
+                "<p class=\"hint\"><a href=\"{}\" rel=\"noopener\">Open in TestFlight</a></p>",
+                esc(url)
+            ));
+        }
+        return html;
+    }
     let mut out = String::from(
         "<p class=\"meta\">Работает как обычное приложение — без App Store, прямо из Safari.</p>\
          <a class=\"btn\" href=\"/\">Открыть «Связь» в Safari</a>\
@@ -272,8 +322,8 @@ pub fn render_download_page(
             position(Platform::Android),
             &release_block(
                 android,
-                "Скачать для Android (APK)",
-                "Разрешите установку из браузера. На Android 14+ после входа включите в Настройки → Уведомления пункт «Звонки на весь экран», чтобы входящие звонки открывались поверх блокировки.",
+                label("Скачать для Android (APK)", "Download for Android (APK)"),
+                label("Разрешите установку из браузера. На Android 14+ после входа включите в Настройки → Уведомления пункт «Звонки на весь экран», чтобы входящие звонки открывались поверх блокировки.", "Allow installation from your browser. On Android 14+, enable full-screen calls under Settings → Notifications to show calls on the lock screen."),
             ),
         ),
         card(
@@ -284,14 +334,14 @@ pub fn render_download_page(
             position(Platform::Windows),
             &release_block(
                 windows,
-                "Скачать для Windows (EXE)",
-                "Если Windows SmartScreen покажет предупреждение, нажмите «Подробнее» → «Выполнить в любом случае».",
+                label("Скачать для Windows (EXE)", "Download for Windows (EXE)"),
+                label("Если Windows SmartScreen покажет предупреждение, нажмите «Подробнее» → «Выполнить в любом случае».", "If Windows SmartScreen displays a warning, verify the installer before choosing More info → Run anyway."),
             ),
         ),
         card(
             "ios",
             ICON_IPHONE,
-            "iPhone и iPad",
+            label("iPhone и iPad", "iPhone and iPad"),
             detected == Platform::Ios,
             position(Platform::Ios),
             &ios_body(&base, ios.and_then(|r| r.testflight_url.as_deref())),
@@ -311,25 +361,39 @@ pub fn render_download_page(
         }
     }
     if sums.is_empty() {
-        sums.push_str("<p class=\"sha\">Контрольные суммы появятся вместе с первым релизом.</p>");
+        sums.push_str(label(
+            "<p class=\"sha\">Контрольные суммы появятся вместе с первым релизом.</p>",
+            "<p class=\"sha\">Checksums will appear with the first release.</p>",
+        ));
     }
 
-    let title = "Скачать «Связь» — мессенджер для Android, Windows и iPhone";
+    let lang = label("ru", "en");
+    let brand = label("Связь", "Svyaz");
+    let lead = label("Мессенджер со сквозным шифрованием. Выберите своё устройство и установите приложение за минуту.", "End-to-end encrypted messaging. Choose your device to install the app.");
+    let web = label("Открыть веб-версию в браузере", "Open web app in browser");
+    let checksums = label("Контрольные суммы SHA-256", "SHA-256 checksums");
+    let support_title = label(SUPPORT_TITLE, "Our Boosty");
+    let support_text = label(SUPPORT_TEXT, "Svyaz is independent. Voluntary contributions fund servers, calls and development. The messenger contains no ads or paid subscriptions.");
+    let support_cta = label(SUPPORT_CTA, "Visit Boosty");
+    let title = label(
+        "Скачать «Связь» — мессенджер для Android, Windows и iPhone",
+        "Download Svyaz for Android, Windows and iPhone",
+    );
     let description =
-        "Защищённый мессенджер «Связь»: сообщения и звонки со сквозным шифрованием. Установите приложение для Android, Windows или iPhone.";
+        label("Защищённый мессенджер «Связь»: сообщения и звонки со сквозным шифрованием. Установите приложение для Android, Windows или iPhone.", "Secure messaging and calls with Svyaz for Android, Windows and iPhone.");
     let detected_attr = match detected {
         Platform::Other => "other",
         _ => "known",
     };
 
     format!(
-        "<!doctype html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\">\n\
+        "<!doctype html>\n<html lang=\"{lang}\"><head><meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
 <title>{title}</title>\n\
 <meta name=\"description\" content=\"{description}\">\n\
 <meta name=\"theme-color\" content=\"#2F66E6\">\n\
 <meta property=\"og:type\" content=\"website\">\n\
-<meta property=\"og:site_name\" content=\"Связь\">\n\
+<meta property=\"og:site_name\" content=\"{brand}\">\n\
 <meta property=\"og:title\" content=\"{title}\">\n\
 <meta property=\"og:description\" content=\"{description}\">\n\
 <meta property=\"og:url\" content=\"{base}/download\">\n\
@@ -341,15 +405,15 @@ pub fn render_download_page(
 <link rel=\"apple-touch-icon\" href=\"/icons/apple-touch-icon.png?v={version}\">\n\
 <style>{CSS}</style></head>\n\
 <body><main data-detected=\"{detected_attr}\">\n\
-<header>{LOGO}<h1>Связь</h1><p class=\"lead\">Мессенджер со сквозным шифрованием. Выберите своё устройство и установите приложение за минуту.</p></header>\n\
+<header>{LOGO}<h1>{brand}</h1><p class=\"lead\">{lead}</p></header>\n\
 <div class=\"cards\" id=\"cards\">{cards}</div>\n\
-<footer><a class=\"btn ghost\" href=\"/\">Открыть веб-версию в браузере</a>\n\
-<section class=\"support\" aria-label=\"{SUPPORT_TITLE}\">\n\
-<div class=\"support-head\">{ICON_HEART}<h2>{SUPPORT_TITLE}</h2></div>\n\
-<p>{SUPPORT_TEXT}</p>\n\
-<a class=\"btn\" href=\"{BOOSTY_URL}\" target=\"_blank\" rel=\"noopener noreferrer\">{SUPPORT_CTA}</a>\n\
+<footer><a class=\"btn ghost\" href=\"/\">{web}</a>\n\
+<section class=\"support\" aria-label=\"{support_title}\">\n\
+<div class=\"support-head\">{ICON_HEART}<h2>{support_title}</h2></div>\n\
+<p>{support_text}</p>\n\
+<a class=\"btn\" href=\"{BOOSTY_URL}\" target=\"_blank\" rel=\"noopener noreferrer\">{support_cta}</a>\n\
 </section>\n\
-<details><summary>Контрольные суммы SHA-256</summary>{sums}</details></footer>\n\
+<details><summary>{checksums}</summary>{sums}</details></footer>\n\
 </main>\n\
 <script>\n\
 (function(){{var m=document.querySelector('main');if(m.dataset.detected!=='other')return;\n\
@@ -398,9 +462,15 @@ mod tests {
 
     #[test]
     fn formats_dates_and_sizes() {
-        assert_eq!(format_date(0), "1 января 1970");
-        assert_eq!(format_date(1_796_688_000_000), "8 декабря 2026");
-        assert_eq!(format_size(5 * 1024 * 1024 + 524_288), "5,5 МБ");
+        crate::api::language::RUSSIAN.sync_scope(true, || {
+            assert_eq!(format_date(0), "1 января 1970");
+            assert_eq!(format_date(1_796_688_000_000), "8 декабря 2026");
+            assert_eq!(format_size(5 * 1024 * 1024 + 524_288), "5,5 МБ");
+        });
+        crate::api::language::RUSSIAN.sync_scope(false, || {
+            assert_eq!(format_date(0), "1970-01-01");
+            assert_eq!(format_size(1_048_576), "1.0 MB");
+        });
     }
 
     #[test]
@@ -409,7 +479,9 @@ mod tests {
             release("android", "0.1.3", 10),
             release("android", "0.1.4", 20),
         ];
-        let html = render_download_page(&releases, Platform::Android, "https://x.test/", "0.1.4");
+        let html = crate::api::language::RUSSIAN.sync_scope(true, || {
+            render_download_page(&releases, Platform::Android, "https://x.test/", "0.1.4")
+        });
         assert!(html.contains("svyaz-0.1.4.bin"));
         assert!(!html.contains("svyaz-0.1.3.bin"));
         assert!(html.contains("Первая &lt;версия&gt;"));

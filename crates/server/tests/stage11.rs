@@ -613,6 +613,7 @@ async fn pwa_static_files_are_served_without_shadowing_the_relay() {
 
     let resp = client
         .get(format!("{base}/invite/{}", invite.code))
+        .header("Accept-Language", "ru")
         .send()
         .await
         .expect("invite page");
@@ -668,6 +669,7 @@ async fn web_push_is_off_when_no_web_dir_is_configured() {
         .expect("invite json");
     let html = client
         .get(format!("{base}/invite/{}", invite.code))
+        .header("Accept-Language", "ru")
         .send()
         .await
         .expect("invite page")

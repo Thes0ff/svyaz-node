@@ -55,6 +55,7 @@ pub(crate) fn validate_e2e_envelope(env: &E2eEnvelope) -> Result<(), &'static st
 /// One opaque push token registered by an installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushToken {
+    pub language: Option<String>,
     pub device_id: String,
     pub platform: String,
     pub token: String,
@@ -649,6 +650,7 @@ impl Db {
              CREATE INDEX IF NOT EXISTS idx_device_push_tokens_user
                  ON device_push_tokens(user_id);",
         )?;
+        ensure_column(&conn, "device_push_tokens", "language", "TEXT")?;
         // Stage 11: browser (Service Worker) push subscriptions. One row per
         // browser endpoint; the unique index lets a re-subscribe of the same
         // installation update its keys instead of piling up duplicates.
@@ -4855,16 +4857,29 @@ impl Db {
         token: &str,
         sandbox: bool,
     ) -> DbResult<()> {
+        self.set_push_token_with_language(device_id, user_id, platform, token, sandbox, None)
+    }
+
+    pub fn set_push_token_with_language(
+        &self,
+        device_id: &str,
+        user_id: &str,
+        platform: &str,
+        token: &str,
+        sandbox: bool,
+        language: Option<&str>,
+    ) -> DbResult<()> {
         let conn = self.conn();
         conn.execute(
             "INSERT INTO device_push_tokens
-                (device_id, user_id, platform, token, sandbox, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                (device_id, user_id, platform, token, sandbox, updated_at, language)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(device_id) DO UPDATE SET
                 user_id = excluded.user_id,
                 platform = excluded.platform,
                 token = excluded.token,
                 sandbox = excluded.sandbox,
+                language = excluded.language,
                 updated_at = excluded.updated_at",
             params![
                 device_id,
@@ -4872,7 +4887,8 @@ impl Db {
                 platform,
                 token,
                 sandbox as i64,
-                now_ms()
+                now_ms(),
+                language
             ],
         )?;
         Ok(())
@@ -4903,7 +4919,7 @@ impl Db {
     pub fn push_tokens_for_user(&self, user_id: &str) -> DbResult<Vec<PushToken>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT p.device_id, p.platform, p.token, p.sandbox, d.session_id
+            "SELECT p.device_id, p.platform, p.token, p.sandbox, d.session_id, p.language
              FROM device_push_tokens p
              LEFT JOIN user_devices d ON d.device_id = p.device_id
              WHERE p.user_id = ?1",
@@ -4911,6 +4927,7 @@ impl Db {
         let rows = stmt
             .query_map(params![user_id], |r| {
                 Ok(PushToken {
+                    language: r.get(5)?,
                     device_id: r.get(0)?,
                     platform: r.get(1)?,
                     token: r.get(2)?,

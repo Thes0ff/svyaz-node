@@ -13,9 +13,21 @@ async fn root_landing_page_is_public_safe_and_does_not_shadow_api_or_pwa() {
     let (addr, server) = spawn_test_server(config).await.expect("start test server");
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
+    let english = client
+        .get(&base)
+        .header("Accept-Language", "en-US")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(english.contains("Svyaz node is running"));
+    assert!(english.contains("Тестовый узел &lt;ПК&gt;"));
 
     let response = client
         .get(&base)
+        .header("Accept-Language", "ru")
         .bearer_auth("private-token-marker")
         .send()
         .await

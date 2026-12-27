@@ -234,7 +234,14 @@ async fn register_stores_argon2id_and_rejects_wrong_password() {
     .await;
     assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
     let body: messeger_shared::ApiErrorBody = bad.json().await.expect("error json");
-    assert_eq!(body.message, "Неверный логин или пароль");
+    assert_eq!(
+        body.message,
+        if messeger_server::setup::language_is_russian() {
+            "Неверный логин или пароль"
+        } else {
+            "Invalid username or password"
+        }
+    );
     let after: Option<String> = conn
         .query_row(
             "SELECT public_key FROM users WHERE username = 'alice'",

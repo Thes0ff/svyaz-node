@@ -93,10 +93,18 @@ impl BlindPushPayload {
         has_video: bool,
         attempt: u32,
     ) -> Self {
-        let title = if has_video {
-            "📞 Входящий видеозвонок"
+        // Legacy workers use this fallback. Current workers render the device language.
+        let ru = crate::setup::language_is_russian();
+        let title = match (ru, has_video) {
+            (true, true) => "📞 Входящий видеозвонок",
+            (true, false) => "📞 Входящий звонок",
+            (false, true) => "📞 Incoming video call",
+            (false, false) => "📞 Incoming call",
+        };
+        let body = if ru {
+            format!("От {caller_name} — нажмите, чтобы ответить")
         } else {
-            "📞 Входящий звонок"
+            format!("From {caller_name} — tap to answer")
         };
         Self {
             v: None,
@@ -108,7 +116,7 @@ impl BlindPushPayload {
             caller_name: Some(caller_name.to_string()),
             has_video: Some(has_video),
             title: Some(title.to_string()),
-            body: Some(format!("От {caller_name} — нажмите, чтобы ответить")),
+            body: Some(body),
             tag: Some(format!("call-{call_id}-{attempt}")),
         }
     }

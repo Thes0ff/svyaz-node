@@ -10,10 +10,10 @@
 //! svyaz-server --data-dir <PATH>     use another data directory
 //! ```
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use messeger_server::db::Db;
 use messeger_server::node::NodeIdentity;
-use messeger_server::{ServerConfig, setup};
+use messeger_server::{setup, ServerConfig};
 use messeger_shared::SERVER_VERSION;
 use std::path::PathBuf;
 
@@ -80,7 +80,8 @@ fn main() -> Result<()> {
         )?;
         anyhow::ensure!(
             config.data_dir.join("node_identity.key").is_file(),
-            "Нет ключа узла"
+            "{}",
+            local("Нет ключа узла", "Missing node key")
         );
         let node = NodeIdentity::load_or_create(&config.data_dir)?;
         let output = messeger_server::api::pairing::operate(&mut db, &node, &action, &value)?;
@@ -113,11 +114,14 @@ fn parse_args() -> Result<Option<Cli>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--lan-pair" | "--lan-pair-json" => {
-                let action = args.next().context("Укажите действие")?;
+                let action = args
+                    .next()
+                    .context(local("Укажите действие", "Specify an action"))?;
                 let value = if action == "list" {
                     String::new()
                 } else {
-                    args.next().context("Укажите URL или ID")?
+                    args.next()
+                        .context(local("Укажите URL или ID", "Specify a URL or ID"))?
                 };
                 cli.pair = Some((action, value, arg == "--lan-pair-json"));
             }
@@ -187,7 +191,10 @@ fn parse_args() -> Result<Option<Cli>> {
                         continue;
                     }
                 }
-                bail!("неизвестный аргумент `{other}` — см. `svyaz-server --help`");
+                bail!(
+                    "{} `{other}` — svyaz-server --help",
+                    local("неизвестный аргумент", "unknown argument")
+                );
             }
         }
     }
@@ -199,10 +206,54 @@ fn parse_port(raw: &str) -> Result<u16> {
         .parse::<u16>()
         .ok()
         .filter(|port| *port > 0)
-        .with_context(|| format!("некорректный порт `{raw}` (ожидается 1–65535)"))
+        .with_context(|| {
+            format!(
+                "{} `{raw}` (1–65535)",
+                local("некорректный порт", "invalid port")
+            )
+        })
+}
+
+fn local(ru: &'static str, en: &'static str) -> &'static str {
+    if setup::language_is_russian() {
+        ru
+    } else {
+        en
+    }
 }
 
 fn print_help() {
+    if !setup::language_is_russian() {
+        println!(
+            "svyaz-server {SERVER_VERSION} — Svyaz node
+
+Usage: svyaz-server [options]
+  --lan-pair create http://IP:PORT | list | approve ID | reject ID | revoke ID
+  --print-setup                 Print or regenerate the setup link and QR code
+  --data-dir <PATH>             Data directory (default ./svyaz-data)
+  --bind-host <ADDR>            Listen address (default 0.0.0.0)
+  --port <PORT>                 HTTP/API port (default 8088)
+  --bridge-upstream-url <URL>   Bridge HTTPS address
+  --setup-info-file <PATH>      Write first-run state as JSON
+  --setup-stdin                 Read 32 random bytes as hex from stdin
+  --version                     Print server version
+  --help                        Show help
+  perk-keygen --out PATH
+  perk-issue --key PATH --tier spark|beacon|architect [--subject USER_ID] [--days N] [--id ID]
+  release-keygen --out PATH
+  release-sign (--key-env NAME | --key PATH) --file PATH --out PATH
+  release-verify --file PATH --sig PATH
+  diagnose-ports                List local listeners (Linux) as JSON
+
+Environment: SVYAZ_LANG=en|ru, SVYAZ_DATA_DIR, SVYAZ_BIND, SVYAZ_BIND_ADDR, SVYAZ_PORT,
+  SVYAZ_PUBLIC_URL, SVYAZ_NODE_NAME, SVYAZ_REGISTRATION_MODE=invite_only|open,
+  SVYAZ_ANNOUNCEMENTS_ENABLED=0|1, SVYAZ_FEDERATION_MODE=off|allowlist|open,
+  SVYAZ_UPNP_ENABLED=0|1
+
+On first start the server creates a node key and prints a svyaz-node://setup?… link and QR code."
+        );
+        return;
+    }
     println!(
         "svyaz-server {SERVER_VERSION} — узел «Связь»\n\
          \n\
