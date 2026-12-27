@@ -3,6 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 source ./svyaz-update.sh
 test_language=$SVYAZ_LANGUAGE
+[[ $(main --lang en --help) == 'Usage: svyaz-update'* ]]
+[[ $(main --lang ru --help) == 'Использование: svyaz-update'* ]]
 SVYAZ_LANGUAGE=en
 [[ $(tr_msg 'Неизвестная версия сервера') == 'Unknown server version' ]]
 [[ $(tr_msg 'Случайная ошибка') == 'Untranslated updater message (check input and logs)' ]]

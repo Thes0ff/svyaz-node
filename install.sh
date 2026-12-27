@@ -45,7 +45,7 @@ SVYAZ_LANGUAGE="ru"
 select_language() {
   local requested="${1:-${SVYAZ_LANG:-}}"
   if [[ -z $requested ]]; then
-    case ${LC_ALL:-} in en*) requested=en;; *) case ${LANG:-} in en*) requested=en;; *) requested=ru;; esac;; esac
+    case ${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}} in [Rr][Uu]*) requested=ru;; *) requested=en;; esac
   fi
   case $requested in
     en|ru) SVYAZ_LANGUAGE=$requested ;;
@@ -1019,14 +1019,14 @@ cat >"${TMP_DIR}/svyaz-update.sh" <<'SVYAZ_FILE_0'
 # Manual: sudo svyaz-update. Nightly: svyaz-update --auto.
 set -euo pipefail
 
-SVYAZ_LANGUAGE=${SVYAZ_LANG:-${LC_ALL:-${LANG:-ru}}}
-[[ $SVYAZ_LANGUAGE == en* ]] && SVYAZ_LANGUAGE=en || SVYAZ_LANGUAGE=ru
+SVYAZ_LANGUAGE=${SVYAZ_LANG:-${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}}}
+[[ ${SVYAZ_LANGUAGE,,} == ru* ]] && SVYAZ_LANGUAGE=ru || SVYAZ_LANGUAGE=en
 contains_non_ascii() { printf '%s' "$1" | LC_ALL=C grep -q '[^ -~]'; }
 tr_msg() {
   [[ $SVYAZ_LANGUAGE == en ]] || { printf '%s' "$*"; return; }
   case $* in
     'Не удалось проверить звонки, обновление отменено') printf '%s' 'Could not check active calls; update cancelled';;
-    'Активных звонков: '*) printf 'Active calls: %s. Update postponed.' "${*#Активных звонков: }";;
+    'Активных звонков: '*) local count=${*#Активных звонков: }; printf 'Active calls: %s. Update postponed.' "${count%%.*}";;
     'Нет однозначной контрольной суммы '*) printf 'Missing unique checksum for %s' "${*#Нет однозначной контрольной суммы }";;
     'Некорректный SHA256: '*) printf 'Invalid SHA256: %s' "${*#Некорректный SHA256: }";;
     'Не удалось удалить '*) printf 'Could not remove %s' "${*#Не удалось удалить }";;
@@ -1039,7 +1039,7 @@ tr_msg() {
       seconds=${detail#* за }; seconds=${seconds% секунд}
       printf 'Node did not confirm version %s within %s seconds' "$version" "$seconds";;
     'Запустите sudo svyaz-update') printf '%s' 'Run sudo svyaz-update';;
-    'Использование: svyaz-update [--auto]') printf '%s' 'Usage: svyaz-update [--auto]';;
+    'Использование: svyaz-update [--auto] [--lang en|ru]') printf '%s' 'Usage: svyaz-update [--auto] [--lang en|ru]';;
     'Уже выполняется установка или обновление') printf '%s' 'An install or update is already running';;
     'Установите python3') printf '%s' 'Install python3';;
     'Автообновление отключено в server.env') printf '%s' 'Automatic updates are disabled in server.env';;
@@ -1182,10 +1182,20 @@ switch_release() {
 }
 
 main() {
-  [[ $EUID == 0 ]] || die "Запустите sudo svyaz-update"
+  local usage='Использование: svyaz-update [--auto] [--lang en|ru]' help=0
   auto=0
-  if [[ $# == 1 && $1 == --auto ]]; then auto=1
-  elif [[ $# != 0 ]]; then die "Использование: svyaz-update [--auto]"; fi
+  while (($#)); do
+    case $1 in
+      --auto) auto=1 ;;
+      --lang) [[ ${2:-} == en || ${2:-} == ru ]] || die "$usage"; SVYAZ_LANGUAGE=$2; shift ;;
+      --lang=en|--lang=ru) SVYAZ_LANGUAGE=${1#*=} ;;
+      --help|-h) help=1 ;;
+      *) die "$usage" ;;
+    esac
+    shift
+  done
+  if ((help)); then say "$usage"; return; fi
+  [[ $EUID == 0 ]] || die "Запустите sudo svyaz-update"
   exec 9>/run/svyaz-update.lock
   flock -n 9 || die "Уже выполняется установка или обновление"
   update_locked 9>&-
@@ -1317,6 +1327,7 @@ if [[ $("$BINARY" --help) == *diagnose-ports* ]]; then
   "$BINARY" diagnose-ports >"$TMP_DIR/diagnostics.json"
 fi
 SETUP_ENV=(
+  "SVYAZ_LANG=$SVYAZ_LANGUAGE"
   "SVYAZ_BIND=127.0.0.1"
   "SVYAZ_PORT=${HTTP_PORT}"
   "SVYAZ_DATA_DIR=${DATA_DIR}"

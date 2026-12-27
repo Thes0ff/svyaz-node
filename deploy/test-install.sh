@@ -16,9 +16,10 @@ source <(sed '/^# BEGIN INSTALL$/,$d' install.sh)
   select_language
   [[ $SVYAZ_LANGUAGE == ru ]]
 )
-[[ $(usage | head -n 1) == 'Использование: install.sh'* ]]
+select_language ru
+[[ $(usage) == 'Использование: install.sh'* ]]
 parse_options --lang en
-[[ $(usage | head -n 1) == 'Usage: install.sh'* ]]
+[[ $(usage) == 'Usage: install.sh'* ]]
 [[ $SVYAZ_LANGUAGE == en && $(tr_msg 'Проверка VPS') == 'Checking VPS' ]]
 [[ $(stage check 'Проверка VPS') == 'SVYAZ_STAGE=check:running:Checking VPS' ]]
 [[ $(tr_msg 'TCP 443 занят (caddy), конфигурация сохранена без изменений') == 'TCP port 443 is occupied by caddy; configuration was left unchanged' ]]
