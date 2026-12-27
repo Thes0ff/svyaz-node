@@ -41,13 +41,13 @@ use tokio::task::{JoinHandle, LocalSet};
 use tracing::{debug, info, warn};
 
 use crate::stun::{
-    build, error_attr, long_term_key, rest_credential, software_attr, try_encode_with_integrity,
-    verify_integrity, xor_address_attr, StunMessage, ALLOCATE_ERROR, ALLOCATE_REQUEST,
-    ALLOCATE_SUCCESS, ATTR_DATA, ATTR_LIFETIME, ATTR_NONCE, ATTR_REALM, ATTR_XOR_MAPPED_ADDRESS,
-    ATTR_XOR_PEER_ADDRESS, ATTR_XOR_RELAYED_ADDRESS, BINDING_REQUEST, BINDING_SUCCESS,
-    CHANNEL_BIND_ERROR, CHANNEL_BIND_REQUEST, CHANNEL_BIND_SUCCESS, CREATE_PERMISSION_ERROR,
-    CREATE_PERMISSION_REQUEST, CREATE_PERMISSION_SUCCESS, DATA_INDICATION, REFRESH_ERROR,
-    REFRESH_REQUEST, REFRESH_SUCCESS, SEND_INDICATION,
+    ALLOCATE_ERROR, ALLOCATE_REQUEST, ALLOCATE_SUCCESS, ATTR_DATA, ATTR_LIFETIME, ATTR_NONCE,
+    ATTR_REALM, ATTR_XOR_MAPPED_ADDRESS, ATTR_XOR_PEER_ADDRESS, ATTR_XOR_RELAYED_ADDRESS,
+    BINDING_REQUEST, BINDING_SUCCESS, CHANNEL_BIND_ERROR, CHANNEL_BIND_REQUEST,
+    CHANNEL_BIND_SUCCESS, CREATE_PERMISSION_ERROR, CREATE_PERMISSION_REQUEST,
+    CREATE_PERMISSION_SUCCESS, DATA_INDICATION, REFRESH_ERROR, REFRESH_REQUEST, REFRESH_SUCCESS,
+    SEND_INDICATION, StunMessage, build, error_attr, long_term_key, rest_credential, software_attr,
+    try_encode_with_integrity, verify_integrity, xor_address_attr,
 };
 
 /// Allocations without a Refresh are dropped after ten minutes (RFC 5766 §2.2).
@@ -79,6 +79,8 @@ const CHANNEL_MIN: u16 = 0x4000;
 const CHANNEL_MAX: u16 = 0x4FFF;
 const MAX_PERMISSIONS: usize = 64;
 const MAX_CHANNELS: usize = 64;
+/// A quiet TCP control connection is closed after two idle minutes.
+const TURN_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Error)]
 pub enum TurnError {
@@ -170,6 +172,18 @@ impl TurnTcpServer {
     pub fn prepare(bind: SocketAddr, target: SocketAddr) -> std::io::Result<Self> {
         let socket = StdTcpListener::bind(bind)?;
         socket.set_nonblocking(true)?;
+        let target = if target.ip().is_unspecified() {
+            SocketAddr::new(
+                if target.is_ipv4() {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                } else {
+                    IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                },
+                target.port(),
+            )
+        } else {
+            target
+        };
         Ok(Self {
             listen_addr: socket.local_addr()?,
             target,
@@ -204,24 +218,34 @@ impl TurnTcpServer {
                     }
                 };
                 runtime.block_on(LocalSet::new().run_until(async move {
-                let listener = match TcpListener::from_std(socket) {
+                    let listener = match TcpListener::from_std(socket) {
                         Ok(listener) => listener,
                         Err(error) => {
                             warn!("[turn] TCP listener failed: {error}");
                             return;
                         }
-                };
-                let connection_slots = Arc::new(tokio::sync::Semaphore::new(256));
-                loop {
-                    match listener.accept().await {
-                        Ok((stream, _)) => {
-                            if let Ok(slot) = Arc::clone(&connection_slots).try_acquire_owned() {
-                                tokio::task::spawn_local(async move {
-                                    let _slot = slot;
-                                    bridge_tcp(stream, target).await;
-                                });
+                    };
+                    let connection_slots = Arc::new(tokio::sync::Semaphore::new(256));
+                    loop {
+                        match listener.accept().await {
+                            Ok((stream, _)) => {
+                                if let Ok(slot) = Arc::clone(&connection_slots).try_acquire_owned()
+                                {
+                                    tokio::task::spawn_local(async move {
+                                        let _slot = slot;
+                                        if let Some(reservation) = bridge_tcp(stream, target).await
+                                        {
+                                            // Keep the 5-tuple unavailable until the TURN allocation
+                                            // would have expired. This is bounded by connection_slots.
+                                            tokio::time::sleep(Duration::from_secs(u64::from(
+                                                ALLOCATION_LIFETIME_SECS,
+                                            )))
+                                            .await;
+                                            drop(reservation);
+                                        }
+                                    });
+                                }
                             }
-                        }
                             Err(error) => warn!("[turn] TCP accept failed: {error}"),
                         }
                     }
@@ -233,34 +257,43 @@ impl TurnTcpServer {
 /// Bridge one raw TURN-over-TCP stream to an isolated local UDP 5-tuple. No
 /// PROXY header is expected or consumed; nginx stream TLS termination forwards
 /// the first byte as the first STUN/ChannelData frame byte.
-async fn bridge_tcp(mut stream: TcpStream, target: SocketAddr) {
+async fn bridge_tcp(stream: TcpStream, target: SocketAddr) -> Option<Arc<UdpSocket>> {
     let local = match UdpSocket::bind(if target.is_ipv6() {
-        "[::]:0"
+        "[::1]:0"
     } else {
-        "0.0.0.0:0"
+        "127.0.0.1:0"
     })
     .await
     {
         Ok(socket) => socket,
         Err(error) => {
             debug!("[turn] TCP bridge UDP bind failed: {error}");
-            return;
+            return None;
         }
     };
     if local.connect(target).await.is_err() {
-        return;
+        return None;
     }
     let local = Arc::new(local);
+    let allocated = Arc::new(AtomicBool::new(false));
+    let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let input_socket = Arc::clone(&local);
+    let input_allocated = Arc::clone(&allocated);
+    let input_activity = activity_tx.clone();
     let mut input = tokio::task::spawn_local(async move {
         while let Ok(Some(frame)) = read_turn_frame(&mut reader).await {
+            if StunMessage::parse(&frame).is_ok_and(|message| message.typ == ALLOCATE_REQUEST) {
+                input_allocated.store(true, Ordering::SeqCst);
+            }
             if input_socket.send(&frame).await.is_err() {
                 break;
             }
+            let _ = input_activity.try_send(());
         }
     });
     let output_socket = Arc::clone(&local);
+    let output_activity = activity_tx;
     let mut output = tokio::task::spawn_local(async move {
         let mut buffer = vec![0u8; 65_535];
         while let Ok(length) = output_socket.recv(&mut buffer).await {
@@ -271,12 +304,23 @@ async fn bridge_tcp(mut stream: TcpStream, target: SocketAddr) {
             {
                 break;
             }
+            let _ = output_activity.try_send(());
         }
     });
-    tokio::select! {
-        _ = &mut input => output.abort(),
-        _ = &mut output => input.abort(),
+    let idle = tokio::time::sleep(TURN_TCP_IDLE_TIMEOUT);
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            _ = &mut input => { output.abort(); break; }
+            _ = &mut output => { input.abort(); break; }
+            _ = &mut idle => { input.abort(); output.abort(); break; }
+            activity = activity_rx.recv() => match activity {
+                Some(()) => idle.as_mut().reset(tokio::time::Instant::now() + TURN_TCP_IDLE_TIMEOUT),
+                None => { input.abort(); output.abort(); break; }
+            }
+        }
     }
+    allocated.load(Ordering::SeqCst).then_some(local)
 }
 
 fn tcp_frame(packet: &[u8]) -> Vec<u8> {
@@ -1334,6 +1378,9 @@ fn authenticate(
     let Ok(expiry) = expiry.parse::<u64>() else {
         return Auth::Denied;
     };
+    if user_id.is_empty() {
+        return Auth::Denied;
+    }
     // REST expiry gates new allocations. Only the same authenticated transport
     // may renew its existing lease, and only before that lease expires.
     let renewing = matches!(
@@ -1344,7 +1391,7 @@ fn authenticate(
         .allocations
         .get(&source)
         .is_some_and(|a| a.username == username && instant < a.expires);
-    if expiry < now && !renewing {
+    if !rest_expiry_valid(expiry, now, config.credential_ttl_secs, renewing) {
         return Auth::Denied;
     }
     let password = rest_credential(config.secret.as_bytes(), &username);
@@ -1364,6 +1411,10 @@ fn authenticate(
         username,
         key: key.to_vec(),
     })
+}
+
+fn rest_expiry_valid(expiry: u64, now: u64, max_ttl_secs: u64, renewing: bool) -> bool {
+    expiry <= now.saturating_add(max_ttl_secs) && (expiry > now || renewing)
 }
 
 // A long call also outlives the nonce window. RFC 8489 clients retry a
@@ -1482,6 +1533,11 @@ fn is_private_v4(v4: Ipv4Addr) -> bool {
         || v4.is_documentation()
         || v4.is_multicast()
         || is_cgnat
+        || octets[0] == 0
+        || octets[0] >= 240
+        || octets[..2] == [198, 18]
+        || octets[..2] == [198, 19]
+        || octets == [168, 63, 129, 16]
 }
 
 fn is_private_peer(addr: SocketAddr) -> bool {
@@ -1496,7 +1552,12 @@ fn is_private_peer(addr: SocketAddr) -> bool {
                     return true;
                 }
             }
-            v6.is_loopback()
+            // Only native global unicast: reject NAT64/compatible forms and 6to4.
+            v6.segments()[0] & 0xe000 != 0x2000
+                || v6.segments()[0] == 0x2002
+                || v6.segments()[..2] == [0x2001, 0]
+                || v6.segments()[..2] == [0x2001, 0x0db8]
+                || v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
@@ -1527,6 +1588,24 @@ fn next_port_seed() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stun::{ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME, decode_xor_address};
+    use std::io::{Read, Write};
+    use std::net::TcpStream as StdTcpStream;
+
+    fn tcp_stun_exchange(stream: &mut StdTcpStream, request: &[u8]) -> StunMessage {
+        stream.write_all(request).expect("write TCP STUN request");
+        let mut header = [0u8; 4];
+        stream
+            .read_exact(&mut header)
+            .expect("read STUN response header");
+        let body_len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        let mut response = vec![0u8; 20 + body_len];
+        response[..4].copy_from_slice(&header);
+        stream
+            .read_exact(&mut response[4..])
+            .expect("read complete STUN response");
+        StunMessage::parse(&response).expect("parse TCP STUN response")
+    }
 
     #[test]
     fn turn_config_debug_redacts_secret() {
@@ -1553,6 +1632,125 @@ mod tests {
             .unwrap();
         assert!(tcp.local_addr().ip().is_loopback());
         assert_eq!(tcp.target, udp.local_addr().unwrap());
+    }
+
+    #[test]
+    fn tcp_ingress_normalizes_wildcard_target_to_loopback() {
+        let tcp = TurnTcpServer::prepare(
+            "127.0.0.1:0".parse().unwrap(),
+            "0.0.0.0:3578".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tcp.target, "127.0.0.1:3578".parse().unwrap());
+    }
+
+    #[test]
+    fn tcp_listener_bridges_a_real_stun_binding_exchange() {
+        let mut config =
+            TurnConfig::new("127.0.0.1:0".parse().unwrap(), "svyaz", "tcp-test-secret");
+        config.allow_private_peers = true;
+        let udp = TurnServer::prepare(config).unwrap();
+        let tcp = TurnTcpServer::prepare("127.0.0.1:0".parse().unwrap(), udp.local_addr()).unwrap();
+        udp.spawn();
+        tcp.spawn();
+
+        let mut client =
+            StdTcpStream::connect(tcp.local_addr()).expect("connect TCP TURN listener");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let response = tcp_stun_exchange(
+            &mut client,
+            &build(BINDING_REQUEST, [0x61; 12], Vec::new()).encode(),
+        );
+        assert_eq!(response.typ, BINDING_SUCCESS);
+        assert_eq!(response.transaction_id, [0x61; 12]);
+    }
+
+    #[test]
+    fn disconnect_after_allocate_keeps_udp_tuple_reserved_until_expiry() {
+        let mut config =
+            TurnConfig::new("127.0.0.1:0".parse().unwrap(), "svyaz", "tcp-test-secret");
+        config.allow_private_peers = true;
+        let udp = TurnServer::prepare(config).unwrap();
+        let tcp = TurnTcpServer::prepare("127.0.0.1:0".parse().unwrap(), udp.local_addr()).unwrap();
+        udp.spawn();
+        tcp.spawn();
+
+        let mut first = StdTcpStream::connect(tcp.local_addr()).unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let binding_before = tcp_stun_exchange(
+            &mut first,
+            &build(BINDING_REQUEST, [0x62; 12], Vec::new()).encode(),
+        );
+        let mapped_before = decode_xor_address(
+            binding_before.attr(ATTR_XOR_MAPPED_ADDRESS).unwrap(),
+            &binding_before.transaction_id,
+        )
+        .unwrap();
+
+        let challenge = tcp_stun_exchange(
+            &mut first,
+            &build(
+                ALLOCATE_REQUEST,
+                [0x63; 12],
+                vec![(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0])],
+            )
+            .encode(),
+        );
+        assert_eq!(challenge.error_code().unwrap().0, 401);
+        let username = format!("{}:tcp-user", now_unix() + 600);
+        let password = rest_credential(b"tcp-test-secret", &username);
+        let key = long_term_key(&username, "svyaz", &password);
+        let authenticated_allocate = try_encode_with_integrity(
+            ALLOCATE_REQUEST,
+            [0x64; 12],
+            vec![
+                (ATTR_USERNAME, username.into_bytes()),
+                (ATTR_REALM, b"svyaz".to_vec()),
+                (ATTR_NONCE, challenge.nonce().unwrap().into_bytes()),
+                (ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]),
+            ],
+            Some(&key),
+        )
+        .unwrap();
+        assert_eq!(
+            tcp_stun_exchange(&mut first, &authenticated_allocate).typ,
+            ALLOCATE_SUCCESS
+        );
+        drop(first);
+
+        // Let the bridge observe EOF and transfer the permit to the quarantine.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut second = StdTcpStream::connect(tcp.local_addr()).unwrap();
+        second
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let binding_after = tcp_stun_exchange(
+            &mut second,
+            &build(BINDING_REQUEST, [0x65; 12], Vec::new()).encode(),
+        );
+        let mapped_after = decode_xor_address(
+            binding_after.attr(ATTR_XOR_MAPPED_ADDRESS).unwrap(),
+            &binding_after.transaction_id,
+        )
+        .unwrap();
+        assert_ne!(
+            mapped_before, mapped_after,
+            "live allocation 5-tuple was reused"
+        );
+    }
+
+    #[test]
+    fn rest_hmac_expiry_is_bounded_by_configured_ttl() {
+        let now = 1_700_000_000;
+        assert!(rest_expiry_valid(now + 600, now, 600, false));
+        assert!(!rest_expiry_valid(now, now, 600, false));
+        assert!(!rest_expiry_valid(now + 601, now, 600, false));
+        assert!(rest_expiry_valid(now - 1, now, 600, true));
+        assert!(!rest_expiry_valid(now + 601, now, 600, true));
     }
 
     #[test]
@@ -1596,6 +1794,32 @@ mod tests {
         ] {
             let addr: SocketAddr = allowed.parse().unwrap();
             assert!(!is_private_peer(addr), "expected {addr} to be allowed");
+        }
+    }
+
+    #[test]
+    fn peer_acl_metadata_covers_special_ipv4_ipv6_and_nat64_ranges() {
+        for denied in [
+            "192.0.2.1:3478",                                 // documentation
+            "198.18.0.1:3478",                                // benchmarking
+            "[2001:db8::1]:3478",                             // documentation
+            "[64:ff9b::8.8.8.8]:3478",                        // well-known NAT64
+            "[64:ff9b:1::808:808]:3478",                      // local-use NAT64
+            "[2002:0808:0808::1]:3478",                       // 6to4
+            "[2001:0000:4136:e378:8000:63bf:3fff:fdd2]:3478", // Teredo
+        ] {
+            let addr: SocketAddr = denied.parse().unwrap();
+            assert!(
+                is_private_peer(addr),
+                "expected special-use {addr} to be denied"
+            );
+        }
+        for allowed in ["8.8.8.8:3478", "[2606:4700:4700::1111]:3478"] {
+            let addr: SocketAddr = allowed.parse().unwrap();
+            assert!(
+                !is_private_peer(addr),
+                "expected global unicast {addr} to be allowed"
+            );
         }
     }
 
