@@ -777,8 +777,8 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       try {
         new Notification(str(args, "title") || tr("App9"), {
           body: str(args, "body"),
-          icon: "/icons/icon-192.png?v=1.1.0",
-          badge: "/icons/icon-192.png?v=1.1.0",
+          icon: "/icons/icon-192.png?v=1.2.0",
+          badge: "/icons/icon-192.png?v=1.2.0",
         });
       } catch {
         /* some browsers require the service worker path */
