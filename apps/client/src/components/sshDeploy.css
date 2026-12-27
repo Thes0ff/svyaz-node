@@ -10,7 +10,16 @@
 .ssh-dialog form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .ssh-row { display: grid; grid-template-columns: minmax(0, 1fr) 84px; gap: 10px; }
 .ssh-dialog :is(input:not([type=checkbox]), textarea, progress) { min-width: 0; width: 100%; }
+.ssh-dialog select { min-width: 0; width: 100%; }
 .ssh-dialog button { white-space: normal; }
 .ssh-manual { min-width: 0; overflow-wrap: anywhere; }
 .ssh-manual summary { cursor: pointer; }
 .ssh-manual code { display: block; margin: 8px 0; user-select: text; }
+.ssh-cloud-init { display: grid; gap: 8px; min-width: 0; }
+.ssh-cloud-init summary { cursor: pointer; }
+.ssh-cloud-init pre { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ssh-stages { display: grid; gap: 5px; margin: 0; padding-left: 22px; color: var(--text-muted); }
+.ssh-stages .current { color: var(--text-primary); font-weight: 700; }
+.ssh-stages .done { color: var(--success); }
+.ssh-event-log { max-height: 120px; overflow: auto; padding: 8px; border-radius: 8px; background: var(--surface-2); }
+.ssh-event-log ul { margin: 4px 0 0; padding-left: 20px; }

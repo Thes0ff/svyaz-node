@@ -151,21 +151,30 @@ test("VPS address is normalized and classified before building the install comma
   assert.equal(parseServerAddress("http://"), null);
 });
 
-test("the install command uses the stdin token contract without embedding a token", () => {
+test("manual install stays interactive and cloud-init can opt into a private token file", () => {
   const raw = "https://raw.githubusercontent.com/Thes0ff/svyaz-node/main/install.sh";
   const domain = buildInstallCommand("chat.example.com");
-  assert.match(domain, new RegExp(`curl -fsSL ${raw.replaceAll(".", "\\.")}`));
-  assert.match(domain, /--tls domain --domain chat\.example\.com --setup-stdin --auto-update/);
-  assert.match(domain, /bash \/dev\/fd\/3 .*3<<<"\$script" <<<"\$token"/);
-  assert.doesNotMatch(domain, /svyaz-node:\/\/setup|[a-f0-9]{64}/);
-  assert.match(buildInstallCommand("https://chat.example.com/"), /--tls domain --domain chat\.example\.com/);
-  assert.match(buildInstallCommand("http://203.0.113.7/"), /--tls ip --ip 203\.0\.113\.7/);
-  assert.match(buildInstallCommand("203.0.113.7"), /--setup-stdin --auto-update/);
-  assert.match(buildCloudInit("chat.example.com"), /--private-setup/);
-  assert.match(buildCloudInit("chat.example.com"), /--setup-stdin --private-setup --auto-update/);
-  assert.match(buildCloudInit("chat.example.com"), /bash \/dev\/fd\/3 .*3<<<"\$script" <<<"\$token"/);
-  assert.match(buildCloudInit("chat.example.com"), /run\/svyaz-setup\.link/);
-  assert.doesNotMatch(buildCloudInit("chat.example.com"), /svyaz-node:\/\/setup|[a-f0-9]{64}/);
+  assert.equal(domain, `curl -fsSL ${raw} | sudo bash -s -- --tls domain --domain chat.example.com`);
+  assert.equal(buildInstallCommand("https://chat.example.com/"), domain);
+  assert.equal(buildInstallCommand("http://203.0.113.7/"), `curl -fsSL ${raw} | sudo bash -s -- --tls ip --ip 203.0.113.7`);
+  const cloudInit = buildCloudInit("chat.example.com");
+  assert.match(cloudInit, new RegExp(`curl -fSsL ${raw.replaceAll(".", "\\.")} -o /run/svyaz-install\\.sh`));
+  assert.match(cloudInit, /bash \/run\/svyaz-install\.sh --tls domain --domain chat\.example\.com --private-setup --auto-update/);
+  assert.match(cloudInit, /run\/svyaz-setup\.link/);
+  assert.doesNotMatch(cloudInit, /--setup-stdin|write_files:|[a-f0-9]{64}/);
+  const tokenCloudInit = buildCloudInit("203.0.113.7", "ip", "a".repeat(64));
+  assert.match(tokenCloudInit, /path: \/run\/svyaz-setup-token/);
+  assert.match(tokenCloudInit, /permissions: '0600'/);
+  assert.match(tokenCloudInit, /defer: true/);
+  assert.match(tokenCloudInit, /--setup-file \/run\/svyaz-setup-token --private-setup/);
+  assert.match(tokenCloudInit, /a{64}/);
+  for (const packageName of ["curl", "iproute2", "python3", "openssl"]) {
+    assert.match(tokenCloudInit, new RegExp(`  - ${packageName}`));
+  }
+  assert.match(tokenCloudInit, /curl -fSsL .* -o \/run\/svyaz-install\.sh/);
+  assert.match(tokenCloudInit, /bash \/run\/svyaz-install\.sh/);
+  assert.match(buildCloudInit("203.0.113.7", "sslip"), /--tls sslip --ip 203\.0\.113\.7/);
+  assert.equal(buildCloudInit("chat.example.com", "ip"), null);
   assert.equal(buildInstallCommand(""), null);
   assert.equal(buildInstallCommand("not a host"), null);
   assert.equal(buildCloudInit("not a host"), null);

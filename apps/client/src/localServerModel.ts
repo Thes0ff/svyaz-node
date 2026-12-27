@@ -217,17 +217,24 @@ export function buildInstallCommand(address: string): string | null {
   const target = parseServerAddress(address);
   if (!target) return null;
   const flag = target.kind === "ip" ? `--tls ip --ip ${target.host}` : `--tls domain --domain ${target.host}`;
-  return `sudo bash -c 'script="$(curl -fsSL ${INSTALL_SCRIPT_URL})" || exit; token="$(od -An -N32 -tx1 /dev/urandom | tr -d "[:space:]")" || exit; bash /dev/fd/3 -- ${flag} --setup-stdin --auto-update 3<<<"$script" <<<"$token"'`;
+  return `curl -fsSL ${INSTALL_SCRIPT_URL} | sudo bash -s -- ${flag}`;
 }
 
-/** Cloud-init user-data for a token-free first boot; link is private on the VPS. */
-export function buildCloudInit(address: string): string | null {
+export type VpsTlsMode = "domain" | "ip" | "sslip";
+
+/** Cloud-init installer runner; an opt-in setup token exists only in a 0600 /run file. */
+export function buildCloudInit(address: string, mode?: VpsTlsMode, setupToken?: string): string | null {
   const target = parseServerAddress(address);
   if (!target) return null;
-  const args = target.kind === "ip"
-    ? `--tls ip --ip ${target.host}`
-    : `--tls domain --domain ${target.host}`;
-  return `#cloud-config\n# The private setup link is written to /run/svyaz-setup.link with mode 0600.\npackage_update: true\npackages:\n  - curl\n  - coreutils\nruncmd:\n  - |\n    script="$(curl -fsSL ${INSTALL_SCRIPT_URL})" || exit\n    token="$(od -An -N32 -tx1 /dev/urandom | tr -d '[:space:]')" || exit\n    bash /dev/fd/3 -- ${args} --setup-stdin --private-setup --auto-update 3<<<"$script" <<<"$token"\n`;
+  const tls = mode ?? (target.kind === "ip" ? "ip" : "domain");
+  if ((tls === "domain" && target.kind !== "domain") || (tls !== "domain" && target.kind !== "ip")) return null;
+  if (setupToken !== undefined && !/^[a-f0-9]{64}$/.test(setupToken)) return null;
+  const args = tls === "domain" ? `--tls domain --domain ${target.host}`
+    : tls === "ip" ? `--tls ip --ip ${target.host}` : `--tls sslip --ip ${target.host}`;
+  const tokenFile = setupToken === undefined ? "" : `write_files:\n  - path: /run/svyaz-setup-token\n    owner: root:root\n    permissions: '0600'\n    defer: true\n    content: |\n      ${setupToken}\n`;
+  const tokenArgs = setupToken === undefined ? "--private-setup"
+    : "--setup-file /run/svyaz-setup-token --private-setup";
+  return `#cloud-config\n# The private setup link is written to /run/svyaz-setup.link with mode 0600.\npackage_update: true\npackages:\n  - curl\n  - iproute2\n  - python3\n  - openssl\n${tokenFile}runcmd:\n  - |\n    set -eu\n    curl -fSsL ${INSTALL_SCRIPT_URL} -o /run/svyaz-install.sh\n    chmod 0700 /run/svyaz-install.sh\n    bash /run/svyaz-install.sh ${args} ${tokenArgs} --auto-update\n`;
 }
 
 // -- status model ------------------------------------------------------------

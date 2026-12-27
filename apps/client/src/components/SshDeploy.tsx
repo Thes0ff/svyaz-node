@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke, isTauri, listen } from "../bridge";
 import { isIos } from "../permissions";
-import { buildCloudInit, buildInstallCommand, parseServerAddress } from "../localServerModel";
+import { buildCloudInit, buildInstallCommand, parseServerAddress, type VpsTlsMode } from "../localServerModel";
 import { parseSetupLink, type SetupLink } from "../nodeSetup";
 import { copyToClipboard } from "../logExport";
+import { parseSshPaste, safeSshStage } from "../sshDeployModel";
 import "./sshDeploy.css";
 
 type Props = { onSetup: (link: SetupLink) => void; disabled?: boolean };
@@ -49,19 +50,40 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
   const [user, setUser] = useState("root");
   const [port, setPort] = useState("22");
   const [address, setAddress] = useState("");
-  const [tlsMode, setTlsMode] = useState<"domain" | "ip" | "sslip">("domain");
+  const [tlsMode, setTlsMode] = useState<VpsTlsMode>("domain");
+  const [externalTurn, setExternalTurn] = useState("");
   const [fingerprint, setFingerprint] = useState("");
   const [trusted, setTrusted] = useState(false);
   const [privateKey, setPrivateKey] = useState(false);
   const [stage, setStage] = useState("");
   const [error, setError] = useState("");
-  const [result, setResult] = useState<SetupLink | null>(null);
+  const [events, setEvents] = useState<string[]>([]);
+  const [pasteNotice, setPasteNotice] = useState("");
+  const [pendingPassword, setPendingPassword] = useState("");
+  const [tokenFile, setTokenFile] = useState("");
+  const [copiedCloudInit, setCopiedCloudInit] = useState(false);
+
+  const cloudInit = buildCloudInit(address, tlsMode, tokenFile || undefined);
+  const stages = [
+    "Проверка узла",
+    "Загрузка сервера",
+    "Настройка HTTPS",
+    "Настройка службы и портов",
+    "Проверка готовности узла",
+  ];
 
   useEffect(() => {
     const el = dialog.current!;
     el.showModal();
     const stop = listen<[string, string]>("ssh-progress", ({ payload: [id, message] }) => {
-      if (active.current === id) setStage(message);
+      if (active.current !== id) return;
+      const safe = safeSshStage(message);
+      if (safe) {
+        setStage(safe);
+        setEvents(previous => previous[previous.length - 1] === safe ? previous : [...previous, safe].slice(-10));
+      } else if (["Вход по SSH", "Проверка ОС, прав, curl, места и доступа к GitHub", "Запуск install.sh"].includes(message)) {
+        setStage(message);
+      }
     });
     return () => {
       el.close();
@@ -81,10 +103,11 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
       setError("Укажите адрес, соответствующий выбранному HTTPS-режиму, и порт SSH от 1 до 65535.");
       return;
     }
-    const target = { host: host.trim(), user: user.trim(), port: +port, mode, address: node.host };
+    const target = { host: host.trim(), user: user.trim(), port: +port, mode, address: node.host, externalTurn: externalTurn.trim() };
     const id = crypto.getRandomValues(new Uint32Array(4)).join("-");
     active.current = id;
     setError("");
+    setEvents([]);
     try {
       if (!fingerprint) {
         setStage("Получение ключа SSH…");
@@ -95,11 +118,13 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
         const setupToken = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
         const request = invoke<string>("ssh_install", { id, target, fingerprint, privateKey, secret: field.value, setupToken });
         field.value = "";
+        setPendingPassword("");
         setStage("Сверка ключа SSH…");
         const link = parseSetupLink(await request);
         const expectedHost = mode === "sslip" ? `${node.host}.sslip.io` : node.host;
         if (!link || link.url !== `https://${expectedHost}`) throw "Не удалось проверить ссылку настройки";
-        setResult(link);
+        close();
+        onSetup(link);
       }
     } catch (e) {
       setError(typeof e === "string" && !e.startsWith("invalid args") ? e : "Не удалось выполнить команду SSH");
@@ -112,27 +137,47 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
   return <dialog ref={dialog} className="modal ssh-dialog" onCancel={close} aria-label="Установка на VPS">
     <form autoComplete="off" onSubmit={e => { e.preventDefault(); e.stopPropagation(); void submit(); }}>
       <div className="modal-head"><h3>Установка на VPS</h3>
-        <span className="muted small">{result || (fingerprint && stage) ? 3 : fingerprint ? 2 : 1} из 3</span>
+        <span className="muted small">{stage ? 3 : fingerprint ? 2 : 1} из 3</span>
       </div>
-      {result ? <>
-        <div className="node-note ok">Узел готов · {result.url}</div>
-        <button type="button" className="primary" onClick={() => { close(); onSetup(result); }}>
-          Подключиться и создать администратора
-        </button>
-      </> : stage ? <>
+      {stage ? <>
         <strong role="status">{stage}</strong>
+        <ol className="ssh-stages" aria-label="Этапы установки">
+          {stages.map(label => <li key={label} className={events.includes(label) ? "done" : label === safeSshStage(stage) ? "current" : ""}>{label}</li>)}
+        </ol>
         <progress />
         <span className="muted small">До 15 минут. Отмена не откатит уже внесённые изменения.</span>
       </> : !fingerprint ? <>
         <span className="muted small">Debian или Ubuntu с systemd. Установщик работает по SSH, настраивает HTTPS и создаёт одноразовую ссылку настройки.</span>
-        <label className="field">Хост SSH<input required autoCapitalize="none" value={host} onChange={e => setHost(e.target.value)} placeholder="IP или домен" /></label>
+        <label className="field">Хост SSH<input required autoCapitalize="none" value={host} onChange={e => { setHost(e.target.value); setPasteNotice(""); setPendingPassword(""); }} onPaste={event => {
+          const parsed = parseSshPaste(event.clipboardData.getData("text"));
+          if (!parsed) return;
+          event.preventDefault();
+          setHost(parsed.host);
+          setUser(parsed.user);
+          setPort(String(parsed.port));
+          setPendingPassword(parsed.password ?? "");
+          setPasteNotice("Параметры SSH заполнены из вставленной команды.");
+        }} placeholder="IP, домен или вставьте команду ssh …" /></label>
+        {pasteNotice && <span className="muted small" role="status">{pasteNotice}</span>}
         <div className="ssh-row">
           <label className="field">Пользователь<input required autoCapitalize="none" value={user} onChange={e => setUser(e.target.value)} /></label>
           <label className="field">Порт<input required inputMode="numeric" value={port} onChange={e => setPort(e.target.value)} /></label>
         </div>
-        <label className="field">HTTPS-режим<select value={tlsMode} onChange={e => setTlsMode(e.target.value as typeof tlsMode)}><option value="domain">Домен</option><option value="ip">Сертификат для IPv4</option><option value="sslip">IPv4 через sslip.io</option></select></label>
+        <label className="field">HTTPS-режим<select value={tlsMode} onChange={e => setTlsMode(e.target.value as VpsTlsMode)}><option value="domain">Домен</option><option value="ip">Сертификат для IPv4</option><option value="sslip">IPv4 через sslip.io</option></select></label>
         <label className="field">{tlsMode === "domain" ? "Домен узла" : "Публичный IPv4 узла"}<input autoCapitalize="none" value={address} onChange={e => setAddress(e.target.value)} placeholder={host || (tlsMode === "domain" ? "chat.example.org" : "203.0.113.10")} /></label>
         <span className="muted small">Для выпуска сертификата откройте TCP 80/443 и направьте домен или IPv4 на VPS.</span>
+        {tlsMode === "sslip" && <div className="node-note warn">sslip.io — сторонний DNS-сервис; адрес VPS будет запрошен у него и виден в DNS.</div>}
+        <label className="field">Внешний TURN (необязательно)<input value={externalTurn} onChange={e => setExternalTurn(e.target.value)} placeholder="turns://turn.example.org:5349" autoCapitalize="none" /></label>
+        {cloudInit && <details className="ssh-cloud-init"><summary>Cloud-init для этой конфигурации</summary>
+          <label className="node-trust"><input type="checkbox" checked={Boolean(tokenFile)} onChange={event => {
+            if (!event.target.checked) { setTokenFile(""); return; }
+            const bytes = crypto.getRandomValues(new Uint8Array(32));
+            setTokenFile(Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join(""));
+          }} /> Записать setup-токен в файл на VPS</label>
+          {tokenFile && <div className="node-note warn">Setup-токен будет частью cloud-init user-data и может быть доступен через metadata провайдера. Файл на VPS создаётся с правами 0600.</div>}
+          <pre>{cloudInit}</pre>
+          <button type="button" className="ghost small-btn" onClick={async () => setCopiedCloudInit(await copyToClipboard(cloudInit))}>{copiedCloudInit ? "Скопировано" : "Копировать cloud-init"}</button>
+        </details>}
         <button className="primary">Получить отпечаток SSH</button>
       </> : <>
         <strong>{user}@{host}:{port}</strong>
@@ -158,13 +203,14 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
                 setError("");
               } catch { setError("Не удалось прочитать ключ. Выберите текстовый файл до 64 КиБ."); }
             }} />
-          </> : <input ref={password} required type="password" autoComplete="new-password" placeholder="Пароль SSH" />}
+          </> : <input ref={password} required type="password" autoComplete="new-password" value={pendingPassword} onChange={event => setPendingPassword(event.target.value)} placeholder="Временный пароль SSH" />}
           <button className="primary">Установить на {address || host}</button>
         </>}
         <button type="button" className="ghost" onClick={() => { setFingerprint(""); setTrusted(false); setError(""); }}>Изменить параметры</button>
       </>}
       {error && <div role="alert" className="login-error">{error}</div>}
-      <button type="button" className="ghost" onClick={close}>{result ? "Закрыть" : "Отмена"}</button>
+      {events.length > 0 && !stage && <section className="ssh-event-log" aria-label="Журнал безопасных событий"><strong>Журнал</strong><ul>{events.map((event, index) => <li key={`${event}-${index}`}>{event}</li>)}</ul></section>}
+      <button type="button" className="ghost" onClick={close}>Отмена</button>
     </form>
   </dialog>;
 }
