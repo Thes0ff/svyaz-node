@@ -41,13 +41,13 @@ use tokio::task::{JoinHandle, LocalSet};
 use tracing::{debug, info, warn};
 
 use crate::stun::{
-    ALLOCATE_ERROR, ALLOCATE_REQUEST, ALLOCATE_SUCCESS, ATTR_DATA, ATTR_LIFETIME, ATTR_NONCE,
-    ATTR_REALM, ATTR_XOR_MAPPED_ADDRESS, ATTR_XOR_PEER_ADDRESS, ATTR_XOR_RELAYED_ADDRESS,
-    BINDING_REQUEST, BINDING_SUCCESS, CHANNEL_BIND_ERROR, CHANNEL_BIND_REQUEST,
-    CHANNEL_BIND_SUCCESS, CREATE_PERMISSION_ERROR, CREATE_PERMISSION_REQUEST,
-    CREATE_PERMISSION_SUCCESS, DATA_INDICATION, REFRESH_ERROR, REFRESH_REQUEST, REFRESH_SUCCESS,
-    SEND_INDICATION, StunMessage, build, error_attr, long_term_key, rest_credential, software_attr,
-    try_encode_with_integrity, verify_integrity, xor_address_attr,
+    build, error_attr, long_term_key, rest_credential, software_attr, try_encode_with_integrity,
+    verify_integrity, xor_address_attr, StunMessage, ALLOCATE_ERROR, ALLOCATE_REQUEST,
+    ALLOCATE_SUCCESS, ATTR_DATA, ATTR_LIFETIME, ATTR_NONCE, ATTR_REALM, ATTR_XOR_MAPPED_ADDRESS,
+    ATTR_XOR_PEER_ADDRESS, ATTR_XOR_RELAYED_ADDRESS, BINDING_REQUEST, BINDING_SUCCESS,
+    CHANNEL_BIND_ERROR, CHANNEL_BIND_REQUEST, CHANNEL_BIND_SUCCESS, CREATE_PERMISSION_ERROR,
+    CREATE_PERMISSION_REQUEST, CREATE_PERMISSION_SUCCESS, DATA_INDICATION, REFRESH_ERROR,
+    REFRESH_REQUEST, REFRESH_SUCCESS, SEND_INDICATION,
 };
 
 /// Allocations without a Refresh are dropped after ten minutes (RFC 5766 §2.2).
@@ -1590,7 +1590,7 @@ fn next_port_seed() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stun::{ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME, decode_xor_address};
+    use crate::stun::{decode_xor_address, ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME};
     use std::io::{Read, Write};
     use std::net::TcpStream as StdTcpStream;
 

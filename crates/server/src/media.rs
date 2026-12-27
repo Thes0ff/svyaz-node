@@ -52,6 +52,7 @@ pub struct MediaState {
     pub turn_tls_host: Option<String>,
     /// Coturn-compatible external TURN shared secret loaded from a protected file.
     pub external_turn_secret: Option<String>,
+    external_turn_urls: Vec<String>,
     pub max_participants: usize,
     /// Taken exactly once by [`spawn_events`].
     events_rx: Mutex<Option<Receiver<SfuEvent>>>,
@@ -85,7 +86,21 @@ impl MediaState {
     /// `call:<call_id>`, so two calls never share a relay credential and the
     /// value expires after [`CALL_TURN_TTL_SECS`].
     pub fn call_turn_entries(&self, call_id: &str) -> Vec<IceServerConfig> {
-        self.entries_for(&format!("call:{call_id}"), CALL_TURN_TTL_SECS)
+        let subject = format!("call:{call_id}");
+        let mut entries = self.entries_for(&subject, CALL_TURN_TTL_SECS);
+        if let Some(secret) = self
+            .external_turn_secret
+            .as_deref()
+            .filter(|_| !self.external_turn_urls.is_empty())
+        {
+            let (username, credential) = rest_credentials(secret, &subject, CALL_TURN_TTL_SECS);
+            entries.push(IceServerConfig {
+                urls: self.external_turn_urls.clone(),
+                username: Some(username),
+                credential: Some(credential),
+            });
+        }
+        entries
     }
 
     fn entries_for(&self, subject: &str, ttl_secs: u64) -> Vec<IceServerConfig> {
@@ -179,6 +194,7 @@ pub fn prepare(config: &ServerConfig) -> Option<Arc<MediaState>> {
         turn_ttl_secs: EMBEDDED_TURN_TTL_SECS,
         turn_tls_host,
         external_turn_secret,
+        external_turn_urls: config.turn_urls.clone(),
         turn_secret: turn_secret(config),
         server,
         events_rx: Mutex::new(Some(events_rx)),
@@ -201,16 +217,7 @@ fn load_external_turn_secret() -> Option<String> {
     if path.as_os_str().is_empty() {
         return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::metadata(path).ok()?;
-        if metadata.permissions().mode() & 0o777 != 0o600 {
-            warn!("[turn] external TURN secret file must have mode 0600");
-            return None;
-        }
-    }
-    match std::fs::read_to_string(path) {
+    match read_external_secret(path) {
         Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
         Ok(_) => None,
         Err(error) => {
@@ -218,6 +225,35 @@ fn load_external_turn_secret() -> Option<String> {
             None
         }
     }
+}
+
+fn read_external_secret(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.mode() & 0o7777 != 0o600 || metadata.nlink() != 1 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    if !metadata.is_file() || metadata.len() > 4096 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut text = String::new();
+    file.take(4097).read_to_string(&mut text)?;
+    if text.len() > 4096 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(text)
 }
 
 /// Hand the bound sockets to their worker threads.
@@ -719,6 +755,26 @@ mod tests {
             queue.push(federation::EVENT_GROUP_CALL_ICE, serde_json::Value::Null);
         }
         assert_eq!(std::iter::from_fn(|| queue.pop()).count(), 128);
+    }
+
+    #[test]
+    fn external_secret_requires_a_bounded_private_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay");
+        std::fs::write(&path, "test").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(read_external_secret(&path).is_err());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(read_external_secret(&link).is_err());
+        }
+        assert_eq!(read_external_secret(&path).unwrap(), "test");
+        std::fs::write(&path, [0; 4097]).unwrap();
+        assert!(read_external_secret(&path).is_err());
     }
 
     #[test]
