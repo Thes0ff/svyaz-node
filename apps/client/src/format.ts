@@ -1,16 +1,18 @@
+import { locale, t } from './i18n.ts';
+
 export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 МБ";
-  const kb = 1024;
-  if (bytes < kb) return `${bytes} Б`;
-  if (bytes < kb * kb) return `${(bytes / kb).toFixed(1).replace(".", ",")} КБ`;
-  if (bytes < kb * kb * kb) return `${(bytes / (kb * kb)).toFixed(1).replace(".", ",")} МБ`;
-  return `${(bytes / (kb * kb * kb)).toFixed(2).replace(".", ",")} ГБ`;
+  const units = t('bytes').split(' ');
+  if (!Number.isFinite(bytes) || bytes <= 0) return `0 ${units[2]}`;
+  const i = bytes < 1024 ? 0 : bytes < 1024 ** 2 ? 1 : bytes < 1024 ** 3 ? 2 : 3;
+  const digits = [0, 1, 1, 2][i];
+  const value = new Intl.NumberFormat(locale(), { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return `${value.format(bytes / 1024 ** i)} ${units[i]}`;
 }
 
 export function formatTime(ms: number): string {
   if (!ms) return "";
   const d = new Date(ms);
-  return d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" });
 }
 
 function startOfDay(d: Date): number {
@@ -31,10 +33,10 @@ export function formatDayLabel(ms: number): string {
   const today = startOfDay(new Date());
   const day = startOfDay(d);
   const diff = Math.round((today - day) / 86_400_000);
-  if (diff === 0) return "Сегодня";
-  if (diff === 1) return "Вчера";
+  if (diff === 0) return t('today');
+  if (diff === 1) return t('yesterday');
   const sameYear = d.getFullYear() === new Date().getFullYear();
-  return d.toLocaleDateString("ru-RU", {
+  return d.toLocaleDateString(locale(), {
     day: "numeric",
     month: "long",
     ...(sameYear ? {} : { year: "numeric" }),
