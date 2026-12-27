@@ -263,11 +263,16 @@ pub async fn ssh_install(
     fingerprint: String,
     private_key: bool,
     secret: String,
+    setup_token: String,
 ) -> Result<String, String> {
     let secret = Zeroizing::new(secret);
+    let setup_token = Zeroizing::new(setup_token);
     let args = target.validate()?;
     if secret.is_empty() || secret.len() > 65536 {
         return Err("Введите пароль или ключ до 64 КиБ".into());
+    }
+    if setup_token.len() != 64 || !setup_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(INVALID.into());
     }
     let report = {
         let id = id.clone();
@@ -300,7 +305,7 @@ pub async fn ssh_install(
             .await
             .map_err(|_| TIMEOUT)??;
         report("Запуск install.sh");
-        install(&session, sudo, &args, &target.address, report).await
+        install(&session, sudo, &args, &target.address, &target.mode, &setup_token, report).await
     })
     .await
 }
@@ -333,6 +338,8 @@ async fn install(
     sudo: &str,
     args: &str,
     address: &str,
+    mode: &str,
+    setup_token: &str,
     report: impl Fn(&'static str),
 ) -> Result<String, String> {
     let mut channel = session
@@ -345,7 +352,8 @@ async fn install(
     let command = format!(
         r#"{sudo}bash -c '
 LC_ALL=C IFS= read -r -N {} script || exit 1
-SVYAZ_SSH_INSTALL=1 setsid timeout 900 bash -s -- {args} <<<"$script" &
+IFS= read -r setup_token || exit 1
+SVYAZ_SSH_INSTALL=1 setsid timeout 900 bash /dev/fd/3 -- {args} --setup-stdin --auto-update 3<<<"$script" <<<"$setup_token" &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
   read -r -t 1 || {{ [ $? -gt 128 ] && continue; kill -TERM -- "-$pid"; break; }}
@@ -358,13 +366,14 @@ wait "$pid"'"#,
         .data(script.as_bytes())
         .await
         .map_err(|_| INTERRUPTED)?;
-    let mut output = protocol::Output::default();
+    channel.data(format!("{setup_token}\n").as_bytes()).await.map_err(|_| INTERRUPTED)?;
+    let mut output = protocol::Output::new(address, mode, setup_token);
     let mut stderr = Vec::new();
     let mut status = None;
     let mut signal = None;
     while let Some(msg) = channel.wait().await {
         match msg {
-            ChannelMsg::Data { data } => output.push(&data, address, &report),
+            ChannelMsg::Data { data } => output.push(&data, &report),
             ChannelMsg::ExtendedData { data, ext: 1 } => {
                 push_tail(&mut stderr, &data);
             }

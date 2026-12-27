@@ -216,8 +216,18 @@ export function parseServerAddress(raw: string): ServerAddress | null {
 export function buildInstallCommand(address: string): string | null {
   const target = parseServerAddress(address);
   if (!target) return null;
-  const flag = target.kind === "ip" ? "--ip" : "--domain";
-  return `curl -fsSL ${INSTALL_SCRIPT_URL} | sudo bash -s -- ${flag} ${target.host}`;
+  const flag = target.kind === "ip" ? `--tls ip --ip ${target.host}` : `--tls domain --domain ${target.host}`;
+  return `sudo bash -c 'script="$(curl -fsSL ${INSTALL_SCRIPT_URL})" || exit; token="$(od -An -N32 -tx1 /dev/urandom | tr -d "[:space:]")" || exit; bash /dev/fd/3 -- ${flag} --setup-stdin --auto-update 3<<<"$script" <<<"$token"'`;
+}
+
+/** Cloud-init user-data for a token-free first boot; link is private on the VPS. */
+export function buildCloudInit(address: string): string | null {
+  const target = parseServerAddress(address);
+  if (!target) return null;
+  const args = target.kind === "ip"
+    ? `--tls ip --ip ${target.host}`
+    : `--tls domain --domain ${target.host}`;
+  return `#cloud-config\n# The private setup link is written to /run/svyaz-setup.link with mode 0600.\npackage_update: true\npackages:\n  - curl\n  - coreutils\nruncmd:\n  - |\n    script="$(curl -fsSL ${INSTALL_SCRIPT_URL})" || exit\n    token="$(od -An -N32 -tx1 /dev/urandom | tr -d '[:space:]')" || exit\n    bash /dev/fd/3 -- ${args} --setup-stdin --private-setup --auto-update 3<<<"$script" <<<"$token"\n`;
 }
 
 // -- status model ------------------------------------------------------------

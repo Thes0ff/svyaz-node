@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke, isTauri, listen } from "../bridge";
 import { isIos } from "../permissions";
-import { buildInstallCommand, parseServerAddress } from "../localServerModel";
+import { buildCloudInit, buildInstallCommand, parseServerAddress } from "../localServerModel";
 import { parseSetupLink, type SetupLink } from "../nodeSetup";
 import { copyToClipboard } from "../logExport";
 import "./sshDeploy.css";
@@ -24,16 +24,18 @@ function ManualInstall() {
   const [address, setAddress] = useState("");
   const [copied, setCopied] = useState(false);
   const command = buildInstallCommand(address || "chat.example.org");
+  const cloudInit = buildCloudInit(address || "chat.example.org");
   return <details className="ssh-manual small">
     <summary>Установка на VPS · SSH доступен в Desktop и Android</summary>
-    <label className="field">Домен узла
+    <label className="field">Домен или IPv4 узла
       <input placeholder="chat.example.org" value={address} onChange={e => { setAddress(e.target.value); setCopied(false); }} />
     </label>
-    {command && parseServerAddress(address || "chat.example.org")?.kind === "domain" ? <>
+    {command ? <>
       <code>{command}</code>
       <button type="button" className="ghost small-btn" onClick={async () => setCopied(await copyToClipboard(command))}>
         {copied ? "Скопировано" : "Копировать команду install.sh"}
       </button>
+      {cloudInit && <details><summary>Cloud-init (без токена)</summary><pre>{cloudInit}</pre></details>}
     </> : "Проверьте домен"}
   </details>;
 }
@@ -47,6 +49,7 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
   const [user, setUser] = useState("root");
   const [port, setPort] = useState("22");
   const [address, setAddress] = useState("");
+  const [tlsMode, setTlsMode] = useState<"domain" | "ip" | "sslip">("domain");
   const [fingerprint, setFingerprint] = useState("");
   const [trusted, setTrusted] = useState(false);
   const [privateKey, setPrivateKey] = useState(false);
@@ -72,11 +75,13 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
   async function submit() {
     if (active.current) return;
     const node = parseServerAddress(address || host);
-    if (!node || !/^\d{1,5}$/.test(port) || +port < 1 || +port > 65535) {
-      setError("Укажите домен или публичный IPv4 узла и порт SSH от 1 до 65535.");
+    const mode = tlsMode;
+    const addressValid = mode === "domain" ? node?.kind === "domain" : node?.kind === "ip";
+    if (!node || !addressValid || !/^\d{1,5}$/.test(port) || +port < 1 || +port > 65535) {
+      setError("Укажите адрес, соответствующий выбранному HTTPS-режиму, и порт SSH от 1 до 65535.");
       return;
     }
-    const target = { host: host.trim(), user: user.trim(), port: +port, mode: node.kind, address: node.host };
+    const target = { host: host.trim(), user: user.trim(), port: +port, mode, address: node.host };
     const id = crypto.getRandomValues(new Uint32Array(4)).join("-");
     active.current = id;
     setError("");
@@ -86,11 +91,14 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
         setFingerprint(await invoke<string>("ssh_probe", { id, target }));
       } else if (trusted) {
         const field = privateKey ? key.current! : password.current!;
-        const request = invoke<string>("ssh_install", { id, target, fingerprint, privateKey, secret: field.value });
+        const bytes = crypto.getRandomValues(new Uint8Array(32));
+        const setupToken = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+        const request = invoke<string>("ssh_install", { id, target, fingerprint, privateKey, secret: field.value, setupToken });
         field.value = "";
         setStage("Сверка ключа SSH…");
         const link = parseSetupLink(await request);
-        if (!link || link.url !== node.origin) throw "Не удалось проверить ссылку настройки";
+        const expectedHost = mode === "sslip" ? `${node.host}.sslip.io` : node.host;
+        if (!link || link.url !== `https://${expectedHost}`) throw "Не удалось проверить ссылку настройки";
         setResult(link);
       }
     } catch (e) {
@@ -116,14 +124,15 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
         <progress />
         <span className="muted small">До 15 минут. Отмена не откатит уже внесённые изменения.</span>
       </> : !fingerprint ? <>
-        <span className="muted small">Чистый Debian или Ubuntu с curl, root или sudo без пароля. Откройте TCP 80/443 для HTTPS и направьте домен на VPS.</span>
+        <span className="muted small">Debian или Ubuntu с systemd. Установщик работает по SSH, настраивает HTTPS и создаёт одноразовую ссылку настройки.</span>
         <label className="field">Хост SSH<input required autoCapitalize="none" value={host} onChange={e => setHost(e.target.value)} placeholder="IP или домен" /></label>
         <div className="ssh-row">
           <label className="field">Пользователь<input required autoCapitalize="none" value={user} onChange={e => setUser(e.target.value)} /></label>
           <label className="field">Порт<input required inputMode="numeric" value={port} onChange={e => setPort(e.target.value)} /></label>
         </div>
-        <label className="field">Домен или публичный IPv4 узла<input autoCapitalize="none" value={address} onChange={e => setAddress(e.target.value)} placeholder={host || "Как у хоста SSH"} /></label>
-        <span className="muted small">Установщик настроит Nginx и примет условия Let’s Encrypt. Для IPv4 нужен доступ к PyPI.</span>
+        <label className="field">HTTPS-режим<select value={tlsMode} onChange={e => setTlsMode(e.target.value as typeof tlsMode)}><option value="domain">Домен</option><option value="ip">Сертификат для IPv4</option><option value="sslip">IPv4 через sslip.io</option></select></label>
+        <label className="field">{tlsMode === "domain" ? "Домен узла" : "Публичный IPv4 узла"}<input autoCapitalize="none" value={address} onChange={e => setAddress(e.target.value)} placeholder={host || (tlsMode === "domain" ? "chat.example.org" : "203.0.113.10")} /></label>
+        <span className="muted small">Для выпуска сертификата откройте TCP 80/443 и направьте домен или IPv4 на VPS.</span>
         <button className="primary">Получить отпечаток SSH</button>
       </> : <>
         <strong>{user}@{host}:{port}</strong>

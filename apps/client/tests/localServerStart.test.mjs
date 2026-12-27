@@ -19,6 +19,7 @@ import {
   bridgeStatusInfo,
   bridgeUpstreamInputState,
   buildInstallCommand,
+  buildCloudInit,
   formatUptime,
   hasBridgePublicConflict,
   homeNodeId,
@@ -150,22 +151,24 @@ test("VPS address is normalized and classified before building the install comma
   assert.equal(parseServerAddress("http://"), null);
 });
 
-test("the install command downloads from the project repository and passes the address as an argument", () => {
+test("the install command uses the stdin token contract without embedding a token", () => {
   const raw = "https://raw.githubusercontent.com/Thes0ff/svyaz-node/main/install.sh";
-  assert.equal(
-    buildInstallCommand("chat.example.com"),
-    `curl -fsSL ${raw} | sudo bash -s -- --domain chat.example.com`,
-  );
-  assert.equal(
-    buildInstallCommand("https://chat.example.com/"),
-    `curl -fsSL ${raw} | sudo bash -s -- --domain chat.example.com`,
-  );
-  assert.equal(
-    buildInstallCommand("http://203.0.113.7/"),
-    `curl -fsSL ${raw} | sudo bash -s -- --ip 203.0.113.7`,
-  );
+  const domain = buildInstallCommand("chat.example.com");
+  assert.match(domain, new RegExp(`curl -fsSL ${raw.replaceAll(".", "\\.")}`));
+  assert.match(domain, /--tls domain --domain chat\.example\.com --setup-stdin --auto-update/);
+  assert.match(domain, /bash \/dev\/fd\/3 .*3<<<"\$script" <<<"\$token"/);
+  assert.doesNotMatch(domain, /svyaz-node:\/\/setup|[a-f0-9]{64}/);
+  assert.match(buildInstallCommand("https://chat.example.com/"), /--tls domain --domain chat\.example\.com/);
+  assert.match(buildInstallCommand("http://203.0.113.7/"), /--tls ip --ip 203\.0\.113\.7/);
+  assert.match(buildInstallCommand("203.0.113.7"), /--setup-stdin --auto-update/);
+  assert.match(buildCloudInit("chat.example.com"), /--private-setup/);
+  assert.match(buildCloudInit("chat.example.com"), /--setup-stdin --private-setup --auto-update/);
+  assert.match(buildCloudInit("chat.example.com"), /bash \/dev\/fd\/3 .*3<<<"\$script" <<<"\$token"/);
+  assert.match(buildCloudInit("chat.example.com"), /run\/svyaz-setup\.link/);
+  assert.doesNotMatch(buildCloudInit("chat.example.com"), /svyaz-node:\/\/setup|[a-f0-9]{64}/);
   assert.equal(buildInstallCommand(""), null);
   assert.equal(buildInstallCommand("not a host"), null);
+  assert.equal(buildCloudInit("not a host"), null);
 });
 
 test("installer CLI and release assets match the release workflow contract", () => {
