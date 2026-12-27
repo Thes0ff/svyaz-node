@@ -59,10 +59,12 @@ pub struct ServerConfig {
     /// Unanswered calls are ended after this many seconds (`0` disables).
     pub call_ring_timeout_secs: u64,
     /// Whether registration requires an invite code. On by default: a
-    /// consumer deployment is invite-only, while the very first account of an
-    /// empty database still bootstraps without a link. `SVYAZ_REGISTRATION_MODE=open`
-    /// reopens registration.
+    /// consumer deployment is invite-only after first-admin setup.
     pub require_invite: bool,
+    /// Only for legacy integration fixtures. Never loaded from env or CLI.
+    #[doc(hidden)]
+    pub test_open_bootstrap: bool,
+    pub setup_stdin: bool,
     /// Public name of this node (`SVYAZ_NODE_NAME`), shown in the first-run
     /// banner and published at `GET /api/node/info`.
     pub node_name: String,
@@ -214,6 +216,8 @@ impl Default for ServerConfig {
             require_invite: true,
             node_name: DEFAULT_NODE_NAME.to_string(),
             bootstrap_invite: false,
+            test_open_bootstrap: false,
+            setup_stdin: false,
             public_url: format!("http://127.0.0.1:{}", messeger_shared::DEFAULT_PORT),
             auth_rate_limit_max: 10,
             auth_rate_limit_window_secs: 60,
@@ -728,9 +732,15 @@ fn releases_dir_follows_final_data_dir_unless_overridden() {
 }
 
 pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
+    build_state_inner(config, false)
+}
+
+fn build_state_inner(config: &ServerConfig, fixture: bool) -> Result<Arc<AppState>> {
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
     let mut config = config.clone();
+    config.test_open_bootstrap &=
+        fixture && config.bind == "127.0.0.1" && config.setup_info_file.is_none();
     config.resolve_releases_dir();
     std::fs::create_dir_all(&config.releases_dir)
         .with_context(|| format!("create releases dir {}", config.releases_dir.display()))?;
@@ -747,8 +757,8 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
     );
     // First-run bootstrap token. The plaintext stays in this process (it is
     // printed to the console only); SQLite keeps the SHA-256.
-    let setup_token = setup::issue_token(&db, messeger_shared::now_ms())
-        .context("issue first-run setup token")?;
+    let setup_token =
+        setup::issue_configured(&db, &config).context("issue first-run setup token")?;
     // The built-in «Объявления узла» channel exists on every healthy start and
     // enrolls every account, including accounts created before this release.
     if config.official_channel {
@@ -910,13 +920,21 @@ pub async fn run(config: ServerConfig) -> Result<()> {
     // Zero-config first start: print the setup link and its QR code. The node
     // is unusable until an administrator claims the token, so this block is the
     // only way in.
-    if let Some(token) = state.setup_token.as_deref() {
+    use std::io::IsTerminal;
+    if let Some(token) = state.setup_token.as_deref().filter(|_| {
+        std::io::stdout().is_terminal()
+            && config.setup_info_file.is_none()
+            && !config.setup_stdin
+            && std::env::var_os("SVYAZ_SETUP_TOKEN_FILE").is_none()
+    }) {
         let base_url = setup::resolve_base_url(&config);
         let link = setup::setup_link(&base_url, &state.node.node_id(), token);
         let hint = setup::banner_hint(&config, &base_url);
         setup::print_banner(&config.node_name, &state.node, &base_url, &link, hint);
-    } else {
+    } else if state.setup_token.is_none() {
         info!("  setup    : node is configured (administrator exists)");
+    } else {
+        info!("  setup    : administrator pending; use --print-setup on a private terminal");
     }
 
     spawn_gc(state.clone());
@@ -1075,7 +1093,7 @@ pub async fn spawn_test_server(
 pub async fn spawn_test_server_with_state(
     config: ServerConfig,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>, Arc<AppState>)> {
-    let state = build_state(&config)?;
+    let state = build_state_inner(&config, true)?;
     // Keep test helpers faithful to `run()`: a suite that asks for a setup info
     // file must see exactly what the desktop sidecar sees.
     if let Err(error) =

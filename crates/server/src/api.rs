@@ -1083,8 +1083,13 @@ async fn transport_info(State(state): State<Arc<AppState>>) -> Json<TransportInf
 }
 
 fn turn_is_configured(state: &AppState) -> bool {
+    let file_secret = state
+        .media
+        .as_ref()
+        .is_some_and(|media| media.external_turn_secret.is_some());
     let external = !state.config.turn_urls.is_empty()
-        && (state.config.turn_secret.is_some()
+        && (file_secret
+            || state.config.turn_secret.is_some()
             || (state.config.turn_username.is_some() && state.config.turn_password.is_some()));
     external
         || state
@@ -1095,7 +1100,8 @@ fn turn_is_configured(state: &AppState) -> bool {
 }
 
 async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoResponse> {
-    let bootstrap_open = state.db.count_users().unwrap_or(0) == 0;
+    let bootstrap_open =
+        state.config.test_open_bootstrap && state.db.count_users().unwrap_or(0) == 0;
     Json(ServerInfoResponse {
         invite_required: crate::policies::load(&state.db, &state.config)
             .map(|p| p.registration_mode == "invite_only")
@@ -7261,7 +7267,14 @@ async fn register(
     }
 
     let existing = state.db.count_users()?;
-    let bootstrap_open = existing == 0;
+    if !state.config.test_open_bootstrap && (existing == 0 || !state.db.has_server_admin()?) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "setup_required",
+            "Сначала создайте администратора по одноразовой ссылке настройки",
+        ));
+    }
+    let bootstrap_open = state.config.test_open_bootstrap && existing == 0;
     if policies
         .max_users
         .is_some_and(|max| existing >= i64::from(max))
@@ -7323,8 +7336,12 @@ async fn register(
             redeemed_code.as_deref(),
             policies.max_users,
             Some(accepted_legal_version),
+            state.config.test_open_bootstrap,
         )
         .map_err(|e| match e {
+            DbError::Invalid(ref msg) if msg == "setup_required" => {
+                ApiError::forbidden("Для первого администратора нужна ссылка настройки")
+            }
             DbError::Invalid(ref msg) if msg == "legal_version_mismatch" => {
                 ApiError::conflict("обновите документы узла")
             }
@@ -9468,12 +9485,25 @@ fn build_ice_config(state: &AppState, user: &UserDto) -> IceConfigResponse {
         });
     }
     let mut turn_enabled = false;
+    // Embedded TCP/UDP relay is preferred; coturn remains a final fallback.
+    if let Some(media) = state.media.as_ref() {
+        let entries = media.turn_entries(&user.id);
+        if !entries.is_empty() {
+            turn_enabled = true;
+            ice_servers.extend(entries);
+        }
+    }
+    let external_secret = state
+        .media
+        .as_ref()
+        .and_then(|media| media.external_turn_secret.as_deref())
+        .or(state.config.turn_secret.as_deref());
     let external_turn = !state.config.turn_urls.is_empty()
-        && (state.config.turn_secret.is_some()
+        && (external_secret.is_some()
             || (state.config.turn_username.is_some() && state.config.turn_password.is_some()));
     if external_turn {
         turn_enabled = true;
-        let (username, credential) = if let Some(secret) = state.config.turn_secret.as_deref() {
+        let (username, credential) = if let Some(secret) = external_secret {
             let expiry = now_ms() / 1000 + TURN_TTL_SECS;
             let username = format!("{expiry}:{}", user.id);
             type HmacSha1 = Hmac<Sha1>;
@@ -9494,14 +9524,6 @@ fn build_ice_config(state: &AppState, user: &UserDto) -> IceConfigResponse {
             username,
             credential,
         });
-    }
-    // Embedded STUN/TURN relay: one entry with per-user REST credentials.
-    if let Some(media) = state.media.as_ref() {
-        let entries = media.turn_entries(&user.id);
-        if !entries.is_empty() {
-            turn_enabled = true;
-            ice_servers.extend(entries);
-        }
     }
     IceConfigResponse {
         ice_servers,
@@ -14347,6 +14369,8 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
         directory_cache_max: 50_000,
         pow_difficulty_bits: 19,
         bootstrap_invite: false,
+        test_open_bootstrap: true,
+        setup_stdin: false,
         public_url: "http://127.0.0.1:8088".to_string(),
         auth_rate_limit_max: 10_000,
         auth_rate_limit_window_secs: 60,

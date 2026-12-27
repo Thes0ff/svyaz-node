@@ -197,10 +197,12 @@ async fn ordinary_registration_cannot_claim_a_fresh_node() {
     let response = reqwest::Client::new()
         .post(format!("{base}/api/auth/register"))
         .json(&serde_json::json!({"username":"visitor","password":PASSWORD}))
-        .send().await.unwrap();
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
     assert!(!state.db.has_server_admin().unwrap());
-    assert!(setup::SETUP_TOKEN_TTL_MS <= 3_600_000);
+    assert_eq!(setup::SETUP_TOKEN_TTL_MS, 3_600_000);
 }
 
 /// Full bootstrap cycle: setup_required → claim creates the administrator →

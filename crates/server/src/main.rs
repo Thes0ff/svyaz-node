@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use messeger_server::db::Db;
 use messeger_server::node::NodeIdentity;
 use messeger_server::{setup, ServerConfig};
-use messeger_shared::{now_ms, SERVER_VERSION};
+use messeger_shared::SERVER_VERSION;
 use std::path::PathBuf;
 
 /// Parsed command line.
@@ -26,12 +26,16 @@ struct Cli {
     port: Option<u16>,
     setup_info_file: Option<PathBuf>,
     print_setup: bool,
+    setup_stdin: bool,
     pair: Option<(String, String, bool)>,
 }
 
 mod release;
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("diagnose-ports") {
+        return diagnose_ports();
+    }
     if let Some(output) = messeger_server::perk::cli(std::env::args().skip(1))? {
         println!("{output}");
         return Ok(());
@@ -52,6 +56,7 @@ fn main() -> Result<()> {
         return Ok(());
     };
     let mut config = ServerConfig::from_env().map_err(|error| anyhow::anyhow!(error))?;
+    config.setup_stdin = cli.setup_stdin;
     if let Some(url) = cli.bridge_upstream_url {
         config.bridge.bridge_upstream_url = Some(url);
         config.bridge.bridge_client_enabled = true;
@@ -147,6 +152,7 @@ fn parse_args() -> Result<Option<Cli>> {
                 cli.setup_info_file = Some(PathBuf::from(value));
             }
             "--print-setup" => cli.print_setup = true,
+            "--setup-stdin" => cli.setup_stdin = true,
             "--help" | "-h" => {
                 print_help();
                 return Ok(None);
@@ -215,6 +221,8 @@ fn print_help() {
          \x20 svyaz-server perk-issue --key PATH --tier spark|beacon|architect [--subject USER_ID] [--days N] [--id ID]\n\
          \x20 svyaz-server release-keygen --out PATH\n\
          \x20 svyaz-server release-sign (--key-env NAME | --key PATH) --file PATH --out PATH\n\
+         \x20 svyaz-server diagnose-ports        локальные слушатели (Linux), JSON\n\
+         \x20 --setup-stdin                     32 случайных байта в hex через stdin\n\
          \x20 svyaz-server release-verify --file PATH --sig PATH\n\
          \x20 svyaz-server --version           версия сервера\n\
          \x20 svyaz-server --help              эта справка\n\
@@ -243,8 +251,11 @@ fn print_setup(config: &ServerConfig) -> Result<()> {
     println!("  каталог данных: {}", config.data_dir.display());
     println!("  Node ID       : {}", node.node_id());
     println!("  Отпечаток     : {}", node.fingerprint());
-    match setup::issue_token(&db, now_ms()) {
+    match setup::issue_configured(&db, config) {
         Ok(Some(token)) => {
+            if config.setup_stdin || std::env::var_os("SVYAZ_SETUP_TOKEN_FILE").is_some() {
+                return Ok(());
+            }
             let base_url = setup::resolve_base_url(config);
             let link = setup::setup_link(&base_url, &node.node_id(), &token);
             if let Err(error) = setup::refresh_setup_info_file(config, &node, Some(token.as_str()))
@@ -260,7 +271,36 @@ fn print_setup(config: &ServerConfig) -> Result<()> {
             }
             println!("{}", setup::already_setup_message());
         }
-        Err(error) => println!("{}", setup::token_error_message(&error)),
+        Err(error) => return Err(error),
     }
+    Ok(())
+}
+
+fn diagnose_ports() -> Result<()> {
+    let mut ports = Vec::new();
+    for (transport, port) in [("tcp", 80), ("tcp", 443), ("udp", 3578), ("udp", 3579)] {
+        #[cfg(not(target_os = "linux"))]
+        let local = "unknown";
+        #[cfg(target_os = "linux")]
+        let mut local = "unknown";
+        #[cfg(target_os = "linux")]
+        if let Ok(out) = std::process::Command::new("ss")
+            .args([
+                if transport == "tcp" { "-Hltn" } else { "-Hlun" },
+                &format!("sport = :{port}"),
+            ])
+            .output()
+        {
+            if out.status.success() {
+                local = if out.stdout.is_empty() {
+                    "absent"
+                } else {
+                    "listening"
+                };
+            }
+        }
+        ports.push(serde_json::json!({"transport":transport,"port":port,"local":local,"external":"unknown"}));
+    }
+    println!("{}", serde_json::json!({"schema":1,"ports":ports}));
     Ok(())
 }

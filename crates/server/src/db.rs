@@ -1151,8 +1151,8 @@ impl Db {
         Ok(conn.execute("DELETE FROM admin_user_bans WHERE user_id=?1", [user_id])? > 0)
     }
 
-    /// Create an account with a password hash. The first user of an empty
-    /// database always becomes the server administrator.
+    /// Trusted local creation (used to seed fixtures). Public registration
+    /// must never create the first administrator, even across a concurrent reset.
     pub fn register_user(
         &self,
         username: &str,
@@ -1169,6 +1169,7 @@ impl Db {
             invited_by_code,
             None,
             None,
+            true,
         )
     }
 
@@ -1186,6 +1187,7 @@ impl Db {
         invited_by_code: Option<&str>,
         max_users: Option<u32>,
         registration_version: Option<u32>,
+        allow_local_bootstrap: bool,
     ) -> DbResult<UserDto> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
@@ -1207,7 +1209,10 @@ impl Db {
         if max_users.is_some_and(|max| count >= i64::from(max)) {
             return Err(DbError::Invalid("max_users_reached".into()));
         }
-        let is_admin = count == 0;
+        if count == 0 && !allow_local_bootstrap {
+            return Err(DbError::Invalid("setup_required".into()));
+        }
+        let is_admin = allow_local_bootstrap && count == 0;
         // Recheck after password hashing, inside the account transaction. Bootstrap
         // and internal creation (None) have no registration form.
         let legal = crate::policies::current_legal(&tx)?.public_view();
@@ -2045,6 +2050,21 @@ impl Db {
         Ok(())
     }
 
+    // Compare fixed-length hashes in memory, including inside the claim transaction.
+    // The table holds at most one live and one consumed bootstrap record.
+    fn lookup_setup(conn: &Connection, hash: &str) -> DbResult<Option<(i64, Option<i64>)>> {
+        let mut stmt = conn.prepare("SELECT token_hash, expires_at, used_at FROM setup_tokens")?;
+        let mut rows = stmt.query([])?;
+        let mut found = None;
+        while let Some(row) = rows.next()? {
+            let stored: String = row.get(0)?;
+            if crate::security::constant_time_eq(stored.as_bytes(), hash.as_bytes()) {
+                found = Some((row.get(1)?, row.get(2)?));
+            }
+        }
+        Ok(found)
+    }
+
     /// Why a bootstrap token cannot be redeemed (`None` = usable). The returned
     /// codes are stable: `setup_token_invalid`, `setup_token_expired`,
     /// `setup_token_used`.
@@ -2054,13 +2074,7 @@ impl Db {
         now: i64,
     ) -> DbResult<Option<&'static str>> {
         let conn = self.conn();
-        let row: Option<(i64, Option<i64>)> = conn
-            .query_row(
-                "SELECT expires_at, used_at FROM setup_tokens WHERE token_hash = ?1",
-                params![token_hash],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
+        let row = Self::lookup_setup(&conn, token_hash)?;
         Ok(match row {
             None => Some("setup_token_invalid"),
             Some((_, Some(_))) => Some("setup_token_used"),
@@ -2093,13 +2107,7 @@ impl Db {
         if admins > 0 {
             return Err(DbError::Invalid("already_setup".into()));
         }
-        let token: Option<(i64, Option<i64>)> = tx
-            .query_row(
-                "SELECT expires_at, used_at FROM setup_tokens WHERE token_hash = ?1",
-                params![token_hash],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
+        let token = Self::lookup_setup(&tx, token_hash)?;
         match token {
             None => return Err(DbError::Invalid("setup_token_invalid".into())),
             Some((_, Some(_))) => return Err(DbError::Invalid("setup_token_used".into())),

@@ -11,8 +11,8 @@
 //! 3. `POST /api/setup/claim` redeems it exactly once and creates the node
 //!    administrator; from then on no new token can be issued.
 //!
-//! The plaintext token never touches the disk or a log line: it exists in the
-//! memory of the process that printed it, and in the QR code on screen.
+//! Use a private terminal, one-shot input or the sidecar's protected setup file.
+//! Neither the service log nor the database should ever contain the plaintext.
 
 use std::io::IsTerminal;
 use std::path::Path;
@@ -25,7 +25,7 @@ use crate::node::{render_qr_terminal, NodeIdentity};
 use crate::{security, ServerConfig};
 
 /// Lifetime of the bootstrap link.
-pub const SETUP_TOKEN_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+pub const SETUP_TOKEN_TTL_MS: i64 = 60 * 60 * 1000;
 
 /// Entropy of the bootstrap token (32 random bytes → 43 base64url chars).
 pub const SETUP_TOKEN_BYTES: usize = 32;
@@ -35,10 +35,70 @@ pub const SETUP_TOKEN_BYTES: usize = 32;
 /// Every call invalidates the previous unused token: only the link printed last
 /// is valid. The plaintext is returned; the database keeps just the hash.
 pub fn issue_token(db: &Db, now: i64) -> DbResult<Option<String>> {
+    issue(db, now, None)
+}
+
+fn read_token(input: impl std::io::Read) -> anyhow::Result<String> {
+    use std::io::{BufRead, BufReader};
+    let mut token = zeroize::Zeroizing::new(String::new());
+    BufReader::new(input.take(67)).read_line(&mut token)?;
+    let value = token.trim_end_matches(['\r', '\n']);
+    anyhow::ensure!(
+        token.len() <= 66 && value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+        "setup: expected 32 random bytes in hex"
+    );
+    Ok(value.to_owned())
+}
+
+#[cfg(unix)]
+fn consume_file(path: &Path) -> anyhow::Result<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let input = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = input.metadata()?;
+    anyhow::ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.mode() & 0o7777 == 0o600
+            && meta.uid() == unsafe { libc::geteuid() },
+        "setup: expected owner-only regular file (0600)"
+    );
+    std::fs::remove_file(path)?;
+    read_token(input)
+}
+
+pub fn issue_configured(db: &Db, config: &ServerConfig) -> anyhow::Result<Option<String>> {
     if db.has_server_admin()? {
         return Ok(None);
     }
-    let token = security::random_token(SETUP_TOKEN_BYTES);
+    let supplied = if config.setup_info_file.is_some() {
+        // The sidecar always generates its own secret inside the profile.
+        None
+    } else if config.setup_stdin {
+        Some(read_token(std::io::stdin().lock())?)
+    } else if let Some(path) = std::env::var_os("SVYAZ_SETUP_TOKEN_FILE") {
+        #[cfg(unix)]
+        {
+            Some(consume_file(Path::new(&path))?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            anyhow::bail!("setup: use --setup-stdin on this platform")
+        }
+    } else {
+        None
+    };
+    Ok(issue(db, messeger_shared::now_ms(), supplied)?)
+}
+
+fn issue(db: &Db, now: i64, supplied: Option<String>) -> DbResult<Option<String>> {
+    if db.has_server_admin()? {
+        return Ok(None);
+    }
+    let token = supplied.unwrap_or_else(|| security::random_token(SETUP_TOKEN_BYTES));
     let hash = security::sha256_hex(&token);
     db.replace_setup_token(&hash, now, now + SETUP_TOKEN_TTL_MS)?;
     Ok(Some(token))
@@ -98,18 +158,16 @@ pub fn write_setup_info_file(path: &Path, info: &SetupInfo) -> std::io::Result<(
     }
     let json = serde_json::to_vec_pretty(info)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options.open(&tmp)?;
         std::io::Write::write_all(&mut file, &json)?;
         std::io::Write::flush(&mut file)?;
     }
@@ -286,7 +344,7 @@ pub fn print_banner(
     }
     println!(" Откройте приложение «Связь», отсканируйте код");
     println!(" или вставьте ссылку целиком.");
-    println!(" Ссылка действует 24 ч и закрывается сразу после");
+    println!(" Ссылка действует 60 минут и закрывается сразу после");
     println!(" создания администратора.");
     println!("{rule}");
     println!();
@@ -435,6 +493,23 @@ mod tests {
         for host in ["203.0.113.10", "chat.example.com", "svyaz.example"] {
             assert!(!is_private_host(host), "{host} must be public");
         }
+    }
+
+    #[test]
+    fn supplied_token_is_single_use() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(read_token(&b"short"[..]).is_err());
+        let input = security::sha256_hex(&security::random_token(32));
+        let token = read_token(input.as_bytes()).unwrap();
+        issue(&db, 1, Some(token)).unwrap();
+        let hash = security::sha256_hex(&input);
+        assert!(db.claim_setup("", "admin", None, "hash", None, 2).is_err());
+        db.claim_setup(&hash, "admin", None, "hash", None, 2)
+            .unwrap();
+        assert!(db
+            .claim_setup(&hash, "other", None, "hash", None, 3)
+            .is_err());
+        assert!(issue_token(&db, 4).unwrap().is_none());
     }
 
     #[test]

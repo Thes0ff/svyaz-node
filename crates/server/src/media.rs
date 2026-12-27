@@ -19,11 +19,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use messeger_media_sfu::MediaServer;
 use messeger_media_sfu::sfu::{AllowAllAccess, RoomAccess, SfuConfig, SfuEvent, SfuHandle};
-use messeger_media_sfu::turn::{TurnConfig, rest_credentials};
+use messeger_media_sfu::turn::{rest_credentials, TurnConfig};
+use messeger_media_sfu::MediaServer;
 use messeger_shared::{IceServerConfig, ServerEvent};
-use tokio::sync::mpsc::{Receiver, channel};
+use tokio::sync::mpsc::{channel, Receiver};
 use tracing::{info, warn};
 
 use crate::federation::{self, GroupCallIcePayload, GroupCallSdpPayload, GroupCallSnapshotPayload};
@@ -78,31 +78,23 @@ impl MediaState {
     /// one plain `stun:` entry plus the authenticated `turn:` entry. Browsers
     /// apply the username/credential only to the `turn:` URL.
     pub fn turn_entries(&self, user_id: &str) -> Vec<IceServerConfig> {
-        self.entries_for(user_id, self.turn_ttl_secs, false)
+        self.entries_for(user_id, self.turn_ttl_secs)
     }
 
     /// Ephemeral entries minted for exactly one call. `subject` is
     /// `call:<call_id>`, so two calls never share a relay credential and the
     /// value expires after [`CALL_TURN_TTL_SECS`].
     pub fn call_turn_entries(&self, call_id: &str) -> Vec<IceServerConfig> {
-        self.entries_for(&format!("call:{call_id}"), CALL_TURN_TTL_SECS, false)
+        self.entries_for(&format!("call:{call_id}"), CALL_TURN_TTL_SECS)
     }
 
-    pub fn turn_entries_with_tcp(&self, user_id: &str) -> Vec<IceServerConfig> {
-        self.entries_for(user_id, self.turn_ttl_secs, true)
-    }
-
-    fn entries_for(&self, subject: &str, ttl_secs: u64, include_tcp: bool) -> Vec<IceServerConfig> {
+    fn entries_for(&self, subject: &str, ttl_secs: u64) -> Vec<IceServerConfig> {
         let Some(secret) = self.turn_secret.as_deref() else {
             return Vec::new();
         };
         let mut urls = self.server.turn_urls();
-        if include_tcp {
-            if let (Some(host), Some(addr)) =
-                (self.turn_tls_host.as_deref(), self.server.turn_tcp_addr())
-            {
-                urls.push(format!("turn:{host}:{}?transport=tcp", addr.port()));
-            }
+        if self.server.turn_tcp_addr().is_some() {
+            add_tls_url(&mut urls, self.turn_tls_host.as_deref());
         }
         if urls.is_empty() {
             return Vec::new();
@@ -191,6 +183,16 @@ pub fn prepare(config: &ServerConfig) -> Option<Arc<MediaState>> {
         server,
         events_rx: Mutex::new(Some(events_rx)),
     }))
+}
+
+fn add_tls_url(urls: &mut Vec<String>, host: Option<&str>) {
+    if let Some(host) = host.filter(|h| {
+        !h.is_empty()
+            && h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    }) {
+        urls.push(format!("turns:{host}:443?transport=tcp"));
+    }
 }
 
 fn load_external_turn_secret() -> Option<String> {
@@ -681,13 +683,18 @@ fn load_or_create_secret(data_dir: &Path) -> Result<String> {
     use rand::RngCore;
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     let secret = hex::encode(bytes);
-    std::fs::write(&path, secret.as_bytes())
-        .with_context(|| format!("write {}", path.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    use std::io::Write;
+    options
+        .open(&path)?
+        .write_all(secret.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(secret)
 }
 
@@ -712,6 +719,20 @@ mod tests {
             queue.push(federation::EVENT_GROUP_CALL_ICE, serde_json::Value::Null);
         }
         assert_eq!(std::iter::from_fn(|| queue.pop()).count(), 128);
+    }
+
+    #[test]
+    fn tls_follows_udp_and_does_not_expose_loopback_listener() {
+        let mut urls = vec!["turn:relay.example:3578?transport=udp".to_string()];
+        add_tls_url(&mut urls, Some("relay.example"));
+        add_tls_url(&mut urls, Some("bad@relay.example"));
+        assert_eq!(
+            urls,
+            [
+                "turn:relay.example:3578?transport=udp",
+                "turns:relay.example:443?transport=tcp"
+            ]
+        );
     }
 
     #[test]
