@@ -270,6 +270,14 @@ pub async fn ssh_probe(
     .await
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallCredentials {
+    private_key: bool,
+    secret: String,
+    setup_token: String,
+}
+
 #[tauri::command]
 pub async fn ssh_install(
     window: WebviewWindow,
@@ -277,12 +285,11 @@ pub async fn ssh_install(
     id: String,
     target: Target,
     fingerprint: String,
-    private_key: bool,
-    secret: String,
-    setup_token: String,
+    credentials: InstallCredentials,
 ) -> Result<String, String> {
-    let secret = Zeroizing::new(secret);
-    let setup_token = Zeroizing::new(setup_token);
+    let private_key = credentials.private_key;
+    let secret = Zeroizing::new(credentials.secret);
+    let setup_token = Zeroizing::new(credentials.setup_token);
     let args = target.validate()?;
     if secret.is_empty() || secret.len() > 65536 {
         return Err("Введите пароль или ключ до 64 КиБ".into());

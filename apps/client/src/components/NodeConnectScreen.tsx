@@ -132,11 +132,17 @@ export default function NodeConnectScreen({
         const profile = await invoke<ProfileInfo>("engine_info").catch(() => null);
         currentOrigin = parseNodeAddress(profile?.server_url ?? "");
       }
+      const relation = checkPinnedNode(pinned, info, url);
+      if (initialLink?.fromSsh && setup && isTauri() && info.setup_required &&
+          relation !== "changed" && raw === buildSetupLink(initialLink)) {
+        await onConnected({ url, info, setup });
+        return;
+      }
       setResult({
         url,
         info,
         setup,
-        relation: checkPinnedNode(pinned, info, url),
+        relation,
       });
       if (currentOrigin && url !== currentOrigin) {
         setBrowserOpenUrl(url);

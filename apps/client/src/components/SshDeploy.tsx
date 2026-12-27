@@ -117,7 +117,7 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
         const field = privateKey ? key.current! : password.current!;
         const bytes = crypto.getRandomValues(new Uint8Array(32));
         const setupToken = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-        const request = invoke<string>("ssh_install", { id, target, fingerprint, privateKey, secret: field.value, setupToken });
+        const request = invoke<string>("ssh_install", { id, target, fingerprint, credentials: { privateKey, secret: field.value, setupToken } });
         field.value = "";
         setPendingPassword("");
         setStage("Сверка ключа SSH…");
@@ -125,7 +125,7 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
         const expectedHost = mode === "sslip" ? `${node.host}.sslip.io` : node.host;
         if (!link || link.url !== `https://${expectedHost}`) throw "Не удалось проверить ссылку настройки";
         close();
-        onSetup(link);
+        onSetup({ ...link, fromSsh: true });
       }
     } catch (e) {
       setError(typeof e === "string" && !e.startsWith("invalid args") ? e : "Не удалось выполнить команду SSH");

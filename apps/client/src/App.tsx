@@ -3342,9 +3342,9 @@ export default function App() {
         <CreateServerWizard
           desktop={desktopServer}
           onBack={() => setCreateServerOpen(false)}
-          onConnectSetup={(raw) => {
+          onConnectSetup={(raw, fromSsh) => {
             const link = parseSetupLink(raw);
-            if (link) openNodeConnect(link);
+            if (link) openNodeConnect({ ...link, fromSsh });
             else openNodeConnect(null);
           }}
           onConnectAddress={(url) => openNodeConnect(null, url)}

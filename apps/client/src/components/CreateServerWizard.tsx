@@ -49,7 +49,7 @@ export default function CreateServerWizard({
   desktop: boolean;
   onBack: () => void;
   /** Raw `svyaz-node://setup?…` link of the local node (carries the token). */
-  onConnectSetup: (link: string) => void;
+  onConnectSetup: (link: string, fromSsh?: boolean) => void;
   /** Plain node address (`https://…` or `http://…`). */
   onConnectAddress: (url: string) => void;
   onLocalServerChanged?: () => Promise<void> | void;
@@ -136,7 +136,7 @@ export default function CreateServerWizard({
         )}
         {mode === "vps" && <>
           {isTauri() && !isIos()
-            ? <SshDeploy onSetup={link => onConnectSetup(buildSetupLink(link))} />
+            ? <SshDeploy onSetup={link => onConnectSetup(buildSetupLink(link), true)} />
             : <p className="muted small">Автоматическая установка по SSH доступна в Desktop и Android.</p>}
           <VpsSetup onConnectAddress={onConnectAddress} />
         </>}

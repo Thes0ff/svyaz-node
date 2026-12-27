@@ -117,6 +117,8 @@ export interface NodeInfo extends NodeProfile {
 
 /** A decoded `svyaz-node://setup?url=…&node_id=…&token=…` link. */
 export interface SetupLink {
+  /** Local provenance only; never parsed from or encoded into a URL. */
+  fromSsh?: boolean;
   url: string;
   nodeId: string;
   token: string;
