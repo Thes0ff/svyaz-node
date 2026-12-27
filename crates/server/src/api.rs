@@ -7889,8 +7889,8 @@ fn push_offline(
     let Ok(tokens) = state.db.push_tokens_for_user(user_id) else {
         return;
     };
-    // Android: blind FCM data message (no text) for devices without a live
-    // socket. Calls are rung separately by `callpush` with a full-screen UI.
+    // FCM is disabled without a service account. Events omit message bodies
+    // but may include IDs and sender or caller names. `callpush` handles calls.
     if kind == PushKind::Message && state.fcm.is_enabled() {
         let android: Vec<_> = tokens
             .iter()

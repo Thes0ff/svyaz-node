@@ -1,8 +1,8 @@
-//! Svyaz node server: auth, chat routing and a temporary media relay.
+//! Svyaz node server: auth, chat routing and encrypted media storage.
 //!
-//! Media is never stored permanently: it lands in `tmp_relay/`, is downloaded by
-//! every recipient, and is unlinked the moment the last `MEDIA_DELIVERED` ack
-//! arrives (or after the TTL sweep).
+//! `blobs/` holds encrypted files under the node's retention policy. The
+//! separate `media_retention_days` limit can also apply in `forever` mode.
+//! `tmp_relay/` is for temporary chunks.
 
 pub mod api;
 pub mod apns;

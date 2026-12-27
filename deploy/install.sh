@@ -1144,6 +1144,6 @@ fi
 say "  SFU/TURN внешний IP: ${EXTERNAL_IP}"
 say ""
 say "Проверьте внешний фаервол провайдера: доступность из Интернета не проверялась."
-say "Автобэкапы, мониторинг VPS и Админ-пак — наш Boosty: https://boosty.to/svyaznode"
+say "Страница поддержки проекта на Boosty: https://boosty.to/svyaznode"
 result "$TMP_DIR/info"
 } 9>&-

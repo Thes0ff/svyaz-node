@@ -1,6 +1,6 @@
 [package]
 name = "messeger-transport"
-description = "Anti-DPI transport: obfuscated UDP socket + pinned-certificate QUIC with per-stream HTTP/WebSocket bridging"
+description = "Adaptive QUIC transport with additional UDP datagram framing and encryption, certificate pinning and HTTP/WebSocket streams"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

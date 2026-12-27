@@ -720,8 +720,9 @@ function MediaStorageCard({ uploadMiB }: { uploadMiB: number }) {
     <div className="card" id="media-storage">
       <div className="setting-title">Хранилище медиа</div>
       <p className="muted small">
-        Сервер видит только шифртекст: ни имён файлов, ни типа содержимого. Медиа хранится на узле по
-        выбранной политике.
+        Узел хранит файлы в зашифрованном виде по выбранной политике. Ему доступны идентификаторы,
+        время и размеры данных. В обычном режиме (server) узел может расшифровать резервную копию
+        секрета устройства. В строгом режиме (strict) загрузка такой копии отключена.
       </p>
       <div className="usage-line">
         <span className="usage-value">{formatBytes(used)}</span>

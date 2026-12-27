@@ -1,14 +1,11 @@
-//! Anti-DPI transport.
+//! Adaptive QUIC transport.
 //!
-//! The relay stays reachable when plain HTTPS/WSS to port 443 is throttled or
-//! blocked. Two independent layers are stacked:
+//! Two layers provide additional UDP datagram framing and encryption:
 //!
 //! 1. [`obfs::ObfuscatedUdpSocket`] — every QUIC datagram is wrapped into an
-//!    AEAD-encrypted, randomly padded UDP packet. On the wire there is no QUIC
-//!    magic, version or SNI: only uniform-looking random bytes.
+//!    AEAD-encrypted, randomly padded UDP packet.
 //! 2. [`quic`] — a QUIC endpoint with a self-signed certificate that clients
-//!    pin by BLAKE3 fingerprint. No system CA store is involved, so a MITM proxy
-//!    with a trusted root cannot transparently intercept it.
+//!    pin by BLAKE3 fingerprint independently of the system CA store.
 //!
 //! [`stream::QuicBiStream`] adapts a QUIC bidirectional stream to
 //! [`tokio::io::AsyncRead`] + [`tokio::io::AsyncWrite`], which lets `hyper`
