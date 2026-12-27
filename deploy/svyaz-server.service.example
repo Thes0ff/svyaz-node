@@ -1,4 +1,4 @@
-# Universal systemd unit for a self-hosted «Связь» node.
+# Universal systemd unit for a self-hosted Svyaz node.
 #
 # This is a template, not a working deployment: copy it to
 # /etc/systemd/system/svyaz-server.service, adjust the paths to match your
@@ -47,7 +47,7 @@ Environment=SVYAZ_PORT=8443
 Environment=SVYAZ_DATA_DIR=/var/lib/svyaz
 # Invite-only signup (the production default); `open` reopens registration.
 Environment=SVYAZ_REGISTRATION_MODE=invite_only
-# Built-in «Объявления узла» channel for every account of this node.
+# Built-in Node announcements channel for every account on this node.
 Environment=SVYAZ_ANNOUNCEMENTS_ENABLED=1
 # Optional built PWA (`pnpm build:web` output, or `svyaz-web-dist.tar.gz`
 # unpacked here). Without it the node serves the API only and the browser gets

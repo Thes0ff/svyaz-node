@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# «Связь» node installer for a fresh Ubuntu/Debian VPS.
+# Svyaz node installer for a fresh Ubuntu/Debian VPS.
 #
 # One-shot, non-interactive friendly:
 #
@@ -53,8 +53,9 @@ select_language() {
   esac
 }
 select_language
+contains_non_ascii() { printf '%s' "$1" | LC_ALL=C grep -q '[^ -~]'; }
 tr_msg() {
-  local text="$*"
+  local text="$*" port owner
   [[ $SVYAZ_LANGUAGE == en ]] || { printf '%s' "$text"; return; }
   case $text in
     'Ошибка: '*) text=${text#Ошибка: } ;;
@@ -106,8 +107,20 @@ tr_msg() {
     'Не удалось проверить TCP') printf '%s' 'Could not inspect TCP ports';;
     'Не удалось проверить UDP') printf '%s' 'Could not inspect UDP ports';;
     'Не удалось проверить внутренний порт') printf '%s' 'Could not inspect the internal port';;
-    'TCP '*) printf 'TCP %s is occupied (%s); configuration was left unchanged' "${text#TCP }";;
-    'UDP '*) printf 'UDP %s is occupied' "${text#UDP }";;
+    'TCP '*)
+      if [[ $text == *' занят ('* ]]; then
+        port=${text#TCP }; port=${port%% *}
+        owner=${text#* занят (}; owner=${owner%%)*}
+        printf 'TCP port %s is occupied by %s; configuration was left unchanged' "$port" "$owner"
+      elif [[ $text == *' занят другим процессом' ]]; then
+        port=${text#TCP }; port=${port%% *}
+        printf 'TCP port %s is occupied by another process' "$port"
+      else
+        printf 'TCP %s' "${text#TCP }"
+      fi ;;
+    'UDP '*)
+      if [[ $text == *' занят' ]]; then port=${text#UDP }; port=${port%% *}; printf 'UDP port %s is occupied' "$port"
+      else printf 'UDP %s' "${text#UDP }"; fi ;;
     'Проверьте восстановление nginx из '*) printf 'Check the nginx restore from %s' "${text#Проверьте восстановление nginx из }";;
     'некорректный домен '* ) printf 'Invalid domain %s' "${text#некорректный домен }";;
     'некорректный IPv4 '* ) printf 'Invalid IPv4 %s' "${text#некорректный IPv4 }";;
@@ -159,7 +172,7 @@ tr_msg() {
     'Нет токена в stdin') printf '%s' 'No token was provided on stdin';;
     'Требуется 32 случайных байта в hex') printf '%s' 'A 32-byte random value in hex is required';;
     'Повторите с --tls proxy-only. Caddy: HOST { reverse_proxy 127.0.0.1:8443 }') printf '%s' 'Re-run with --tls proxy-only. Caddy: HOST { reverse_proxy 127.0.0.1:8443 }';;
-    'NPM/Coolify/Traefik: HTTPS + WebSockets → http://host.docker.internal:8443 (требуется доступная контейнеру сеть; см. docs/deploy-zero-touch.md)') printf '%s' 'NPM/Coolify/Traefik: HTTPS + WebSockets → http://host.docker.internal:8443 (container network access required; see docs/deploy-zero-touch.md)';;
+    'NPM/Coolify/Traefik: HTTPS + WebSockets → http://host.docker.internal:8443 (требуется доступная контейнеру сеть; см. docs/deploy-zero-touch.md)') printf '%s' 'NPM/Coolify/Traefik: HTTPS + WebSockets -> http://host.docker.internal:8443 (container network access required; see docs/deploy-zero-touch.md)';;
     *' занят ('*'), конфигурация сохранена без изменений') printf 'Port conflict: %s; configuration was left unchanged' "$text";;
     *' занят другим процессом') printf 'Port is occupied by another process: %s' "$text";;
     'nginx -t: '*) printf 'nginx -t failed: %s' "${text#nginx -t: }";;
@@ -176,7 +189,7 @@ tr_msg() {
     '  порты   : '*) printf '  ports   : %s' "${text#  порты   : }";;
     '  адрес   : '*) printf '  address : %s' "${text#  адрес   : }";;
     '  SFU/TURN внешний IP: '*) printf '  external SFU/TURN IP: %s' "${text#  SFU/TURN внешний IP: }";;
-    *) printf '%s' "$text";;
+    *) if contains_non_ascii "$text"; then printf '%s' 'Untranslated installer message (check input and logs)'; else printf '%s' "$text"; fi;;
   esac
 }
 
@@ -875,7 +888,7 @@ fi
 # --- 5. environment file and systemd unit ------------------------------------
 if [ ! -f "${ENV_STAGE}/server.env" ]; then
   cat >"${ENV_STAGE}/server.env" <<EOF
-# «Связь» node configuration. Keep this file private (0640 root:${SYSTEM_GROUP}).
+# Svyaz node configuration. Keep this file private (0640 root:${SYSTEM_GROUP}).
 EOF
 fi
 
@@ -1008,6 +1021,7 @@ set -euo pipefail
 
 SVYAZ_LANGUAGE=${SVYAZ_LANG:-${LC_ALL:-${LANG:-ru}}}
 [[ $SVYAZ_LANGUAGE == en* ]] && SVYAZ_LANGUAGE=en || SVYAZ_LANGUAGE=ru
+contains_non_ascii() { printf '%s' "$1" | LC_ALL=C grep -q '[^ -~]'; }
 tr_msg() {
   [[ $SVYAZ_LANGUAGE == en ]] || { printf '%s' "$*"; return; }
   case $* in
@@ -1016,10 +1030,14 @@ tr_msg() {
     'Нет однозначной контрольной суммы '*) printf 'Missing unique checksum for %s' "${*#Нет однозначной контрольной суммы }";;
     'Некорректный SHA256: '*) printf 'Invalid SHA256: %s' "${*#Некорректный SHA256: }";;
     'Не удалось удалить '*) printf 'Could not remove %s' "${*#Не удалось удалить }";;
-    'Откат обновления…') printf '%s' 'Rolling back update…';;
+    'Откат обновления…') printf '%s' 'Rolling back update...';;
     'Ошибка отката, сохранён '*) printf 'Rollback failed; retained %s' "${*#Ошибка отката, сохранён }";;
     'Узел обновлён до '* ) printf 'Node updated to %s' "${*#Узел обновлён до }";;
-    'Узел не подтвердил версию '* ) printf 'Node did not confirm version %s' "${*#Узел не подтвердил версию }";;
+    'Узел не подтвердил версию '*)
+      local detail=${*#Узел не подтвердил версию } version seconds
+      version=${detail%% за *}
+      seconds=${detail#* за }; seconds=${seconds% секунд}
+      printf 'Node did not confirm version %s within %s seconds' "$version" "$seconds";;
     'Запустите sudo svyaz-update') printf '%s' 'Run sudo svyaz-update';;
     'Использование: svyaz-update [--auto]') printf '%s' 'Usage: svyaz-update [--auto]';;
     'Уже выполняется установка или обновление') printf '%s' 'An install or update is already running';;
@@ -1031,13 +1049,21 @@ tr_msg() {
     'Некорректная версия релиза') printf '%s' 'Invalid release version';;
     'Узел актуален: '*) printf 'Node is up to date: %s' "${*#Узел актуален: }";;
     'Новая ветка '*) printf 'New release branch %s' "${*#Новая ветка }";;
-    'Версия '*) printf 'Version %s' "${*#Версия }";;
+    'Версия '*)
+      local detail=${*#Версия }
+      if [[ $detail == *' ранее откатилась; пропуск автообновления' ]]; then
+        printf 'Version %s previously rolled back; skipping automatic update' "${detail%% ранее откатилась; пропуск автообновления}"
+      else
+        printf 'Version %s' "$detail"
+      fi;;
     'Автообновление отключено для '*) printf 'Automatic updates are disabled for %s' "${*#Автообновление отключено для }";;
     'Неподдерживаемая архитектура') printf '%s' 'Unsupported architecture';;
     'SHA256 сервера расходится с latest.json') printf '%s' 'Server SHA256 does not match latest.json';;
     'Версия бинарника не совпадает') printf '%s' 'Binary version does not match the release';;
     'Нет index.html') printf '%s' 'index.html is missing';;
-    *) printf '%s' "$*";;
+    'SQLite: недопустимая символьная ссылка') printf '%s' 'SQLite: symbolic links are not allowed';;
+    'Нет резервной копии server.db') printf '%s' 'Missing server.db backup';;
+    *) if contains_non_ascii "$*"; then printf '%s' 'Untranslated updater message (check input and logs)'; else printf '%s' "$*"; fi;;
   esac
 }
 say() { printf '%s\n' "$(tr_msg "$*")"; }

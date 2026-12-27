@@ -2,10 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./svyaz-update.sh
+test_language=$SVYAZ_LANGUAGE
 SVYAZ_LANGUAGE=en
 [[ $(tr_msg 'Неизвестная версия сервера') == 'Unknown server version' ]]
+[[ $(tr_msg 'Случайная ошибка') == 'Untranslated updater message (check input and logs)' ]]
+[[ $(tr_msg 'Узел не подтвердил версию 0.6.5 за 45 секунд') == 'Node did not confirm version 0.6.5 within 45 seconds' ]]
 SVYAZ_LANGUAGE=ru
 [[ $(tr_msg 'Неизвестная версия сервера') == 'Неизвестная версия сервера' ]]
+SVYAZ_LANGUAGE=$test_language
 cmp ../install.sh install.sh
 files=(svyaz-update.sh svyaz-update.service.example svyaz-update.timer.example)
 for i in "${!files[@]}"; do
@@ -64,10 +68,16 @@ for health in 0.6.4 0.6.5; do
   echo new >"$stage/web/index.html"
   switching=0 db_changed=0
   set +e
-  (set -e; trap cleanup EXIT; switch_release)
+  out=$( (set -e; trap cleanup EXIT; switch_release) 2>&1 )
   rc=$?
   set -e
   if [[ $health != "$latest" ]]; then
+    if [[ $SVYAZ_LANGUAGE == en ]]; then
+      [[ $out == *'Node did not confirm version 0.6.5 within 45 seconds'* ]]
+      ! contains_non_ascii "$out"
+    else
+      [[ $out == *'Узел не подтвердил версию 0.6.5 за 45 секунд'* ]]
+    fi
     [[ $rc != 0 && $(<"$binary") == old && $(<"$web/index.html") == old ]]
     [[ $(<"$db") == old && $(<"$db-wal") == wal && ! -e $db-shm ]]
     [[ $(tail -1 "$sandbox/events") == start ]]

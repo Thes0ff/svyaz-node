@@ -4,6 +4,7 @@ set -euo pipefail
 
 SVYAZ_LANGUAGE=${SVYAZ_LANG:-${LC_ALL:-${LANG:-ru}}}
 [[ $SVYAZ_LANGUAGE == en* ]] && SVYAZ_LANGUAGE=en || SVYAZ_LANGUAGE=ru
+contains_non_ascii() { printf '%s' "$1" | LC_ALL=C grep -q '[^ -~]'; }
 tr_msg() {
   [[ $SVYAZ_LANGUAGE == en ]] || { printf '%s' "$*"; return; }
   case $* in
@@ -12,10 +13,14 @@ tr_msg() {
     'Нет однозначной контрольной суммы '*) printf 'Missing unique checksum for %s' "${*#Нет однозначной контрольной суммы }";;
     'Некорректный SHA256: '*) printf 'Invalid SHA256: %s' "${*#Некорректный SHA256: }";;
     'Не удалось удалить '*) printf 'Could not remove %s' "${*#Не удалось удалить }";;
-    'Откат обновления…') printf '%s' 'Rolling back update…';;
+    'Откат обновления…') printf '%s' 'Rolling back update...';;
     'Ошибка отката, сохранён '*) printf 'Rollback failed; retained %s' "${*#Ошибка отката, сохранён }";;
     'Узел обновлён до '* ) printf 'Node updated to %s' "${*#Узел обновлён до }";;
-    'Узел не подтвердил версию '* ) printf 'Node did not confirm version %s' "${*#Узел не подтвердил версию }";;
+    'Узел не подтвердил версию '*)
+      local detail=${*#Узел не подтвердил версию } version seconds
+      version=${detail%% за *}
+      seconds=${detail#* за }; seconds=${seconds% секунд}
+      printf 'Node did not confirm version %s within %s seconds' "$version" "$seconds";;
     'Запустите sudo svyaz-update') printf '%s' 'Run sudo svyaz-update';;
     'Использование: svyaz-update [--auto]') printf '%s' 'Usage: svyaz-update [--auto]';;
     'Уже выполняется установка или обновление') printf '%s' 'An install or update is already running';;
@@ -27,13 +32,21 @@ tr_msg() {
     'Некорректная версия релиза') printf '%s' 'Invalid release version';;
     'Узел актуален: '*) printf 'Node is up to date: %s' "${*#Узел актуален: }";;
     'Новая ветка '*) printf 'New release branch %s' "${*#Новая ветка }";;
-    'Версия '*) printf 'Version %s' "${*#Версия }";;
+    'Версия '*)
+      local detail=${*#Версия }
+      if [[ $detail == *' ранее откатилась; пропуск автообновления' ]]; then
+        printf 'Version %s previously rolled back; skipping automatic update' "${detail%% ранее откатилась; пропуск автообновления}"
+      else
+        printf 'Version %s' "$detail"
+      fi;;
     'Автообновление отключено для '*) printf 'Automatic updates are disabled for %s' "${*#Автообновление отключено для }";;
     'Неподдерживаемая архитектура') printf '%s' 'Unsupported architecture';;
     'SHA256 сервера расходится с latest.json') printf '%s' 'Server SHA256 does not match latest.json';;
     'Версия бинарника не совпадает') printf '%s' 'Binary version does not match the release';;
     'Нет index.html') printf '%s' 'index.html is missing';;
-    *) printf '%s' "$*";;
+    'SQLite: недопустимая символьная ссылка') printf '%s' 'SQLite: symbolic links are not allowed';;
+    'Нет резервной копии server.db') printf '%s' 'Missing server.db backup';;
+    *) if contains_non_ascii "$*"; then printf '%s' 'Untranslated updater message (check input and logs)'; else printf '%s' "$*"; fi;;
   esac
 }
 say() { printf '%s\n' "$(tr_msg "$*")"; }

@@ -6,6 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 grep -q '^stage()' install.sh
 source <(sed '/^# BEGIN INSTALL$/,$d' install.sh)
+[[ -z ${SVYAZ_LANG:-} || $SVYAZ_LANGUAGE == "$SVYAZ_LANG" ]]
 (
   unset SVYAZ_LANG
   LC_ALL=C LANG=en_US.UTF-8
@@ -20,6 +21,16 @@ parse_options --lang en
 [[ $(usage | head -n 1) == 'Usage: install.sh'* ]]
 [[ $SVYAZ_LANGUAGE == en && $(tr_msg 'Проверка VPS') == 'Checking VPS' ]]
 [[ $(stage check 'Проверка VPS') == 'SVYAZ_STAGE=check:running:Checking VPS' ]]
+[[ $(tr_msg 'TCP 443 занят (caddy), конфигурация сохранена без изменений') == 'TCP port 443 is occupied by caddy; configuration was left unchanged' ]]
+[[ $(tr_msg 'Незнакомое сообщение') == 'Untranslated installer message (check input and logs)' ]]
+[[ $(stage check 'Незнакомое сообщение') == 'SVYAZ_STAGE=check:running:Untranslated installer message (check input and logs)' ]]
+(
+  SVYAZ_LANGUAGE=en TLS=domain TURN_HOST=''
+  ss() { [[ $* != *443* ]] || echo 'users:(("caddy",pid=4))'; }
+  if output=$(check_ports 2>&1); then exit 1; fi
+  [[ $output == *'TCP port 443 is occupied by caddy; configuration was left unchanged'* ]]
+  ! contains_non_ascii "$output"
+)
 parse_options --lang=ru
 [[ $SVYAZ_LANGUAGE == ru && $(tr_msg 'Проверка VPS') == 'Проверка VPS' ]]
 [[ $(stage check 'Проверка VPS') == 'SVYAZ_STAGE=check:running:Проверка VPS' ]]
@@ -104,7 +115,12 @@ echo '{"node_id":"abc","version":"1.0.2","setup_required":true}' >"$tmp/info"
 )
 result "$tmp/info" >"$tmp/out"
 grep -q '^SVYAZ_RESULT=' "$tmp/out"
+[[ $(<"$tmp/out") == *'"url":"https://chat.example.org"'* && $(<"$tmp/out") == *'"version":"1.0.2"'* ]]
 [[ $(<"$tmp/out") != *"$token"* ]]
+SVYAZ_LANGUAGE=ru
+result "$tmp/info" >"$tmp/out-ru"
+grep -q '^SVYAZ_RESULT=' "$tmp/out-ru"
+[[ $(<"$tmp/out-ru") == *'"url":"https://chat.example.org"'* && $(<"$tmp/out-ru") == *'"version":"1.0.2"'* ]]
 echo '{"node_id":"abc","version":"1.0.2","setup_required":false}' >"$tmp/info"
 result "$tmp/info" | grep -q '"setup":null'
 echo 'install tests OK'
