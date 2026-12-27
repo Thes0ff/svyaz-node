@@ -20,9 +20,9 @@ export function safeSshStage(value: string): string | null {
 }
 
 function validIpv6(host: string): boolean {
-  if (!host.includes(":")) return false;
+  if (!host.includes(":") || !/^[a-f0-9:.]+$/i.test(host)) return false;
   try {
-    return new URL(`http://[${host}]/`).hostname === `[${host.toLowerCase()}]`;
+    return new URL(`http://[${host}]/`).hostname.startsWith("[");
   } catch {
     return false;
   }
@@ -37,7 +37,7 @@ function validHost(host: string): boolean {
     host.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
 }
 
-function parseDestination(raw: string): { host: string; user: string } | null {
+function parseDestination(raw: string): ParsedSshPaste | null {
   const at = raw.lastIndexOf("@");
   const user = at >= 0 ? raw.slice(0, at) : "root";
   const authority = at >= 0 ? raw.slice(at + 1) : raw;
@@ -59,7 +59,7 @@ function parseDestination(raw: string): { host: string; user: string } | null {
   if (!validHost(host) || (port !== undefined && (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535))) {
     return null;
   }
-  return { host, user };
+  return { host, user, port: Number(port ?? 22) };
 }
 
 /** Parse a copied SSH command, including provider snippets prefixed with Russian text. */
@@ -77,16 +77,12 @@ export function parseSshPaste(raw: string): ParsedSshPaste | null {
     return {
       host: destination.host,
       user: destination.user,
-      port: port ?? Number(/:(\d+)$/.exec(hosterHost)?.[1] ?? 22),
+      port: port ?? destination.port,
       ...(passwordMatch ? { password: passwordMatch[1] } : {}),
     };
   }
   const endpoint = parseDestination(line);
-  if (endpoint) {
-    const port = /\]:(\d+)$/.exec(line) ?? (!validIpv6(line) ? /:([0-9]+)$/.exec(line) : null);
-    const value = Number(port?.[1] ?? 22);
-    return value >= 1 && value <= 65535 ? { ...endpoint, port: value } : null;
-  }
+  if (endpoint) return endpoint;
   const sshpass = /\bsshpass\s+-p\s+(?:"([^"]*)"|'([^']*)'|(\S+))\s+/i.exec(line);
   const password = sshpass?.[1] ?? sshpass?.[2] ?? sshpass?.[3];
   const commandAt = line.search(/\bssh\s+/i);
@@ -94,7 +90,7 @@ export function parseSshPaste(raw: string): ParsedSshPaste | null {
   const words = line.slice(commandAt).trim().split(/\s+/);
   if (words.shift()?.toLowerCase() !== "ssh") return null;
 
-  let port = 22;
+  let port: number | undefined;
   let userOption: string | null = null;
   let destination: string | null = null;
   for (let i = 0; i < words.length; i += 1) {
@@ -120,15 +116,7 @@ export function parseSshPaste(raw: string): ParsedSshPaste | null {
   if (!destination) return null;
   const parsed = parseDestination(destination);
   if (!parsed) return null;
-  const rawAuthority = destination.slice(destination.lastIndexOf("@") + 1);
-  const suffix = /\]:(\d+)$/.exec(destination) ??
-    (!destination.includes("]") && !validIpv6(rawAuthority) ? /:([0-9]+)$/.exec(destination) : null);
-  if (suffix) {
-    const embeddedPort = Number(suffix[1]);
-    if (embeddedPort < 1 || embeddedPort > 65535) return null;
-    port = embeddedPort;
-  }
-  return { host: parsed.host, user: userOption ?? parsed.user, port, ...(password === undefined ? {} : { password }) };
+  return { host: parsed.host, user: userOption ?? parsed.user, port: port ?? parsed.port, ...(password === undefined ? {} : { password }) };
 }
 
 /** Provider adapters stay independent of SSH and UI; secrets are never part of loggable DTOs. */

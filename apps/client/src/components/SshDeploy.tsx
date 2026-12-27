@@ -63,7 +63,7 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
   const [tokenFile, setTokenFile] = useState("");
   const [copiedCloudInit, setCopiedCloudInit] = useState(false);
 
-  const cloudInit = buildCloudInit(address, tlsMode, tokenFile || undefined);
+  const cloudInit = buildCloudInit(address || host, tlsMode, tokenFile || undefined);
   const stages = [
     "Проверка узла",
     "Загрузка сервера",
@@ -113,6 +113,7 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
         setStage("Получение ключа SSH…");
         setFingerprint(await invoke<string>("ssh_probe", { id, target }));
       } else if (trusted) {
+        setEvents([]);
         const field = privateKey ? key.current! : password.current!;
         const bytes = crypto.getRandomValues(new Uint8Array(32));
         const setupToken = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
@@ -142,21 +143,30 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
       {stage ? <>
         <strong role="status">{stage}</strong>
         <ol className="ssh-stages" aria-label="Этапы установки">
-          {stages.map(label => <li key={label} className={events.includes(label) ? "done" : label === safeSshStage(stage) ? "current" : ""}>{label}</li>)}
+          {stages.map(label => <li key={label} className={label === stage ? "current" : events.includes(label) ? "done" : ""}>{label}</li>)}
         </ol>
-        <progress />
+        <progress max={stages.length} value={stages.indexOf(stage) + 1} />
         <span className="muted small">До 15 минут. Отмена не откатит уже внесённые изменения.</span>
       </> : !fingerprint ? <>
         <span className="muted small">Debian или Ubuntu с systemd. Установщик работает по SSH, настраивает HTTPS и создаёт одноразовую ссылку настройки.</span>
-        <label className="field">Хост SSH<input required autoCapitalize="none" value={host} onChange={e => { setHost(e.target.value); setPasteNotice(""); setPendingPassword(""); }} onPaste={event => {
-          const parsed = parseSshPaste(event.clipboardData.getData("text"));
-          if (!parsed) return;
+        <label className="field">Вставить данные сервера<input required autoCapitalize="none" value={host} onChange={e => { setHost(e.target.value); setPasteNotice(""); setPendingPassword(""); }} onPaste={event => {
+          const text = event.clipboardData.getData("text");
+          const parsed = parseSshPaste(text);
+          if (!parsed) {
+            if (/\s|@/.test(text)) {
+              event.preventDefault();
+              setPendingPassword("");
+              setPasteNotice("Не удалось разобрать данные. Введите хост, пользователя и порт отдельно.");
+            }
+            return;
+          }
           event.preventDefault();
           setHost(parsed.host);
+          if (!address && parseServerAddress(parsed.host)?.kind === "ip") setTlsMode("ip");
           setUser(parsed.user);
           setPort(String(parsed.port));
           setPendingPassword(parsed.password ?? "");
-          setPasteNotice("Параметры SSH заполнены из вставленной команды.");
+          setPasteNotice("Проверьте хост, пользователя и порт перед подключением.");
         }} placeholder="IP, домен или вставьте команду ssh …" /></label>
         {pasteNotice && <span className="muted small" role="status">{pasteNotice}</span>}
         <div className="ssh-row">
@@ -166,9 +176,11 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
         <label className="field">HTTPS-режим<select value={tlsMode} onChange={e => setTlsMode(e.target.value as VpsTlsMode)}><option value="domain">Домен</option><option value="ip">Сертификат для IPv4</option><option value="sslip">IPv4 через sslip.io</option></select></label>
         <label className="field">{tlsMode === "domain" ? "Домен узла" : "Публичный IPv4 узла"}<input autoCapitalize="none" value={address} onChange={e => setAddress(e.target.value)} placeholder={host || (tlsMode === "domain" ? "chat.example.org" : "203.0.113.10")} /></label>
         <span className="muted small">Для выпуска сертификата откройте TCP 80/443 и направьте домен или IPv4 на VPS.</span>
-        {tlsMode === "sslip" && <div className="node-note warn">sslip.io — сторонний DNS-сервис; адрес VPS будет запрошен у него и виден в DNS.</div>}
-        <label className="field">Внешний TURN (необязательно)<input value={externalTurn} onChange={e => setExternalTurn(e.target.value)} placeholder="turns://turn.example.org:5349" autoCapitalize="none" /></label>
-        {cloudInit && <details className="ssh-cloud-init"><summary>Cloud-init для этой конфигурации</summary>
+        {tlsMode === "sslip" && <div className="node-note warn">sslip.io — сторонний DNS-сервис. Общий лимит сертификатов Let's Encrypt может быть исчерпан.</div>}
+        <label className="field">Внешний TURN для SSH (необязательно)<input value={externalTurn} onChange={e => setExternalTurn(e.target.value)} placeholder="turns:turn.example.org:443?transport=tcp" autoCapitalize="none" /></label>
+        {externalTurn && <small>Только URL. Ключ заранее разместите на VPS в /etc/svyaz-node/external-turn.key с правами 0600.</small>}
+        {cloudInit && <details className="ssh-cloud-init"><summary>Без SSH · cloud-init для выбранного HTTPS</summary>
+          <p>После установки прочтите /run/svyaz-setup.link в приватной консоли VPS и удалите файл.</p>
           <label className="node-trust"><input type="checkbox" checked={Boolean(tokenFile)} onChange={event => {
             if (!event.target.checked) { setTokenFile(""); return; }
             const bytes = crypto.getRandomValues(new Uint8Array(32));
@@ -209,7 +221,7 @@ function Wizard({ onSetup, close }: Props & { close: () => void }) {
         <button type="button" className="ghost" onClick={() => { setFingerprint(""); setTrusted(false); setError(""); }}>Изменить параметры</button>
       </>}
       {error && <div role="alert" className="login-error">{error}</div>}
-      {events.length > 0 && !stage && <section className="ssh-event-log" aria-label="Журнал безопасных событий"><strong>Журнал</strong><ul>{events.map((event, index) => <li key={`${event}-${index}`}>{event}</li>)}</ul></section>}
+      {events.length > 0 && <details className="ssh-event-log"><summary>Журнал этапов</summary><ul>{events.map((event, index) => <li key={`${event}-${index}`}>{event}</li>)}</ul></details>}
       <button type="button" className="ghost" onClick={close}>Отмена</button>
     </form>
   </dialog>;

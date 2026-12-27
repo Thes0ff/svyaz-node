@@ -6,7 +6,8 @@
 // LAN/UPnP answer is worded. The Tauri command wrappers live in `localServer.ts`,
 // which re-exports this module.
 
-import { INSTALL_SCRIPT_URL } from "./projectLinks.ts";
+import { INSTALL_SCRIPT_URL, RELEASE_DOWNLOAD_URL } from "./projectLinks.ts";
+import { RELEASE_PUBLIC_KEY } from "./updateFeed.ts";
 import { isLocalOrPrivateHost, parseNodeAddress } from "./nodeSetup.ts";
 import { errorMessage } from "./errorText.ts";
 
@@ -234,7 +235,31 @@ export function buildCloudInit(address: string, mode?: VpsTlsMode, setupToken?: 
   const tokenFile = setupToken === undefined ? "" : `write_files:\n  - path: /run/svyaz-setup-token\n    owner: root:root\n    permissions: '0600'\n    defer: true\n    content: |\n      ${setupToken}\n`;
   const tokenArgs = setupToken === undefined ? "--private-setup"
     : "--setup-file /run/svyaz-setup-token --private-setup";
-  return `#cloud-config\n# The private setup link is written to /run/svyaz-setup.link with mode 0600.\npackage_update: true\npackages:\n  - curl\n  - iproute2\n  - python3\n  - openssl\n${tokenFile}runcmd:\n  - |\n    set -eu\n    curl -fSsL ${INSTALL_SCRIPT_URL} -o /run/svyaz-install.sh\n    chmod 0700 /run/svyaz-install.sh\n    bash /run/svyaz-install.sh ${args} ${tokenArgs} --auto-update\n`;
+  // The DER header for Ed25519 SubjectPublicKeyInfo is exactly 12 bytes.
+  return `#cloud-config
+# The private setup link is written to /run/svyaz-setup.link with mode 0600.
+package_update: true
+packages:
+  - curl
+  - iproute2
+  - python3
+  - openssl
+${tokenFile}runcmd:
+  - |
+    set -eu
+    work=$(mktemp -d /run/svyaz-install.XXXXXXXX)
+    trap 'rm -rf -- "$work"${setupToken ? "; rm -f /run/svyaz-setup-token" : ""}' EXIT
+    cd "$work"
+    for asset in install.sh SHA256SUMS.txt SHA256SUMS.txt.sig; do
+      curl -fsSL --retry 3 "${RELEASE_DOWNLOAD_URL}/$asset" -o "$asset"
+    done
+    echo 'MCowBQYDK2VwAyEA${RELEASE_PUBLIC_KEY}' | base64 -d > public.der
+    base64 -d SHA256SUMS.txt.sig > signature
+    openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey public.der -in SHA256SUMS.txt -sigfile signature
+    awk '$2=="install.sh" && NF==2 {print; n++} END {exit n!=1}' SHA256SUMS.txt > install.sha256
+    sha256sum -c install.sha256
+    bash install.sh ${args} ${tokenArgs} --auto-update
+`;
 }
 
 // -- status model ------------------------------------------------------------
