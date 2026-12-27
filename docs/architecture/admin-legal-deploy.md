@@ -257,7 +257,7 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
 
 ## 11. Версии и релизы
 
-Текущая версия — **1.2.0** (`versionCode 1002000`). Бампать синхронно:
+Текущая версия — **1.2.1** (`versionCode 1002001`). Бампать синхронно:
 `Cargo.toml` + `Cargo.lock` (записи `messeger-*`); `crates/crypto-wasm/Cargo.toml`
 + его `Cargo.lock`; `package.json`, `src-tauri/tauri.conf.json`;
 `public/sw.js` (`svyaz-node-<v>`),
