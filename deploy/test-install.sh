@@ -7,6 +7,23 @@ trap 'rm -rf "$tmp"' EXIT
 grep -q '^stage()' install.sh
 source <(sed '/^# BEGIN INSTALL$/,$d' install.sh)
 (
+  unset SVYAZ_LANG
+  LC_ALL=C LANG=en_US.UTF-8
+  select_language
+  [[ $SVYAZ_LANGUAGE == en ]]
+  SVYAZ_LANG=ru
+  select_language
+  [[ $SVYAZ_LANGUAGE == ru ]]
+)
+[[ $(usage | head -n 1) == 'Использование: install.sh'* ]]
+parse_options --lang en
+[[ $(usage | head -n 1) == 'Usage: install.sh'* ]]
+[[ $SVYAZ_LANGUAGE == en && $(tr_msg 'Проверка VPS') == 'Checking VPS' ]]
+[[ $(stage check 'Проверка VPS') == 'SVYAZ_STAGE=check:running:Checking VPS' ]]
+parse_options --lang=ru
+[[ $SVYAZ_LANGUAGE == ru && $(tr_msg 'Проверка VPS') == 'Проверка VPS' ]]
+[[ $(stage check 'Проверка VPS') == 'SVYAZ_STAGE=check:running:Проверка VPS' ]]
+(
   export SVYAZ_TLS=domain SVYAZ_DOMAIN=chat.example.org SVYAZ_AUTO_UPDATE=0 SVYAZ_MEDIA_MAX_DISK_GB=8
   source <(sed '/^# BEGIN INSTALL$/,$d' install.sh)
   parse_options --email ops@example.org

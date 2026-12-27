@@ -2,11 +2,47 @@
 # Manual: sudo svyaz-update. Nightly: svyaz-update --auto.
 set -euo pipefail
 
+SVYAZ_LANGUAGE=${SVYAZ_LANG:-${LC_ALL:-${LANG:-ru}}}
+[[ $SVYAZ_LANGUAGE == en* ]] && SVYAZ_LANGUAGE=en || SVYAZ_LANGUAGE=ru
+tr_msg() {
+  [[ $SVYAZ_LANGUAGE == en ]] || { printf '%s' "$*"; return; }
+  case $* in
+    'Не удалось проверить звонки, обновление отменено') printf '%s' 'Could not check active calls; update cancelled';;
+    'Активных звонков: '*) printf 'Active calls: %s. Update postponed.' "${*#Активных звонков: }";;
+    'Нет однозначной контрольной суммы '*) printf 'Missing unique checksum for %s' "${*#Нет однозначной контрольной суммы }";;
+    'Некорректный SHA256: '*) printf 'Invalid SHA256: %s' "${*#Некорректный SHA256: }";;
+    'Не удалось удалить '*) printf 'Could not remove %s' "${*#Не удалось удалить }";;
+    'Откат обновления…') printf '%s' 'Rolling back update…';;
+    'Ошибка отката, сохранён '*) printf 'Rollback failed; retained %s' "${*#Ошибка отката, сохранён }";;
+    'Узел обновлён до '* ) printf 'Node updated to %s' "${*#Узел обновлён до }";;
+    'Узел не подтвердил версию '* ) printf 'Node did not confirm version %s' "${*#Узел не подтвердил версию }";;
+    'Запустите sudo svyaz-update') printf '%s' 'Run sudo svyaz-update';;
+    'Использование: svyaz-update [--auto]') printf '%s' 'Usage: svyaz-update [--auto]';;
+    'Уже выполняется установка или обновление') printf '%s' 'An install or update is already running';;
+    'Установите python3') printf '%s' 'Install python3';;
+    'Автообновление отключено в server.env') printf '%s' 'Automatic updates are disabled in server.env';;
+    'Проверьте SVYAZ_PORT и SVYAZ_DATA_DIR') printf '%s' 'Check SVYAZ_PORT and SVYAZ_DATA_DIR';;
+    'Нестандартный SVYAZ_WEB_DIR: '*) printf 'Non-standard SVYAZ_WEB_DIR: %s' "${*#Нестандартный SVYAZ_WEB_DIR: }";;
+    'Неизвестная версия сервера') printf '%s' 'Unknown server version';;
+    'Некорректная версия релиза') printf '%s' 'Invalid release version';;
+    'Узел актуален: '*) printf 'Node is up to date: %s' "${*#Узел актуален: }";;
+    'Новая ветка '*) printf 'New release branch %s' "${*#Новая ветка }";;
+    'Версия '*) printf 'Version %s' "${*#Версия }";;
+    'Автообновление отключено для '*) printf 'Automatic updates are disabled for %s' "${*#Автообновление отключено для }";;
+    'Неподдерживаемая архитектура') printf '%s' 'Unsupported architecture';;
+    'SHA256 сервера расходится с latest.json') printf '%s' 'Server SHA256 does not match latest.json';;
+    'Версия бинарника не совпадает') printf '%s' 'Binary version does not match the release';;
+    'Нет index.html') printf '%s' 'index.html is missing';;
+    *) printf '%s' "$*";;
+  esac
+}
+say() { printf '%s\n' "$(tr_msg "$*")"; }
+
 valid_version() { [[ $1 =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; }
 newer() { [[ $1 != "$2" && $(printf '%s\n' "$1" "$2" | sort -V | tail -1) == "$1" ]]; }
 same_branch() { [[ ${1%.*} == "${2%.*}" ]]; }
 auto_update_disabled() { case ${1,,} in 0|false|no) return 0 ;; *) return 1 ;; esac; }
-die() { echo "svyaz-update: $*" >&2; exit 1; }
+die() { if [[ $SVYAZ_LANGUAGE == en ]]; then echo "svyaz-update: $(tr_msg "$*")" >&2; else echo "svyaz-update: $*" >&2; fi; exit 1; }
 
 # Never source server.env as root. Read only installer-style path/port values.
 setting() {
@@ -34,7 +70,7 @@ check_idle() {
   local count
   count=$(local_api active-calls active_calls) || die "Не удалось проверить звонки, обновление отменено"
   if [[ $count != 0 ]]; then
-    echo "Активных звонков: $count. Обновление отложено."
+    say "Активных звонков: $count. Обновление отложено."
     exit 0
   fi
 }
@@ -78,10 +114,10 @@ rollback() {
 cleanup() {
   trap '' INT TERM HUP
   cd /
-  rm -rf -- "$tmp" || echo "Не удалось удалить $tmp" >&2
+  rm -rf -- "$tmp" || { if [[ $SVYAZ_LANGUAGE == en ]]; then echo "Could not remove $tmp" >&2; else echo "Не удалось удалить $tmp" >&2; fi; }
   if [[ $switching == 1 ]]; then
-    echo "Откат обновления…" >&2
-    rollback || { echo "Ошибка отката, сохранён $stage" >&2; exit 1; }
+    say "Откат обновления…" >&2
+    rollback || { if [[ $SVYAZ_LANGUAGE == en ]]; then echo "Rollback failed; retained $stage" >&2; else echo "Ошибка отката, сохранён $stage" >&2; fi; exit 1; }
     if [[ $db_changed == 1 ]]; then printf '%s\n' "$latest" >"$failed_version_file"; fi
   fi
   if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
@@ -107,7 +143,7 @@ switch_release() {
     if version=$(local_api info version 2>/dev/null) && [[ $version == "$latest" ]]; then
       switching=0
       rm -f -- "$failed_version_file"
-      echo "Узел обновлён до v$latest"
+      say "Узел обновлён до v$latest"
       return 0
     fi
     sleep 0.5
@@ -140,7 +176,7 @@ update_locked() {
   auto_update=$(setting SVYAZ_AUTO_UPDATE)
   failed_version_file=/etc/$layout/failed-update-version
   if (( auto )) && auto_update_disabled "$auto_update"; then
-    echo "Автообновление отключено в server.env"
+    say "Автообновление отключено в server.env"
     exit 0
   fi
   [[ $port =~ ^[0-9]+$ && $db == /* && -f $db ]] || die "Проверьте SVYAZ_PORT и SVYAZ_DATA_DIR"
@@ -169,14 +205,14 @@ PY
   mapfile -t meta <metadata
   latest=${meta[0]#v}
   valid_version "$latest" || die "Некорректная версия релиза"
-  if ! newer "$latest" "$current"; then echo "Узел актуален: $current"; exit 0; fi
+  if ! newer "$latest" "$current"; then say "Узел актуален: $current"; exit 0; fi
   if (( auto )); then
-    if ! same_branch "$latest" "$current"; then echo "Новая ветка $latest: sudo svyaz-update"; exit 0; fi
+    if ! same_branch "$latest" "$current"; then say "Новая ветка $latest: sudo svyaz-update"; exit 0; fi
     if [[ -f $failed_version_file ]] && IFS= read -r failed_version <"$failed_version_file" && [[ $failed_version == "$latest" ]]; then
-      echo "Версия $latest ранее откатилась; пропуск автообновления"
+      say "Версия $latest ранее откатилась; пропуск автообновления"
       exit 0
     fi
-    if [[ ${meta[3]} != yes ]]; then echo "Автообновление отключено для $latest"; exit 0; fi
+    if [[ ${meta[3]} != yes ]]; then say "Автообновление отключено для $latest"; exit 0; fi
     check_idle
   fi
   arch=$(uname -m)

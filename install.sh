@@ -9,6 +9,7 @@
 #     | sudo bash -s -- --ip 203.0.113.7
 #
 # Options:
+#   --lang en|ru     installer language (default: SVYAZ_LANG, then system locale)
 #   --domain <fqdn>   node domain; enables automatic HTTPS and SVYAZ_PUBLIC_URL
 #   --ip <ipv4>       external IPv4 (auto-detected through public services if omitted)
 #   --auto-update / --no-auto-update  enable / disable nightly patch updates
@@ -40,6 +41,144 @@ REPO_URL="${SVYAZ_REPO_URL:-https://github.com/Thes0ff/svyaz-node}"
 DEFAULT_BRANCH="${SVYAZ_REPO_BRANCH:-main}"
 RELEASE_TAG="latest"
 RELEASE_URL=""
+SVYAZ_LANGUAGE="ru"
+select_language() {
+  local requested="${1:-${SVYAZ_LANG:-}}"
+  if [[ -z $requested ]]; then
+    case ${LC_ALL:-} in en*) requested=en;; *) case ${LANG:-} in en*) requested=en;; *) requested=ru;; esac;; esac
+  fi
+  case $requested in
+    en|ru) SVYAZ_LANGUAGE=$requested ;;
+    *) if [[ ${LC_ALL:-} == en* || ${LANG:-} == en* ]]; then printf 'SVYAZ_LANG must be en or ru\n' >&2; else printf 'SVYAZ_LANG должен быть en или ru\n' >&2; fi; exit 2 ;;
+  esac
+}
+select_language
+tr_msg() {
+  local text="$*"
+  [[ $SVYAZ_LANGUAGE == en ]] || { printf '%s' "$text"; return; }
+  case $text in
+    'Ошибка: '*) text=${text#Ошибка: } ;;
+    'Предупреждение: '*) text=${text#Предупреждение: } ;;
+  esac
+  case $text in
+    'Использование: install.sh '*) printf '%s' 'Usage: install.sh [--lang en|ru] [--domain <fqdn>] [--ip <ipv4>] [--bridge] [--version <tag>]';;
+    '  --lang en|ru'*) printf '%s' '  --lang en|ru     installer language (default: SVYAZ_LANG, then system locale)';;
+    '  --domain <fqdn>'*) printf '%s' '  --domain <fqdn>   node domain (automatic HTTPS, SVYAZ_PUBLIC_URL=https://<fqdn>)';;
+    '  --tls domain'*) printf '%s' '  --tls domain|ip|sslip|proxy-only   --email ADDRESS   --max-disk-gb GB';;
+    '  --turn-tls HOST'*) printf '%s' '  --turn-tls HOST   separate DNS host for turns:443 (requires free port 443)';;
+    '  --external-turn URL'*) printf '%s' '  --external-turn URL   fallback TURN, secret in /etc/svyaz-node/external-turn.key';;
+    '  --setup-stdin'*) printf '%s' '  --setup-stdin | --setup-file PATH (one-time 0600 file) | --private-setup';;
+    '  --ip <ipv4>'*) printf '%s' '  --ip <ipv4>       external IPv4 for SFU/TURN (detected automatically if omitted)';;
+    '  --auto-update '*) printf '%s' '  --auto-update     enable nightly updates within major.minor';;
+    '  --no-auto-update'*) printf '%s' '  --no-auto-update  disable nightly updates';;
+    '  --bridge '*) printf '%s' '  --bridge          enable bridge mode (allowlist)';;
+    '  --version <tag>'*) printf '%s' '  --version <tag>   GitHub release tag (default: latest)';;
+    'нужно значение '*) printf 'value required for %s' "${text#нужно значение }";;
+    *' требует значение: '* ) printf '%s' "${text%% требует значение:*} requires a value: ${text#*требует значение: }";;
+    'неизвестный аргумент (см. --help)' ) printf '%s' 'unknown argument (see --help)';;
+    'нужно значение --lang') printf '%s' 'value required for --lang';;
+    'HTTPS (domain/ip/sslip/proxy-only) [ip]:') printf '%s' 'HTTPS (domain/ip/sslip/proxy-only) [ip]:';;
+    'Домен:') printf '%s' 'Domain:';;
+    'Ночные обновления [Y/n]?') printf '%s' 'Nightly updates [Y/n]?';;
+    'Общие лимиты Let’s Encrypt для sslip.io могут быть исчерпаны') printf '%s' 'Shared Let’s Encrypt limits for sslip.io may be exhausted';;
+    'нужно значение --domain') printf '%s' 'value required for --domain (for example: --domain chat.example.com)';;
+    'нужно значение --ip') printf '%s' 'value required for --ip (for example: --ip 203.0.113.7)';;
+    'нужно значение --version') printf '%s' 'value required for --version';;
+    'Нужен root или sudo') printf '%s' 'Root or sudo is required';;
+    'Нужен отдельный файл root 0600') printf '%s' 'A separate root-owned 0600 file is required';;
+    'Нужен ключ') printf '%s' 'A key is required';;
+    'Откат не завершён, оставлены каталоги '*) printf 'Rollback incomplete; directories were retained: %s' "${text#Откат не завершён, оставлены каталоги }";;
+    'Нет сертификата') printf '%s' 'Certificate is missing';;
+    'Certbot IP не поддержан: '*'; используйте sslip') printf 'Certbot IP certificates are unsupported (%s); use sslip' "${text#Certbot IP не поддержан: }";;
+    'Не удалось создать ссылку настройки') printf '%s' 'Could not create the setup link';;
+    'SSL указывает') printf '%s' 'TLS endpoint mismatch';;
+    'SVYAZ_AUTO_UPDATE: yes/no/keep') printf '%s' 'SVYAZ_AUTO_UPDATE must be yes, no, or keep';;
+    'max_disk_gb: нужно положительное целое') printf '%s' 'max_disk_gb must be a positive integer';;
+    'Проверьте email') printf '%s' 'Check the email address';;
+    'Проверьте SVYAZ_PORT') printf '%s' 'Check SVYAZ_PORT';;
+    'Ожидается TURN URL без пароля') printf '%s' 'Expected a TURN URL without credentials';;
+    'Укажите --domain') printf '%s' 'Specify --domain';;
+    'Не указывайте домен с ip/sslip') printf '%s' 'Do not specify a domain with ip/sslip';;
+    'TLS: domain, ip, sslip, proxy-only') printf '%s' 'TLS must be domain, ip, sslip, or proxy-only';;
+    'Нужны root или sudo') printf '%s' 'Root or sudo is required';;
+    'Запустите через sudo') printf '%s' 'Run with sudo';;
+    'Уже выполняется установка или обновление') printf '%s' 'An install or update is already running';;
+    'Не удалось проверить TCP') printf '%s' 'Could not inspect TCP ports';;
+    'Не удалось проверить UDP') printf '%s' 'Could not inspect UDP ports';;
+    'Не удалось проверить внутренний порт') printf '%s' 'Could not inspect the internal port';;
+    'TCP '*) printf 'TCP %s is occupied (%s); configuration was left unchanged' "${text#TCP }";;
+    'UDP '*) printf 'UDP %s is occupied' "${text#UDP }";;
+    'Проверьте восстановление nginx из '*) printf 'Check the nginx restore from %s' "${text#Проверьте восстановление nginx из }";;
+    'некорректный домен '* ) printf 'Invalid domain %s' "${text#некорректный домен }";;
+    'некорректный IPv4 '* ) printf 'Invalid IPv4 %s' "${text#некорректный IPv4 }";;
+    'Нужен доверенный DNS hook root без записи для группы и остальных') printf '%s' 'A trusted root-owned DNS hook with no group/other write permission is required';;
+    'Для DNS hook нужен --ip IPv4') printf '%s' 'DNS hook requires --ip IPv4';;
+    'Недоступен подписанный релиз GitHub') printf '%s' 'The signed GitHub release is unavailable';;
+    'Ошибка подписи релиза (нужен OpenSSL 3)') printf '%s' 'Release signature verification failed (OpenSSL 3 is required)';;
+    'пустой файл сервера') printf '%s' 'The server binary is empty';;
+    'в архиве нет index.html') printf '%s' 'The archive does not contain index.html';;
+    'не удалось определить внешний IPv4 — передайте --ip <ipv4>') printf '%s' 'Could not detect the external IPv4; pass --ip <ipv4>';;
+    'Проверьте порт HTTP') printf '%s' 'Check the HTTP port';;
+    'Нужен новый релиз с поддержкой --setup-stdin') printf '%s' 'A newer release with --setup-stdin support is required';;
+    'DNS hook вернул некорректное имя') printf '%s' 'The DNS hook returned an invalid name';;
+    'недоступен прежний каталог SVYAZ_DATA_DIR') printf '%s' 'The previous SVYAZ_DATA_DIR is unavailable';;
+    'HTTPS указывает на другой узел') printf '%s' 'HTTPS points to a different node';;
+    'Нет ngx_stream_ssl_preread_module') printf '%s' 'ngx_stream_ssl_preread_module is unavailable';;
+    'Повторите с прежним --turn-tls HOST') printf '%s' 'Re-run with the previous --turn-tls HOST';;
+    'Нестандартные ссылки nginx: используйте proxy-only') printf '%s' 'Non-standard nginx symlinks found; use proxy-only';;
+    'Чужой stream: используйте proxy-only') printf '%s' 'An unmanaged stream configuration exists; use proxy-only';;
+    'Занят sites-enabled/svyaz-node') printf '%s' 'sites-enabled/svyaz-node is already in use';;
+    'Чужой vhost svyaz-node') printf '%s' 'An unmanaged svyaz-node vhost exists';;
+    'Этот server_name уже занят') printf '%s' 'This server_name is already in use';;
+    'Нужен отдельный TURN домен и --tls domain') printf '%s' 'A separate TURN domain and --tls domain are required';;
+    'Создайте /etc/svyaz-node/external-turn.key (0600)') printf '%s' 'Create /etc/svyaz-node/external-turn.key (0600)';;
+    'нужен curl '* ) printf '%s' 'curl is required (apt-get install -y curl)';;
+    'нужен tar '* ) printf '%s' 'tar is required (apt-get install -y tar)';;
+    'нужен sha256sum '* ) printf '%s' 'sha256sum is required (coreutils package)';;
+    'Мало места на диске: нужно 512 MiB') printf '%s' 'Not enough disk space: 512 MiB required';;
+    'Мало RAM: нужно 384 MiB') printf '%s' 'Not enough RAM: 384 MiB required';;
+    'В релизе нет веб-клиента — узел будет отдавать только API.') printf '%s' 'The release has no web client; the node will serve the API only.';;
+    'Проверьте внешний фаервол провайдера: доступность из Интернета не проверялась.') printf '%s' 'Check your provider firewall: Internet reachability was not tested.';;
+    'Узел установлен и запущен.') printf '%s' 'The node is installed and running.';;
+    'Ссылка для root: '* ) printf 'Setup link for root: %s — remove it after reading' "${text#Ссылка для root: }";;
+    'Внешний IP для SFU/TURN: '* ) printf 'External IP for SFU/TURN: %s' "${text#Внешний IP для SFU/TURN: }";;
+    'Скачиваю svyaz-server для '* ) printf 'Downloading svyaz-server for %s…' "${text#Скачиваю svyaz-server для }";;
+    'Ручное обновление: sudo svyaz-update') printf '%s' 'Manual update: sudo svyaz-update';;
+    'Проверка VPS') printf '%s' 'Checking VPS';;
+    'Загрузка релиза') printf '%s' 'Downloading release';;
+    'HTTPS и порты') printf '%s' 'HTTPS and ports';;
+    'Запуск службы') printf '%s' 'Starting service';;
+    'Подключение') printf '%s' 'Connecting';;
+    'Предупреждение: Общие лимиты Let’s Encrypt для sslip.io могут быть исчерпаны') printf '%s' 'Warning: shared Let’s Encrypt limits for sslip.io may be exhausted';;
+    'не удалось скачать '* ) printf 'Could not download %s' "${text#не удалось скачать }";;
+    'узел не ответил на '* ) printf 'The node did not respond at %s' "${text#узел не ответил на }";;
+    'TCP '*) printf 'TCP port %s is occupied; configuration was left unchanged' "${text#TCP }";;
+    'UDP '*) printf 'UDP port %s is occupied' "${text#UDP }";;
+    'Нужен отдельный файл root 0600') printf '%s' 'A separate root-owned 0600 file is required';;
+    'Пустой файл') printf '%s' 'The file is empty';;
+    'Нет токена в stdin') printf '%s' 'No token was provided on stdin';;
+    'Требуется 32 случайных байта в hex') printf '%s' 'A 32-byte random value in hex is required';;
+    'Повторите с --tls proxy-only. Caddy: HOST { reverse_proxy 127.0.0.1:8443 }') printf '%s' 'Re-run with --tls proxy-only. Caddy: HOST { reverse_proxy 127.0.0.1:8443 }';;
+    'NPM/Coolify/Traefik: HTTPS + WebSockets → http://host.docker.internal:8443 (требуется доступная контейнеру сеть; см. docs/deploy-zero-touch.md)') printf '%s' 'NPM/Coolify/Traefik: HTTPS + WebSockets → http://host.docker.internal:8443 (container network access required; see docs/deploy-zero-touch.md)';;
+    *' занят ('*'), конфигурация сохранена без изменений') printf 'Port conflict: %s; configuration was left unchanged' "$text";;
+    *' занят другим процессом') printf 'Port is occupied by another process: %s' "$text";;
+    'nginx -t: '*) printf 'nginx -t failed: %s' "${text#nginx -t: }";;
+    'Бэкап Nginx: '*) printf 'Nginx backup: %s' "${text#Бэкап Nginx: }";;
+    'Certbot IP не поддержан: '*) printf 'Certbot IP certificates are unsupported: %s' "${text#Certbot IP не поддержан: }";;
+    'Внешний IP для SFU/TURN: '*) printf 'External IP for SFU/TURN: %s' "${text#Внешний IP для SFU/TURN: }";;
+    'Репозиторий: '*) printf 'Repository: %s' "${text#Репозиторий: }";;
+    'Релиз: '*) printf 'Release: %s' "${text#Релиз: }";;
+    'Скачиваю svyaz-server для '*) printf 'Downloading svyaz-server for %s' "${text#Скачиваю svyaz-server для }";;
+    '  сервис  : '*) printf '  service : %s' "${text#  сервис  : }";;
+    '  бинарник: '*) printf '  binary  : %s' "${text#  бинарник: }";;
+    '  данные  : '*) printf '  data    : %s' "${text#  данные  : }";;
+    '  конфиг  : '*) printf '  config  : %s' "${text#  конфиг  : }";;
+    '  порты   : '*) printf '  ports   : %s' "${text#  порты   : }";;
+    '  адрес   : '*) printf '  address : %s' "${text#  адрес   : }";;
+    '  SFU/TURN внешний IP: '*) printf '  external SFU/TURN IP: %s' "${text#  SFU/TURN внешний IP: }";;
+    *) printf '%s' "$text";;
+  esac
+}
 
 NODE_NAME_INPUT="${SVYAZ_NODE_NAME:-}"
 REGISTRATION_MODE_INPUT="${SVYAZ_REGISTRATION_MODE:-}"
@@ -81,14 +220,15 @@ SYSTEM_GROUP="svyaznode"
 WEB_INSTALLED=0
 TMP_DIR=""
 
-say() { printf '%s\n' "$*"; }
-warn() { printf 'Предупреждение: %s\n' "$*" >&2; }
-die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$(tr_msg "$*")"; }
+warn() { if [[ $SVYAZ_LANGUAGE == en ]]; then printf 'Warning: %s\n' "$(tr_msg "$*")" >&2; else printf 'Предупреждение: %s\n' "$*" >&2; fi; }
+die() { if [[ $SVYAZ_LANGUAGE == en ]]; then printf 'Error: %s\n' "$(tr_msg "$*")" >&2; else printf 'Ошибка: %s\n' "$*" >&2; fi; exit 1; }
 
 usage() {
-  cat <<'EOF'
-Использование: install.sh [--domain <fqdn>] [--ip <ipv4>] [--bridge] [--version <tag>]
+  while IFS= read -r line; do say "$line"; done <<'EOF'
+Использование: install.sh [--lang en|ru] [--domain <fqdn>] [--ip <ipv4>] [--bridge] [--version <tag>]
 
+  --lang en|ru     язык установщика (по умолчанию SVYAZ_LANG, затем язык системы)
   --domain <fqdn>   домен узла (авто-HTTPS, SVYAZ_PUBLIC_URL=https://<fqdn>)
   --tls domain|ip|sslip|proxy-only   --email ADDRESS   --max-disk-gb GB
   --turn-tls HOST   отдельный DNS хост для turns:443 (только свободный 443)
@@ -143,6 +283,11 @@ cleanup() {
 parse_options() {
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --lang)
+      [[ $# -ge 2 && -n $2 ]] || die 'нужно значение --lang'
+      select_language "$2"
+      shift 2 ;;
+    --lang=*) select_language "${1#*=}"; shift ;;
     --tls|--email|--max-disk-gb|--turn-tls|--external-turn|--setup-file)
       [[ $# -ge 2 && -n $2 ]] || die "нужно значение $1"
       case $1 in
@@ -228,7 +373,7 @@ is_domain() {
   [[ "${host}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
 }
 
-stage() { printf 'SVYAZ_STAGE=%s:running:%s\n' "$1" "$2"; }
+stage() { printf 'SVYAZ_STAGE=%s:running:%s\n' "$1" "$(tr_msg "$2")"; }
 
 send_setup() {
   printf '%s\n' "$setup_secret" | "${setup_cmd[@]}" --setup-stdin >/dev/null
@@ -502,12 +647,12 @@ flock -n 9 || die 'Уже выполняется установка или об�
 read_secret
 if [[ -t 0 && $SETUP_STDIN == 0 ]]; then
   if [[ -z $TLS$DOMAIN$PUBLIC_URL_INPUT && ! -f $ENV_FILE ]]; then
-    read -rp 'HTTPS (domain/ip/sslip/proxy-only) [ip]: ' TLS
+    read -rp "$(tr_msg 'HTTPS (domain/ip/sslip/proxy-only) [ip]:') " TLS
     TLS=${TLS:-ip}
-    if [[ $TLS == domain ]]; then read -rp 'Домен: ' DOMAIN; fi
+    if [[ $TLS == domain ]]; then read -rp "$(tr_msg 'Домен:') " DOMAIN; fi
   fi
   if [[ $AUTO_UPDATE == keep ]]; then
-    read -rp 'Ночные обновления [Y/n]? ' answer || answer=keep
+    read -rp "$(tr_msg 'Ночные обновления [Y/n]?') " answer || answer=keep
     case $answer in ''|[yY]|yes|[дД]|да) AUTO_UPDATE=yes;; [nN]|no|[нН]|нет) AUTO_UPDATE=no;; esac
   fi
 fi
@@ -861,11 +1006,47 @@ cat >"${TMP_DIR}/svyaz-update.sh" <<'SVYAZ_FILE_0'
 # Manual: sudo svyaz-update. Nightly: svyaz-update --auto.
 set -euo pipefail
 
+SVYAZ_LANGUAGE=${SVYAZ_LANG:-${LC_ALL:-${LANG:-ru}}}
+[[ $SVYAZ_LANGUAGE == en* ]] && SVYAZ_LANGUAGE=en || SVYAZ_LANGUAGE=ru
+tr_msg() {
+  [[ $SVYAZ_LANGUAGE == en ]] || { printf '%s' "$*"; return; }
+  case $* in
+    'Не удалось проверить звонки, обновление отменено') printf '%s' 'Could not check active calls; update cancelled';;
+    'Активных звонков: '*) printf 'Active calls: %s. Update postponed.' "${*#Активных звонков: }";;
+    'Нет однозначной контрольной суммы '*) printf 'Missing unique checksum for %s' "${*#Нет однозначной контрольной суммы }";;
+    'Некорректный SHA256: '*) printf 'Invalid SHA256: %s' "${*#Некорректный SHA256: }";;
+    'Не удалось удалить '*) printf 'Could not remove %s' "${*#Не удалось удалить }";;
+    'Откат обновления…') printf '%s' 'Rolling back update…';;
+    'Ошибка отката, сохранён '*) printf 'Rollback failed; retained %s' "${*#Ошибка отката, сохранён }";;
+    'Узел обновлён до '* ) printf 'Node updated to %s' "${*#Узел обновлён до }";;
+    'Узел не подтвердил версию '* ) printf 'Node did not confirm version %s' "${*#Узел не подтвердил версию }";;
+    'Запустите sudo svyaz-update') printf '%s' 'Run sudo svyaz-update';;
+    'Использование: svyaz-update [--auto]') printf '%s' 'Usage: svyaz-update [--auto]';;
+    'Уже выполняется установка или обновление') printf '%s' 'An install or update is already running';;
+    'Установите python3') printf '%s' 'Install python3';;
+    'Автообновление отключено в server.env') printf '%s' 'Automatic updates are disabled in server.env';;
+    'Проверьте SVYAZ_PORT и SVYAZ_DATA_DIR') printf '%s' 'Check SVYAZ_PORT and SVYAZ_DATA_DIR';;
+    'Нестандартный SVYAZ_WEB_DIR: '*) printf 'Non-standard SVYAZ_WEB_DIR: %s' "${*#Нестандартный SVYAZ_WEB_DIR: }";;
+    'Неизвестная версия сервера') printf '%s' 'Unknown server version';;
+    'Некорректная версия релиза') printf '%s' 'Invalid release version';;
+    'Узел актуален: '*) printf 'Node is up to date: %s' "${*#Узел актуален: }";;
+    'Новая ветка '*) printf 'New release branch %s' "${*#Новая ветка }";;
+    'Версия '*) printf 'Version %s' "${*#Версия }";;
+    'Автообновление отключено для '*) printf 'Automatic updates are disabled for %s' "${*#Автообновление отключено для }";;
+    'Неподдерживаемая архитектура') printf '%s' 'Unsupported architecture';;
+    'SHA256 сервера расходится с latest.json') printf '%s' 'Server SHA256 does not match latest.json';;
+    'Версия бинарника не совпадает') printf '%s' 'Binary version does not match the release';;
+    'Нет index.html') printf '%s' 'index.html is missing';;
+    *) printf '%s' "$*";;
+  esac
+}
+say() { printf '%s\n' "$(tr_msg "$*")"; }
+
 valid_version() { [[ $1 =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; }
 newer() { [[ $1 != "$2" && $(printf '%s\n' "$1" "$2" | sort -V | tail -1) == "$1" ]]; }
 same_branch() { [[ ${1%.*} == "${2%.*}" ]]; }
 auto_update_disabled() { case ${1,,} in 0|false|no) return 0 ;; *) return 1 ;; esac; }
-die() { echo "svyaz-update: $*" >&2; exit 1; }
+die() { if [[ $SVYAZ_LANGUAGE == en ]]; then echo "svyaz-update: $(tr_msg "$*")" >&2; else echo "svyaz-update: $*" >&2; fi; exit 1; }
 
 # Never source server.env as root. Read only installer-style path/port values.
 setting() {
@@ -893,7 +1074,7 @@ check_idle() {
   local count
   count=$(local_api active-calls active_calls) || die "Не удалось проверить звонки, обновление отменено"
   if [[ $count != 0 ]]; then
-    echo "Активных звонков: $count. Обновление отложено."
+    say "Активных звонков: $count. Обновление отложено."
     exit 0
   fi
 }
@@ -937,10 +1118,10 @@ rollback() {
 cleanup() {
   trap '' INT TERM HUP
   cd /
-  rm -rf -- "$tmp" || echo "Не удалось удалить $tmp" >&2
+  rm -rf -- "$tmp" || { if [[ $SVYAZ_LANGUAGE == en ]]; then echo "Could not remove $tmp" >&2; else echo "Не удалось удалить $tmp" >&2; fi; }
   if [[ $switching == 1 ]]; then
-    echo "Откат обновления…" >&2
-    rollback || { echo "Ошибка отката, сохранён $stage" >&2; exit 1; }
+    say "Откат обновления…" >&2
+    rollback || { if [[ $SVYAZ_LANGUAGE == en ]]; then echo "Rollback failed; retained $stage" >&2; else echo "Ошибка отката, сохранён $stage" >&2; fi; exit 1; }
     if [[ $db_changed == 1 ]]; then printf '%s\n' "$latest" >"$failed_version_file"; fi
   fi
   if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
@@ -966,7 +1147,7 @@ switch_release() {
     if version=$(local_api info version 2>/dev/null) && [[ $version == "$latest" ]]; then
       switching=0
       rm -f -- "$failed_version_file"
-      echo "Узел обновлён до v$latest"
+      say "Узел обновлён до v$latest"
       return 0
     fi
     sleep 0.5
@@ -999,7 +1180,7 @@ update_locked() {
   auto_update=$(setting SVYAZ_AUTO_UPDATE)
   failed_version_file=/etc/$layout/failed-update-version
   if (( auto )) && auto_update_disabled "$auto_update"; then
-    echo "Автообновление отключено в server.env"
+    say "Автообновление отключено в server.env"
     exit 0
   fi
   [[ $port =~ ^[0-9]+$ && $db == /* && -f $db ]] || die "Проверьте SVYAZ_PORT и SVYAZ_DATA_DIR"
@@ -1028,14 +1209,14 @@ PY
   mapfile -t meta <metadata
   latest=${meta[0]#v}
   valid_version "$latest" || die "Некорректная версия релиза"
-  if ! newer "$latest" "$current"; then echo "Узел актуален: $current"; exit 0; fi
+  if ! newer "$latest" "$current"; then say "Узел актуален: $current"; exit 0; fi
   if (( auto )); then
-    if ! same_branch "$latest" "$current"; then echo "Новая ветка $latest: sudo svyaz-update"; exit 0; fi
+    if ! same_branch "$latest" "$current"; then say "Новая ветка $latest: sudo svyaz-update"; exit 0; fi
     if [[ -f $failed_version_file ]] && IFS= read -r failed_version <"$failed_version_file" && [[ $failed_version == "$latest" ]]; then
-      echo "Версия $latest ранее откатилась; пропуск автообновления"
+      say "Версия $latest ранее откатилась; пропуск автообновления"
       exit 0
     fi
-    if [[ ${meta[3]} != yes ]]; then echo "Автообновление отключено для $latest"; exit 0; fi
+    if [[ ${meta[3]} != yes ]]; then say "Автообновление отключено для $latest"; exit 0; fi
     check_idle
   fi
   arch=$(uname -m)

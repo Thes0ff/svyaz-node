@@ -2,6 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./svyaz-update.sh
+SVYAZ_LANGUAGE=en
+[[ $(tr_msg 'Неизвестная версия сервера') == 'Unknown server version' ]]
+SVYAZ_LANGUAGE=ru
+[[ $(tr_msg 'Неизвестная версия сервера') == 'Неизвестная версия сервера' ]]
 cmp ../install.sh install.sh
 files=(svyaz-update.sh svyaz-update.service.example svyaz-update.timer.example)
 for i in "${!files[@]}"; do
