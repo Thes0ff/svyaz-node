@@ -204,7 +204,7 @@ function makeparameters(): Result[] { return [
 export let parameters: Result[] = makeparameters();
 subscribeLanguage(() => { parameters = makeparameters(); });
 
-const normalize = (text: string) => text.trim().toLowerCase().replaceAll(tr("settingsNavigation1824"), tr("settingsNavigation1825"));
+const normalize = (text: string) => text.trim().toLowerCase().replace(/ё/g, letter => letter.normalize('NFD')[0]);
 
 export function settingsResults(query: string, desktop: boolean, admin: boolean, windows = false, native = desktop, android = false): Result[] {
   const visible = (category: Category) => (category !== "home" || desktop) && (category !== "admin" || admin);

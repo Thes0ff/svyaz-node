@@ -46,12 +46,12 @@ export function participantsWord(count: number): string {
 
 /** «Звонок · 3 участника» — the banner text above the message list. */
 export function groupCallBannerText(count: number): string {
-  return tr("groupCall1547", { v0: count, v1: participantsWord(count) });
+  return tr("groupCall1547", { v0: count.toLocaleString(locale()), v1: participantsWord(count) });
 }
 
 /** «Вы в звонке · 3» — the collapsed overlay label. */
 export function groupCallCollapsedText(count: number): string {
-  return tr("groupCall1548", { v0: count });
+  return tr("groupCall1548", { v0: count.toLocaleString(locale()) });
 }
 
 /**

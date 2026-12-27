@@ -1,4 +1,4 @@
-import { t as tr } from "./i18n.ts";
+import { t as tr, locale, ru, en } from "./i18n.ts";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri, listen } from "./bridge";
 import { playNotificationChime } from "./audio";
@@ -204,7 +204,18 @@ export default function App() {
   }, []);
   const [info, setInfo] = useState<ProfileInfo | null>(null);
   const [me, setMe] = useState<UserDto | null>(null);
-  const [chats, setChats] = useState<Chat[]>([]);
+  const [rawChats, setChats] = useState<Chat[]>([]);
+  const language = locale();
+  const chats = useMemo(() => rawChats.map(chat => {
+    if (chat.kind === 'saved') return { ...chat, title: tr('Sidebar1338') };
+    if (!chat.is_official) return chat;
+    const defaults = [ru, en];
+    return {
+      ...chat,
+      title: defaults.some(d => chat.title === d.nodeSetup1691) ? tr('nodeSetup1691') : chat.title,
+      description: defaults.some(d => chat.description === d.officialDescription) ? tr('officialDescription') : chat.description,
+    };
+  }), [rawChats, language]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageView[]>([]);
   const [media, setMedia] = useState<Record<string, LoadedMedia>>({});

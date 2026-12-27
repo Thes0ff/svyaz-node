@@ -1,4 +1,4 @@
-import { t as tr, plural } from "./i18n.ts";
+import { t as tr, plural, locale } from "./i18n.ts";
 // Pure rules for news channels. Kept DOM-free and dependency-free so the same
 // logic is unit-tested in Node (`tests/channelsUi.test.mjs`) and used by the UI.
 
@@ -17,13 +17,13 @@ export function commentWord(count: number): string {
 export function commentsFooterLabel(count: number): string {
   const n = Math.max(0, Math.trunc(count));
   if (n === 0) return tr("channels85");
-  return `${n} ${commentWord(n)}`;
+  return commentsCountLabel(n);
 }
 
 /** Short label for the comments screen subtitle (always shows the number). */
 export function commentsCountLabel(count: number): string {
   const n = Math.max(0, Math.trunc(count));
-  return `${n} ${commentWord(n)}`;
+  return `${n.toLocaleString(locale())} ${commentWord(n)}`;
 }
 
 /** Declension of «подписчик» for the channel header. */
@@ -31,7 +31,7 @@ export function subscriberLabel(count: number): string {
   const n = Math.abs(Math.trunc(count));
   const form = plural(n);
   const word = tr(form === 'one' ? 'channels87' : form === 'few' ? 'channels88' : 'channels86');
-  return `${n} ${word}`;
+  return `${n.toLocaleString(locale())} ${word}`;
 }
 
 /**

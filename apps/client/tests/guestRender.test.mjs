@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import Module from "node:module";
 import ts from "typescript";
 import { isGuestSurface } from "../src/diagnostics.ts";
+import { setLanguage } from "../src/i18n.ts";
 
 const client = join(dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(join(client, "package.json"));
@@ -23,11 +24,18 @@ test("GuestCall renders a self-contained guest join screen", async () => {
   loaded._compile(outputText.replace('require("../groupCall")', 'require("../groupCall.ts")'), loaded.filename);
   const React = require("react");
   const { renderToStaticMarkup } = require("react-dom/server");
-  const html = renderToStaticMarkup(React.createElement(loaded.exports.default, {
+  const render = () => renderToStaticMarkup(React.createElement(loaded.exports.default, {
     base: "https://example.test/bridge/svyaz1demo", token: "invite-token",
   }));
 
-  assert.match(html, /Гостевой звонок/);
+  setLanguage('en');
+  const english = render();
+  assert.match(english, /Guest call/);
+  assert.match(english, /Checking invitation/);
+  assert.match(english, /The server can access audio and video/);
+  assert.doesNotMatch(english, /[а-яё]/i);
+  setLanguage('ru');
+  const html = render();
   assert.match(html, /Проверяем приглашение/);
   assert.match(html, /Гостевой звонок/);
   assert.match(russianSource(source), /Имя для звонка/);

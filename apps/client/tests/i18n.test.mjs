@@ -7,6 +7,8 @@ import { readFileSync, readdirSync } from 'node:fs';
 import ts from 'typescript';
 import { serverMessage } from '../src/i18n.ts';
 import { buildCloudInit } from '../src/localServerModel.ts';
+import { commentsCountLabel, subscriberLabel } from '../src/channels.ts';
+import { formatRecordClock } from '../src/recordGestures.ts';
 
 test('complete catalogs with matching interpolation variables', () => {
   assert.deepEqual(Object.keys(en).sort(), Object.keys(ru).sort());
@@ -30,6 +32,9 @@ test('switch in place, keep drafts and parse hoster mail in either language', ()
   assert.equal(serverMessage('media_expired', 'legacy'), 'File retention period expired on server');
   assert.match(buildCloudInit('node.example.org'), /export SVYAZ_LANG=en/);
   assert.equal(formatBytes(1536),'1.5 KB');
+  assert.equal(commentsCountLabel(1), '1 comment');
+  assert.equal(subscriberLabel(1021), '1,021 subscribers');
+  assert.equal(formatRecordClock(1230), '0:01.23');
   assert.equal(formatDayLabel(Date.now()),'Today');
   assert.equal(parseSshPaste('IP: 192.0.2.1\nЛогин: admin').user,'admin');
   assert.deepEqual([0,1,2,5,21].map(plural), ['other','one','other','other','other']);

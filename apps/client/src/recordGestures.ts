@@ -1,4 +1,4 @@
-import { t as tr } from "./i18n.ts";
+import { t as tr, locale } from "./i18n.ts";
 // Pure rules behind the unified “hold to record” control in the composer.
 //
 // The button looks like a single microphone/video-note toggle, but it hides a
@@ -123,7 +123,7 @@ export function formatRecordClock(ms: number): string {
   const hundredths = Math.max(0, Math.floor(ms / 10));
   const minutes = Math.floor(hundredths / 6000);
   const seconds = Math.floor((hundredths % 6000) / 100);
-  return `${minutes}:${pad2(seconds)},${pad2(hundredths % 100)}`;
+  return `${minutes}:${pad2(seconds)}${locale() === 'ru' ? ',' : '.'}${pad2(hundredths % 100)}`;
 }
 
 /** `0:00,0` — the voice-note clock with tenths. */
@@ -131,7 +131,7 @@ export function formatVoiceClock(ms: number): string {
   const tenths = Math.max(0, Math.floor(ms / 100));
   const minutes = Math.floor(tenths / 600);
   const seconds = Math.floor((tenths % 600) / 10);
-  return `${minutes}:${pad2(seconds)},${tenths % 10}`;
+  return `${minutes}:${pad2(seconds)}${locale() === 'ru' ? ',' : '.'}${tenths % 10}`;
 }
 
 export function nextFacing(facing: Facing): Facing {
