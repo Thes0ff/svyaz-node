@@ -1,0 +1,40 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ru, en, locale, setLanguage, plural, resolveLanguage, t } from '../src/i18n.ts';
+import { formatBytes, formatDayLabel } from '../src/format.ts';
+import { parseSshPaste } from '../src/sshDeployModel.ts';
+
+test('complete catalogs with matching interpolation variables', () => {
+  assert.deepEqual(Object.keys(en).sort(), Object.keys(ru).sort());
+  const vars = s => [...s.matchAll(/{{(\w+)}}/g)].map(m => m[1]).sort();
+  for (const [k,v] of Object.entries(ru)) {
+    assert.ok(v.trim() && en[k].trim(), k);
+    assert.doesNotMatch(en[k], /[а-яё]/i, k);
+    assert.deepEqual(vars(v), vars(en[k]), k);
+  }
+});
+
+test('switch in place, keep drafts and parse hoster mail in either language', () => {
+  const store = new Map([['draft','hello']]);
+  globalThis.localStorage = { setItem: (k,v) => store.set(k,v) };
+  globalThis.document = { documentElement: {} };
+  assert.equal(resolveLanguage('auto','ru-RU'), 'ru');
+  assert.equal(resolveLanguage('auto','es'), 'en');
+  setLanguage('en');
+  assert.equal(document.title,'Svyaz');
+  assert.equal(locale(),'en');
+  assert.equal(formatBytes(1536),'1.5 KB');
+  assert.equal(formatDayLabel(Date.now()),'Today');
+  assert.equal(parseSshPaste('IP: 192.0.2.1\nЛогин: admin').user,'admin');
+  assert.deepEqual([0,1,2,5,21].map(plural), ['other','one','other','other','other']);
+  setLanguage('ru');
+  assert.equal(document.documentElement.lang,'ru');
+  assert.equal(document.title,'Связь');
+  assert.equal(formatBytes(1536),'1,5 КБ');
+  assert.equal(formatDayLabel(Date.now()),'Сегодня');
+  assert.equal(parseSshPaste('IP: 192.0.2.1\nUser: admin').user,'admin');
+  assert.deepEqual([0,1,2,5,11,21,22,25].map(plural), ['many','one','few','many','many','one','few','many']);
+  assert.equal(store.get('draft'),'hello');
+  assert.equal(store.get('svyaz-node-language'),'ru');
+  assert.equal(t('count',{n:'$&'}),'Количество: $&');
+});
