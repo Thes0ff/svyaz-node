@@ -300,6 +300,12 @@ test("a decoded setup link round-trips through the canonical builder", () => {
 });
 
 test("setup links validate every part and never echo the token", () => {
+  for (const bad of ["&token=duplicate", "&url=https://another.example", "&unknown=1", "#fragment"]) {
+    assert.equal(parseSetupLink(SETUP_LINK + bad), null);
+  }
+  for (const bad of ["user@setup", "@setup", "setup/extra", "setup:22"]) {
+    assert.equal(parseSetupLink(SETUP_LINK.replace("://setup", `://${bad}`)), null);
+  }
   assert.equal(parseSetupLink("https://example.com"), null);
   assert.equal(parseSetupLink("svyaz-node://invite/ABC"), null);
   assert.equal(parseSetupLink(SETUP_LINK.replace("&token=", "&tok=")), null);
