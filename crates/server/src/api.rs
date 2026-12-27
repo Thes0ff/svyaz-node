@@ -1,7 +1,7 @@
 //! HTTP API + WebSocket endpoint.
 
 use crate::apns::PushKind;
-use crate::auth::{client_ip, human_retry, valid_account_username, validate_password, AttemptKind};
+use crate::auth::{AttemptKind, client_ip, human_retry, valid_account_username, validate_password};
 use crate::call::CallError;
 use crate::db::{DbError, DbResult, FederationPeer, MediaUploadRow};
 use crate::fed_calls::RemoteDevice;
@@ -17,11 +17,11 @@ use crate::federation::{
 };
 use crate::relay::{AcceptMedia, AcceptPreview, ByteRange, RetentionMode};
 use crate::security;
-use crate::{policies, setup, AppState, ServerConfig};
+use crate::{AppState, ServerConfig, policies, setup};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, OriginalUri, Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -30,36 +30,37 @@ use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use messeger_media_sfu::sfu::{Admission, SdpKind, SfuCommand, SfuHandle};
 use messeger_shared::{
-    now_ms, AddMemberRequest, AdminRecoveryCodeResponse, AdminUserDto, ApiErrorBody,
-    AvatarUploadResponse, BackupCodesResponse, BindIdentityRequest, BlockedUserDto, CallKind,
-    CallParticipantDto, CallParticipantState, CallSignal, ChangePasswordRequest, ChannelViewCount,
-    ChannelViewsRequest, ChannelViewsResponse, ChatDto, ChatKind, ChatMemberDevice, ChatMemberKey,
-    ChatMemberRole, ClearChatHistoryRequest, ClientEvent, CreateChatRequest,
-    CreateGroupChatRequest, CreateInviteRequest, CreateInvitesRequest, DataDirDiskStats,
-    DeclineRequest, DeliveredResponse, DirectoryEntry, DirectorySearchResult, DirectoryStatus,
-    E2eEnvelope, EditMessageRequest, EditOfficialNewsRequest, FederatedUserInfo, FederatedUserKeys,
-    FeedbackCreated, FeedbackReportDto, FeedbackRequest, FeedbackStatusRequest, GroupCallInfo,
-    GroupFederationStatus, GroupInviteDto, GroupInviteInfo, GroupInviteStatus, IceConfigResponse,
-    IceServerConfig, IdentityBackupDto, IdentityBackupRequest, IdentityStatus, InviteCodeInfo,
-    InviteValidation, LoginChallenge, LoginRequest, LoginResponse, LoginTwoFactorRequest,
+    AddMemberRequest, AdminRecoveryCodeResponse, AdminUserDto, ApiErrorBody, AvatarUploadResponse,
+    BackupCodesResponse, BindIdentityRequest, BlockedUserDto, CallKind, CallParticipantDto,
+    CallParticipantState, CallSignal, ChangePasswordRequest, ChannelViewCount, ChannelViewsRequest,
+    ChannelViewsResponse, ChatDto, ChatKind, ChatMemberDevice, ChatMemberKey, ChatMemberRole,
+    ClearChatHistoryRequest, ClientEvent, CreateChatRequest, CreateGroupChatRequest,
+    CreateInviteRequest, CreateInvitesRequest, DM_PRIVACY_CONTACTS_ONLY, DM_PRIVACY_TRUSTED_NODES,
+    DataDirDiskStats, DeclineRequest, DeliveredResponse, DirectoryEntry, DirectorySearchResult,
+    DirectoryStatus, E2eEnvelope, EditMessageRequest, EditOfficialNewsRequest,
+    FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT,
+    FederatedUserInfo, FederatedUserKeys, FeedbackCreated, FeedbackReportDto, FeedbackRequest,
+    FeedbackStatusRequest, GroupCallInfo, GroupFederationStatus, GroupInviteDto, GroupInviteInfo,
+    GroupInviteStatus, IceConfigResponse, IceServerConfig, IdentityBackupDto,
+    IdentityBackupRequest, IdentityStatus, InviteCodeInfo, InviteValidation, LoginChallenge,
+    LoginRequest, LoginResponse, LoginTwoFactorRequest, MAX_MEDIA_BYTES, MEDIA_UPLOAD_TTL_MS,
     MediaInfo, MediaKind, MediaUploadInitRequest, MediaUploadInitResponse, MediaUploadStatus,
     MessageDeletionDto, MessageDto, MessageKind, MigrateInRequest, MigrateInResponse,
     MigrateOutRequest, MigrateOutResponse, MigrationCert, MigrationNodeStatus, NodeCapabilities,
     NodeInfoResponse, NodeSettings, OfficialNewsRequest, OfficialNewsResponse,
     PasswordConfirmRequest, PinMessageRequest, PowParamsResponse, PowStamp, PresenceStatus,
     PreviewUploadResponse, PrivacySettings, ProbeMigrationNodeRequest, PublishDeviceKeyRequest,
-    PushTokenRequest, RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoverWithKeyRequest,
-    RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult, Registration, ReleaseInfo,
-    ResolveUserRequest, SecurityStatus, SendReactionRequest, SendTextRequest, ServerEvent,
-    ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest,
-    StoragePruneResult, StorageStats, SyncBundleDto, SyncBundleRequest, TotpEnableRequest,
-    TotpEnableResponse, TotpSetupResponse, TransportInfo, UpdateChannelSettingsRequest,
-    UpdateChatRequest, UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest,
-    UserDto, UserSearchResult, VapidPublicKeyResponse, WebPushSubscribeRequest,
-    WebPushSubscribeResponse, DM_PRIVACY_CONTACTS_ONLY, DM_PRIVACY_TRUSTED_NODES,
-    FEEDBACK_MAX_CONTACT, FEEDBACK_MAX_LOGS, FEEDBACK_MAX_META, FEEDBACK_MAX_TEXT, MAX_MEDIA_BYTES,
-    MEDIA_UPLOAD_TTL_MS, QUICK_REACTIONS, REQUEST_STATE_INCOMING, REQUEST_STATE_NONE,
-    REQUEST_STATE_OUTGOING, SERVER_VERSION, TURN_TTL_SECS,
+    PushTokenRequest, QUICK_REACTIONS, REQUEST_STATE_INCOMING, REQUEST_STATE_NONE,
+    REQUEST_STATE_OUTGOING, RebindDeviceRequest, RecoverWithAdminCodeRequest,
+    RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
+    Registration, ReleaseInfo, ResolveUserRequest, SERVER_VERSION, SecurityStatus,
+    SendReactionRequest, SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo,
+    SetRecoveryKeyRequest, SetRoleRequest, SetupClaimRequest, StoragePruneResult, StorageStats,
+    SyncBundleDto, SyncBundleRequest, TURN_TTL_SECS, TotpEnableRequest, TotpEnableResponse,
+    TotpSetupResponse, TransportInfo, UpdateChannelSettingsRequest, UpdateChatRequest,
+    UpdateNodeSettingsRequest, UpdatePrivacyRequest, UpdateProfileRequest, UserDto,
+    UserSearchResult, VapidPublicKeyResponse, WebPushSubscribeRequest, WebPushSubscribeResponse,
+    now_ms,
 };
 use serde::Deserialize;
 use sha1::Sha1;
@@ -501,10 +502,23 @@ pub struct ApiError {
 
 impl ApiError {
     pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let message = if crate::setup::language_is_russian()
+            || !message
+                .chars()
+                .any(|ch| ('\u{0400}'..='\u{04ff}').contains(&ch))
+        {
+            message
+        } else {
+            // API error codes are the stable machine-readable contract. Keep
+            // the response shape and code intact while avoiding Russian-only
+            // prose for clients that default to English.
+            format!("Request failed ({code}).")
+        };
         Self {
             status,
             code,
-            message: message.into(),
+            message,
             retry_after: None,
         }
     }
@@ -4153,14 +4167,14 @@ async fn resolve_remote_group_member(
                 StatusCode::FORBIDDEN,
                 "recipient_private",
                 "получатель принимает приглашения только от контактов".to_string(),
-            ))
+            ));
         }
         DM_PRIVACY_TRUSTED_NODES if peer.trust_state != federation::TRUST_ALLOWED => {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "recipient_private",
                 "получатель принимает приглашения только с доверенных узлов".to_string(),
-            ))
+            ));
         }
         _ => {}
     }
@@ -5524,7 +5538,7 @@ async fn resolve_peer(
             // Nothing to discover from a bare node id: the caller must supply
             // the address. In `allowlist` the honest answer is “not approved”.
             None if mode == FederationMode::Allowlist && !policy.explicitly_configured => {
-                return Err(F::NotAllowed(node_ref.to_string()))
+                return Err(F::NotAllowed(node_ref.to_string()));
             }
             None => return Err(F::PeerNotFound(node_ref.to_string())),
         };
@@ -7117,14 +7131,14 @@ async fn setup_claim(
     let token_hash = security::sha256_hex(token);
     match state.db.setup_token_problem(&token_hash, now)? {
         Some("setup_token_used") => {
-            return Err(ApiError::gone("ссылка настройки уже использована"))
+            return Err(ApiError::gone("ссылка настройки уже использована"));
         }
         Some("setup_token_expired") => {
-            return Err(ApiError::forbidden("срок действия ссылки настройки истёк"))
+            return Err(ApiError::forbidden("срок действия ссылки настройки истёк"));
         }
         Some(_) => return Err(ApiError::forbidden("ссылка настройки недействительна")),
         None if state.db.has_server_admin()? => {
-            return Err(ApiError::conflict("узел уже настроен"))
+            return Err(ApiError::conflict("узел уже настроен"));
         }
         None => {}
     }
@@ -7847,7 +7861,7 @@ async fn set_push_token(
         _ => {
             return Err(ApiError::bad_request(
                 "platform must be ios, android or fcm",
-            ))
+            ));
         }
     };
     let token = req.token.trim();
@@ -9444,7 +9458,7 @@ async fn download_page(
     headers: HeaderMap,
     Query(query): Query<DownloadQuery>,
 ) -> Response {
-    use crate::download_page::{render_download_page, Platform};
+    use crate::download_page::{Platform, render_download_page};
     let detected = query
         .p
         .as_deref()
@@ -10848,7 +10862,11 @@ async fn update_chat(
             return Err(ApiError::bad_request("название длиннее 64 символов"));
         }
         state.db.update_chat_title(&chat_id, title)?;
-        let line = format!("{} изменил(а) название на «{}»", me.username, title);
+        let line = if setup::language_is_russian() {
+            format!("{} изменил(а) название на «{}»", me.username, title)
+        } else {
+            format!("{} changed the group name to ‘{}’", me.username, title)
+        };
         let msg = state
             .db
             .insert_system_message(&chat_id, &me.id, &line, now_ms())?;
@@ -11370,11 +11388,15 @@ async fn accept_group_invite(
         state.db.chat_channel_flags(&chat_id)?,
         Some((true, _, _) | (_, _, true))
     );
-    let line = format!(
-        "{} принял(а) приглашение {}",
-        me.username,
-        invite_destination(channel)
-    );
+    let destination = invite_destination(channel);
+    let line = if setup::language_is_russian() {
+        format!("{} принял(а) приглашение {}", me.username, destination)
+    } else {
+        format!(
+            "{} joined via an invitation to {}",
+            me.username, destination
+        )
+    };
     let msg = state
         .db
         .insert_system_message(&chat_id, &me.id, &line, now_ms())?;
@@ -11531,7 +11553,11 @@ async fn kick_member(
     remove_call_member(&state, &chat_id, &user_id)?;
     send_chat_removed(&state, &chat_id, &user_id);
     let member = member_payload_for_user(&state, &chat_id, &target)?;
-    let line = format!("{} исключил(а) {}", me.username, target.username);
+    let line = if setup::language_is_russian() {
+        format!("{} исключил(а) {}", me.username, target.username)
+    } else {
+        format!("{} removed {} from the group", me.username, target.username)
+    };
     let msg = state
         .db
         .insert_system_message(&chat_id, &me.id, &line, now_ms())?;
@@ -11596,16 +11622,28 @@ async fn set_member_role(
     state
         .db
         .set_chat_member_role(&chat_id, &user_id, req.role)?;
+    let ru = setup::language_is_russian();
     let line = if req.role.is_admin() {
-        format!(
-            "{} назначил(а) {} администратором",
-            me.username, target.username
-        )
+        if ru {
+            format!(
+                "{} назначил(а) {} администратором",
+                me.username, target.username
+            )
+        } else {
+            format!("{} made {} an administrator", me.username, target.username)
+        }
     } else {
-        format!(
-            "{} снял(а) права администратора с {}",
-            me.username, target.username
-        )
+        if ru {
+            format!(
+                "{} снял(а) права администратора с {}",
+                me.username, target.username
+            )
+        } else {
+            format!(
+                "{} removed {}'s administrator role",
+                me.username, target.username
+            )
+        }
     };
     let msg = state
         .db
@@ -11720,7 +11758,11 @@ async fn leave_chat(
                 .set_chat_member_role(&chat_id, &next, ChatMemberRole::Admin)?;
         }
     }
-    let line = format!("{} вышел(ла) из группы", me.username);
+    let line = if setup::language_is_russian() {
+        format!("{} вышел(ла) из группы", me.username)
+    } else {
+        format!("{} left the group", me.username)
+    };
     let msg = state
         .db
         .insert_system_message(&chat_id, &me.id, &line, now_ms())?;

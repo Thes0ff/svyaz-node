@@ -11,11 +11,11 @@
 use crate::db::PushToken;
 use base64::Engine as _;
 use p256::ecdsa::{
-    signature::{Signer, Verifier},
     Signature, SigningKey, VerifyingKey,
+    signature::{Signer, Verifier},
 };
 use p256::pkcs8::DecodePrivateKey;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -94,11 +94,30 @@ impl PushKind {
 
 /// The exact JSON sent to Apple. Deliberately boring: no text, no names.
 pub fn blind_payload(kind: PushKind, chat_id: &str) -> Value {
+    let (title, body) = if crate::setup::language_is_russian() {
+        (
+            "Связь",
+            if kind == PushKind::Call {
+                "Входящий звонок"
+            } else {
+                "Новое сообщение"
+            },
+        )
+    } else {
+        (
+            "Svyaz",
+            if kind == PushKind::Call {
+                "Incoming call"
+            } else {
+                "New message"
+            },
+        )
+    };
     json!({
         "aps": {
             "alert": {
-                "title": "Связь",
-                "body": "Новое сообщение"
+                "title": title,
+                "body": body
             },
             "sound": "default",
             "mutable-content": 1
@@ -338,8 +357,13 @@ mod tests {
         let text = payload.to_string();
         assert_eq!(payload["kind"], "message");
         assert_eq!(payload["chat_id"], "chat-42");
-        assert_eq!(payload["aps"]["alert"]["title"], "Связь");
-        assert_eq!(payload["aps"]["alert"]["body"], "Новое сообщение");
+        let (title, body) = if crate::setup::language_is_russian() {
+            ("Связь", "Новое сообщение")
+        } else {
+            ("Svyaz", "New message")
+        };
+        assert_eq!(payload["aps"]["alert"]["title"], title);
+        assert_eq!(payload["aps"]["alert"]["body"], body);
         assert_eq!(payload["aps"]["mutable-content"], 1);
         assert_eq!(payload["aps"]["sound"], "default");
         assert!(!text.contains("filename"));
@@ -352,6 +376,13 @@ mod tests {
         let payload = blind_payload(PushKind::Call, "chat-7");
         assert_eq!(payload["kind"], "call");
         assert_eq!(payload["chat_id"], "chat-7");
-        assert_eq!(payload["aps"]["alert"]["body"], "Новое сообщение");
+        assert_eq!(
+            payload["aps"]["alert"]["body"],
+            if crate::setup::language_is_russian() {
+                "Входящий звонок"
+            } else {
+                "Incoming call"
+            }
+        );
     }
 }

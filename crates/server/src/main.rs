@@ -10,10 +10,10 @@
 //! svyaz-server --data-dir <PATH>     use another data directory
 //! ```
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use messeger_server::db::Db;
 use messeger_server::node::NodeIdentity;
-use messeger_server::{setup, ServerConfig};
+use messeger_server::{ServerConfig, setup};
 use messeger_shared::SERVER_VERSION;
 use std::path::PathBuf;
 
@@ -247,10 +247,17 @@ fn print_setup(config: &ServerConfig) -> Result<()> {
         .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
     let db = Db::open(config.data_dir.join("server.db")).context("open server sqlite database")?;
     let node = NodeIdentity::load_or_create(&config.data_dir).context("load node identity")?;
-    println!("Сервер «Связь» {SERVER_VERSION}");
-    println!("  каталог данных: {}", config.data_dir.display());
+    let ru = setup::language_is_russian();
+    if ru {
+        println!("Сервер «Связь» {SERVER_VERSION}");
+        println!("  каталог данных: {}", config.data_dir.display());
+        println!("  Отпечаток     : {}", node.fingerprint());
+    } else {
+        println!("Svyaz server {SERVER_VERSION}");
+        println!("  Data directory: {}", config.data_dir.display());
+        println!("  Fingerprint   : {}", node.fingerprint());
+    }
     println!("  Node ID       : {}", node.node_id());
-    println!("  Отпечаток     : {}", node.fingerprint());
     match setup::issue_configured(&db, config) {
         Ok(Some(token)) => {
             if config.setup_stdin || std::env::var_os("SVYAZ_SETUP_TOKEN_FILE").is_some() {
@@ -260,14 +267,22 @@ fn print_setup(config: &ServerConfig) -> Result<()> {
             let link = setup::setup_link(&base_url, &node.node_id(), &token);
             if let Err(error) = setup::refresh_setup_info_file(config, &node, Some(token.as_str()))
             {
-                eprintln!("Не удалось записать --setup-info-file: {error}");
+                if ru {
+                    eprintln!("Не удалось записать --setup-info-file: {error}");
+                } else {
+                    eprintln!("Could not write --setup-info-file: {error}");
+                }
             }
             let hint = setup::banner_hint(config, &base_url);
             setup::print_banner(&config.node_name, &node, &base_url, &link, hint);
         }
         Ok(None) => {
             if let Err(error) = setup::refresh_setup_info_file(config, &node, None) {
-                eprintln!("Не удалось записать --setup-info-file: {error}");
+                if ru {
+                    eprintln!("Не удалось записать --setup-info-file: {error}");
+                } else {
+                    eprintln!("Could not write --setup-info-file: {error}");
+                }
             }
             println!("{}", setup::already_setup_message());
         }

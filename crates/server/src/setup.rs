@@ -21,8 +21,16 @@ use messeger_shared::{SERVER_VERSION, SETUP_DEEP_LINK_PREFIX};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{Db, DbResult};
-use crate::node::{render_qr_terminal, NodeIdentity};
-use crate::{security, ServerConfig};
+use crate::node::{NodeIdentity, render_qr_terminal};
+use crate::{ServerConfig, security};
+
+/// Server-side language selection. Unknown or absent values safely fall back to
+/// English; Russian is opt-in for operator-facing setup output and push alerts.
+pub fn language_is_russian() -> bool {
+    std::env::var("SVYAZ_LANG")
+        .ok()
+        .is_some_and(|language| language.eq_ignore_ascii_case("ru"))
+}
 
 /// Lifetime of the bootstrap link.
 pub const SETUP_TOKEN_TTL_MS: i64 = 60 * 60 * 1000;
@@ -248,6 +256,13 @@ pub const AUTO_ADDRESS_HINT: &str = concat!(
     " svyaz-server --print-setup.",
 );
 
+const AUTO_ADDRESS_HINT_EN: &str = concat!(
+    " Warning: this address was detected automatically and is only reachable\n",
+    " on this network. For internet or Docker access, set\n",
+    " SVYAZ_PUBLIC_URL=https://your-domain and run\n",
+    " svyaz-server --print-setup.",
+);
+
 /// `Some(hint)` whenever the setup link could be useless for a remote client:
 /// `SVYAZ_PUBLIC_URL` was not set explicitly, or the resolved URL still points at
 /// a loopback/private/container address.
@@ -256,7 +271,11 @@ pub fn banner_hint(config: &ServerConfig, base_url: &str) -> Option<&'static str
     if explicit && host_is_public(base_url) {
         None
     } else {
-        Some(AUTO_ADDRESS_HINT)
+        Some(if language_is_russian() {
+            AUTO_ADDRESS_HINT
+        } else {
+            AUTO_ADDRESS_HINT_EN
+        })
     }
 }
 
@@ -309,11 +328,7 @@ fn url_host(raw: &str) -> Option<&str> {
         Some(rest) => rest.split(']').next().unwrap_or(rest),
         None => authority.split(':').next().unwrap_or(authority),
     };
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
-    }
+    if host.is_empty() { None } else { Some(host) }
 }
 
 /// Print the first-run banner: node identity, setup link and the QR code.
@@ -328,24 +343,41 @@ pub fn print_banner(
     link: &str,
     hint: Option<&str>,
 ) {
+    let ru = language_is_russian();
     let rule = "─".repeat(58);
     println!();
     println!("{rule}");
-    println!(" Узел «{node_name}» ещё не настроен");
+    if ru {
+        println!(" Узел «{node_name}» ещё не настроен");
+    } else {
+        println!(" Node ‘{node_name}’ is not configured yet");
+    }
     println!(" Node ID  : {}", node.node_id());
-    println!(" Отпечаток: {}", node.fingerprint());
-    println!(" Адрес    : {base_url}");
-    println!(" Ссылка   : {link}");
+    if ru {
+        println!(" Отпечаток: {}", node.fingerprint());
+        println!(" Адрес    : {base_url}");
+        println!(" Ссылка   : {link}");
+    } else {
+        println!(" Fingerprint: {}", node.fingerprint());
+        println!(" Address    : {base_url}");
+        println!(" Link       : {link}");
+    }
     println!();
     print_qr(link);
     if let Some(hint) = hint {
         println!("{hint}");
         println!();
     }
-    println!(" Откройте приложение «Связь», отсканируйте код");
-    println!(" или вставьте ссылку целиком.");
-    println!(" Ссылка действует 60 минут и закрывается сразу после");
-    println!(" создания администратора.");
+    if ru {
+        println!(" Откройте приложение «Связь», отсканируйте код");
+        println!(" или вставьте ссылку целиком.");
+        println!(" Ссылка действует 60 минут и закрывается сразу после");
+        println!(" создания администратора.");
+    } else {
+        println!(" Open Svyaz and scan the code, or paste the full link.");
+        println!(" The link is valid for 60 minutes and expires after");
+        println!(" the administrator account is created.");
+    }
     println!("{rule}");
     println!();
 }
@@ -385,7 +417,11 @@ fn encode_component(raw: &str) -> String {
 /// Console text of the `--print-setup` subcommand when the node is already set
 /// up: no token is issued for a node that has an administrator.
 pub fn already_setup_message() -> &'static str {
-    "Узел уже настроен: администратор создан, ссылка настройки больше не нужна."
+    if language_is_russian() {
+        "Узел уже настроен: администратор создан, ссылка настройки больше не нужна."
+    } else {
+        "Node is already configured: an administrator exists, so no setup link is needed."
+    }
 }
 
 /// Terminal block for a node that needs setup but whose token could not be
@@ -506,9 +542,10 @@ mod tests {
         assert!(db.claim_setup("", "admin", None, "hash", None, 2).is_err());
         db.claim_setup(&hash, "admin", None, "hash", None, 2)
             .unwrap();
-        assert!(db
-            .claim_setup(&hash, "other", None, "hash", None, 3)
-            .is_err());
+        assert!(
+            db.claim_setup(&hash, "other", None, "hash", None, 3)
+                .is_err()
+        );
         assert!(issue_token(&db, 4).unwrap().is_none());
     }
 
