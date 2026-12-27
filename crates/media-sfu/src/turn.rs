@@ -204,18 +204,24 @@ impl TurnTcpServer {
                     }
                 };
                 runtime.block_on(LocalSet::new().run_until(async move {
-                    let listener = match TcpListener::from_std(socket) {
+                let listener = match TcpListener::from_std(socket) {
                         Ok(listener) => listener,
                         Err(error) => {
                             warn!("[turn] TCP listener failed: {error}");
                             return;
                         }
-                    };
-                    loop {
-                        match listener.accept().await {
-                            Ok((stream, _)) => {
-                                tokio::task::spawn_local(bridge_tcp(stream, target));
+                };
+                let connection_slots = Arc::new(tokio::sync::Semaphore::new(256));
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            if let Ok(slot) = Arc::clone(&connection_slots).try_acquire_owned() {
+                                tokio::task::spawn_local(async move {
+                                    let _slot = slot;
+                                    bridge_tcp(stream, target).await;
+                                });
                             }
+                        }
                             Err(error) => warn!("[turn] TCP accept failed: {error}"),
                         }
                     }
