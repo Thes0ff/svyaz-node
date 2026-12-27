@@ -22,6 +22,20 @@ parse_options --lang en
 [[ $(usage) == 'Usage: install.sh'* ]]
 [[ $SVYAZ_LANGUAGE == en && $(tr_msg 'Проверка VPS') == 'Checking VPS' ]]
 [[ $(stage check 'Проверка VPS') == 'SVYAZ_STAGE=check:running:Checking VPS' ]]
+# Exercise display strings with inert placeholders; never evaluate installer code.
+while IFS= read -r message; do
+  translated=$(tr_msg "$message")
+  if [[ $translated == Untranslated* ]] || LC_ALL=C grep -q $'[\xd0\xd1]' <<<"$translated"; then
+    echo "Missing installer translation: $message" >&2
+    exit 1
+  fi
+done < <(python3 - <<'PY'
+import re
+source = open('install.sh', encoding='utf8').read().split('SVYAZ_FILE_0')
+for _, text in re.findall(r'''\b(?:die|warn|say|tr_msg|stage \w+) (["'])(.*?)\1''', source[0] + source[-1]):
+    if re.search('[А-Яа-яЁё]', text): print(text)
+PY
+)
 [[ $(tr_msg 'TCP 443 занят (caddy), конфигурация сохранена без изменений') == 'TCP port 443 is occupied by caddy; configuration was left unchanged' ]]
 [[ $(tr_msg 'Незнакомое сообщение') == 'Untranslated installer message (check input and logs)' ]]
 [[ $(stage check 'Незнакомое сообщение') == 'SVYAZ_STAGE=check:running:Untranslated installer message (check input and logs)' ]]
@@ -114,12 +128,14 @@ echo '{"node_id":"abc","version":"1.0.2","setup_required":true}' >"$tmp/info"
   send_setup >"$tmp/private-out"
   [[ ! -s $tmp/private-out && $(<"$tmp/link") == *"node_id=abc&token=$token"* ]]
 )
+SVYAZ_LANGUAGE=en
 result "$tmp/info" >"$tmp/out"
 grep -q '^SVYAZ_RESULT=' "$tmp/out"
 [[ $(<"$tmp/out") == *'"url":"https://chat.example.org"'* && $(<"$tmp/out") == *'"version":"1.0.2"'* ]]
 [[ $(<"$tmp/out") != *"$token"* ]]
 SVYAZ_LANGUAGE=ru
 result "$tmp/info" >"$tmp/out-ru"
+cmp "$tmp/out" "$tmp/out-ru"
 grep -q '^SVYAZ_RESULT=' "$tmp/out-ru"
 [[ $(<"$tmp/out-ru") == *'"url":"https://chat.example.org"'* && $(<"$tmp/out-ru") == *'"version":"1.0.2"'* ]]
 echo '{"node_id":"abc","version":"1.0.2","setup_required":false}' >"$tmp/info"

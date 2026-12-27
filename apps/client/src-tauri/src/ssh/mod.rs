@@ -483,11 +483,11 @@ wait "$pid"'"#,
     if status != Some(0) || signal.is_some() {
         for (marker, hint) in [
             (
-                crate::language::text("TCP 443"),
+                crate::language::text("TCP port 443 is occupied"),
                 crate::language::text("Port 443 is in use. Choose proxy-only on the VPS and connect the existing proxy."),
             ),
             (
-                "UDP 357",
+                crate::language::text("UDP port 357"),
                 crate::language::text("Free UDP ports 3578/3579 on the VPS and allow them in the hosting provider’s firewall."),
             ),
             (crate::language::text("Not enough disk space"), crate::language::text("Free space in /var on the VPS.")),

@@ -90,7 +90,7 @@ tr_msg() {
     'Нужен ключ') printf '%s' 'A key is required';;
     'Откат не завершён, оставлены каталоги '*) printf 'Rollback incomplete; directories were retained: %s' "${text#Откат не завершён, оставлены каталоги }";;
     'Нет сертификата') printf '%s' 'Certificate is missing';;
-    'Certbot IP не поддержан: '*'; используйте sslip') printf 'Certbot IP certificates are unsupported (%s); use sslip' "${text#Certbot IP не поддержан: }";;
+    'Certbot IP не поддержан: '*'; используйте sslip') text=${text%; используйте sslip}; printf 'Certbot IP certificates are unsupported (%s); use sslip' "${text#Certbot IP не поддержан: }";;
     'Не удалось создать ссылку настройки') printf '%s' 'Could not create the setup link';;
     'SSL указывает') printf '%s' 'TLS endpoint mismatch';;
     'SVYAZ_AUTO_UPDATE: yes/no/keep') printf '%s' 'SVYAZ_AUTO_UPDATE must be yes, no, or keep';;
@@ -153,9 +153,10 @@ tr_msg() {
     'В релизе нет веб-клиента — узел будет отдавать только API.') printf '%s' 'The release has no web client; the node will serve the API only.';;
     'Проверьте внешний фаервол провайдера: доступность из Интернета не проверялась.') printf '%s' 'Check your provider firewall: Internet reachability was not tested.';;
     'Узел установлен и запущен.') printf '%s' 'The node is installed and running.';;
-    'Ссылка для root: '* ) printf 'Setup link for root: %s — remove it after reading' "${text#Ссылка для root: }";;
+    'Страница поддержки проекта на Boosty: '*) printf 'Project support page on Boosty: %s' "${text#Страница поддержки проекта на Boosty: }";;
+    'Ссылка для root: '* ) text=${text% — удалите после чтения}; printf 'Setup link for root: %s — remove it after reading' "${text#Ссылка для root: }";;
     'Внешний IP для SFU/TURN: '* ) printf 'External IP for SFU/TURN: %s' "${text#Внешний IP для SFU/TURN: }";;
-    'Скачиваю svyaz-server для '* ) printf 'Downloading svyaz-server for %s…' "${text#Скачиваю svyaz-server для }";;
+    'Скачиваю svyaz-server для '* ) printf 'Downloading svyaz-server for %s' "${text#Скачиваю svyaz-server для }";;
     'Ручное обновление: sudo svyaz-update') printf '%s' 'Manual update: sudo svyaz-update';;
     'Проверка VPS') printf '%s' 'Checking VPS';;
     'Загрузка релиза') printf '%s' 'Downloading release';;
@@ -163,10 +164,10 @@ tr_msg() {
     'Запуск службы') printf '%s' 'Starting service';;
     'Подключение') printf '%s' 'Connecting';;
     'Предупреждение: Общие лимиты Let’s Encrypt для sslip.io могут быть исчерпаны') printf '%s' 'Warning: shared Let’s Encrypt limits for sslip.io may be exhausted';;
-    'не удалось скачать '* ) printf 'Could not download %s' "${text#не удалось скачать }";;
+    'не удалось скачать '* ) text=${text% (проверьте тег --version)}; printf 'Could not download %s (check the --version tag)' "${text#не удалось скачать }";;
+    'неизвестная архитектура '*) text=${text#неизвестная архитектура }; printf 'Unsupported architecture %s: expected x86_64 or aarch64' "${text%%:*}";;
+    'нужен '*' (ss входит в iproute2)') text=${text#нужен }; printf '%s is required (ss is part of iproute2)' "${text%% *}";;
     'узел не ответил на '* ) printf 'The node did not respond at %s' "${text#узел не ответил на }";;
-    'TCP '*) printf 'TCP port %s is occupied; configuration was left unchanged' "${text#TCP }";;
-    'UDP '*) printf 'UDP port %s is occupied' "${text#UDP }";;
     'Нужен отдельный файл root 0600') printf '%s' 'A separate root-owned 0600 file is required';;
     'Пустой файл') printf '%s' 'The file is empty';;
     'Нет токена в stdin') printf '%s' 'No token was provided on stdin';;
@@ -186,7 +187,7 @@ tr_msg() {
     '  бинарник: '*) printf '  binary  : %s' "${text#  бинарник: }";;
     '  данные  : '*) printf '  data    : %s' "${text#  данные  : }";;
     '  конфиг  : '*) printf '  config  : %s' "${text#  конфиг  : }";;
-    '  порты   : '*) printf '  ports   : %s' "${text#  порты   : }";;
+    '  порты   : '*) text=${text#  порты   : }; printf '  ports   : %s' "${text/локально/local}";;
     '  адрес   : '*) printf '  address : %s' "${text#  адрес   : }";;
     '  SFU/TURN внешний IP: '*) printf '  external SFU/TURN IP: %s' "${text#  SFU/TURN внешний IP: }";;
     *) if contains_non_ascii "$text"; then printf '%s' 'Untranslated installer message (check input and logs)'; else printf '%s' "$text"; fi;;
@@ -197,7 +198,7 @@ NODE_NAME_INPUT="${SVYAZ_NODE_NAME:-}"
 REGISTRATION_MODE_INPUT="${SVYAZ_REGISTRATION_MODE:-}"
 HTTP_PORT_INPUT="${SVYAZ_PORT:-}"
 PUBLIC_URL_INPUT="${SVYAZ_PUBLIC_URL:-}"
-NODE_NAME="Узел Связь"
+NODE_NAME=""
 REGISTRATION_MODE="invite_only"
 HTTP_PORT="8443"
 PUBLIC_URL=""
@@ -832,7 +833,10 @@ EXISTING_TURN_PUBLIC_IP="$(read_env_value TURN_PUBLIC_IP)"
 EXISTING_SFU_PUBLIC_IP="$(read_env_value SFU_PUBLIC_IP)"
 
 HTTP_PORT="${HTTP_PORT_INPUT:-${EXISTING_PORT:-8443}}"
-NODE_NAME="${NODE_NAME_INPUT:-${EXISTING_NODE_NAME:-Узел Связь}}"
+NODE_NAME="${NODE_NAME_INPUT:-${EXISTING_NODE_NAME:-}}"
+if [[ -z $NODE_NAME ]]; then
+  if [[ $SVYAZ_LANGUAGE == ru ]]; then NODE_NAME='Узел Связь'; else NODE_NAME='Svyaz node'; fi
+fi
 REGISTRATION_MODE="${REGISTRATION_MODE_INPUT:-${EXISTING_REGISTRATION:-invite_only}}"
 PUBLIC_URL="${PUBLIC_URL_INPUT:-${EXISTING_PUBLIC_URL:-}}"
 
