@@ -40,6 +40,7 @@ install() { if [[ $1 == -d ]]; then mkdir -p "${@: -1}"; else command install "$
 chown() { :; }
 ufw() { return 1; }
 firewall() { :; }
+ss() { :; }
 curl() { return 0; }
 systemctl() { echo "$1" >> calls; [[ $1 != restart || $SCENARIO != fail ]]; }
 if [[ $SCENARIO == corrupt ]]; then echo broken > "$TMP_WEB"; fi

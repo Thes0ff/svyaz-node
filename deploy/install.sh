@@ -106,6 +106,7 @@ OPT_STAGE="" ENV_STAGE="" UNIT_STAGE=""
 SWITCHING=0 WAS_ACTIVE=0
 cleanup() {
   local stage i target staged failed=0
+  if [[ ${linkfile:-} == /run/svyaz-link.* ]]; then rm -f -- "$linkfile"; fi
   if [[ -n ${nginx_backup:-} ]]; then
     for target in "${nginx_paths[@]}"; do
       rm -f -- "$target"
@@ -232,7 +233,6 @@ stage() { printf 'SVYAZ_STAGE=%s:running:%s\n' "$1" "$2"; }
 send_setup() {
   printf '%s\n' "$setup_secret" | "${setup_cmd[@]}" --setup-stdin >/dev/null
   if ((PRIVATE_SETUP)); then
-    local linkfile
     linkfile=$(mktemp /run/svyaz-link.XXXXXXXX)
     printf '%s\n' "$setup_secret" | python3 -c '
 import json,sys,urllib.parse
@@ -287,6 +287,21 @@ check_ports() {
     [[ -z $line ]] && continue
     say "UDP $p: $line"
     [[ $line == *svyaz-server* ]] && systemctl is-active --quiet svyaz-node || die "UDP $p занят"
+  done
+}
+
+check_backend_ports() {
+  local p line
+  local -a ports=("$HTTP_PORT")
+  if [[ -n $TURN_HOST ]]; then ports+=(5349 9443 9534); fi
+  for p in "${ports[@]}"; do
+    line=$(ss -H -ltnp "sport = :$p") || die 'Не удалось проверить внутренний порт'
+    [[ -z $line ]] && continue
+    if [[ $p == "$HTTP_PORT" || $p == 5349 ]]; then
+      [[ $line == *svyaz-server* ]] && systemctl is-active --quiet "$SERVICE_NAME" || die "TCP $p занят другим процессом"
+    else
+      [[ -f /etc/nginx/svyaz-stream.conf && $(proxy_kind "$line") == nginx ]] || die "TCP $p занят другим процессом"
+    fi
   done
 }
 
@@ -415,6 +430,7 @@ configure_https() {
   fi
   nginx -t
   [[ ! -L $site && ! -L $stream && ! -L $main ]] || die 'Нестандартные ссылки nginx: используйте proxy-only'
+  if [[ -e $stream ]]; then grep -Fq 'map $ssl_preread_server_name $svyaz_backend {' "$stream" || die 'Чужой stream: используйте proxy-only'; fi
   [[ ! -e $enabled || $(readlink "$enabled") == "$site" ]] || die 'Занят sites-enabled/svyaz-node'
   if [[ -e $site ]]; then grep -Eq '^# managed by svyaz-node|^map \$uri \$svyaz_node_skip_log_' "$site" || die 'Чужой vhost svyaz-node'; fi
   nginx_paths=("$site" "$enabled")
@@ -479,6 +495,7 @@ if ((EUID)); then
   die 'Запустите через sudo'
 fi
 stage check 'Проверка VPS'
+linkfile=''
 exec 9>/run/svyaz-update.lock
 flock -n 9 || die 'Уже выполняется установка или обновление'
 {
@@ -495,8 +512,8 @@ if [[ -t 0 && $SETUP_STDIN == 0 ]]; then
   fi
 fi
 if [[ -n ${SVYAZ_DNS_HOOK:-} ]]; then
-  [[ $SVYAZ_DNS_HOOK == /* && -x $SVYAZ_DNS_HOOK ]] || die 'Нужен абсолютный путь к локальному DNS hook'
-  DOMAIN=$("$SVYAZ_DNS_HOOK" "$EXTERNAL_IP_ARG")
+  [[ $SVYAZ_DNS_HOOK == /* && -f $SVYAZ_DNS_HOOK && -x $SVYAZ_DNS_HOOK && ! -L $SVYAZ_DNS_HOOK && $(stat -c '%u:%a' "$SVYAZ_DNS_HOOK") =~ ^0:[57][0154][0154]$ ]] || die 'Нужен доверенный DNS hook root без записи для группы и остальных'
+  is_ipv4 "$EXTERNAL_IP_ARG" || die 'Для DNS hook нужен --ip IPv4'
   TLS=domain
 fi
 if [[ -z $TLS ]]; then
@@ -504,7 +521,7 @@ if [[ -z $TLS ]]; then
   if [[ -n $DOMAIN ]]; then TLS=domain; elif [[ ${SVYAZ_SSH_INSTALL:-} == 1 ]]; then TLS=ip; fi
 fi
 case $TLS in
-  domain) [[ -n $DOMAIN ]] || die 'Укажите --domain';;
+  domain) [[ -n $DOMAIN || -n ${SVYAZ_DNS_HOOK:-} ]] || die 'Укажите --domain';;
   ip|sslip) [[ -z $DOMAIN ]] || die 'Не указывайте домен с ip/sslip';;
   proxy-only) ;;
   *) die 'TLS: domain, ip, sslip, proxy-only';;
@@ -674,10 +691,17 @@ case $TLS in
 esac
 if [[ -n $DOMAIN ]]; then PUBLIC_URL=https://$DOMAIN; fi
 [[ $HTTP_PORT =~ ^[1-9][0-9]{0,4}$ && $HTTP_PORT -le 65535 ]] || die 'Проверьте порт HTTP'
+check_backend_ports
 if [[ -n $setup_secret || $PRIVATE_SETUP == 1 || -n $TURN_HOST || ! -f $ENV_FILE ]]; then
   [[ $("$OPT_STAGE/server" --help) == *--setup-stdin* ]] || die 'Нужен новый релиз с поддержкой --setup-stdin'
 fi
 stage https 'HTTPS и порты'
+if [[ -n ${SVYAZ_DNS_HOOK:-} ]]; then
+  DOMAIN=$("$SVYAZ_DNS_HOOK" "$EXTERNAL_IP")
+  DOMAIN=${DOMAIN,,}
+  is_domain "$DOMAIN" && [[ $DOMAIN != "${TURN_HOST,,}" ]] || die 'DNS hook вернул некорректное имя'
+  PUBLIC_URL=https://$DOMAIN
+fi
 firewall
 configure_https
 stage service 'Запуск службы'
