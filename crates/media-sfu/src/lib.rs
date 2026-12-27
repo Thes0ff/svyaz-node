@@ -36,6 +36,7 @@ use tracing::{info, warn};
 /// be switched off by clearing `SFU_BIND_ADDR`.
 pub struct MediaServer {
     turn: Option<TurnServer>,
+    turn_tcp: Option<turn::TurnTcpServer>,
     sfu: Option<SfuHandle>,
 }
 
@@ -58,11 +59,35 @@ impl MediaServer {
         sfu: Option<(SfuConfig, Arc<dyn RoomAccess>)>,
         outbound: Sender<SfuEvent>,
     ) -> Self {
+        Self::prepare_with_turn_tcp(turn, None, sfu, outbound)
+    }
+
+    /// Prepare media listeners and an optional raw TCP ingress that bridges to
+    /// the embedded TURN UDP socket (for nginx stream TLS termination).
+    pub fn prepare_with_turn_tcp(
+        turn: Option<TurnConfig>,
+        turn_tcp_bind: Option<SocketAddr>,
+        sfu: Option<(SfuConfig, Arc<dyn RoomAccess>)>,
+        outbound: Sender<SfuEvent>,
+    ) -> Self {
         let turn = turn.and_then(|config| match TurnServer::prepare(config) {
             Ok(server) => Some(server),
             Err(error) => {
                 warn!("[turn] disabled, cannot bind: {error}");
                 None
+            }
+        });
+        let turn_tcp = turn_tcp_bind.and_then(|bind| {
+            let Some(turn) = turn.as_ref() else {
+                warn!("[turn] TCP ingress disabled because embedded UDP TURN is off");
+                return None;
+            };
+            match turn::TurnTcpServer::prepare(bind, turn.local_addr()) {
+                Ok(server) => Some(server),
+                Err(error) => {
+                    warn!("[turn] TCP ingress disabled, cannot bind: {error}");
+                    None
+                }
             }
         });
         let sfu = sfu.and_then(|(config, access)| {
@@ -77,16 +102,26 @@ impl MediaServer {
         if let Some(addr) = turn.as_ref().map(TurnServer::local_addr) {
             info!("[turn] STUN/TURN listening on udp://{addr}");
         }
+        if let Some(addr) = turn_tcp.as_ref().map(turn::TurnTcpServer::local_addr) {
+            info!("[turn] raw TCP ingress listening on {addr} (TLS must terminate upstream)");
+        }
         if let Some(addr) = sfu.as_ref().map(SfuHandle::local_addr) {
             info!("[sfu] WebRTC SFU listening on udp://{addr}");
         }
-        Self { turn, sfu }
+        Self {
+            turn,
+            turn_tcp,
+            sfu,
+        }
     }
 
     /// Start the worker threads. Safe to call once.
     pub fn spawn(&self) {
         if let Some(turn) = self.turn.clone() {
             turn.spawn();
+        }
+        if let Some(turn_tcp) = self.turn_tcp.clone() {
+            turn_tcp.spawn();
         }
         if let Some(sfu) = self.sfu.clone() {
             sfu.spawn();
@@ -103,6 +138,10 @@ impl MediaServer {
 
     pub fn turn_enabled(&self) -> bool {
         self.turn.is_some()
+    }
+
+    pub fn turn_tcp_addr(&self) -> Option<SocketAddr> {
+        self.turn_tcp.as_ref().map(turn::TurnTcpServer::local_addr)
     }
 
     pub fn sfu(&self) -> Option<&SfuHandle> {

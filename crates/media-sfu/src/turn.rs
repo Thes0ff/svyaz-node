@@ -22,7 +22,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{
+    IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket,
+};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +36,7 @@ use rand::RngCore;
 use sha1::Sha1;
 use thiserror::Error;
 use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, LocalSet};
 use tracing::{debug, info, warn};
 
@@ -151,6 +154,172 @@ pub struct TurnServer {
     listen_addr: SocketAddr,
     socket: Arc<Mutex<Option<StdUdpSocket>>>,
     started: Arc<AtomicBool>,
+}
+
+/// Plain TCP ingress intended for a local TLS-terminating stream proxy. The
+/// proxy must pass the raw TURN stream (no PROXY protocol header).
+#[derive(Clone)]
+pub struct TurnTcpServer {
+    listen_addr: SocketAddr,
+    target: SocketAddr,
+    socket: Arc<Mutex<Option<StdTcpListener>>>,
+    started: Arc<AtomicBool>,
+}
+
+impl TurnTcpServer {
+    pub fn prepare(bind: SocketAddr, target: SocketAddr) -> std::io::Result<Self> {
+        let socket = StdTcpListener::bind(bind)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            listen_addr: socket.local_addr()?,
+            target,
+            socket: Arc::new(Mutex::new(Some(socket))),
+            started: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+
+    pub fn spawn(&self) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(socket) = self.socket.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return;
+        };
+        let target = self.target;
+        let _ = thread::Builder::new()
+            .name("svyaz-turn-tcp".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        warn!("[turn] TCP runtime failed: {error}");
+                        return;
+                    }
+                };
+                runtime.block_on(LocalSet::new().run_until(async move {
+                    let listener = match TcpListener::from_std(socket) {
+                        Ok(listener) => listener,
+                        Err(error) => {
+                            warn!("[turn] TCP listener failed: {error}");
+                            return;
+                        }
+                    };
+                    loop {
+                        match listener.accept().await {
+                            Ok((stream, _)) => {
+                                tokio::task::spawn_local(bridge_tcp(stream, target));
+                            }
+                            Err(error) => warn!("[turn] TCP accept failed: {error}"),
+                        }
+                    }
+                }));
+            });
+    }
+}
+
+/// Bridge one raw TURN-over-TCP stream to an isolated local UDP 5-tuple. No
+/// PROXY header is expected or consumed; nginx stream TLS termination forwards
+/// the first byte as the first STUN/ChannelData frame byte.
+async fn bridge_tcp(mut stream: TcpStream, target: SocketAddr) {
+    let local = match UdpSocket::bind(if target.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    })
+    .await
+    {
+        Ok(socket) => socket,
+        Err(error) => {
+            debug!("[turn] TCP bridge UDP bind failed: {error}");
+            return;
+        }
+    };
+    if local.connect(target).await.is_err() {
+        return;
+    }
+    let local = Arc::new(local);
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let input_socket = Arc::clone(&local);
+    let mut input = tokio::task::spawn_local(async move {
+        while let Ok(Some(frame)) = read_turn_frame(&mut reader).await {
+            if input_socket.send(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+    let output_socket = Arc::clone(&local);
+    let mut output = tokio::task::spawn_local(async move {
+        let mut buffer = vec![0u8; 65_535];
+        while let Ok(length) = output_socket.recv(&mut buffer).await {
+            let frame = tcp_frame(&buffer[..length]);
+            if tokio::io::AsyncWriteExt::write_all(&mut writer, &frame)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tokio::select! {
+        _ = &mut input => output.abort(),
+        _ = &mut output => input.abort(),
+    }
+}
+
+fn tcp_frame(packet: &[u8]) -> Vec<u8> {
+    if packet.len() >= 4 && packet[0] & 0xC0 == 0x40 {
+        let length = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+        if packet.len() >= 4 + length {
+            let padded = (length + 3) & !3;
+            let mut frame = vec![0u8; 4 + padded];
+            frame[..4 + length].copy_from_slice(&packet[..4 + length]);
+            return frame;
+        }
+    }
+    packet.to_vec()
+}
+
+async fn read_turn_frame<R>(stream: &mut R) -> std::io::Result<Option<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut header = [0u8; 4];
+    match tokio::io::AsyncReadExt::read_exact(stream, &mut header).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let length = if header[0] & 0xC0 == 0x40 {
+        let payload = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        (payload + 3) & !3
+    } else {
+        if header[0] & 0xC0 != 0 {
+            return Ok(None);
+        }
+        // STUN header is 20 bytes; first four bytes include type and length.
+        let body = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        if body > 65_515 || body % 4 != 0 {
+            return Ok(None);
+        }
+        let mut frame = vec![0u8; 20 + body];
+        frame[..4].copy_from_slice(&header);
+        tokio::io::AsyncReadExt::read_exact(stream, &mut frame[4..]).await?;
+        return Ok(Some(frame));
+    };
+    if length > 65_531 {
+        return Ok(None);
+    }
+    let mut frame = vec![0u8; 4 + length];
+    frame[..4].copy_from_slice(&header);
+    tokio::io::AsyncReadExt::read_exact(stream, &mut frame[4..]).await?;
+    Ok(Some(frame))
 }
 
 impl std::fmt::Debug for TurnServer {
@@ -1363,6 +1532,21 @@ mod tests {
         let debug = format!("{cfg:?}");
         assert!(!debug.contains("super-secret-turn-key"));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn tcp_channel_data_is_padded_to_four_byte_boundary() {
+        let frame = tcp_frame(&[0x40, 0x01, 0x00, 0x01, 0xaa]);
+        assert_eq!(frame, [0x40, 0x01, 0x00, 0x01, 0xaa, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn tcp_ingress_binds_loopback_and_points_at_udp_relay() {
+        let udp = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = TurnTcpServer::prepare("127.0.0.1:0".parse().unwrap(), udp.local_addr().unwrap())
+            .unwrap();
+        assert!(tcp.local_addr().ip().is_loopback());
+        assert_eq!(tcp.target, udp.local_addr().unwrap());
     }
 
     #[test]

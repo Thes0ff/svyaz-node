@@ -19,11 +19,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use messeger_media_sfu::sfu::{AllowAllAccess, RoomAccess, SfuConfig, SfuEvent, SfuHandle};
-use messeger_media_sfu::turn::{rest_credentials, TurnConfig};
 use messeger_media_sfu::MediaServer;
+use messeger_media_sfu::sfu::{AllowAllAccess, RoomAccess, SfuConfig, SfuEvent, SfuHandle};
+use messeger_media_sfu::turn::{TurnConfig, rest_credentials};
 use messeger_shared::{IceServerConfig, ServerEvent};
-use tokio::sync::mpsc::{channel, Receiver};
+use tokio::sync::mpsc::{Receiver, channel};
 use tracing::{info, warn};
 
 use crate::federation::{self, GroupCallIcePayload, GroupCallSdpPayload, GroupCallSnapshotPayload};
@@ -48,6 +48,10 @@ pub struct MediaState {
     /// Shared secret of the embedded TURN relay (generated when unset).
     pub turn_secret: Option<String>,
     pub turn_ttl_secs: u64,
+    /// Optional TLS-terminated TURN/TCP endpoint advertised alongside UDP.
+    pub turn_tls_host: Option<String>,
+    /// Coturn-compatible external TURN shared secret loaded from a protected file.
+    pub external_turn_secret: Option<String>,
     pub max_participants: usize,
     /// Taken exactly once by [`spawn_events`].
     events_rx: Mutex<Option<Receiver<SfuEvent>>>,
@@ -74,21 +78,32 @@ impl MediaState {
     /// one plain `stun:` entry plus the authenticated `turn:` entry. Browsers
     /// apply the username/credential only to the `turn:` URL.
     pub fn turn_entries(&self, user_id: &str) -> Vec<IceServerConfig> {
-        self.entries_for(user_id, self.turn_ttl_secs)
+        self.entries_for(user_id, self.turn_ttl_secs, false)
     }
 
     /// Ephemeral entries minted for exactly one call. `subject` is
     /// `call:<call_id>`, so two calls never share a relay credential and the
     /// value expires after [`CALL_TURN_TTL_SECS`].
     pub fn call_turn_entries(&self, call_id: &str) -> Vec<IceServerConfig> {
-        self.entries_for(&format!("call:{call_id}"), CALL_TURN_TTL_SECS)
+        self.entries_for(&format!("call:{call_id}"), CALL_TURN_TTL_SECS, false)
     }
 
-    fn entries_for(&self, subject: &str, ttl_secs: u64) -> Vec<IceServerConfig> {
+    pub fn turn_entries_with_tcp(&self, user_id: &str) -> Vec<IceServerConfig> {
+        self.entries_for(user_id, self.turn_ttl_secs, true)
+    }
+
+    fn entries_for(&self, subject: &str, ttl_secs: u64, include_tcp: bool) -> Vec<IceServerConfig> {
         let Some(secret) = self.turn_secret.as_deref() else {
             return Vec::new();
         };
-        let urls = self.server.turn_urls();
+        let mut urls = self.server.turn_urls();
+        if include_tcp {
+            if let (Some(host), Some(addr)) =
+                (self.turn_tls_host.as_deref(), self.server.turn_tcp_addr())
+            {
+                urls.push(format!("turn:{host}:{}?transport=tcp", addr.port()));
+            }
+        }
         if urls.is_empty() {
             return Vec::new();
         }
@@ -126,15 +141,41 @@ impl MediaState {
 /// `SfuCommand::Join`, so the SFU media thread never touches SQLite.
 pub fn prepare(config: &ServerConfig) -> Option<Arc<MediaState>> {
     let turn = turn_config(config);
+    let turn_tcp_bind = std::env::var("TURN_TCP_BIND").ok().and_then(|raw| {
+        if raw.trim().is_empty() {
+            return None;
+        }
+        match parse_addr(raw.trim()) {
+            Ok(addr) if addr.ip().is_loopback() => Some(addr),
+            Ok(_) => {
+                warn!("[turn] TURN_TCP_BIND must be loopback-only behind TLS termination");
+                None
+            }
+            Err(error) => {
+                warn!("[turn] invalid TURN_TCP_BIND: {error}");
+                None
+            }
+        }
+    });
+    let turn_tls_host = std::env::var("TURN_TLS_HOST")
+        .ok()
+        .map(|host| host.trim().trim_matches(['[', ']']).to_string())
+        .filter(|host| !host.is_empty());
+    let external_turn_secret = load_external_turn_secret();
     let sfu = sfu_config(config);
-    if turn.is_none() && sfu.is_none() {
+    if turn.is_none() && sfu.is_none() && external_turn_secret.is_none() {
         return None;
     }
 
     let (events_tx, events_rx) = channel(512);
     let access: Arc<dyn RoomAccess> = Arc::new(AllowAllAccess);
-    let server = MediaServer::prepare(turn, sfu.map(|cfg| (cfg, access)), events_tx);
-    if !server.is_active() {
+    let server = MediaServer::prepare_with_turn_tcp(
+        turn,
+        turn_tcp_bind,
+        sfu.map(|cfg| (cfg, access)),
+        events_tx,
+    );
+    if !server.is_active() && external_turn_secret.is_none() {
         warn!("[media] no UDP media listener could be bound; group calls are off");
         return None;
     }
@@ -144,10 +185,37 @@ pub fn prepare(config: &ServerConfig) -> Option<Arc<MediaState>> {
         deliveries: Mutex::default(),
         max_participants: config.sfu_max_participants.max(2),
         turn_ttl_secs: EMBEDDED_TURN_TTL_SECS,
+        turn_tls_host,
+        external_turn_secret,
         turn_secret: turn_secret(config),
         server,
         events_rx: Mutex::new(Some(events_rx)),
     }))
+}
+
+fn load_external_turn_secret() -> Option<String> {
+    let path = std::env::var("SVYAZ_EXTERNAL_TURN_SECRET_FILE").ok()?;
+    let path = Path::new(path.trim());
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(path).ok()?;
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            warn!("[turn] external TURN secret file must have mode 0600");
+            return None;
+        }
+    }
+    match std::fs::read_to_string(path) {
+        Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
+        Ok(_) => None,
+        Err(error) => {
+            warn!("[turn] cannot read external TURN secret file: {error}");
+            None
+        }
+    }
 }
 
 /// Hand the bound sockets to their worker threads.
