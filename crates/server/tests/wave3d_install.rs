@@ -2,7 +2,7 @@ use std::process::Command;
 
 fn install(scenario: &str) {
     let script = include_str!("../../../install.sh").replace("\r\n", "\n");
-    let setup = script.split("[ \"$(id -u)\"").next().unwrap();
+    let setup = script.split_once("# BEGIN INSTALL").unwrap().0;
     let steps = script
         .split_once("# --- 2.")
         .unwrap()
@@ -10,7 +10,7 @@ fn install(scenario: &str) {
         .split_once('\n')
         .unwrap()
         .1
-        .split_once("# --- 8.")
+        .split_once("stage connect '")
         .unwrap()
         .0;
     let dir = tempfile::tempdir().unwrap();
@@ -21,6 +21,9 @@ fn install(scenario: &str) {
     };
     let sandbox = r#"
 OPT_DIR="$PWD/opt" ENV_DIR="$PWD/etc" UNIT_FILE="$PWD/unit"
+trap cleanup EXIT
+TMP_DIR=$(mktemp -d)
+TLS=proxy-only TURN_HOST='' EXTERNAL_TURN='' AUTO_UPDATE=keep
 UPDATER_BIN="$PWD/bin/svyaz-update"
 BINARY="$OPT_DIR/server" WEB_DIR="$OPT_DIR/web" ENV_FILE="$ENV_DIR/server.env"
 DATA_DIR="$PWD/default" TMP_BIN="$PWD/new" TMP_WEB="$PWD/web.tar.gz"
@@ -36,6 +39,7 @@ id() { return 0; }
 install() { if [[ $1 == -d ]]; then mkdir -p "${@: -1}"; else command install "$@"; fi; }
 chown() { :; }
 ufw() { return 1; }
+firewall() { :; }
 curl() { return 0; }
 systemctl() { echo "$1" >> calls; [[ $1 != restart || $SCENARIO != fail ]]; }
 if [[ $SCENARIO == corrupt ]]; then echo broken > "$TMP_WEB"; fi
@@ -63,6 +67,7 @@ if [[ $SCENARIO == corrupt ]]; then echo broken > "$TMP_WEB"; fi
         }
         assert!(read("unit").contains("custom path"));
         assert!(read("etc/server.env").contains("custom path"));
+        assert!(read("etc/server.env").contains("TURN_SECRET=test"));
         assert_eq!(read("opt/web/index.html").trim(), "new");
     } else {
         assert!(!status.success());

@@ -231,6 +231,16 @@ stage() { printf 'SVYAZ_STAGE=%s:running:%s\n' "$1" "$2"; }
 
 send_setup() {
   printf '%s\n' "$setup_secret" | "${setup_cmd[@]}" --setup-stdin >/dev/null
+  if ((PRIVATE_SETUP)); then
+    local linkfile
+    linkfile=$(mktemp /run/svyaz-link.XXXXXXXX)
+    printf '%s\n' "$setup_secret" | python3 -c '
+import json,sys,urllib.parse
+info=json.load(open(sys.argv[1]))
+params=dict(url=sys.argv[2] or "http://127.0.0.1:"+sys.argv[3],node_id=info["node_id"],token=sys.stdin.readline().strip())
+print("svyaz-node://setup?"+urllib.parse.urlencode(params))' "$TMP_DIR/info" "$PUBLIC_URL" "$HTTP_PORT" >"$linkfile"
+    mv -Tf "$linkfile" /run/svyaz-setup.link
+  fi
   unset setup_secret
 }
 
@@ -294,15 +304,19 @@ firewall() {
 }
 
 result() {
-  python3 - "$1" "$PUBLIC_URL" "$TLS" "$HTTP_PORT" <<'PY'
+  python3 - "$1" "$PUBLIC_URL" "$TLS" "$HTTP_PORT" "${TMP_DIR:-}/diagnostics.json" <<'PY'
 import json,sys,urllib.parse
-path,url,tls,port=sys.argv[1:]
+path,url,tls,port,diag=sys.argv[1:]
+try:
+    with open(diag) as f: ports=json.load(f)['ports']
+except FileNotFoundError:
+    ports=[dict(transport=t,port=p,local='unknown',external='unknown') for t,p in [('tcp',80),('tcp',443),('udp',3578),('udp',3579)]]
 with open(path) as f: info=json.load(f)
 url=url or 'http://127.0.0.1:'+port
 node=info['node_id']
 link='svyaz://setup?'+urllib.parse.urlencode(dict(url=url,node_id=node)) if info['setup_required'] else None
 print('SVYAZ_RESULT='+json.dumps(dict(url=url,tls=tls,version=info['version'],node_id=node,
-    ports={k:'unknown' for k in ['tcp/80','tcp/443','udp/3578','udp/3579']},
+    ports=ports,
     setup_required=info['setup_required'],setup=link),separators=(',',':')))
 PY
 }
@@ -412,7 +426,7 @@ configure_https() {
   nginx_backup=$backup
   say "Бэкап Nginx: $backup"
   install -d /var/www/svyaz-acme
-  if [[ ! -s /etc/letsencrypt/live/$DOMAIN/fullchain.pem || ! -f $site ]]; then
+  if [[ ! -s /etc/letsencrypt/live/$DOMAIN/fullchain.pem || ! -f $site ]] || ! grep -Fq "server_name $DOMAIN $TURN_HOST;" "$site"; then
     render_site no >"$site"
     ln -sfnT "$site" "$enabled"
     reload_nginx
@@ -660,7 +674,7 @@ case $TLS in
 esac
 if [[ -n $DOMAIN ]]; then PUBLIC_URL=https://$DOMAIN; fi
 [[ $HTTP_PORT =~ ^[1-9][0-9]{0,4}$ && $HTTP_PORT -le 65535 ]] || die 'Проверьте порт HTTP'
-if [[ -n $setup_secret || $PRIVATE_SETUP == 1 || -n $TURN_HOST ]]; then
+if [[ -n $setup_secret || $PRIVATE_SETUP == 1 || -n $TURN_HOST || ! -f $ENV_FILE ]]; then
   [[ $("$OPT_STAGE/server" --help) == *--setup-stdin* ]] || die 'Нужен новый релиз с поддержкой --setup-stdin'
 fi
 stage https 'HTTPS и порты'
@@ -721,7 +735,10 @@ set_env_var "${ENV_STAGE}/server.env" TURN_BIND_ADDR "0.0.0.0:3578"
 set_env_var "${ENV_STAGE}/server.env" TURN_PUBLIC_IP "${EXTERNAL_IP}"
 set_env_var "${ENV_STAGE}/server.env" TURN_REALM "${TURN_REALM}"
 # Existing secrets remain valid. Fresh nodes generate their private relay key.
-if [[ -n $MAX_DISK ]]; then set_env_var "$ENV_STAGE/server.env" SVYAZ_MEDIA_MAX_DISK_GB "$MAX_DISK"; fi
+if [[ -n $MAX_DISK ]]; then
+  set_env_var "$ENV_STAGE/server.env" SVYAZ_MEDIA_RETENTION_MODE max_disk_gb
+  set_env_var "$ENV_STAGE/server.env" SVYAZ_MEDIA_MAX_DISK_GB "$MAX_DISK"
+fi
 if [[ -n $TURN_HOST ]]; then
   set_env_var "$ENV_STAGE/server.env" TURN_TCP_BIND 127.0.0.1:5349
   set_env_var "$ENV_STAGE/server.env" TURN_TLS_HOST "$TURN_HOST"
@@ -1065,6 +1082,9 @@ esac
 say "Ручное обновление: sudo svyaz-update"
 
 stage connect 'Подключение'
+if [[ $("$BINARY" --help) == *diagnose-ports* ]]; then
+  "$BINARY" diagnose-ports >"$TMP_DIR/diagnostics.json"
+fi
 SETUP_ENV=(
   "SVYAZ_BIND=127.0.0.1"
   "SVYAZ_PORT=${HTTP_PORT}"
@@ -1077,7 +1097,7 @@ if python3 -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["setup
   setup_cmd=(runuser -u "$SYSTEM_USER" -- env "${SETUP_ENV[@]}" "$BINARY" --data-dir "$DATA_DIR" --print-setup)
   if [[ -n $setup_secret ]]; then
     send_setup
-  elif [[ -t 1 && $PRIVATE_SETUP == 0 || ${SVYAZ_SSH_INSTALL:-} == 1 && $PRIVATE_SETUP == 0 ]]; then
+  elif [[ -t 1 && $PRIVATE_SETUP == 0 ]]; then
     "${setup_cmd[@]}"
   else
     linkfile=$(mktemp /run/svyaz-link.XXXXXXXX)
