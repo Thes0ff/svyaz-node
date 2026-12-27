@@ -17,14 +17,13 @@
 #
 # What it does:
 #   1. detects x86_64/aarch64 and downloads svyaz-server + svyaz-web-dist.tar.gz
-#      from GitHub Releases (verifying SHA256SUMS.txt when published),
+#      from GitHub Releases (signed SHA256SUMS.txt),
 #   2. creates the svyaznode user, /opt/svyaz-node, /var/lib/svyaz-node,
 #      /etc/svyaz-node/server.env (0640 root:svyaznode),
 #   3. configures the embedded SFU and TURN (keeping an existing TURN_SECRET on
 #      re-runs) and writes the svyaz-node.service systemd unit,
 #   4. opens ufw ports when ufw is active,
-#   5. for --domain configures Caddy (or a separate Nginx site when Nginx is
-#      already active) with automatic HTTPS and WebSocket/Range streaming,
+#   5. configures a dedicated Nginx site or leaves HTTPS to an existing proxy,
 #   6. starts the node, waits for /api/node/info and prints the svyaz-node://setup
 #      link with a QR code.
 #
@@ -32,6 +31,7 @@
 # buffer). Re-running the script updates the binary/web bundle and keeps data
 # and the existing TURN_SECRET.
 
+set +x
 set -euo pipefail
 
 # Single source of truth for the project repository and release assets.
@@ -50,10 +50,21 @@ REGISTRATION_MODE="invite_only"
 HTTP_PORT="8443"
 PUBLIC_URL=""
 
-DOMAIN=""
-EXTERNAL_IP_ARG=""
+DOMAIN=${SVYAZ_DOMAIN:-}
+EXTERNAL_IP_ARG=${SVYAZ_IP:-}
+TLS=${SVYAZ_TLS:-}
+EMAIL=${SVYAZ_EMAIL:-}
+MAX_DISK=${SVYAZ_MEDIA_MAX_DISK_GB:-}
+TURN_HOST=${SVYAZ_TURN_TLS_HOST:-}
+EXTERNAL_TURN=${SVYAZ_EXTERNAL_TURN:-}
+TOKEN_FILE=${SVYAZ_SETUP_TOKEN_FILE:-}
+unset SVYAZ_SETUP_TOKEN_FILE
+nginx_backup=''
+SETUP_STDIN=0 PRIVATE_SETUP=0
+unset setup_secret
+setup_secret=''
 BRIDGE=0
-AUTO_UPDATE=keep
+AUTO_UPDATE=${SVYAZ_AUTO_UPDATE:-keep}
 
 DATA_DIR="/var/lib/svyaz-node"
 OPT_DIR="/opt/svyaz-node"
@@ -79,6 +90,10 @@ usage() {
 Использование: install.sh [--domain <fqdn>] [--ip <ipv4>] [--bridge] [--version <tag>]
 
   --domain <fqdn>   домен узла (авто-HTTPS, SVYAZ_PUBLIC_URL=https://<fqdn>)
+  --tls domain|ip|sslip|proxy-only   --email ADDRESS   --max-disk-gb GB
+  --turn-tls HOST   отдельный DNS хост для turns:443 (только свободный 443)
+  --external-turn URL   резервный TURN, ключ в /etc/svyaz-node/external-turn.key
+  --setup-stdin | --setup-file PATH (одноразовый файл 0600) | --private-setup
   --ip <ipv4>       внешний IPv4 для SFU/TURN (иначе определяется автоматически)
   --auto-update     включить ночные обновления в пределах major.minor
   --no-auto-update  отключить ночные обновления
@@ -91,6 +106,13 @@ OPT_STAGE="" ENV_STAGE="" UNIT_STAGE=""
 SWITCHING=0 WAS_ACTIVE=0
 cleanup() {
   local stage i target staged failed=0
+  if [[ -n ${nginx_backup:-} ]]; then
+    for target in "${nginx_paths[@]}"; do
+      rm -f -- "$target"
+      if [[ -e $nginx_backup$target || -L $nginx_backup$target ]]; then cp -a "$nginx_backup$target" "$target" || failed=1; fi
+    done
+    nginx -t && systemctl reload nginx || warn "Проверьте восстановление nginx из $nginx_backup"
+  fi
   if [ "${SWITCHING}" = 1 ]; then
     systemctl stop "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
     for i in "${!TARGETS[@]}"; do
@@ -117,12 +139,22 @@ cleanup() {
     if [ -n "${stage}" ]; then rm -rf -- "${stage}"; fi
   done
 }
-trap 'cleanup 9>&-' EXIT
-
-[ "$(id -u)" -eq 0 ] || die "запустите через sudo"
-
+parse_options() {
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --tls|--email|--max-disk-gb|--turn-tls|--external-turn|--setup-file)
+      [[ $# -ge 2 && -n $2 ]] || die "нужно значение $1"
+      case $1 in
+        --tls) TLS=$2 ;;
+        --email) EMAIL=$2 ;;
+        --max-disk-gb) MAX_DISK=$2 ;;
+        --turn-tls) TURN_HOST=$2 ;;
+        --external-turn) EXTERNAL_TURN=$2 ;;
+        --setup-file) TOKEN_FILE=$2 ;;
+      esac
+      shift 2 ;;
+    --setup-stdin) SETUP_STDIN=1; shift ;;
+    --private-setup) PRIVATE_SETUP=1; shift ;;
     --domain)
       [ "$#" -ge 2 ] || die "--domain требует значение: --domain chat.example.com"
       DOMAIN="$2"
@@ -161,26 +193,17 @@ while [ "$#" -gt 0 ]; do
       exit 0
       ;;
     *)
-      die "неизвестный аргумент '$1' (см. --help)"
+      die "неизвестный аргумент (см. --help)"
       ;;
   esac
 done
 
-exec 9>/run/svyaz-update.lock
-flock -n 9 || die "Уже выполняется установка или обновление"
-# Bash retains the lock on a saved close-on-exec descriptor for this block.
-{
-if [[ $AUTO_UPDATE == keep && -t 0 ]]; then
-  read -r -p "Включить ночные обновления узла? [Y/n] " answer || answer=keep
-  case "$answer" in
-    ""|[yY]|yes|[дД]|да) AUTO_UPDATE=yes ;;
-    [nN]|no|[нН]|нет) AUTO_UPDATE=no ;;
-  esac
-fi
-if ! command -v python3 >/dev/null; then
-  apt-get update -y
-  apt-get install -y python3
-fi
+case $AUTO_UPDATE in 1|true) AUTO_UPDATE=yes;; 0|false) AUTO_UPDATE=no;; keep|yes|no) ;; *) die 'SVYAZ_AUTO_UPDATE: yes/no/keep';; esac
+[[ -z $MAX_DISK || $MAX_DISK =~ ^[1-9][0-9]{0,7}$ ]] || die 'max_disk_gb: нужно положительное целое'
+[[ -z $EMAIL || $EMAIL =~ ^[[:alnum:]_+.%-]+@[[:alnum:].-]+$ ]] || die 'Проверьте email'
+[[ -z $HTTP_PORT_INPUT || $HTTP_PORT_INPUT =~ ^[1-9][0-9]{0,4}$ && $HTTP_PORT_INPUT -le 65535 ]] || die 'Проверьте SVYAZ_PORT'
+[[ -z $EXTERNAL_TURN || $EXTERNAL_TURN =~ ^turns?:[a-zA-Z0-9.-]+:[0-9]{1,5}(\?transport=(tcp|udp))?$ ]] || die 'Ожидается TURN URL без пароля'
+}
 
 normalize_host() {
   local raw="$1"
@@ -204,6 +227,274 @@ is_domain() {
   [[ "${host}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
 }
 
+stage() { printf 'SVYAZ_STAGE=%s:running:%s\n' "$1" "$2"; }
+
+send_setup() {
+  printf '%s\n' "$setup_secret" | "${setup_cmd[@]}" --setup-stdin >/dev/null
+  unset setup_secret
+}
+
+read_secret() {
+  if [[ -n $TOKEN_FILE ]]; then
+    [[ $SETUP_STDIN == 0 && -f $TOKEN_FILE && ! -L $TOKEN_FILE && $(stat -c '%a:%u:%h' -- "$TOKEN_FILE") == 600:0:1 ]] || die 'Нужен отдельный файл root 0600'
+    exec 8<"$TOKEN_FILE"
+    rm -- "$TOKEN_FILE"
+    IFS= read -r -n 65 setup_secret <&8 || [[ -n $setup_secret ]] || die 'Пустой файл'
+    exec 8<&-
+  elif ((SETUP_STDIN)); then
+    IFS= read -r -n 65 setup_secret || [[ -n $setup_secret ]] || die 'Нет токена в stdin'
+  else
+    return 0
+  fi
+  [[ $setup_secret =~ ^[0-9a-fA-F]{64}$ ]] || die 'Требуется 32 случайных байта в hex'
+}
+
+proxy_kind() {
+  case ${1,,} in
+    '') echo free;; *caddy*) echo caddy;; *traefik*) echo traefik;; *docker-proxy*) echo docker-proxy;; *nginx*) echo nginx;; *) echo unknown;;
+  esac
+}
+
+check_ports() {
+  local p line owner
+  if [[ $TLS != proxy-only ]]; then
+    for p in 443 80; do
+      line=$(ss -H -ltnp "sport = :$p") || die 'Не удалось проверить TCP'
+      [[ -z $line ]] && continue
+      say "TCP $p: $line"
+      while IFS= read -r socket; do
+        owner=$(proxy_kind "$socket")
+        if [[ $owner != nginx || ( $p == 443 && -n $TURN_HOST && ! -f /etc/nginx/svyaz-stream.conf ) ]]; then
+          warn 'Повторите с --tls proxy-only. Caddy: HOST { reverse_proxy 127.0.0.1:8443 }'
+          warn 'NPM/Coolify/Traefik: HTTPS + WebSockets → http://host.docker.internal:8443 (требуется доступная контейнеру сеть; см. docs/deploy-zero-touch.md)'
+          die "TCP $p занят ($owner), конфигурация сохранена без изменений"
+        fi
+      done <<<"$line"
+    done
+  fi
+  for p in 3578 3579; do
+    line=$(ss -H -lunp "sport = :$p") || die 'Не удалось проверить UDP'
+    [[ -z $line ]] && continue
+    say "UDP $p: $line"
+    [[ $line == *svyaz-server* ]] && systemctl is-active --quiet svyaz-node || die "UDP $p занят"
+  done
+}
+
+firewall() {
+  local port ports=(3578/udp 3579/udp 49352-49452/udp)
+  [[ $TLS == proxy-only ]] || ports+=(80/tcp 443/tcp)
+  if command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active'; then
+    for port in "${ports[@]}"; do ufw allow "${port/-/:}"; done
+  elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+    for port in "${ports[@]}"; do
+      firewall-cmd --add-port="$port"
+      firewall-cmd --permanent --add-port="$port"
+    done
+  fi
+}
+
+result() {
+  python3 - "$1" "$PUBLIC_URL" "$TLS" "$HTTP_PORT" <<'PY'
+import json,sys,urllib.parse
+path,url,tls,port=sys.argv[1:]
+with open(path) as f: info=json.load(f)
+url=url or 'http://127.0.0.1:'+port
+node=info['node_id']
+link='svyaz://setup?'+urllib.parse.urlencode(dict(url=url,node_id=node)) if info['setup_required'] else None
+print('SVYAZ_RESULT='+json.dumps(dict(url=url,tls=tls,version=info['version'],node_id=node,
+    ports={k:'unknown' for k in ['tcp/80','tcp/443','udp/3578','udp/3579']},
+    setup_required=info['setup_required'],setup=link),separators=(',',':')))
+PY
+}
+
+render_stream() {
+  cat <<EOF
+stream {
+    map \$ssl_preread_server_name \$svyaz_backend {
+        $TURN_HOST 127.0.0.1:9534;
+        default 127.0.0.1:9443;
+    }
+    server {
+        listen 443;
+        listen [::]:443;
+        ssl_preread on;
+        proxy_protocol on;
+        proxy_pass \$svyaz_backend;
+    }
+    server {
+        listen 127.0.0.1:9534 ssl proxy_protocol;
+        ssl_certificate /etc/letsencrypt/live/$DOMAIN/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/$DOMAIN/privkey.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        proxy_pass 127.0.0.1:5349;
+    }
+}
+EOF
+}
+
+render_site() {
+  cat <<EOF
+# managed by svyaz-node
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $DOMAIN $TURN_HOST;
+    access_log off;
+    location /.well-known/acme-challenge/ { root /var/www/svyaz-acme; }
+    location / { return 301 https://$DOMAIN\$request_uri; }
+}
+EOF
+  [[ $1 == yes ]] || return 0
+  echo 'server {'
+  if [[ -n $TURN_HOST ]]; then
+    echo '    listen 127.0.0.1:9443 ssl proxy_protocol;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;'
+  else
+    echo '    listen 443 ssl;
+    listen [::]:443 ssl;'
+  fi
+  cat <<EOF
+    server_name $DOMAIN;
+    ssl_certificate /etc/letsencrypt/live/$DOMAIN/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$DOMAIN/privkey.pem;
+    access_log off;
+    client_max_body_size 280M;
+    location / {
+        proxy_pass http://127.0.0.1:$HTTP_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+    }
+}
+EOF
+}
+
+reload_nginx() {
+  local report
+  report=$(nginx -t 2>&1) || die "nginx -t: $report"
+  [[ $report != *'conflicting server name'* ]] || die 'Этот server_name уже занят'
+  systemctl reload nginx
+}
+
+configure_https() {
+  [[ $TLS != proxy-only ]] || return 0
+  local site=/etc/nginx/sites-available/svyaz-node enabled=/etc/nginx/sites-enabled/svyaz-node
+  local main=/etc/nginx/nginx.conf stream=/etc/nginx/svyaz-stream.conf file backup version help
+  local -a acme=(--non-interactive --agree-tos --webroot -w /var/www/svyaz-acme --cert-name "$DOMAIN" --keep-until-expiring --deploy-hook 'systemctl reload nginx')
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -y
+  if ! command -v nginx >/dev/null; then apt-get install -y nginx; fi
+  systemctl enable --now nginx
+  if [[ -n $TURN_HOST ]]; then
+    if ! nginx -V 2>&1 | grep -q -- '--with-stream '; then apt-get install -y libnginx-mod-stream; fi
+    nginx -V 2>&1 | grep -q -- '--with-stream_ssl_preread_module' || die 'Нет ngx_stream_ssl_preread_module'
+  elif [[ -e $stream ]]; then
+    die 'Повторите с прежним --turn-tls HOST'
+  fi
+  nginx -t
+  [[ ! -L $site && ! -L $stream && ! -L $main ]] || die 'Нестандартные ссылки nginx: используйте proxy-only'
+  [[ ! -e $enabled || $(readlink "$enabled") == "$site" ]] || die 'Занят sites-enabled/svyaz-node'
+  if [[ -e $site ]]; then grep -Eq '^# managed by svyaz-node|^map \$uri \$svyaz_node_skip_log_' "$site" || die 'Чужой vhost svyaz-node'; fi
+  nginx_paths=("$site" "$enabled")
+  if [[ -n $TURN_HOST ]]; then nginx_paths+=("$main" "$stream"); fi
+  backup=$(mktemp -d /etc/nginx/svyaz-backup.XXXXXXXX)
+  for file in "${nginx_paths[@]}"; do
+    if [[ -e $file || -L $file ]]; then cp -a --parents "$file" "$backup"; fi
+  done
+  nginx_backup=$backup
+  say "Бэкап Nginx: $backup"
+  install -d /var/www/svyaz-acme
+  if [[ ! -s /etc/letsencrypt/live/$DOMAIN/fullchain.pem || ! -f $site ]]; then
+    render_site no >"$site"
+    ln -sfnT "$site" "$enabled"
+    reload_nginx
+  fi
+  if [[ -n $EMAIL ]]; then acme+=(--email "$EMAIL"); else acme+=(--register-unsafely-without-email); fi
+  if [[ $TLS == ip ]]; then
+    apt-get install -y python3-venv
+    python3 -m venv /opt/svyaz-certbot
+    /opt/svyaz-certbot/bin/pip install 'certbot>=5.4,<6'
+    local cb=/opt/svyaz-certbot/bin/certbot
+    version=$("$cb" --version)
+    help=$("$cb" --help all)
+    [[ $version =~ ^certbot\ 5\.([0-9]+)\. && ${BASH_REMATCH[1]} -ge 4 && $help == *--ip-address* && $help == *--preferred-profile* ]] || die "Certbot IP не поддержан: $version; используйте sslip"
+    "$cb" certonly "${acme[@]}" --ip-address "$DOMAIN" --preferred-profile shortlived
+    cat >/etc/systemd/system/svyaz-certbot.service <<EOF
+[Service]
+Type=oneshot
+ExecStart=$cb renew --cert-name $DOMAIN --quiet --deploy-hook "systemctl reload nginx"
+EOF
+    cat >/etc/systemd/system/svyaz-certbot.timer <<'EOF'
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00
+RandomizedDelaySec=15m
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now svyaz-certbot.timer
+  else
+    if ! command -v certbot >/dev/null; then apt-get install -y certbot; fi
+    if [[ -n $TURN_HOST ]]; then acme+=(-d "$TURN_HOST" --expand); fi
+    certbot certonly "${acme[@]}" -d "$DOMAIN"
+    systemctl enable --now certbot.timer
+  fi
+  if [[ -n $TURN_HOST ]]; then
+    render_stream >"$stream"
+    grep -Fxq "include $stream;" "$main" || printf '\ninclude %s;\n' "$stream" >>"$main"
+  fi
+  render_site yes >"$site"
+  ln -sfnT "$site" "$enabled"
+  reload_nginx
+}
+
+# BEGIN INSTALL
+trap 'cleanup 9>&-' EXIT
+parse_options "$@"
+if ((EUID)); then
+  command -v sudo >/dev/null || die 'Нужны root или sudo'
+  die 'Запустите через sudo'
+fi
+stage check 'Проверка VPS'
+exec 9>/run/svyaz-update.lock
+flock -n 9 || die 'Уже выполняется установка или обновление'
+{
+read_secret
+if [[ -t 0 && $SETUP_STDIN == 0 ]]; then
+  if [[ -z $TLS$DOMAIN$PUBLIC_URL_INPUT && ! -f $ENV_FILE ]]; then
+    read -rp 'HTTPS (domain/ip/sslip/proxy-only) [ip]: ' TLS
+    TLS=${TLS:-ip}
+    if [[ $TLS == domain ]]; then read -rp 'Домен: ' DOMAIN; fi
+  fi
+  if [[ $AUTO_UPDATE == keep ]]; then
+    read -rp 'Ночные обновления [Y/n]? ' answer || answer=keep
+    case $answer in ''|[yY]|yes|[дД]|да) AUTO_UPDATE=yes;; [nN]|no|[нН]|нет) AUTO_UPDATE=no;; esac
+  fi
+fi
+if [[ -n ${SVYAZ_DNS_HOOK:-} ]]; then
+  [[ $SVYAZ_DNS_HOOK == /* && -x $SVYAZ_DNS_HOOK ]] || die 'Нужен абсолютный путь к локальному DNS hook'
+  DOMAIN=$("$SVYAZ_DNS_HOOK" "$EXTERNAL_IP_ARG")
+  TLS=domain
+fi
+if [[ -z $TLS ]]; then
+  TLS=proxy-only
+  if [[ -n $DOMAIN ]]; then TLS=domain; elif [[ ${SVYAZ_SSH_INSTALL:-} == 1 ]]; then TLS=ip; fi
+fi
+case $TLS in
+  domain) [[ -n $DOMAIN ]] || die 'Укажите --domain';;
+  ip|sslip) [[ -z $DOMAIN ]] || die 'Не указывайте домен с ip/sslip';;
+  proxy-only) ;;
+  *) die 'TLS: domain, ip, sslip, proxy-only';;
+esac
 if [ -n "${DOMAIN}" ]; then
   DOMAIN="$(normalize_host "${DOMAIN}")"
   is_domain "${DOMAIN}" || die "некорректный домен '${DOMAIN}'"
@@ -216,6 +507,12 @@ if [ -n "${EXTERNAL_IP_ARG}" ]; then
 fi
 
 # --- release URL -------------------------------------------------------------
+if [[ -n $TURN_HOST ]]; then
+  [[ $TLS == domain && ${TURN_HOST,,} != "$DOMAIN" ]] && is_domain "$TURN_HOST" || die 'Нужен отдельный TURN домен и --tls domain'
+fi
+if [[ -n $EXTERNAL_TURN ]]; then
+  [[ -f $ENV_DIR/external-turn.key && ! -L $ENV_DIR/external-turn.key && $(stat -c %a "$ENV_DIR/external-turn.key") == 600 ]] || die 'Создайте /etc/svyaz-node/external-turn.key (0600)'
+fi
 if [ -n "${SVYAZ_RELEASE_URL:-}" ]; then
   RELEASE_URL="${SVYAZ_RELEASE_URL}"
 elif [ "${RELEASE_TAG}" = "latest" ] || [ -z "${RELEASE_TAG}" ]; then
@@ -241,6 +538,12 @@ command -v curl >/dev/null 2>&1 || die "нужен curl (apt-get install -y curl
 command -v tar >/dev/null 2>&1 || die "нужен tar (apt-get install -y tar)"
 command -v sha256sum >/dev/null 2>&1 || die "нужен sha256sum (пакет coreutils)"
 
+for tool in ss systemctl python3 openssl; do command -v "$tool" >/dev/null || die "нужен $tool (ss входит в iproute2)"; done
+[[ $(df -Pk /var | awk 'END{print $4}') -ge 524288 ]] || die 'Мало места на диске: нужно 512 MiB'
+[[ $(awk '/^MemTotal:/{print $2}' /proc/meminfo) -ge 393216 ]] || die 'Мало RAM: нужно 384 MiB'
+check_ports
+curl -fsSIL --max-time 25 "$RELEASE_URL/SHA256SUMS.txt.sig" >/dev/null || die 'Недоступен подписанный релиз GitHub'
+stage download 'Загрузка релиза'
 TMP_DIR="$(mktemp -d)"
 TMP_BIN="${TMP_DIR}/${ASSET}"
 TMP_WEB="${TMP_DIR}/${WEB_ASSET}"
@@ -257,26 +560,27 @@ else
   say "В релизе нет веб-клиента — узел будет отдавать только API."
 fi
 
-# Bootstrap old installations over HTTPS. Once a verifier is installed,
-# re-running install.sh must not silently bypass its trust anchor.
+# Verify before executing any downloaded code. Preserve the installed trust anchor.
+for sums in SHA256SUMS.txt SHA256SUMS.txt.sig; do
+  curl -fsSL --retry 2 -o "$TMP_DIR/$sums" "$RELEASE_URL/$sums"
+done
 if [[ -x $BINARY ]] && [[ $("$BINARY" --help) == *release-verify* ]]; then
-  for sums in SHA256SUMS.txt SHA256SUMS.txt.sig; do
-    curl -fsSL --retry 2 -o "$TMP_DIR/$sums" "$RELEASE_URL/$sums"
-  done
   "$BINARY" release-verify --file "$TMP_DIR/SHA256SUMS.txt" --sig "$TMP_DIR/SHA256SUMS.txt.sig"
-  (
-    cd "$TMP_DIR"
-    for file in "$ASSET" "$WEB_ASSET"; do
-      if [[ $file == "$WEB_ASSET" && $WEB_DOWNLOADED == 0 ]]; then continue; fi
-      awk -v file="$file" '$2 == file {print; n++} END {exit n!=1}' SHA256SUMS.txt | sha256sum -c -
-    done
-  )
-elif curl -fsSL --retry 2 -o "${TMP_DIR}/SHA256SUMS.txt" \
-     "${RELEASE_URL}/SHA256SUMS.txt" 2>/dev/null; then
-  ( cd "${TMP_DIR}" && sha256sum -c --ignore-missing SHA256SUMS.txt ) \
-    || die "контрольная сумма не совпала — скачивание повреждено, повторите"
+else
+  # RFC 8410 SubjectPublicKeyInfo + messeger_shared::SERVER_RELEASE_PUBKEY_B64
+  { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00';
+    echo 'TSOiigh/NsJuUPAyQDGDFmUscCxJUFvG9cLwwFT2Df4=' | base64 -d; } >"$TMP_DIR/public.der"
+  tr -d '\r\n' <"$TMP_DIR/SHA256SUMS.txt.sig" | base64 -d >"$TMP_DIR/signature"
+  openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$TMP_DIR/public.der" \
+    -in "$TMP_DIR/SHA256SUMS.txt" -sigfile "$TMP_DIR/signature" || die 'Ошибка подписи релиза (нужен OpenSSL 3)'
 fi
-
+(
+  cd "$TMP_DIR"
+  for file in "$ASSET" "$WEB_ASSET"; do
+    if [[ $file == "$WEB_ASSET" && $WEB_DOWNLOADED == 0 ]]; then continue; fi
+    awk -v file="$file" '$2 == file && NF==2 {print; n++} END {exit n!=1}' SHA256SUMS.txt | sha256sum -c -
+  done
+)
 # --- 2. prepare release before taking the node offline -----------------------
 install -d -m 0755 "${OPT_DIR}"
 OPT_STAGE="$(mktemp -d "${OPT_DIR}/.update.XXXXXX")"
@@ -334,7 +638,7 @@ EXISTING_NODE_NAME="$(read_env_value SVYAZ_NODE_NAME)"
 EXISTING_REGISTRATION="$(read_env_value SVYAZ_REGISTRATION_MODE)"
 EXISTING_PUBLIC_URL="$(read_env_value SVYAZ_PUBLIC_URL)"
 EXISTING_TURN_REALM="$(read_env_value TURN_REALM)"
-EXISTING_TURN_SECRET="$(read_env_value TURN_SECRET)"
+
 EXISTING_TURN_PUBLIC_IP="$(read_env_value TURN_PUBLIC_IP)"
 EXISTING_SFU_PUBLIC_IP="$(read_env_value SFU_PUBLIC_IP)"
 
@@ -342,13 +646,6 @@ HTTP_PORT="${HTTP_PORT_INPUT:-${EXISTING_PORT:-8443}}"
 NODE_NAME="${NODE_NAME_INPUT:-${EXISTING_NODE_NAME:-Узел Связь}}"
 REGISTRATION_MODE="${REGISTRATION_MODE_INPUT:-${EXISTING_REGISTRATION:-invite_only}}"
 PUBLIC_URL="${PUBLIC_URL_INPUT:-${EXISTING_PUBLIC_URL:-}}"
-if [ "${SVYAZ_SSH_INSTALL:-}" = 1 ] && [ -z "${DOMAIN}" ]; then
-  [ -n "${EXTERNAL_IP_ARG}" ] || die "Нужен публичный IPv4"
-  DOMAIN="${EXTERNAL_IP_ARG}"
-fi
-if [ -n "${DOMAIN}" ]; then
-  PUBLIC_URL="https://${DOMAIN}"
-fi
 
 EXTERNAL_IP="${EXTERNAL_IP_ARG:-${EXISTING_TURN_PUBLIC_IP:-${EXISTING_SFU_PUBLIC_IP:-}}}"
 if [ -z "${EXTERNAL_IP}" ]; then
@@ -357,15 +654,19 @@ fi
 [ -n "${EXTERNAL_IP}" ] || die "не удалось определить внешний IPv4 — передайте --ip <ipv4>"
 say "Внешний IP для SFU/TURN: ${EXTERNAL_IP}"
 
-TURN_SECRET="${EXISTING_TURN_SECRET}"
-if [ -z "${TURN_SECRET}" ]; then
-  if command -v openssl >/dev/null 2>&1; then
-    TURN_SECRET="$(openssl rand -hex 24)"
-  else
-    TURN_SECRET="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-  fi
+case $TLS in
+  ip) DOMAIN=$EXTERNAL_IP;;
+  sslip) DOMAIN=$EXTERNAL_IP.sslip.io; warn 'Общие лимиты Let’s Encrypt для sslip.io могут быть исчерпаны';;
+esac
+if [[ -n $DOMAIN ]]; then PUBLIC_URL=https://$DOMAIN; fi
+[[ $HTTP_PORT =~ ^[1-9][0-9]{0,4}$ && $HTTP_PORT -le 65535 ]] || die 'Проверьте порт HTTP'
+if [[ -n $setup_secret || $PRIVATE_SETUP == 1 || -n $TURN_HOST ]]; then
+  [[ $("$OPT_STAGE/server" --help) == *--setup-stdin* ]] || die 'Нужен новый релиз с поддержкой --setup-stdin'
 fi
-
+stage https 'HTTPS и порты'
+firewall
+configure_https
+stage service 'Запуск службы'
 TURN_REALM="${DOMAIN:-${EXISTING_TURN_REALM:-}}"
 [ -n "${TURN_REALM}" ] || TURN_REALM="${EXTERNAL_IP}"
 
@@ -419,7 +720,18 @@ set_env_var "${ENV_STAGE}/server.env" TURN_ENABLED "1"
 set_env_var "${ENV_STAGE}/server.env" TURN_BIND_ADDR "0.0.0.0:3578"
 set_env_var "${ENV_STAGE}/server.env" TURN_PUBLIC_IP "${EXTERNAL_IP}"
 set_env_var "${ENV_STAGE}/server.env" TURN_REALM "${TURN_REALM}"
-set_env_var "${ENV_STAGE}/server.env" TURN_SECRET "${TURN_SECRET}"
+# Existing secrets remain valid. Fresh nodes generate their private relay key.
+if [[ -n $MAX_DISK ]]; then set_env_var "$ENV_STAGE/server.env" SVYAZ_MEDIA_MAX_DISK_GB "$MAX_DISK"; fi
+if [[ -n $TURN_HOST ]]; then
+  set_env_var "$ENV_STAGE/server.env" TURN_TCP_BIND 127.0.0.1:5349
+  set_env_var "$ENV_STAGE/server.env" TURN_TLS_HOST "$TURN_HOST"
+fi
+if [[ -n $EXTERNAL_TURN ]]; then
+  chown "$SYSTEM_USER" "$ENV_DIR/external-turn.key"
+  set_env_var "$ENV_STAGE/server.env" MESSEGER_TURN_URLS "$EXTERNAL_TURN"
+  set_env_var "$ENV_STAGE/server.env" SVYAZ_EXTERNAL_TURN_SECRET_FILE "$ENV_DIR/external-turn.key"
+fi
+if [[ $AUTO_UPDATE != keep ]]; then set_env_var "$ENV_STAGE/server.env" SVYAZ_AUTO_UPDATE "$AUTO_UPDATE"; fi
 set_env_var "${ENV_STAGE}/server.env" TURN_RELAY_PORT_MIN "49352"
 set_env_var "${ENV_STAGE}/server.env" TURN_RELAY_PORT_MAX "49452"
 if [ -z "$(read_env_value RUST_LOG)" ]; then
@@ -456,15 +768,6 @@ ReadWritePaths="${DATA_DIR//%/%%}"
 WantedBy=multi-user.target
 EOF
 
-# --- 6. firewall -------------------------------------------------------------
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-  say "Открываю порты в ufw…"
-  ufw allow 80/tcp >/dev/null || true
-  ufw allow 443/tcp >/dev/null || true
-  ufw allow 3578/udp >/dev/null || true
-  ufw allow 3579/udp >/dev/null || true
-  ufw allow 49352:49452/udp >/dev/null || true
-fi
 
 # --- 7. start the node and wait for /api/node/info ---------------------------
 TARGETS=("${BINARY}" "${ENV_FILE}" "${UNIT_FILE}")
@@ -491,7 +794,7 @@ systemctl restart "${SERVICE_NAME}.service"
 
 NODE_READY=0
 for _ in $(seq 1 30); do
-  if curl -fsS --max-time 3 "http://127.0.0.1:${HTTP_PORT}/api/node/info" >/dev/null 2>&1; then
+  if curl -fsS --max-time 3 "http://127.0.0.1:${HTTP_PORT}/api/node/info" >"$TMP_DIR/info" 2>&1; then
     NODE_READY=1
     break
   fi
@@ -501,6 +804,11 @@ if [ "${NODE_READY}" != "1" ]; then
   systemctl --no-pager status "${SERVICE_NAME}.service" >&2 || true
   die "узел не ответил на http://127.0.0.1:${HTTP_PORT}/api/node/info"
 fi
+if [[ $TLS != proxy-only ]]; then
+  curl --noproxy '*' -fsS --retry 3 --max-time 10 --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/api/node/info" -o "$TMP_DIR/https"
+  python3 -c 'import json,sys; a,b=[json.load(open(f))["node_id"] for f in sys.argv[1:]]; sys.exit(a!=b)' "$TMP_DIR/info" "$TMP_DIR/https" || die 'HTTPS указывает на другой узел'
+fi
+nginx_backup=''
 SWITCHING=0
 systemctl enable "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
 
@@ -756,278 +1064,7 @@ case "$AUTO_UPDATE" in
 esac
 say "Ручное обновление: sudo svyaz-update"
 
-# --- 8. HTTPS reverse proxy for --domain -------------------------------------
-nginx_active() {
-  systemctl is-active --quiet nginx 2>/dev/null || pgrep -x nginx >/dev/null 2>&1
-}
-
-configure_caddy() {
-  say "Настраиваю Caddy (авто-HTTPS) для ${DOMAIN}…"
-  export DEBIAN_FRONTEND=noninteractive
-  if ! command -v caddy >/dev/null 2>&1; then
-    apt-get update -y
-    apt-get install -y caddy
-  fi
-  install -d -m 0755 /var/log/caddy
-  cat >/etc/caddy/Caddyfile <<EOF
-${DOMAIN} {
-    log {
-        output file /var/log/caddy/svyaz-node.log
-        roll_size 10mb
-        roll_keep 3
-    }
-    @no_log path_regexp no_log ^(/bridge/[^/]+)?/(join|api/guest/calls)/
-    log @no_log {
-        output off
-    }
-    reverse_proxy 127.0.0.1:${HTTP_PORT} {
-        flush_interval -1
-    }
-}
-EOF
-  systemctl enable caddy >/dev/null 2>&1 || true
-  systemctl restart caddy
-}
-
-configure_nginx() {
-  say "Nginx уже активен: создаю отдельный сайт /etc/nginx/sites-available/svyaz-node для ${DOMAIN}…"
-  local suffix map_name site enabled webroot cert
-  suffix="$(printf '%s' "${DOMAIN}" | tr -cd 'a-zA-Z0-9' | cut -c1-24)"
-  [ -n "${suffix}" ] || suffix="node"
-  map_name="svyaz_node_skip_log_${suffix}"
-  site="/etc/nginx/sites-available/svyaz-node"
-  enabled="/etc/nginx/sites-enabled/svyaz-node"
-  webroot="/var/www/html"
-  cert="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"
-  install -d -m 0755 "${webroot}"
-
-  # Initial HTTP site for ACME webroot validation; existing sites stay untouched.
-  cat >"${site}" <<EOF
-map \$uri \$${map_name} {
-    default 0;
-    ~^(/bridge/[^/]+)?/(join|api/guest/calls) 1;
-}
-
-server {
-    listen 80;
-    listen [::]:80;
-    server_name ${DOMAIN};
-    access_log off;
-
-    location /.well-known/acme-challenge/ {
-        root ${webroot};
-    }
-
-    location / {
-        return 301 https://\$host\$request_uri;
-    }
-}
-EOF
-  ln -sf "${site}" "${enabled}"
-  nginx -t >/dev/null 2>&1 || die "nginx: ошибка в конфигурации svyaz-node (проверьте nginx -t)"
-  systemctl reload nginx
-
-  if [ "${SVYAZ_SSH_INSTALL:-}" = 1 ] && is_ipv4 "${DOMAIN}"; then
-    # IP certificates require an ACME short-lived profile and recent Certbot.
-    say "Выпускаю сертификат Let's Encrypt для IPv4…"
-    python3 -m venv /opt/svyaz-certbot
-    /opt/svyaz-certbot/bin/pip install 'certbot>=5.4,<6'
-    /opt/svyaz-certbot/bin/certbot certonly --webroot -w "${webroot}" \
-      --ip-address "${DOMAIN}" --preferred-profile shortlived --cert-name "${DOMAIN}" \
-      --non-interactive --agree-tos --register-unsafely-without-email \
-      --deploy-hook 'systemctl reload nginx'
-    cat >/etc/systemd/system/svyaz-certbot.service <<'EOF'
-[Service]
-Type=oneshot
-ExecStart=/opt/svyaz-certbot/bin/certbot renew --quiet
-EOF
-    cat >/etc/systemd/system/svyaz-certbot.timer <<'EOF'
-[Timer]
-OnCalendar=*-*-* 00,12:00:00
-RandomizedDelaySec=1h
-Persistent=true
-[Install]
-WantedBy=timers.target
-EOF
-    systemctl daemon-reload
-    systemctl enable --now svyaz-certbot.timer
-  elif command -v certbot >/dev/null 2>&1 && [ ! -s "${cert}" ]; then
-    say "Выпускаю сертификат Let's Encrypt через certbot…"
-    local -a renewal=()
-    if [ "${SVYAZ_SSH_INSTALL:-}" = 1 ]; then
-      renewal=(--deploy-hook 'systemctl reload nginx')
-    fi
-    certbot certonly --webroot -w "${webroot}" -d "${DOMAIN}" "${renewal[@]}" \
-      --non-interactive --agree-tos --register-unsafely-without-email \
-      --keep-until-expiring \
-      || warn "certbot не смог выпустить сертификат — сайт останется на HTTP"
-  fi
-
-  if [ "${SVYAZ_SSH_INSTALL:-}" = 1 ] && [ ! -s "${cert}" ]; then
-    die "Нет сертификата HTTPS"
-  fi
-  if [ -s "${cert}" ]; then
-    cat >"${site}" <<EOF
-map \$uri \$${map_name} {
-    default 0;
-    ~^(/bridge/[^/]+)?/(join|api/guest/calls) 1;
-}
-
-server {
-    listen 80;
-    listen [::]:80;
-    server_name ${DOMAIN};
-
-    location /.well-known/acme-challenge/ {
-        root ${webroot};
-    }
-
-    location / {
-        return 301 https://\$host\$request_uri;
-    }
-}
-
-server {
-    listen 443 ssl http2;
-    listen [::]:443 ssl http2;
-    server_name ${DOMAIN};
-
-    ssl_certificate /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
-
-    # 200 MiB * 4/3 (possible base64) + ~13 MiB for E2EE/multipart.
-    # Binary chunks also inherit this via / (including /bridge/).
-    client_max_body_size 280M;
-    proxy_request_buffering off;
-
-    access_log /var/log/nginx/svyaz-node.access.log combined if=\$${map_name};
-
-    location /join/ {
-        access_log off;
-        proxy_pass http://127.0.0.1:${HTTP_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_buffering off;
-        proxy_read_timeout 3600s;
-    }
-
-    location /api/guest/calls/ {
-        access_log off;
-        proxy_pass http://127.0.0.1:${HTTP_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_buffering off;
-        proxy_read_timeout 3600s;
-    }
-
-    location / {
-        proxy_pass http://127.0.0.1:${HTTP_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_buffering off;
-        proxy_read_timeout 3600s;
-    }
-}
-EOF
-  else
-    cat >"${site}" <<EOF
-map \$uri \$${map_name} {
-    default 0;
-    ~^(/bridge/[^/]+)?/(join|api/guest/calls) 1;
-}
-
-server {
-    listen 80;
-    listen [::]:80;
-    server_name ${DOMAIN};
-
-    # 200 MiB * 4/3 (possible base64) + ~13 MiB for E2EE/multipart.
-    # Binary chunks also inherit this via / (including /bridge/).
-    client_max_body_size 280M;
-    proxy_request_buffering off;
-    proxy_read_timeout 3600s;
-
-    access_log /var/log/nginx/svyaz-node.access.log combined if=\$${map_name};
-
-    location /join/ {
-        access_log off;
-        proxy_pass http://127.0.0.1:${HTTP_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_buffering off;
-    }
-
-    location /api/guest/calls/ {
-        access_log off;
-        proxy_pass http://127.0.0.1:${HTTP_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_buffering off;
-    }
-
-    location / {
-        proxy_pass http://127.0.0.1:${HTTP_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_buffering off;
-    }
-}
-EOF
-  fi
-
-  nginx -t >/dev/null 2>&1 || die "nginx: ошибка в конфигурации svyaz-node (проверьте nginx -t)"
-  systemctl reload nginx
-}
-
-if [ -n "${DOMAIN}" ]; then
-  if [ "${SVYAZ_SSH_INSTALL:-}" = 1 ]; then
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -y
-    if is_ipv4 "${DOMAIN}"; then
-      apt-get install -y nginx python3-venv
-    else
-      apt-get install -y nginx certbot
-    fi
-    systemctl enable --now nginx
-    configure_nginx
-  elif nginx_active; then
-    configure_nginx
-  else
-    configure_caddy
-  fi
-fi
-
-# --- 9. first-run link and QR ------------------------------------------------
+stage connect 'Подключение'
 SETUP_ENV=(
   "SVYAZ_BIND=127.0.0.1"
   "SVYAZ_PORT=${HTTP_PORT}"
@@ -1036,17 +1073,21 @@ SETUP_ENV=(
 )
 [ -n "${PUBLIC_URL}" ] && SETUP_ENV+=("SVYAZ_PUBLIC_URL=${PUBLIC_URL}")
 
-say ""
-if command -v runuser >/dev/null 2>&1; then
-  runuser -u "${SYSTEM_USER}" -- env "${SETUP_ENV[@]}" "${BINARY}" \
-    --data-dir "${DATA_DIR}" --print-setup
-else
-  su -s /bin/sh -c \
-    "env SVYAZ_BIND=127.0.0.1 SVYAZ_PORT='${HTTP_PORT}' SVYAZ_DATA_DIR='${DATA_DIR}' SVYAZ_NODE_NAME='${NODE_NAME}' ${PUBLIC_URL:+SVYAZ_PUBLIC_URL='${PUBLIC_URL}'} '${BINARY}' --data-dir '${DATA_DIR}' --print-setup" \
-    "${SYSTEM_USER}"
+if python3 -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["setup_required"])' "$TMP_DIR/info"; then
+  setup_cmd=(runuser -u "$SYSTEM_USER" -- env "${SETUP_ENV[@]}" "$BINARY" --data-dir "$DATA_DIR" --print-setup)
+  if [[ -n $setup_secret ]]; then
+    send_setup
+  elif [[ -t 1 && $PRIVATE_SETUP == 0 || ${SVYAZ_SSH_INSTALL:-} == 1 && $PRIVATE_SETUP == 0 ]]; then
+    "${setup_cmd[@]}"
+  else
+    linkfile=$(mktemp /run/svyaz-link.XXXXXXXX)
+    "${setup_cmd[@]}" | awk '/svyaz(-node)?:\/\/setup\?/{print $NF}' >"$linkfile"
+    [[ -s $linkfile ]] || die 'Не удалось создать ссылку настройки'
+    mv -Tf "$linkfile" /run/svyaz-setup.link
+    say 'Ссылка для root: /run/svyaz-setup.link — удалите после чтения'
+  fi
 fi
 
-say ""
 say "Узел установлен и запущен."
 say "  сервис  : ${SERVICE_NAME}.service"
 say "  бинарник: ${BINARY}"
@@ -1058,6 +1099,7 @@ if [ -n "${DOMAIN}" ]; then
 fi
 say "  SFU/TURN внешний IP: ${EXTERNAL_IP}"
 say ""
-say "Порты уже открыты в ufw (если он активен). Не забудьте открыть их и в фаерволе провайдера."
+say "Проверьте внешний фаервол провайдера: доступность из Интернета не проверялась."
 say "Автобэкапы, мониторинг VPS и Админ-пак — наш Boosty: https://boosty.to/svyaznode"
+result "$TMP_DIR/info"
 } 9>&-

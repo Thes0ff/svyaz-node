@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if ! python3 --version >/dev/null 2>&1; then python3() { python "$@"; }; fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 grep -q '^stage()' install.sh
@@ -26,6 +27,13 @@ token=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 SETUP_STDIN=1
 read_secret <<<"$token"
 [[ $setup_secret == "$token" ]]
+runuser() {
+  [[ $* != *"$token"* ]] || exit 1
+  IFS= read -r received
+  [[ $received == "$token" ]]
+}
+setup_cmd=(runuser -u test -- svyaz-server --print-setup)
+send_setup
 PUBLIC_URL=https://chat.example.org
 echo '{"node_id":"abc","version":"1.0.2","setup_required":true}' >"$tmp/info"
 result "$tmp/info" >"$tmp/out"
