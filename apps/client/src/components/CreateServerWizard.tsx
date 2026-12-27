@@ -5,7 +5,7 @@ import { t as tr } from "../i18n.ts";
 //      LAN/UPnP truth and the setup QR a phone can scan.
 //   2. «Развернуть на своём VPS» — three steps: address → one shell command →
 //      connect to the node that is now online.
-//   3. «Не хочу разбираться сам» — the Boosty page, for a turnkey setup.
+//   3. Project updates and voluntary support on Boosty.
 //
 // Nothing here fakes readiness: the local card reports the actual child process,
 // the VPS card only builds the command the installer really accepts, and the

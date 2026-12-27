@@ -20,6 +20,13 @@ test('complete catalogs with matching interpolation variables', () => {
   }
 });
 
+test('both locales explain independent media limits and avoid Boosty service promises', () => {
+  for (const labels of [ru, en]) {
+    assert.match(labels.SettingsScreen1095, /media_retention_days/);
+    assert.doesNotMatch(Object.values(labels).join('\n'), /Админ-пак|под ключ|admin pack|turnkey|offers a tier|we can set up your server/i);
+  }
+});
+
 test('switch in place, keep drafts and parse hoster mail in either language', () => {
   const store = new Map([['draft','hello']]);
   globalThis.localStorage = { setItem: (k,v) => store.set(k,v) };
