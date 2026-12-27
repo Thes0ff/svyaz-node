@@ -3,6 +3,13 @@ export type Locale = 'ru' | 'en';
 export type Language = Locale | 'auto';
 export const ru = {
   ...russian,
+  renamed: '{{actor}} изменил(а) название на «{{value}}»',
+  joinedChannel: '{{actor}} принял(а) приглашение в канал',
+  joinedGroup: '{{actor}} принял(а) приглашение в группу',
+  removedMember: '{{actor}} исключил(а) {{value}}',
+  promoted: '{{actor}} назначил(а) {{value}} администратором',
+  demoted: '{{actor}} снял(а) права администратора с {{value}}',
+  leftGroup: '{{actor}} вышел(ла) из группы',
   guest_forbidden: 'Недоступно для гостя', account_banned: 'Аккаунт заблокирован',
   group_call_unavailable: 'Групповые звонки недоступны в этом чате',
   group_calls_disabled: 'Групповые звонки отключены на сервере',
@@ -18,6 +25,13 @@ export const ru = {
 type Key = keyof typeof ru;
 export const en: Record<Key, string> = {
   ...english,
+  renamed: '{{actor}} changed the group name to ‘{{value}}’',
+  joinedChannel: '{{actor}} joined via an invitation to the channel',
+  joinedGroup: '{{actor}} joined via an invitation to the group',
+  removedMember: '{{actor}} removed {{value}} from the group',
+  promoted: '{{actor}} made {{value}} an administrator',
+  demoted: "{{actor}} removed {{value}}'s administrator role",
+  leftGroup: '{{actor}} left the group',
   guest_forbidden: 'Unavailable to guests', account_banned: 'Account banned',
   group_call_unavailable: 'Group calls are unavailable in this chat',
   group_calls_disabled: 'Group calls are disabled on this server',

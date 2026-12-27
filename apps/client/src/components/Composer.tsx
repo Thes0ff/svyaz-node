@@ -1,4 +1,5 @@
 import { t as tr } from "../i18n.ts";
+import { systemText } from '../format';
 import { useCallback, useEffect, useRef, useState } from "react";
 import ChatDrop from "./ChatDrop";
 import { attachSurface, mediaKindForFile, readAttachEnv } from "../attach";
@@ -969,7 +970,7 @@ export default function Composer({
     ? replyTo.kind === "text"
       ? replyTo.body ?? ""
       : replyTo.kind === "system"
-        ? replyTo.body ?? ""
+        ? systemText(replyTo.body)
         : replyTo.media_kind === "photo"
           ? tr("App2")
           : replyTo.media_kind === "video"

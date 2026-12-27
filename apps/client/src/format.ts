@@ -1,5 +1,24 @@
-import { t as tr } from "./i18n.ts";
-import { locale, t } from './i18n.ts';
+import { locale, t, ru, en } from './i18n.ts';
+
+// Only call for kind=system. Stored text may come from a node in either locale.
+const events = ['renamed', 'joinedChannel', 'joinedGroup', 'removedMember', 'promoted', 'demoted', 'leftGroup'] as const;
+export function systemText(body: string | null): string {
+  if (!body) return '';
+  const space = body.indexOf(' ');
+  if (space < 1) return body;
+  const actor = body.slice(0, space);
+  const rest = body.slice(space);
+  const source = locale() === 'en' ? ru : en;
+  for (const key of events) {
+    const [prefix, suffix] = source[key].slice('{{actor}}'.length).split('{{value}}');
+    if (suffix === undefined) {
+      if (rest === prefix) return t(key, {actor});
+    } else if (rest.startsWith(prefix) && rest.endsWith(suffix) && rest.length > prefix.length + suffix.length) {
+      return t(key, {actor, value: rest.slice(prefix.length, rest.length - suffix.length)});
+    }
+  }
+  return body;
+}
 
 export function formatBytes(bytes: number): string {
   const units = t('bytes').split(' ');
@@ -53,7 +72,7 @@ export function formatDay(ms: number): string {
 export function fileToBase64(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error(tr("format1544")));
+    reader.onerror = () => reject(new Error(t("format1544")));
     reader.onload = () => {
       const result = String(reader.result ?? "");
       const idx = result.indexOf("base64,");
@@ -86,7 +105,7 @@ export function plainPreview(raw: string | null | undefined): string {
 }
 
 export function formatFingerprint(value: string | null | undefined): string {
-  if (!value) return tr("format1545");
+  if (!value) return t("format1545");
   const clean = value.replace(/\s+/g, "");
   const groups = clean.match(/.{1,4}/g) ?? [clean];
   return groups.slice(0, 8).join(" ");

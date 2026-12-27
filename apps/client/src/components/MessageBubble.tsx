@@ -7,7 +7,7 @@ import {
 import { claimPlayback, releasePlayback } from "../audio";
 import { commentsFooterLabel, commentsFooterVisible } from "../channels";
 import { resolveFileTransfer, type FileAction, type FileTransferView } from "../fileTransferState";
-import { formatBytes, formatTime, senderColor as colorFor } from "../format";
+import { formatBytes, formatTime, senderColor as colorFor, systemText } from "../format";
 import type { E2eMemberInfo, LoadedMedia, MessageView, UploadState } from "../types";
 import PerkBadge from "./PerkBadge";
 import { uploadHint, uploadLabel, uploadPercent } from "../uploadProgress";
@@ -146,7 +146,7 @@ function MessageBubble({
   if (m.kind === "system") {
     return (
       <div className="system-msg" id={`msg-${m.id}`}>
-        <span>{m.body}</span>
+        <span>{systemText(m.body)}</span>
       </div>
     );
   }

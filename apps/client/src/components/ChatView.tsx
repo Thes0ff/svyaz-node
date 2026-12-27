@@ -1,9 +1,10 @@
-import { locale } from "../i18n.ts";
+import { locale, subscribeLanguage } from "../i18n.ts";
 import { t as tr } from "../i18n.ts";
 import { RatchetPanel, SecureComposer, useRatchet } from './RatchetPanel';
 import { ratchetLabels } from '../ratchet';
 import {
   Fragment,
+  useSyncExternalStore,
   memo,
   useCallback,
   useEffect,
@@ -26,7 +27,7 @@ import {
   type FeedScrollState,
   type ScrollMetrics,
 } from "../chatScroll";
-import { dayKey, formatDayLabel, formatTime, plainPreview } from "../format";
+import { dayKey, formatDayLabel, formatTime, plainPreview, systemText } from "../format";
 import { centerScrollTop } from "../messageJump";
 import { shouldLoadOlder, scrollTopAfterPrepend } from "../chatSwitch";
 import { subscriberLabel } from "../channels";
@@ -94,7 +95,8 @@ function formatLastSeen(ms: number | null): string {
 }
 
 function previewOf(m: MessageView): string {
-  if (m.kind === "text" || m.kind === "system") return plainPreview(m.body);
+  if (m.kind === "system") return plainPreview(systemText(m.body));
+  if (m.kind === "text") return plainPreview(m.body);
   if (m.kind === "call") return tr("App1");
   switch (m.media_kind) {
     case "photo":
@@ -179,6 +181,7 @@ function MessageFeed({
   onOpenComments,
   contentRef,
 }: MessageFeedProps) {
+  useSyncExternalStore(subscribeLanguage, locale, locale);
   let currentDay = "";
   return (
     <div className="messages-content" ref={contentRef}>
@@ -440,6 +443,7 @@ export default function ChatView({
     return new Map(e2eInfo?.members.map(member => [member.user_id, member]));
   }, [e2eInfo]);
 
+  const language = locale();
   const replyPreviewFor = useCallback(
     (m: MessageView): ReplyPreview | null => {
       if (!m.reply_to_message_id) return null;
@@ -448,7 +452,7 @@ export default function ChatView({
       const author = target.is_mine ? tr("App26") : names.get(target.sender_id) ?? tr("CallOverlay173");
       return { author, text: previewOf(target) };
     },
-    [byId, names],
+    [byId, names, language],
   );
 
   // One preview object per message, reused across renders while its text is
