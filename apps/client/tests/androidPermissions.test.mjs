@@ -111,15 +111,19 @@ test("NSIS exposes English and Russian strings for Tauri and installer hooks", (
   assert.deepEqual(nsis.languages, ["English", "Russian"]);
   assert.equal(nsis.displayLanguageSelector, true);
   assert.deepEqual(nsis.customLanguageFiles, {
-    English: "nsis/English.nsh",
-    Russian: "nsis/Russian.nsh",
+    English: "nsis/English.nsh.in",
+    Russian: "nsis/Russian.nsh.in",
   });
   const hooks = readFileSync(join(root, "apps/client/src-tauri/nsis/hooks.nsh"), "utf8");
   const nsisDir = join(root, "apps/client/src-tauri");
   const english = readFileSync(join(nsisDir, nsis.customLanguageFiles.English), "utf8");
   const russian = readFileSync(join(nsisDir, nsis.customLanguageFiles.Russian), "utf8");
-  assert.equal(english.charCodeAt(0), 0xfeff);
-  assert.equal(russian.charCodeAt(0), 0xfeff);
+  // Tauri prepends a BOM to custom language inputs, but includes hooks directly.
+  assert.equal(hooks.charCodeAt(0), 0xfeff);
+  for (const input of [english, russian]) {
+    assert.match(input, /^LangString /);
+    assert.doesNotMatch(input, /\{\{product_name\}\}/);
+  }
   for (const key of ["addOrReinstall", "alreadyInstalled", "alreadyInstalledLong", "appRunning", "noPermissionToCloseApp", "appRunningOkKill", "failedToKillApp", "chooseMaintenanceOption", "chooseHowToInstall", "createDesktop", "dontUninstall", "dontUninstallDowngrade", "installingWebview2", "newerVersionInstalled", "older", "olderOrUnknownVersionInstalled", "silentDowngrades", "unableToUninstall", "uninstallApp", "uninstallBeforeInstalling", "unknown", "webview2AbortError", "webview2DownloadError", "webview2DownloadSuccess", "webview2Downloading", "webview2InstallError", "webview2InstallSuccess", "deleteAppData", "svyazStopServerError", "svyazServerLocked", "svyazAutostartTitle", "svyazAutostartDescription", "svyazAutostartPrompt", "svyazAutostartCheckbox", "svyazAutostartHint", "svyazSetupLink"]) {
     assert.match(english, new RegExp(`LangString ${key} \\$\\{LANG_ENGLISH\\}`), `English string ${key}`);
     assert.match(russian, new RegExp(`LangString ${key} \\$\\{LANG_RUSSIAN\\}`), `Russian string ${key}`);

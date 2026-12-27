@@ -50,8 +50,8 @@
         "languages": ["English", "Russian"],
         "displayLanguageSelector": true,
         "customLanguageFiles": {
-          "English": "nsis/English.nsh",
-          "Russian": "nsis/Russian.nsh"
+          "English": "nsis/English.nsh.in",
+          "Russian": "nsis/Russian.nsh.in"
         },
         "installerIcon": "icons/icon.ico",
         "compression": "lzma",
