@@ -168,11 +168,10 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
 * Одна команда на Ubuntu/Debian: `curl -fsSL https://<узел>/install.sh | sudo bash`
   (или `deploy/install.sh`): определяет `x86_64`/`aarch64`, скачивает
   `svyaz-server-linux-<arch>` из `SVYAZ_RELEASE_URL`, создаёт
-  `svyaz`/`/var/lib/svyaz`/`/etc/svyaz/server.env`, ставит unit и печатает QR
-  первой настройки. Адрес спрашивается только на TTY (с подсказкой внешнего
-  IP); `SVYAZ_PUBLIC_URL=…` делает установку неинтерактивной и попадает в
-  env-файл до старта. `--print-setup` вызывается с теми же `SVYAZ_*`
-  переменными, что и сервис, поэтому QR всегда на нужном порту/адресе.
+  `svyaznode`/`/var/lib/svyaz-node`/`/etc/svyaz-node/server.env`, ставит unit.
+  Для HTTPS укажите `--tls domain|ip|sslip`, для своего прокси — `proxy-only`.
+  QR предназначен для приватного терминала. Варианты передачи секрета и требования
+  к подписи релиза: [установка узла](../deploy-zero-touch.md).
 * Обновление/повторный запуск идемпотентны: env-файл не перезаписывается,
   порт и `SVYAZ_PUBLIC_URL` из него переиспользуются.
 * Для отключения `svyaz-update --auto` укажите `SVYAZ_AUTO_UPDATE=0` в
@@ -254,7 +253,7 @@ WebView никуда не навигируется. `apps/client/tests/*` не �
   только в `server.env` на узле. При старте сервер пишет `web UI : <path>`
   либо `WARN`, если в указанном каталоге нет `index.html`, и `web UI :
   disabled`, если переменная не задана.
-* Пустая БД: первый пользователь без инвайта становится админом.
+* Пустая БД: `POST /api/auth/register` → 403, первый администратор создаётся через `POST /api/setup/claim`.
 
 ## 11. Версии и релизы
 

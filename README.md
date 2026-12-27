@@ -33,20 +33,20 @@
 
 ### Вариант 1. Свой VPS (рекомендуется)
 
-Подойдёт любой Linux VPS (Ubuntu / Debian, `x86_64` или `ARM64`) с публичным IP или доменом. Установщик скачает релизный бинарник, настроит `systemd`-сервис, HTTPS и встроенный SFU/TURN:
+Подойдёт VPS с Ubuntu или Debian, systemd, OpenSSL 3 и публичным IPv4 (`x86_64` или `ARM64`). Для команд ниже нужен подписанный релиз с `--setup-stdin` и новым установщиком. В `v1.0.1` этих возможностей ещё нет. См. [инструкцию по SSH, cloud-init, HTTPS и TURN/TLS](docs/deploy-zero-touch.md).
 
 ```bash
 curl -fsSL https://github.com/Thes0ff/svyaz-node/releases/latest/download/install.sh -o install.sh
-sudo bash install.sh --domain chat.example.com
+sudo bash install.sh --tls domain --domain chat.example.com
 ```
 
 Если домена пока нет, можно указать IP-адрес сервера:
 
 ```bash
-sudo bash install.sh --ip 203.0.113.10
+sudo bash install.sh --tls ip --ip 203.0.113.10
 ```
 
-После установки в терминале появится QR-код и одноразовая ссылка первичной настройки (`setup link`) — отсканируйте её в приложении или откройте в браузере, чтобы создать аккаунт администратора.
+В приватном терминале появятся QR-код и одноразовая ссылка. В течение 60 минут отсканируйте код в приложении или вставьте ссылку в окно подключения, чтобы создать администратора. Не публикуйте ссылку или снимок терминала.
 
 ### Вариант 2. Домашний сервер на своём ПК
 

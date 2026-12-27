@@ -61,10 +61,10 @@
   `open`), `capabilities` (`sfu/turn/quic/announcements`), `setup_required`,
   `timestamp` и Ed25519-подпись; канонический payload —
   `NodeInfoResponse::signing_payload()` (`svyaz-node-info-v1`).
-* Настройка: без админа сервер печатает
+* Настройка: без админа сервер в интерактивном терминале печатает
   `svyaz-node://setup?url=…&node_id=…&token=…` и QR в терминал;
   `POST /api/setup/claim` атомарно гасит одноразовый токен (SHA-256 в
-  `setup_tokens`, TTL 24 ч) и создаёт админа. `setup_required` гаснет,
+  `setup_tokens`, TTL 60 минут) и создаёт админа. `setup_required` гаснет,
   повторный claim → 409/410. `svyaz-server --print-setup` перегенерирует
   ссылку, `--data-dir <PATH>` выбирает каталог (_для sidecar 1C_).
   Под QR печатается подсказка, если `SVYAZ_PUBLIC_URL` не задан или адрес
@@ -73,7 +73,8 @@
   Docker ссылка бесполезна, нужно задать `SVYAZ_PUBLIC_URL` и повторить
   `--print-setup`.
 * Регистрация: `SVYAZ_REGISTRATION_MODE=invite_only` по умолчанию (`open`
-  открывает); первый аккаунт пустого узла создаётся без инвайта.
+  открывает); первый администратор создаётся только через `setup/claim`.
+  До этого обычная регистрация возвращает `403 setup_required` даже в `open`.
 
 ### 7.1 Клиент и узел (stage 1B)
 
