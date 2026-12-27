@@ -3,6 +3,8 @@
 // token itself is never shown, logged or stored.
 
 import { useState } from "react";
+import QRCode from "qrcode";
+import { buildSetupLink, type SetupLink } from "../nodeSetup";
 import BrandLogo from "./BrandLogo";
 import SnapshotImportOption from "./SnapshotImportOption";
 
@@ -13,6 +15,7 @@ export interface SetupAdminValues {
 }
 
 export default function SetupWizard({
+  setup,
   nodeName,
   nodeUrl,
   fingerprint,
@@ -21,6 +24,7 @@ export default function SetupWizard({
   onSubmit,
   onBack,
 }: {
+  setup: SetupLink;
   nodeName: string;
   nodeUrl: string;
   fingerprint: string;
@@ -34,6 +38,7 @@ export default function SetupWizard({
   const [confirm, setConfirm] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
+  const [qr, setQr] = useState("");
 
   function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -82,6 +87,16 @@ export default function SetupWizard({
           </div>
         </div>
 
+        {setup.url.startsWith("https://") && <div>
+          <button type="button" className="ghost small-btn" onClick={async () => {
+            if (qr) return setQr("");
+            try {
+              setQr(await QRCode.toDataURL(buildSetupLink(setup), { width: 280, margin: 4 }));
+            } catch { setLocalError("Не удалось сформировать QR-код."); }
+          }}>{qr ? "Скрыть QR-код" : "Создать администратора на телефоне · показать QR"}</button>
+          {qr && <><p className="small">Кто отсканирует код первым, сможет стать администратором. Не пересылайте его.</p>
+            <img src={qr} alt="Одноразовый QR-код настройки" /></>}
+        </div>}
         <form onSubmit={submit} className="login-form">
           <label className="field">
             <span className="muted small">Никнейм администратора</span>

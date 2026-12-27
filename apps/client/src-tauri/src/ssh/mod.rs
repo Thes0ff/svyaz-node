@@ -141,6 +141,8 @@ pub struct Target {
     user: String,
     mode: String,
     address: String,
+    #[serde(default, rename = "externalTurn")]
+    external_turn: String,
 }
 
 impl Target {
@@ -148,7 +150,21 @@ impl Target {
         if !protocol::valid_host(&self.host, self.port, &self.user) {
             return Err(INVALID.into());
         }
-        protocol::arguments(&self.mode, &self.address).ok_or_else(|| INVALID.into())
+        let mut args =
+            protocol::arguments(&self.mode, &self.address).ok_or_else(|| INVALID.to_string())?;
+        let relay = self.external_turn.trim();
+        if !relay.is_empty() {
+            if relay.len() > 320
+                || !relay
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".:-?=".contains(&b))
+                || !(relay.starts_with("turn:") || relay.starts_with("turns:"))
+            {
+                return Err("Проверьте адрес TURN. Пароли в URL запрещены.".into());
+            }
+            args.push_str(&format!(" --external-turn \"{relay}\""));
+        }
+        Ok(args)
     }
 }
 
@@ -305,7 +321,16 @@ pub async fn ssh_install(
             .await
             .map_err(|_| TIMEOUT)??;
         report("Запуск install.sh");
-        install(&session, sudo, &args, &target.address, &target.mode, &setup_token, report).await
+        install(
+            &session,
+            sudo,
+            &args,
+            &target.address,
+            &target.mode,
+            &setup_token,
+            report,
+        )
+        .await
     })
     .await
 }
@@ -353,7 +378,7 @@ async fn install(
         r#"{sudo}bash -c '
 LC_ALL=C IFS= read -r -N {} script || exit 1
 IFS= read -r setup_token || exit 1
-SVYAZ_SSH_INSTALL=1 setsid timeout 900 bash /dev/fd/3 -- {args} --setup-stdin --auto-update 3<<<"$script" <<<"$setup_token" &
+SVYAZ_SSH_INSTALL=1 setsid timeout 900 bash /dev/fd/3 {args} --setup-stdin --auto-update 3<<<"$script" <<<"$setup_token" &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
   read -r -t 1 || {{ [ $? -gt 128 ] && continue; kill -TERM -- "-$pid"; break; }}
@@ -366,7 +391,10 @@ wait "$pid"'"#,
         .data(script.as_bytes())
         .await
         .map_err(|_| INTERRUPTED)?;
-    channel.data(format!("{setup_token}\n").as_bytes()).await.map_err(|_| INTERRUPTED)?;
+    channel
+        .data(format!("{setup_token}\n").as_bytes())
+        .await
+        .map_err(|_| INTERRUPTED)?;
     let mut output = protocol::Output::new(address, mode, setup_token);
     let mut stderr = Vec::new();
     let mut status = None;
@@ -394,8 +422,27 @@ wait "$pid"'"#,
             _ => (),
         }
     }
-    let stderr = sanitize_detail(&stderr);
+    let stderr = sanitize_detail(&stderr).replace(setup_token, "[скрыт]");
     if status != Some(0) || signal.is_some() {
+        for (marker, hint) in [
+            (
+                "TCP 443 занят",
+                "Порт 443 занят. Выберите proxy-only на VPS и подключите существующий прокси.",
+            ),
+            (
+                "UDP 357",
+                "Освободите UDP 3578/3579 на VPS и разрешите их в сетевом экране хостера.",
+            ),
+            ("Мало места", "Освободите место в /var на VPS."),
+            (
+                "Недоступен подписанный релиз",
+                "Проверьте доступ VPS к GitHub Releases и наличие подписанного релиза.",
+            ),
+        ] {
+            if stderr.contains(marker) {
+                return Err(hint.into());
+            }
+        }
         return Err(install_error(status, signal.as_deref(), &stderr));
     }
     output.link.ok_or_else(|| "Нет ссылки для этого адреса. Проверьте узел и выполните svyaz-server --print-setup на VPS.".into())

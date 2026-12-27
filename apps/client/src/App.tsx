@@ -3359,6 +3359,7 @@ export default function App() {
       <div className="app-frame">
         <WindowTitleBar />
         <SetupWizard
+          setup={{ url: setupWizard.url, nodeId: setupWizard.info.node_id, token: setupWizard.token }}
           nodeName={setupWizard.info.node_name}
           nodeUrl={setupWizard.url}
           fingerprint={setupWizard.info.fingerprint}

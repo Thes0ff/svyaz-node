@@ -696,7 +696,7 @@ export function parseNodeAddress(raw: string): string | null {
  */
 export function parseSetupLink(raw: string): SetupLink | null {
   const text = stripWrapping(raw);
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return null;
+  if (!/^[a-z][a-z0-9+.-]*:\/\/setup\?[^#\s]+$/i.test(text) || text.length > 4096) return null;
   let url: URL;
   try {
     url = new URL(text);
@@ -706,9 +706,10 @@ export function parseSetupLink(raw: string): SetupLink | null {
   const scheme = url.protocol.replace(/:$/, "").toLowerCase();
   if (!SETUP_LINK_SCHEMES.includes(scheme)) return null;
   if (url.host.toLowerCase() !== "setup" || url.username || url.password) return null;
+  if (url.searchParams.size !== 3) return null;
   const target = url.searchParams.get("url")?.trim() ?? "";
   const nodeId = url.searchParams.get("node_id")?.trim() ?? "";
-  const token = url.searchParams.get("token")?.trim() ?? "";
+  const token = url.searchParams.get("token") ?? "";
   if (!target || !nodeId || !token) return null;
   if (!NODE_ID_RE.test(nodeId)) return null;
   if (!/^[A-Za-z0-9._~-]{8,256}$/.test(token)) return null;

@@ -7,13 +7,18 @@ pub(super) struct Output {
     pub link: Option<String>,
     address: String,
     mode: String,
-    token: String,
+    token: Zeroizing<String>,
 }
 
 impl Output {
     // SSH frames can split anywhere, even in the middle of a UTF-8 character.
     pub fn new(address: &str, mode: &str, token: &str) -> Self {
-        Self { address: address.to_owned(), mode: mode.to_owned(), token: token.to_owned(), ..Self::default() }
+        Self {
+            address: address.to_owned(),
+            mode: mode.to_owned(),
+            token: Zeroizing::new(token.to_owned()),
+            ..Self::default()
+        }
     }
 
     pub fn push(&mut self, data: &[u8], mut report: impl FnMut(&'static str)) {
@@ -24,7 +29,9 @@ impl Output {
                         report(stage);
                     }
                     if let Some(result) = result(text) {
-                        if let Some(link) = setup_result(result, &self.address, &self.mode, &self.token) {
+                        if let Some(link) =
+                            setup_result(result, &self.address, &self.mode, &self.token)
+                        {
                             self.link = Some(link);
                         }
                     }
@@ -68,7 +75,10 @@ pub(super) fn arguments(mode: &str, value: &str) -> Option<String> {
     match mode {
         "domain" if domain(value) => Some(format!("--tls domain --domain {value}")),
         "ip" => Some(format!("--tls ip --ip {}", value.parse::<Ipv4Addr>().ok()?)),
-        "sslip" => Some(format!("--tls sslip --ip {}", value.parse::<Ipv4Addr>().ok()?)),
+        "sslip" => Some(format!(
+            "--tls sslip --ip {}",
+            value.parse::<Ipv4Addr>().ok()?
+        )),
         _ => None,
     }
 }
@@ -95,14 +105,27 @@ fn setup_result(result: InstallResult, address: &str, mode: &str, token: &str) -
         "sslip" => format!("{address}.sslip.io"),
         _ => return None,
     };
-    if host != expected || result.tls != mode ||
-        result.version.is_empty() || result.ports.is_null() || !result.setup_required ||
-        token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) ||
-        !result.node_id.starts_with("svyaz1") || result.node_id.len() != 32 ||
-        !result.node_id.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)) {
+    if host != expected
+        || result.tls != mode
+        || result.version.is_empty()
+        || result.ports.is_null()
+        || !result.setup_required
+        || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || !result.node_id.starts_with("svyaz1")
+        || result.node_id.len() != 32
+        || !result
+            .node_id
+            .bytes()
+            .skip(6)
+            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+    {
         return None;
     }
-    Some(format!("svyaz-node://setup?url={url}&node_id={}&token={token}", result.node_id))
+    Some(format!(
+        "svyaz-node://setup?url={url}&node_id={}&token={token}",
+        result.node_id
+    ))
 }
 
 // Only constants can reach the WebView progress stream, including for split secrets.
@@ -150,7 +173,10 @@ mod tests {
             arguments("domain", "a.example").unwrap(),
             "--tls domain --domain a.example"
         );
-        assert_eq!(arguments("ip", "192.0.2.1").unwrap(), "--tls ip --ip 192.0.2.1");
+        assert_eq!(
+            arguments("ip", "192.0.2.1").unwrap(),
+            "--tls ip --ip 192.0.2.1"
+        );
         assert!(arguments("ip;id", "192.0.2.1").is_none());
         assert!(arguments("domain", "192.0.2.1").is_none());
     }
@@ -181,9 +207,15 @@ mod tests {
             assert!(!progress(raw).unwrap_or_default().contains("secret123"));
             assert_ne!(progress(raw), Some(raw));
         }
-        assert_eq!(arguments("sslip", "192.0.2.1").as_deref(), Some("--tls sslip --ip 192.0.2.1"));
+        assert_eq!(
+            arguments("sslip", "192.0.2.1").as_deref(),
+            Some("--tls sslip --ip 192.0.2.1")
+        );
         assert!(arguments("sslip", "192.0.2.999").is_none());
-        assert_eq!(progress("SVYAZ_STAGE=https:secret"), Some("Настройка HTTPS"));
+        assert_eq!(
+            progress("SVYAZ_STAGE=https:secret"),
+            Some("Настройка HTTPS")
+        );
     }
 
     #[test]
