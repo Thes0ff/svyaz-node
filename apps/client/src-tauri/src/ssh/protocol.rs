@@ -131,15 +131,15 @@ fn setup_result(result: InstallResult, address: &str, mode: &str, token: &str) -
 // Only constants can reach the WebView progress stream, including for split secrets.
 pub(super) fn progress(line: &str) -> Option<&'static str> {
     if line.starts_with("SVYAZ_STAGE=check") {
-        Some("Проверка узла")
+        Some(crate::language::text("Checking node"))
     } else if line.starts_with("SVYAZ_STAGE=download") {
-        Some("Загрузка сервера")
+        Some(crate::language::text("Downloading server"))
     } else if line.starts_with("SVYAZ_STAGE=https") {
-        Some("Настройка HTTPS")
+        Some(crate::language::text("Configuring HTTPS"))
     } else if line.starts_with("SVYAZ_STAGE=service") {
-        Some("Настройка службы и портов")
+        Some(crate::language::text("Configuring service and ports"))
     } else if line.starts_with("SVYAZ_STAGE=connect:running:") {
-        Some("Проверка готовности узла")
+        Some(crate::language::text("Checking node readiness"))
     } else {
         None
     }

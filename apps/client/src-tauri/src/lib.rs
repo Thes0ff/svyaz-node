@@ -36,6 +36,7 @@ pub mod autostart;
 mod ble;
 #[cfg(windows)]
 mod instance;
+mod language;
 #[cfg(desktop)]
 mod shell_log;
 mod ssh;
@@ -70,7 +71,7 @@ mod local_server {
     use serde_json::Value;
 
     fn unavailable() -> Result<Value, String> {
-        Err("Локальный сервер можно запустить только на компьютере".to_string())
+        Err(crate::language::text("Local hosting is available only on desktop").to_string())
     }
 
     #[tauri::command]
@@ -105,7 +106,7 @@ mod local_server {
 
     #[tauri::command]
     pub async fn local_server_pick_data_dir() -> Result<Option<String>, String> {
-        Err("Локальный сервер можно запустить только на компьютере".to_string())
+        Err(crate::language::text("Local hosting is available only on desktop").to_string())
     }
 }
 
@@ -473,8 +474,8 @@ fn notify_afk_summary(app: &tauri::AppHandle, summary: &afk::AfkSummary) {
     let text = format!("{} {}", summary.count, phrase);
     let body = if preview && summary.chats == 1 {
         match (&summary.chat_title, summary.direct) {
-            (Some(title), true) => format!("{text} от {title}"),
-            (Some(title), false) => format!("{text} в «{title}»"),
+            (Some(title), true) => crate::language::localized!("{text} from {title}", text, title),
+            (Some(title), false) => crate::language::localized!("{text} in “{title}”", text, title),
             _ => text,
         }
     } else {
@@ -486,7 +487,7 @@ fn notify_afk_summary(app: &tauri::AppHandle, summary: &afk::AfkSummary) {
     let mut builder = app
         .notification()
         .builder()
-        .title("Пока вас не было")
+        .title(crate::language::text("While you were away"))
         .body(&body);
     if let Some(chat_id) = &summary.chat_id {
         builder = builder.extra("chat_id", chat_id);
@@ -594,7 +595,7 @@ async fn lan_pair_cancel(state: tauri::State<'_, AppState>, id: String) -> Resul
 async fn lan_settings(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     let engine = state.engine.clone();
     blocking(move || {
-        let user=engine.current_user().ok_or("Войдите в аккаунт")?;
+        let user=engine.current_user().ok_or(crate::language::text("Sign in to your account"))?;
         let nodes=engine.db().lan_nodes().map_err(err)?;
         Ok(serde_json::json!({"nodes":nodes,"binding":format!("{}:{}",user.id,engine.identity_root_public_key())}))
     }).await
@@ -765,6 +766,37 @@ async fn set_setting(
     Ok(())
 }
 
+#[cfg(desktop)]
+struct TrayLabels(Vec<(tauri::menu::MenuItem<tauri::Wry>, &'static str)>);
+
+#[tauri::command]
+async fn set_ui_language(app: tauri::AppHandle, locale: String) -> Result<(), String> {
+    language::set(locale == "ru");
+    #[cfg(desktop)]
+    blocking(move || {
+        if let Some(labels) = app.try_state::<TrayLabels>() {
+            for (item, label) in &labels.0 {
+                let _ = item.set_text(language::text(label));
+            }
+        }
+        local_server::refresh_tray(&app);
+        let unread = app
+            .state::<DesktopUnread>()
+            .unread
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(tray) = app.tray_by_id("messeger-tray") {
+            let _ = tray.set_tooltip(Some(&unread_indicator::tray_tooltip(unread)));
+        }
+        let profile = app.state::<AppState>().engine.profile_info().profile;
+        update_window_title(app, unread, profile);
+        Ok(())
+    })
+    .await?;
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(())
+}
+
 /// Desktop window title shows the total unread counter: `(2) Связь — профиль alice`.
 #[tauri::command]
 fn update_window_title(app: tauri::AppHandle, unread: i64, profile: String) {
@@ -772,9 +804,9 @@ fn update_window_title(app: tauri::AppHandle, unread: i64, profile: String) {
     {
         if let Some(window) = app.get_webview_window("main") {
             let title = if unread > 0 {
-                format!("({unread}) Связь — профиль {profile}")
+                crate::language::localized!("({unread}) Svyaz — profile {profile}", unread, profile)
             } else {
-                format!("Связь — профиль {profile}")
+                crate::language::localized!("Svyaz — profile {profile}", profile)
             };
             let _ = window.set_title(&title);
         }
@@ -1476,9 +1508,9 @@ async fn fetch_node_document(
 ) -> Result<(u16, String), String> {
     messeger_client_core::node_url::node_base(&url).map_err(err)?;
     if !matches!(document.as_str(), "info" | "legal") {
-        return Err("Неизвестный документ узла".into());
+        return Err(crate::language::text("Unknown node document").into());
     }
-    let failed = |_| "Узел недоступен".to_string();
+    let failed = |_| crate::language::text("Node unavailable").to_string();
     let mut response = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_millis(timeout_ms.clamp(1, 15000)))
@@ -1494,14 +1526,14 @@ async fn fetch_node_document(
     if status.is_success() {
         while let Some(chunk) = response.chunk().await.map_err(failed)? {
             if bytes.len() + chunk.len() > 1024 * 1024 {
-                return Err("Слишком большой ответ узла".into());
+                return Err(crate::language::text("Node response too large").into());
             }
             bytes.extend_from_slice(&chunk);
         }
     }
     Ok((
         status.as_u16(),
-        String::from_utf8(bytes).map_err(|_| "Некорректный ответ узла")?,
+        String::from_utf8(bytes).map_err(|_| crate::language::text("Invalid node response"))?,
     ))
 }
 
@@ -1936,9 +1968,9 @@ async fn ratchet_action(
     let value = zeroize::Zeroizing::new(value.unwrap_or_default());
     blocking(move || tauri::async_runtime::block_on(async move {
         use serde_json::json;
-        let failed=||"Не удалось проверить ключи или цепочку переходов. Проверьте соединение и поддержку v3/fed3.".to_string();
+        let failed=||crate::language::text("Could not verify keys or transition chain. Check the connection and v3/fed3 support.").to_string();
         if action=="unlock" {
-            let v=engine.unlock_ratchet(&value).await.map_err(|_|"Проверьте локальный пароль и поддержку v3 на узле".to_string())?;
+            let v=engine.unlock_ratchet(&value).await.map_err(|_|crate::language::text("Check your local password and node support for v3").to_string())?;
             *slot.lock().unwrap_or_else(|e|e.into_inner())=Some(v);
             return Ok(json!({"status":"available"}));
         }
@@ -1948,13 +1980,13 @@ async fn ratchet_action(
         match action.as_str(){
             "preview"|"approve"=>return v.vote(&engine,&chat_id,(action=="approve").then_some(value.as_str())).await.map_err(|_|failed()),
             "send"=>{
-                if engine.connection_route()=="lan_fallback" || (engine.ble_enabled() && engine.connection_route()=="offline"){return Err("Офлайн-маршрут BLE/LAN недоступен для чатов с обновлённым шифрованием".into());}
+                if engine.connection_route()=="lan_fallback" || (engine.ble_enabled() && engine.connection_route()=="offline"){return Err(crate::language::text("BLE/LAN offline routing is unavailable for chats with upgraded encryption").into());}
                 v.send_body(&engine,&chat_id,&value).await.map_err(|_|failed())?;
             }
             "status"=>{},
             _=>return Err(failed()),
         }
-        v.view(&engine,&chat_id).map_err(|_|"Сессия устарела. Разблокируйте хранилище и проверьте ключи устройств.".to_string())
+        v.view(&engine,&chat_id).map_err(|_|crate::language::text("Session expired. Unlock storage and check device keys.").to_string())
     })).await
 }
 
@@ -1971,11 +2003,11 @@ async fn group_call_crypto(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-        .ok_or_else(|| "Защищённое хранилище E2EE заблокировано".to_string())?;
+        .ok_or_else(|| crate::language::text("Secure E2EE storage locked").to_string())?;
     blocking(move || {
         tauri::async_runtime::block_on(async move {
             use serde_json::json;
-            let failed = || "Не удалось проверить защищённый звонок".to_string();
+            let failed = || crate::language::text("Could not verify secure call").to_string();
             if action == "init" {
                 return vault.call_init(&engine, &chat_id).map_err(|_| failed());
             }
@@ -2402,15 +2434,15 @@ async fn download_app_update(
 #[tauri::command]
 async fn install_update(path: String) -> Result<(), String> {
     if cfg!(any(target_os = "windows", target_os = "linux")) {
-        return Err("Используйте подписанное обновление в настройках".into());
+        return Err(crate::language::text("Use the signed update in Settings").into());
     }
     blocking(move || {
         let trimmed = path.trim();
         if trimmed.is_empty() {
-            return Err("пустой путь к обновлению".into());
+            return Err(crate::language::text("empty update path").into());
         }
         if !std::path::Path::new(trimmed).exists() {
-            return Err("файл обновления не найден".into());
+            return Err(crate::language::text("update file not found").into());
         }
         #[cfg(target_os = "macos")]
         {
@@ -2454,13 +2486,13 @@ async fn install_desktop_update(
         static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _guard = INSTALL
             .try_lock()
-            .map_err(|_| "Обновление уже выполняется")?;
+            .map_err(|_| crate::language::text("Update already in progress"))?;
         install_desktop_update_inner(app, state.engine.clone(), feed_url, version, sha256).await
     }
     #[cfg(not(desktop))]
     {
         let _ = (app, state, feed_url, version, sha256);
-        Err("автоматическое обновление доступно только в настольном приложении".into())
+        Err(crate::language::text("automatic updates are available only on desktop").into())
     }
 }
 
@@ -2504,7 +2536,7 @@ async fn install_desktop_update_inner(
 
     #[cfg(target_os = "linux")]
     if app.env().appimage.is_none() {
-        return Err("Автообновление Linux доступно только для AppImage".into());
+        return Err(crate::language::text("Linux automatic updates require AppImage").into());
     }
     // Revalidate the signed, size-limited feed. Never trust a WebView-supplied digest
     // or let the plugin fetch a second, possibly different, manifest.
@@ -2514,13 +2546,13 @@ async fn install_desktop_update_inner(
     let asset = &manifest["platforms"][&target];
     let sha = asset["sha256"]
         .as_str()
-        .ok_or("Нет SHA-256 для этой платформы")?
+        .ok_or(crate::language::text("No SHA-256 for this platform"))?
         .to_ascii_lowercase();
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("Некорректный SHA-256 установщика".into());
+        return Err(crate::language::text("Invalid installer SHA-256").into());
     }
     if sha != expected_sha || manifest["version"] != expected_version {
-        return Err("Релиз изменился. Проверьте обновления ещё раз.".into());
+        return Err(crate::language::text("Release changed. Check for updates again.").into());
     }
     let builder = desktop_updater(&app, &target);
     #[cfg(windows)]
@@ -2534,10 +2566,12 @@ async fn install_desktop_update_inner(
     let update = updater
         .restore_update(manifest)
         .map_err(err)?
-        .ok_or("Новых версий не найдено")?;
+        .ok_or(crate::language::text("No new versions found"))?;
     let url = &update.download_url;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-        return Err("Нужен HTTPS-адрес установщика без учётных данных".into());
+        return Err(
+            crate::language::text("Enter an HTTPS installer URL without credentials").into(),
+        );
     }
 
     let version = update.version.clone();
@@ -2576,19 +2610,19 @@ async fn install_desktop_update_inner(
                 | UpdaterError::SignatureUtf8(_)
                 | UpdaterError::SignedVersionMismatch { .. }
                 | UpdaterError::MissingSignedVersion => {
-                    format!("Ошибка подписи Minisign: {e}")
+                    crate::language::localized!("Minisign signature error: {e}", e)
                 }
                 UpdaterError::ReleaseNotFound
                 | UpdaterError::TargetNotFound(_)
                 | UpdaterError::TargetsNotFound(_) => {
-                    "Сервер ещё не отдаёт обновление для этой версии. Скачайте установщик вручную."
+                    crate::language::text("The server does not yet offer an update for this version. Download the installer manually.")
                         .to_string()
                 }
                 UpdaterError::Reqwest(e) if e.is_timeout() => {
-                    "Истекло время ожидания загрузки".into()
+                    crate::language::text("Download timed out").into()
                 }
-                UpdaterError::Reqwest(e) => format!("Ошибка сети: {}", e.without_url()),
-                _ => format!("Ошибка загрузки: {e}"),
+                UpdaterError::Reqwest(e) => crate::language::localized!("Network error: {}", e.without_url()),
+                _ => crate::language::localized!("Download failed: {e}", e),
             }
         })?;
 
@@ -2598,7 +2632,10 @@ async fn install_desktop_update_inner(
             || engine.active_call().is_some()
             || engine.audio_mic_test_running()
         {
-            return Err("Завершите звонок или проверку микрофона и повторите установку".into());
+            return Err(crate::language::text(
+                "End the call or microphone test and retry installation",
+            )
+            .into());
         }
         let _ = app.emit(
             "desktop-update-progress",
@@ -2612,7 +2649,7 @@ async fn install_desktop_update_inner(
                 local_server::spawn_autostart(app.clone());
                 engine.start_ws();
             }
-            return Err(format!("Ошибка установки: {e}"));
+            return Err(crate::language::localized!("Installation failed: {e}", e));
         }
 
         // Windows exits inside `install()` after launching the NSIS installer in
@@ -2636,7 +2673,7 @@ async fn install_desktop_update_inner(
 fn verify_installer_sha(bytes: &[u8], expected: &str) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     if hex::encode(Sha256::digest(bytes)) != expected {
-        return Err("SHA-256 установщика не совпадает с манифестом".into());
+        return Err(crate::language::text("Installer SHA-256 does not match the manifest").into());
     }
     Ok(())
 }
@@ -2786,7 +2823,7 @@ async fn notify(app: tauri::AppHandle, title: String, body: String) -> Result<()
 async fn open_external(url: String) -> Result<(), String> {
     let url = url.trim();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("разрешены только http(s)-ссылки".into());
+        return Err(crate::language::text("only HTTP(S) links allowed").into());
     }
     #[cfg(target_os = "android")]
     android_files::open_url(url)?;
@@ -2990,7 +3027,7 @@ async fn open_downloaded_file(
 ) -> Result<(), String> {
     let engine = state.engine.clone();
     let file = blocking(move || engine.downloaded_file(&message_id).map_err(err)).await?;
-    let file = file.ok_or_else(|| "файл ещё не скачан".to_string())?;
+    let file = file.ok_or_else(|| crate::language::text("file not downloaded yet").to_string())?;
     open_saved_path(Path::new(&file.path), &file.mime)
 }
 
@@ -3003,7 +3040,7 @@ async fn reveal_downloaded_file(
 ) -> Result<(), String> {
     let engine = state.engine.clone();
     let file = blocking(move || engine.downloaded_file(&message_id).map_err(err)).await?;
-    let file = file.ok_or_else(|| "файл ещё не скачан".to_string())?;
+    let file = file.ok_or_else(|| crate::language::text("file not downloaded yet").to_string())?;
     reveal_saved_path(Path::new(&file.path))
 }
 
@@ -3015,7 +3052,7 @@ async fn share_downloaded_file(
 ) -> Result<(), String> {
     let engine = state.engine.clone();
     let file = blocking(move || engine.downloaded_file(&message_id).map_err(err)).await?;
-    let file = file.ok_or_else(|| "файл ещё не скачан".to_string())?;
+    let file = file.ok_or_else(|| crate::language::text("file not downloaded yet").to_string())?;
     #[cfg(target_os = "android")]
     {
         android_files::share_file(Path::new(&file.path), &file.mime)
@@ -3034,7 +3071,7 @@ fn file_download_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     {
         let _ = app;
         messeger_client_core::default_download_dir()
-            .ok_or_else(|| "не удалось определить папку загрузок".to_string())
+            .ok_or_else(|| crate::language::text("could not locate downloads folder").to_string())
     }
     #[cfg(mobile)]
     {
@@ -3044,13 +3081,13 @@ fn file_download_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         app.path()
             .app_data_dir()
             .map(|dir| dir.join("downloads"))
-            .map_err(|e| format!("папка загрузок: {e}"))
+            .map_err(|e| crate::language::localized!("downloads folder: {e}", e))
     }
 }
 
 fn open_saved_path(path: &Path, mime: &str) -> Result<(), String> {
     if !path.exists() {
-        return Err("файл не найден на устройстве".into());
+        return Err(crate::language::text("file not found on device").into());
     }
     #[cfg(target_os = "android")]
     {
@@ -3066,7 +3103,7 @@ fn open_saved_path(path: &Path, mime: &str) -> Result<(), String> {
             .arg(path)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("не удалось открыть файл: {e}"))
+            .map_err(|e| crate::language::localized!("could not open file: {e}", e))
     }
     #[cfg(target_os = "macos")]
     {
@@ -3075,7 +3112,7 @@ fn open_saved_path(path: &Path, mime: &str) -> Result<(), String> {
             .arg(path)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("не удалось открыть файл: {e}"));
+            .map_err(|e| crate::language::localized!("could not open file: {e}", e));
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
@@ -3084,18 +3121,18 @@ fn open_saved_path(path: &Path, mime: &str) -> Result<(), String> {
             .arg(path)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("не удалось открыть файл: {e}"));
+            .map_err(|e| crate::language::localized!("could not open file: {e}", e));
     }
     #[cfg(target_os = "ios")]
     {
         let _ = (path, mime);
-        Err("открытие файлов на этом устройстве недоступно".into())
+        Err(crate::language::text("opening files is unavailable on this device").into())
     }
 }
 
 fn reveal_saved_path(path: &Path) -> Result<(), String> {
     if !path.exists() {
-        return Err("файл не найден на устройстве".into());
+        return Err(crate::language::text("file not found on device").into());
     }
     #[cfg(target_os = "windows")]
     {
@@ -3105,7 +3142,7 @@ fn reveal_saved_path(path: &Path) -> Result<(), String> {
             .arg(arg)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("не удалось открыть папку: {e}"))
+            .map_err(|e| crate::language::localized!("could not open folder: {e}", e))
     }
     #[cfg(target_os = "macos")]
     {
@@ -3114,7 +3151,7 @@ fn reveal_saved_path(path: &Path) -> Result<(), String> {
             .arg(path)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("не удалось открыть папку: {e}"));
+            .map_err(|e| crate::language::localized!("could not open folder: {e}", e));
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
@@ -3123,7 +3160,7 @@ fn reveal_saved_path(path: &Path) -> Result<(), String> {
             .arg(parent)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("не удалось открыть папку: {e}"));
+            .map_err(|e| crate::language::localized!("could not open folder: {e}", e));
     }
     #[cfg(target_os = "android")]
     {
@@ -3135,7 +3172,7 @@ fn reveal_saved_path(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "ios")]
     {
         let _ = path;
-        Err("показать файл в папке на этом устройстве нельзя".into())
+        Err(crate::language::text("this device cannot show a file in its folder").into())
     }
 }
 
@@ -3238,8 +3275,8 @@ async fn set_member_role(
     user_id: String,
     role: String,
 ) -> Result<Vec<ChatMemberKey>, String> {
-    let role =
-        ChatMemberRole::from_str_opt(&role).ok_or_else(|| format!("неизвестная роль: {role}"))?;
+    let role = ChatMemberRole::from_str_opt(&role)
+        .ok_or_else(|| crate::language::localized!("unknown role: {role}", role))?;
     let engine = state.engine.clone();
     engine
         .set_member_role(&chat_id, &user_id, role)
@@ -3269,9 +3306,10 @@ async fn export_cached_media(
     let engine = state.engine.clone();
     blocking(move || {
         let Some((bytes, row)) = engine.cached_media_bytes(&message_id).map_err(err)? else {
-            return Err("файл отсутствует в локальном кэше".into());
+            return Err(crate::language::text("file missing from local cache").into());
         };
-        std::fs::create_dir_all(&base).map_err(|e| format!("создать папку: {e}"))?;
+        std::fs::create_dir_all(&base)
+            .map_err(|e| crate::language::localized!("create folder: {e}", e))?;
         let name = if suggested_name.trim().is_empty() {
             let ext = messeger_client_core::ext_for_mime(&row.mime);
             format!("svyaz-{}.{}", short_id(&message_id), ext)
@@ -3298,7 +3336,8 @@ async fn export_cached_media(
                 }
             }
         }
-        std::fs::write(&target, &bytes).map_err(|e| format!("запись файла: {e}"))?;
+        std::fs::write(&target, &bytes)
+            .map_err(|e| crate::language::localized!("write file: {e}", e))?;
         Ok(target.to_string_lossy().to_string())
     })
     .await
@@ -3349,7 +3388,7 @@ fn export_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
             return Ok(dir.join("exports"));
         }
     }
-    Err("не удалось определить папку загрузок".into())
+    Err(crate::language::text("could not locate downloads folder").into())
 }
 
 // -- calls ------------------------------------------------------------------
@@ -3472,7 +3511,7 @@ async fn group_call_join(
                 .group_call_secure_join(&chat_id, &challenge)
                 .map_err(err)
         } else if engine.protected_chat(&chat_id) {
-            Err("Защищённый звонок требует сквозного шифрования кадров".into())
+            Err(crate::language::text("Secure calls require end-to-end frame encryption").into())
         } else {
             engine.group_call_join(&chat_id).map_err(err)
         }
@@ -3729,7 +3768,12 @@ async fn native_call_start(
         "peer_offerer" => CallMode::PeerOfferer,
         "peer_answerer" => CallMode::PeerAnswerer,
         "sfu" => CallMode::SfuParticipant,
-        other => return Err(format!("неизвестный режим звонка: {other}")),
+        other => {
+            return Err(crate::language::localized!(
+                "unknown call mode: {other}",
+                other
+            ))
+        }
     };
     let ice_servers: Vec<NativeIceServerConfig> = ice_servers
         .into_iter()
@@ -3775,7 +3819,12 @@ async fn native_call_apply_sdp(
     let kind = match kind.as_str() {
         "offer" => SdpKind::Offer,
         "answer" => SdpKind::Answer,
-        other => return Err(format!("неизвестный тип SDP: {other}")),
+        other => {
+            return Err(crate::language::localized!(
+                "unknown SDP type: {other}",
+                other
+            ))
+        }
     };
     let engine = state.engine.clone();
     blocking(move || engine.native_call_apply_sdp(kind, sdp).map_err(err)).await
@@ -4031,13 +4080,13 @@ fn message_preview(message: &MessageView) -> String {
         return body.chars().take(140).collect();
     }
     match message.media_kind.as_deref() {
-        Some("photo") => "📷 Фото".to_string(),
-        Some("video") => "🎥 Видео".to_string(),
-        Some("video_note") => "⭕ Видеосообщение".to_string(),
-        Some("voice") => "🎤 Голосовое сообщение".to_string(),
-        Some("audio") => "🎵 Аудио".to_string(),
-        Some("file") => "📎 Файл".to_string(),
-        _ => "Новое сообщение".to_string(),
+        Some("photo") => crate::language::text("📷 Photo").to_string(),
+        Some("video") => crate::language::text("🎥 Video").to_string(),
+        Some("video_note") => crate::language::text("⭕ Video message").to_string(),
+        Some("voice") => crate::language::text("🎤 Voice message").to_string(),
+        Some("audio") => crate::language::text("🎵 Audio").to_string(),
+        Some("file") => crate::language::text("📎 File").to_string(),
+        _ => crate::language::text("New message").to_string(),
     }
 }
 
@@ -4066,7 +4115,10 @@ fn notify_without_window(app: &tauri::AppHandle, engine: &Engine, message: &Mess
     let (title, body) = if notify_preview_enabled(engine) {
         (chat.title, message_preview(message))
     } else {
-        ("Связь".to_string(), "Новое сообщение".to_string())
+        (
+            crate::language::text("Svyaz").to_string(),
+            crate::language::text("New message").to_string(),
+        )
     };
     // The chat id travels inside the notification payload: Windows gives the
     // click handler the notification data back, so a late click still opens
@@ -4146,7 +4198,10 @@ fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWin
     let mut builder = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
         // Let the chat receive DOM File objects and CSS coordinates, also after tray wake.
         .disable_drag_drop_handler()
-        .title(format!("Связь — профиль {profile}"))
+        .title(crate::language::localized!(
+            "Svyaz — profile {profile}",
+            profile
+        ))
         .min_inner_size(940.0, 620.0)
         .resizable(true)
         // Custom minimal header (Telegram-style): the WebView paints the whole
@@ -4779,7 +4834,7 @@ fn setup_toast_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         "toast",
         tauri::WebviewUrl::App("index.html?window=toast".into()),
     )
-    .title("Связь")
+    .title(crate::language::text("Svyaz"))
     .inner_size(TOAST_WIDTH, 120.0)
     .resizable(false)
     .decorations(false)
@@ -4817,12 +4872,18 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let open = MenuItem::with_id(app, "tray_open", "Открыть Связь", true, None::<&str>)?;
+    let open = MenuItem::with_id(
+        app,
+        "tray_open",
+        crate::language::text("Open Svyaz"),
+        true,
+        None::<&str>,
+    )?;
     // Disabled row: a status line, not a command. `local_server` updates it.
     let node = MenuItem::with_id(
         app,
         "tray_node_status",
-        "Мой сервер: —",
+        crate::language::text("My server: —"),
         false,
         None::<&str>,
     )?;
@@ -4830,28 +4891,47 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let node_start = MenuItem::with_id(
         app,
         "tray_node_start",
-        "Запустить мой сервер",
+        crate::language::text("Start my server"),
         true,
         None::<&str>,
     )?;
     let node_restart = MenuItem::with_id(
         app,
         "tray_node_restart",
-        "Перезапустить мой сервер",
+        crate::language::text("Restart my server"),
         true,
         None::<&str>,
     )?;
-    let collapse = MenuItem::with_id(app, "tray_collapse", "Свернуть в трей", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "tray_quit", "Выйти", true, None::<&str>)?;
+    let collapse = MenuItem::with_id(
+        app,
+        "tray_collapse",
+        crate::language::text("Minimize to tray"),
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(
+        app,
+        "tray_quit",
+        crate::language::text("Quit"),
+        true,
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(
         app,
         &[&open, &node, &node_start, &node_restart, &collapse, &quit],
     )?;
+    app.manage(TrayLabels(vec![
+        (open, "Open Svyaz"),
+        (node_start, "Start my server"),
+        (node_restart, "Restart my server"),
+        (collapse, "Minimize to tray"),
+        (quit, "Quit"),
+    ]));
 
     let mut builder = TrayIconBuilder::with_id("messeger-tray")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("Связь")
+        .tooltip(crate::language::text("Svyaz"))
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray_open" => show_main_window(app),
             "tray_node_start" => local_server::spawn_tray_start(app.clone()),
@@ -5035,6 +5115,7 @@ async fn unregister_push_token(state: tauri::State<'_, AppState>) -> Result<(), 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    language::set(std::env::var("LANG").is_ok_and(|s| s.starts_with("ru")));
     // WebView2 hides local ICE host candidates behind mDNS names by default. On a
     // LAN / Android-emulator mesh that mDNS lookup does not resolve, so P2P never
     // connects. Expose real host candidates instead; the relay still never sees
@@ -5613,6 +5694,7 @@ pub fn run() {
             get_setting,
             set_setting,
             update_window_title,
+            set_ui_language,
             start_call,
             accept_call,
             decline_call,

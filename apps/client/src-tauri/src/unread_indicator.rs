@@ -94,25 +94,20 @@ pub fn badge_key(unread: i64) -> u32 {
 /// `5 сообщений`). The adjective is always `непрочитанн-` in the genitive form
 /// required by the noun.
 pub fn unread_message_phrase(count: i64) -> &'static str {
-    let count = count.max(0);
-    let last = count % 10;
-    let last_two = count % 100;
-    if last == 1 && last_two != 11 {
-        "непрочитанное сообщение"
-    } else if (2..=4).contains(&last) && !(12..=14).contains(&last_two) {
-        "непрочитанных сообщения"
-    } else {
-        "непрочитанных сообщений"
-    }
+    crate::language::unread(count.max(0))
 }
 
 /// Notification-area tooltip for the current total.
 pub fn tray_tooltip(unread: i64) -> String {
     let unread = unread.max(0);
     if unread == 0 {
-        "Связь".to_string()
+        crate::language::text("Svyaz").to_string()
     } else {
-        format!("Связь — {unread} {}", unread_message_phrase(unread))
+        format!(
+            "{} — {unread} {}",
+            crate::language::text("Svyaz"),
+            unread_message_phrase(unread)
+        )
     }
 }
 

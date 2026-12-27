@@ -17,9 +17,9 @@ const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
 
 /// Hand an HTTP(S) link to Android without navigating the app WebView.
 pub fn open_url(url: &str) -> Result<(), String> {
-    let url = tauri::Url::parse(url).map_err(|_| "Некорректная ссылка")?;
+    let url = tauri::Url::parse(url).map_err(|_| crate::language::text("Invalid link"))?;
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
-        return Err("Разрешены только HTTP(S)-ссылки".into());
+        return Err(crate::language::text("Only HTTP(S) links are allowed").into());
     }
     let context = ndk_context::android_context();
     // SAFETY: wry registers the VM and activity before Tauri dispatches commands.
@@ -58,7 +58,7 @@ pub fn open_url(url: &str) -> Result<(), String> {
     })
     .map_err(|_| {
         let _ = env.exception_clear();
-        "Не удалось открыть ссылку. Проверьте, установлен ли браузер.".to_owned()
+        crate::language::text("Could not open link. Check that a browser is installed.").to_owned()
     })
 }
 
@@ -197,7 +197,7 @@ fn run(env: &mut JNIEnv<'_>, path: &Path, mime: &str, launch: Launch) -> Result<
         Launch::View => intent,
         Launch::Share => {
             let title = env
-                .new_string("Открыть с помощью")
+                .new_string(crate::language::text("Open with"))
                 .map_err(|e| format!("JNI chooser title: {e}"))?;
             env.call_static_method(
                 "android/content/Intent",

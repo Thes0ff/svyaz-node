@@ -220,12 +220,10 @@ fn send_copy_data(hwnd: HWND, cds: &COPYDATASTRUCT) -> bool {
 /// Native error for a wedged first instance. No WebView2 is created, so the
 /// profile stays intact for the next, clean start.
 pub fn report_unresponsive(profile: &str) {
-    let text = format!(
-        "Профиль «{profile}» уже запущен, но окно не отвечает.\n\n\
-         Закройте зависший процесс svyaz-node.exe в Диспетчере задач и запустите Связь снова."
+    let text = crate::language::localized!("Profile “{profile}” is already running but the window is not responding.\n\nEnd the unresponsive svyaz-node.exe process in Task Manager and restart Svyaz.", profile
     );
     let text = wide(&text);
-    let caption = wide("Связь уже запущена");
+    let caption = wide(crate::language::text("Svyaz is already running"));
     unsafe {
         MessageBoxW(
             ptr::null_mut(),

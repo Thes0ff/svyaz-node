@@ -10,10 +10,10 @@ use tauri::{Emitter, State, WebviewWindow};
 use tokio::{sync::oneshot, time::timeout};
 use zeroize::Zeroizing;
 
-const NETWORK: &str = "Не удалось подключиться по SSH. Проверьте адрес, порт и фаервол VPS.";
-const TIMEOUT: &str = "Время ожидания истекло. Проверьте сеть и состояние VPS.";
-const INTERRUPTED: &str = "Соединение прервано. Проверьте состояние установки на VPS.";
-const INVALID: &str = "Проверьте хост, порт (1–65535), имя пользователя и домен или IPv4 узла.";
+const NETWORK: &str = "SSH connection failed. Check the VPS address, port and firewall.";
+const TIMEOUT: &str = "Timed out. Check your network and VPS status.";
+const INTERRUPTED: &str = "Connection interrupted. Check installation status on the VPS.";
+const INVALID: &str = "Check the host, port (1–65535), username and node domain or IPv4 address.";
 const INSTALL: &str = include_str!("../../../../../install.sh");
 const STDERR_LIMIT: usize = 4096;
 const DETAIL_LIMIT: usize = 1200;
@@ -50,12 +50,12 @@ fn mask_secrets(text: &str) -> String {
         };
         masked.push_str(&rest[..index]);
         if is_setup {
-            masked.push_str("[setup-ссылка скрыта]");
+            masked.push_str(crate::language::text("[setup link hidden]"));
             let after = &rest[index..];
             let end = after.find(char::is_whitespace).unwrap_or(after.len());
             rest = &after[end..];
         } else {
-            masked.push_str("token=[скрыт]");
+            masked.push_str(crate::language::text("token=[hidden]"));
             let after = &rest[index + TOKEN.len()..];
             let end = after
                 .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
@@ -95,41 +95,60 @@ fn connect_error(error: &russh::Error) -> String {
     let reason = match error {
         E::IO(err) => match err.kind() {
             ErrorKind::ConnectionRefused => {
-                "порт закрыт или SSH-служба не запущена (connection refused)".to_string()
+                crate::language::text("port closed or SSH service stopped (connection refused)")
+                    .to_string()
             }
-            ErrorKind::TimedOut => "истекло время ожидания TCP-соединения".to_string(),
-            ErrorKind::PermissionDenied => "соединение запрещено (permission denied)".to_string(),
-            ErrorKind::NetworkUnreachable => "сеть недоступна (network unreachable)".to_string(),
-            ErrorKind::HostUnreachable => "хост недоступен (host unreachable)".to_string(),
-            ErrorKind::AddrNotAvailable => "адрес недоступен (address not available)".to_string(),
-            _ => format!("сетевая ошибка: {err}"),
+            ErrorKind::TimedOut => crate::language::text("TCP connection timed out").to_string(),
+            ErrorKind::PermissionDenied => crate::language::text("permission denied").to_string(),
+            ErrorKind::NetworkUnreachable => {
+                crate::language::text("network unreachable").to_string()
+            }
+            ErrorKind::HostUnreachable => crate::language::text("host unreachable").to_string(),
+            ErrorKind::AddrNotAvailable => {
+                crate::language::text("address not available").to_string()
+            }
+            _ => crate::language::localized!("network error: {err}", err),
         },
-        E::NoCommonAlgo { kind, .. } => format!("нет общего SSH-алгоритма ({kind:?})"),
-        E::UnknownKey => "сервер прислал неизвестный ключ".to_string(),
-        E::WrongServerSig => "неверная подпись ключа сервера".to_string(),
-        E::ConnectionTimeout => "таймаут SSH-соединения".to_string(),
-        E::HUP | E::Disconnect => "сервер закрыл SSH-соединение".to_string(),
-        E::Keys(_) => "ошибка ключа или подписи SSH".to_string(),
-        E::InvalidConfig(_) => "некорректная конфигурация SSH-клиента".to_string(),
-        _ => format!("ошибка SSH: {error}"),
+        E::NoCommonAlgo { kind, .. } => {
+            crate::language::localized!("no common SSH algorithm ({kind:?})", kind)
+        }
+        E::UnknownKey => crate::language::text("server sent an unknown key").to_string(),
+        E::WrongServerSig => crate::language::text("invalid server key signature").to_string(),
+        E::ConnectionTimeout => crate::language::text("SSH connection timed out").to_string(),
+        E::HUP | E::Disconnect => crate::language::text("server closed SSH connection").to_string(),
+        E::Keys(_) => crate::language::text("SSH key or signature error").to_string(),
+        E::InvalidConfig(_) => {
+            crate::language::text("invalid SSH client configuration").to_string()
+        }
+        _ => crate::language::localized!("SSH error: {error}", error),
     };
-    format!("{NETWORK} Причина: {}.", sanitize_detail(reason.as_bytes()))
+    crate::language::localized!(
+        "{NETWORK} Reason: {}.",
+        crate::language::text(NETWORK),
+        sanitize_detail(reason.as_bytes())
+    )
 }
 
 fn install_error(status: Option<u32>, signal: Option<&str>, stderr: &str) -> String {
     let mut message = String::from(
-        "Установка не завершена. Проверьте релиз на GitHub, DNS, порты 80/443 и выпуск HTTPS-сертификата.",
+        crate::language::text("Installation incomplete. Check the GitHub release, DNS, ports 80/443 and HTTPS certificate issuance."),
     );
     match status {
-        Some(code) => message.push_str(&format!(" Код выхода: {code}.")),
-        None => message.push_str(" Код выхода не получен."),
+        Some(code) => message.push_str(&crate::language::localized!(" Exit code: {code}.", code)),
+        None => message.push_str(crate::language::text(" No exit code received.")),
     }
     if let Some(signal) = signal.filter(|value| !value.is_empty()) {
-        message.push_str(&format!(" Сигнал: {}.", sanitize_detail(signal.as_bytes())));
+        message.push_str(&crate::language::localized!(
+            " Signal: {}.",
+            sanitize_detail(signal.as_bytes())
+        ));
     }
     let stderr = sanitize_detail(stderr.as_bytes());
     if !stderr.is_empty() {
-        message.push_str(&format!(" Ошибка установщика:\n{stderr}"));
+        message.push_str(&crate::language::localized!(
+            " Installer error:\n{stderr}",
+            stderr
+        ));
     }
     message
 }
@@ -148,10 +167,10 @@ pub struct Target {
 impl Target {
     fn validate(&self) -> Result<String, String> {
         if !protocol::valid_host(&self.host, self.port, &self.user) {
-            return Err(INVALID.into());
+            return Err(crate::language::text(INVALID).into());
         }
-        let mut args =
-            protocol::arguments(&self.mode, &self.address).ok_or_else(|| INVALID.to_string())?;
+        let mut args = protocol::arguments(&self.mode, &self.address)
+            .ok_or_else(|| crate::language::text(INVALID).to_string())?;
         let relay = self.external_turn.trim();
         if !relay.is_empty() {
             if relay.len() > 320
@@ -160,7 +179,10 @@ impl Target {
                     .all(|b| b.is_ascii_alphanumeric() || b".:-?=".contains(&b))
                 || !(relay.starts_with("turn:") || relay.starts_with("turns:"))
             {
-                return Err("Проверьте адрес TURN. Пароли в URL запрещены.".into());
+                return Err(crate::language::text(
+                    "Check TURN address. Passwords in URLs are prohibited.",
+                )
+                .into());
             }
             args.push_str(&format!(" --external-turn \"{relay}\""));
         }
@@ -196,7 +218,10 @@ pub struct Jobs(Mutex<Option<(String, oneshot::Sender<()>)>>);
 
 #[tauri::command]
 pub async fn ssh_cancel(jobs: State<'_, Jobs>, id: String) -> Result<(), String> {
-    let mut slot = jobs.0.lock().map_err(|_| INTERRUPTED)?;
+    let mut slot = jobs
+        .0
+        .lock()
+        .map_err(|_| crate::language::text(INTERRUPTED))?;
     if slot.as_ref().is_some_and(|(active, _)| active == &id) {
         if let Some((_, sender)) = slot.take() {
             let _ = sender.send(());
@@ -212,19 +237,25 @@ async fn run(
 ) -> Result<String, String> {
     let (tx, rx) = oneshot::channel();
     {
-        let mut slot = jobs.0.lock().map_err(|_| INTERRUPTED)?;
+        let mut slot = jobs
+            .0
+            .lock()
+            .map_err(|_| crate::language::text(INTERRUPTED))?;
         if slot.is_some() {
-            return Err("Установка уже выполняется".into());
+            return Err(crate::language::text("Installation already in progress").into());
         }
         *slot = Some((id.clone(), tx));
     }
     let result = super::blocking(move || tauri::async_runtime::block_on(async {
         tokio::select! {
-            _ = rx => Err("Операция отменена. Уже выполненные изменения на VPS сохраняются.".into()),
-            result = timeout(Duration::from_secs(900), work) => result.map_err(|_| TIMEOUT)?,
+            _ = rx => Err(crate::language::text("Canceled. Changes already made on the VPS remain in effect.").into()),
+            result = timeout(Duration::from_secs(900), work) => result.map_err(|_| crate::language::text(TIMEOUT))?,
         }
     })).await;
-    let mut slot = jobs.0.lock().map_err(|_| INTERRUPTED)?;
+    let mut slot = jobs
+        .0
+        .lock()
+        .map_err(|_| crate::language::text(INTERRUPTED))?;
     if slot.as_ref().is_some_and(|(active, _)| active == &id) {
         *slot = None;
     }
@@ -241,7 +272,7 @@ async fn connect(target: &Target, key: HostKey) -> Result<client::Handle<HostKey
         client::connect(Arc::new(config), (target.host.as_str(), target.port), key),
     )
     .await
-    .map_err(|_| TIMEOUT)?
+    .map_err(|_| crate::language::text(TIMEOUT))?
     .map_err(|error| connect_error(&error))
 }
 
@@ -262,10 +293,11 @@ pub async fn ssh_probe(
             },
         )
         .await;
-        observed
-            .get()
-            .cloned()
-            .ok_or_else(|| result.err().unwrap_or_else(|| NETWORK.into()))
+        observed.get().cloned().ok_or_else(|| {
+            result
+                .err()
+                .unwrap_or_else(|| crate::language::text(NETWORK).into())
+        })
     })
     .await
 }
@@ -292,10 +324,10 @@ pub async fn ssh_install(
     let setup_token = Zeroizing::new(credentials.setup_token);
     let args = target.validate()?;
     if secret.is_empty() || secret.len() > 65536 {
-        return Err("Введите пароль или ключ до 64 КиБ".into());
+        return Err(crate::language::text("Enter a password or key up to 64 KiB").into());
     }
     if setup_token.len() != 64 || !setup_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(INVALID.into());
+        return Err(crate::language::text(INVALID).into());
     }
     let report = {
         let id = id.clone();
@@ -311,23 +343,28 @@ pub async fn ssh_install(
         };
         let mut session = connect(&target, key).await.map_err(|e| {
             if observed.get().is_some_and(|v| v != &fingerprint) {
-                "Ключ SSH изменился! Проверьте VPS и получите отпечаток заново.".into()
+                crate::language::text(
+                    "SSH key changed! Check the VPS and retrieve the fingerprint again.",
+                )
+                .into()
             } else {
                 e
             }
         })?;
-        report("Вход по SSH");
+        report(crate::language::text("Signing in via SSH"));
         timeout(
             Duration::from_secs(30),
             authenticate(&mut session, &target.user, private_key, secret),
         )
         .await
-        .map_err(|_| TIMEOUT)??;
-        report("Проверка ОС, прав, curl, места и доступа к GitHub");
+        .map_err(|_| crate::language::text(TIMEOUT))??;
+        report(crate::language::text(
+            "Checking OS, privileges, curl, disk space and GitHub access",
+        ));
         let sudo = timeout(Duration::from_secs(35), preflight(&session))
             .await
-            .map_err(|_| TIMEOUT)??;
-        report("Запуск install.sh");
+            .map_err(|_| crate::language::text(TIMEOUT))??;
+        report(crate::language::text("Running install.sh"));
         install(
             &session,
             sudo,
@@ -346,23 +383,28 @@ async fn preflight(session: &client::Handle<HostKey>) -> Result<&'static str, St
     let mut check = session
         .channel_open_session()
         .await
-        .map_err(|_| INTERRUPTED)?;
-    check.exec(true, PREFLIGHT).await.map_err(|_| INTERRUPTED)?;
+        .map_err(|_| crate::language::text(INTERRUPTED))?;
+    check
+        .exec(true, PREFLIGHT)
+        .await
+        .map_err(|_| crate::language::text(INTERRUPTED))?;
     while let Some(msg) = check.wait().await {
         if let ChannelMsg::ExitStatus { exit_status } = msg {
             return match exit_status {
                 0 => Ok(""),
                 10 => Ok("sudo -n "),
-                11 => Err("Нужен Ubuntu или Debian с systemd".into()),
-                12 => Err("Нужен root или sudo без запроса пароля".into()),
-                13 => Err("На VPS нет curl. Установите пакет curl.".into()),
-                14 => Err("Нужно не менее 1 ГБ свободного места в /var".into()),
-                15 => Err("VPS не может подключиться к github.com".into()),
-                _ => Err(INTERRUPTED.into()),
+                11 => Err(crate::language::text("Ubuntu or Debian with systemd required").into()),
+                12 => Err(crate::language::text("Root or passwordless sudo required").into()),
+                13 => Err(crate::language::text("Install curl on the VPS.").into()),
+                14 => Err(
+                    crate::language::text("At least 1 GB of free space required in /var").into(),
+                ),
+                15 => Err(crate::language::text("VPS cannot reach github.com").into()),
+                _ => Err(crate::language::text(INTERRUPTED).into()),
             };
         }
     }
-    Err(INTERRUPTED.into())
+    Err(crate::language::text(INTERRUPTED).into())
 }
 
 async fn install(
@@ -377,7 +419,12 @@ async fn install(
     let mut channel = session
         .channel_open_session()
         .await
-        .map_err(|_| INTERRUPTED)?;
+        .map_err(|_| crate::language::text(INTERRUPTED))?;
+    let lang = if crate::language::russian() {
+        "ru"
+    } else {
+        "en"
+    };
     let script = INSTALL.replace("\r\n", "\n");
     // Keep stdin open as a cancellation signal. On EOF terminate the whole
     // installer process group, including an active curl/apt subprocess.
@@ -385,7 +432,7 @@ async fn install(
         r#"{sudo}bash -c '
 LC_ALL=C IFS= read -r -N {} script || exit 1
 IFS= read -r setup_token || exit 1
-SVYAZ_SSH_INSTALL=1 setsid timeout 900 bash /dev/fd/3 {args} --setup-stdin --auto-update 3<<<"$script" <<<"$setup_token" &
+SVYAZ_LANG={lang} SVYAZ_SSH_INSTALL=1 setsid timeout 900 bash /dev/fd/3 {args} --setup-stdin --auto-update 3<<<"$script" <<<"$setup_token" &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
   read -r -t 1 || {{ [ $? -gt 128 ] && continue; kill -TERM -- "-$pid"; break; }}
@@ -393,15 +440,18 @@ done
 wait "$pid"'"#,
         script.len()
     );
-    channel.exec(true, command).await.map_err(|_| INTERRUPTED)?;
+    channel
+        .exec(true, command)
+        .await
+        .map_err(|_| crate::language::text(INTERRUPTED))?;
     channel
         .data(script.as_bytes())
         .await
-        .map_err(|_| INTERRUPTED)?;
+        .map_err(|_| crate::language::text(INTERRUPTED))?;
     channel
         .data(format!("{setup_token}\n").as_bytes())
         .await
-        .map_err(|_| INTERRUPTED)?;
+        .map_err(|_| crate::language::text(INTERRUPTED))?;
     let mut output = protocol::Output::new(address, mode, setup_token);
     let mut stderr = Vec::new();
     let mut status = None;
@@ -429,21 +479,21 @@ wait "$pid"'"#,
             _ => (),
         }
     }
-    let stderr = sanitize_detail(&stderr).replace(setup_token, "[скрыт]");
+    let stderr = sanitize_detail(&stderr).replace(setup_token, crate::language::text("[hidden]"));
     if status != Some(0) || signal.is_some() {
         for (marker, hint) in [
             (
-                "TCP 443 занят",
-                "Порт 443 занят. Выберите proxy-only на VPS и подключите существующий прокси.",
+                crate::language::text("TCP 443"),
+                crate::language::text("Port 443 is in use. Choose proxy-only on the VPS and connect the existing proxy."),
             ),
             (
                 "UDP 357",
-                "Освободите UDP 3578/3579 на VPS и разрешите их в сетевом экране хостера.",
+                crate::language::text("Free UDP ports 3578/3579 on the VPS and allow them in the hosting provider’s firewall."),
             ),
-            ("Мало места", "Освободите место в /var на VPS."),
+            (crate::language::text("Not enough disk space"), crate::language::text("Free space in /var on the VPS.")),
             (
-                "Недоступен подписанный релиз",
-                "Проверьте доступ VPS к GitHub Releases и наличие подписанного релиза.",
+                crate::language::text("signed GitHub release is unavailable"),
+                crate::language::text("Check access to GitHub Releases from the VPS and verify a signed release exists."),
             ),
         ] {
             if stderr.contains(marker) {
@@ -452,7 +502,7 @@ wait "$pid"'"#,
         }
         return Err(install_error(status, signal.as_deref(), &stderr));
     }
-    output.link.ok_or_else(|| "Нет ссылки для этого адреса. Проверьте узел и выполните svyaz-server --print-setup на VPS.".into())
+    output.link.ok_or_else(|| crate::language::text("No link for this address. Check the node and run svyaz-server --print-setup on the VPS.").into())
 }
 
 const PREFLIGHT: &str = r#"
@@ -474,11 +524,11 @@ async fn authenticate(
 ) -> Result<(), String> {
     let auth = if private_key {
         let key = keys::decode_secret_key(&secret, None)
-            .map_err(|_| "Нужен корректный приватный ключ без парольной фразы")?;
+            .map_err(|_| crate::language::text("Enter a valid private key without a passphrase"))?;
         let hash = session
             .best_supported_rsa_hash()
             .await
-            .map_err(|_| INTERRUPTED)?
+            .map_err(|_| crate::language::text(INTERRUPTED))?
             .flatten();
         session
             .authenticate_publickey(user, keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash))
@@ -487,7 +537,10 @@ async fn authenticate(
         session.authenticate_password(user, secret.as_str()).await
     };
     if !auth.is_ok_and(|r| r.success()) {
-        return Err("Вход отклонён. Проверьте пользователя, пароль или ключ SSH.".into());
+        return Err(crate::language::text(
+            "Sign-in rejected. Check your username, password or SSH key.",
+        )
+        .into());
     }
     Ok(())
 }
@@ -556,7 +609,7 @@ mod tests {
             "connection refused",
         ));
         let message = connect_error(&refused);
-        assert!(message.starts_with(NETWORK));
+        assert!(message.starts_with(crate::language::text(NETWORK)));
         assert!(message.contains("connection refused"));
         assert!(!message.contains("password"));
     }

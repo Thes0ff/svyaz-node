@@ -44,7 +44,7 @@ pub const DEFAULT_DATA_DIR: &str = "local-server-data";
 /// Default port matches `messeger_shared::DEFAULT_PORT` (dev HTTP/API/WS).
 pub const DEFAULT_PORT: u16 = 8088;
 /// Default node name of a home node.
-pub const DEFAULT_NODE_NAME: &str = "Домашний узел";
+pub const DEFAULT_NODE_NAME: &str = "Home node";
 /// Sidecar base name (the Windows build appends `.exe`).
 pub const SIDECAR_BASE: &str = "svyaz-server";
 /// Rotate the log once it grows past this many bytes.
@@ -84,7 +84,7 @@ impl Default for LocalServerConfig {
             autostart_with_system: false,
             data_dir: String::new(),
             port: DEFAULT_PORT,
-            node_name: DEFAULT_NODE_NAME.to_string(),
+            node_name: crate::language::text(DEFAULT_NODE_NAME).to_string(),
             upnp_enabled: true,
             public_url: None,
             bridge_upstream_url: None,
@@ -113,7 +113,7 @@ impl LocalServerConfig {
                 .into_owned();
         }
         if self.node_name.trim().is_empty() {
-            self.node_name = DEFAULT_NODE_NAME.to_string();
+            self.node_name = crate::language::text(DEFAULT_NODE_NAME).to_string();
         } else {
             let trimmed = self.node_name.trim().to_string();
             self.node_name = trimmed;
@@ -142,7 +142,10 @@ impl LocalServerConfig {
         if let Some(raw) = &self.public_url {
             messeger_client_core::node_url::node_base(raw).map_err(|e| e.to_string())?;
             if raw.ends_with('/') {
-                return Err("Внешний адрес должен быть без хвостового /".to_string());
+                return Err(crate::language::text(
+                    "Remove the trailing / from the external address",
+                )
+                .to_string());
             }
         }
         if let Some(raw) = &self.bridge_upstream_url {
@@ -155,21 +158,23 @@ impl LocalServerConfig {
                     && url.query().is_none()
                     && url.fragment().is_none()
             }) {
-                return Err("Укажите HTTPS-адрес моста без пути".into());
+                return Err(
+                    crate::language::text("Enter a bridge HTTPS address without a path").into(),
+                );
             }
         }
         if self.port == 0 {
-            return Err("порт должен быть в диапазоне 1–65535".to_string());
+            return Err(crate::language::text("port must be between 1 and 65535").to_string());
         }
         let name = self.node_name.trim();
         if name.is_empty() {
-            return Err("имя узла не может быть пустым".to_string());
+            return Err(crate::language::text("node name cannot be empty").to_string());
         }
         if name.chars().count() > 64 {
-            return Err("имя узла длиннее 64 символов".to_string());
+            return Err(crate::language::text("node name exceeds 64 characters").to_string());
         }
         if self.data_dir.trim().is_empty() {
-            return Err("выберите каталог данных узла".to_string());
+            return Err(crate::language::text("choose a node data directory").to_string());
         }
         Ok(())
     }
@@ -396,10 +401,13 @@ pub fn save_config(profile: &Path, config: &LocalServerConfig) -> Result<(), Str
     config.normalize(profile);
     config.validate()?;
     if let Err(error) = std::fs::create_dir_all(profile) {
-        return Err(format!("каталог профиля: {error}"));
+        return Err(crate::language::localized!(
+            "profile directory: {error}",
+            error
+        ));
     }
     let json = serde_json::to_vec_pretty(&config)
-        .map_err(|error| format!("конфигурация узла: {error}"))?;
+        .map_err(|error| crate::language::localized!("node configuration: {error}", error))?;
     let path = config_path(profile);
     let tmp = path.with_extension("json.tmp");
     {
@@ -999,12 +1007,10 @@ pub async fn start(state: &LocalServerState) -> Result<LocalServerStatus, String
     config.validate()?;
     if !discover_binary().available {
         let message = if cfg!(debug_assertions) {
-            "Не найден svyaz-server: соберите узел (`cargo build -p messeger-server`) \
-             или установите релиз рядом с приложением."
+            crate::language::text("svyaz-server not found. Build the node (`cargo build -p messeger-server`) or install the release next to the app.")
                 .to_string()
         } else {
-            "Встроенный сервер не найден: компонент сервера отсутствует рядом с \
-             приложением. Переустановите «Связь» или выберите другой способ запуска."
+            crate::language::text("Bundled server missing from the app directory. Reinstall Svyaz or choose another startup method.")
                 .to_string()
         };
         *lock(&state.last_error) = Some(message.clone());
@@ -1013,21 +1019,24 @@ pub async fn start(state: &LocalServerState) -> Result<LocalServerStatus, String
     stop(state).await?;
 
     let data_dir = config.data_dir_path(&profile);
-    std::fs::create_dir_all(&data_dir)
-        .map_err(|error| format!("каталог данных {}: {error}", data_dir.display()))?;
+    std::fs::create_dir_all(&data_dir).map_err(|error| {
+        crate::language::localized!("data directory {}: {error}", error, data_dir.display())
+    })?;
     let log_path = profile.join(LOG_FILE);
     rotate_log(&log_path);
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&log_path)
-        .map_err(|error| format!("журнал узла {}: {error}", log_path.display()))?;
+        .map_err(|error| {
+            crate::language::localized!("node log {}: {error}", error, log_path.display())
+        })?;
     let log_stderr = log
         .try_clone()
-        .map_err(|error| format!("журнал узла: {error}"))?;
+        .map_err(|error| crate::language::localized!("node log: {error}", error))?;
     let binary = discover_binary()
         .path
-        .ok_or_else(|| "Не найден svyaz-server".to_string())?;
+        .ok_or_else(|| crate::language::text("svyaz-server not found").to_string())?;
 
     let mut command = Command::new(&binary);
     if let Some(public_url) = &config.public_url {
@@ -1070,9 +1079,9 @@ pub async fn start(state: &LocalServerState) -> Result<LocalServerStatus, String
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = command
-        .spawn()
-        .map_err(|error| format!("не удалось запустить {binary}: {error}"))?;
+    let child = command.spawn().map_err(|error| {
+        crate::language::localized!("could not start {binary}: {error}", binary, error)
+    })?;
     info!(
         "local server: started pid={} port={} data={}",
         child.id(),
@@ -1097,9 +1106,11 @@ pub async fn start(state: &LocalServerState) -> Result<LocalServerStatus, String
         }
     }
     if !healthy {
-        let detail = tail_log(&log_path).unwrap_or_else(|| "журнал пуст".to_string());
+        let detail = tail_log(&log_path)
+            .unwrap_or_else(|| crate::language::text("log is empty").to_string());
         let _ = stop(state).await;
-        let message = format!("Узел не ответил на порту {}. {}", config.port, detail);
+        let message =
+            crate::language::localized!("Node did not respond on port {}. {}", config.port, detail);
         *lock(&state.last_error) = Some(message.clone());
         return Err(message);
     }
@@ -1152,8 +1163,8 @@ pub async fn stop(state: &LocalServerState) -> Result<(), String> {
         }
     })
     .await
-    .map_err(|error| format!("остановка узла: {error}"))?
-    .map_err(|error| format!("остановка узла: {error}"))?;
+    .map_err(|error| crate::language::localized!("stop node: {error}", error))?
+    .map_err(|error| crate::language::localized!("stop node: {error}", error))?;
     info!("local server: pid={pid} stopped");
     *lock(&state.started_at) = None;
     Ok(())
@@ -1248,8 +1259,8 @@ fn set_tray_status(state: Option<&str>) {
         return;
     };
     let label = match state {
-        Some(state) => format!("Мой сервер: {state}"),
-        None => "Мой сервер: —".to_string(),
+        Some(state) => crate::language::localized!("My server: {state}", state),
+        None => crate::language::text("My server: —").to_string(),
     };
     let _ = item.set_text(label);
 }
@@ -1261,11 +1272,11 @@ pub fn refresh_tray(app: &tauri::AppHandle) {
     };
     let (pid, _) = running_pid(&state);
     set_tray_status(Some(if pid.is_some() {
-        "работает"
+        crate::language::text("running")
     } else if discover_binary().available {
-        "остановлен"
+        crate::language::text("stopped")
     } else {
-        "не найден"
+        crate::language::text("not found")
     }));
 }
 
@@ -1316,11 +1327,13 @@ pub async fn local_server_pair(
             _ => false,
         };
         if !valid {
-            return Err("Проверьте действие и локальный адрес узла".into());
+            return Err(crate::language::text("Check the action and local node address").into());
         }
         let config = load_config(&profile);
         config.validate()?;
-        let binary = discover_binary().path.ok_or("Не найден svyaz-server")?;
+        let binary = discover_binary()
+            .path
+            .ok_or(crate::language::text("svyaz-server not found"))?;
         let mut cmd = Command::new(binary);
         cmd.arg("--data-dir")
             .arg(config.data_dir_path(&profile))
@@ -1337,14 +1350,15 @@ pub async fn local_server_pair(
         // Never send the invitation to the sidecar log.
         let output = cmd
             .output()
-            .map_err(|_| "Не удалось запустить управление узлом")?;
+            .map_err(|_| crate::language::text("Could not start node management"))?;
         if !output.status.success() {
-            return Err(
-                "Операция недоступна. Проверьте версию узла, срок и существующие привязки".into(),
-            );
+            return Err(crate::language::text(
+                "Action unavailable. Check node version, expiration and existing links",
+            )
+            .into());
         }
         serde_json::from_slice(&output.stdout)
-            .map_err(|_| "Некорректный ответ локального узла".into())
+            .map_err(|_| crate::language::text("Invalid local node response").into())
     })
     .await
 }
@@ -1444,7 +1458,7 @@ pub async fn local_server_pick_data_dir(app: tauri::AppHandle) -> Result<Option<
     });
     let picked = rx
         .await
-        .map_err(|_| "диалог выбора каталога закрылся".to_string())?;
+        .map_err(|_| crate::language::text("folder picker closed").to_string())?;
     Ok(picked
         .and_then(|path| path.into_path().ok())
         .map(|path| path.to_string_lossy().into_owned()))
@@ -1469,7 +1483,7 @@ mod tests {
         assert!(!config.enabled);
         assert!(!config.autostart_with_system);
         assert_eq!(config.port, DEFAULT_PORT);
-        assert_eq!(config.node_name, DEFAULT_NODE_NAME);
+        assert_eq!(config.node_name, crate::language::text(DEFAULT_NODE_NAME));
         assert!(config.upnp_enabled);
         assert_eq!(
             config.data_dir_path(&profile),
@@ -1487,7 +1501,7 @@ mod tests {
         let loaded = load_config(&profile);
         assert!(loaded.enabled);
         assert_eq!(loaded.port, 9000);
-        assert_eq!(loaded.node_name, DEFAULT_NODE_NAME);
+        assert_eq!(loaded.node_name, crate::language::text(DEFAULT_NODE_NAME));
         assert!(loaded.upnp_enabled);
         save_config(&profile, &loaded).expect("save config");
         assert_eq!(load_config(&profile), loaded);

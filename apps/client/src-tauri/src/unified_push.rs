@@ -31,7 +31,7 @@ impl Push {
         self.0
             .run_mobile_plugin_async("control", args)
             .await
-            .map_err(|_| "Ошибка регистрации UnifiedPush".to_owned())
+            .map_err(|_| crate::language::text("UnifiedPush registration failed").to_owned())
     }
 
     // Serialize writes so a slow previous upload cannot undo a rotation or disable.
@@ -48,7 +48,7 @@ impl Push {
             json!({"action":"ack", "revision":revision, "ok":result.is_ok()}),
         )
         .await?;
-        result.map_err(|_| "Не удалось обновить подписку на узле".into())
+        result.map_err(|_| crate::language::text("Could not update subscription on node").into())
     }
 }
 
@@ -82,7 +82,7 @@ pub async fn unified_push(
         }
         "sendTestPush" => engine.test_unified_push().await.map_err(err)?,
         "getStatus" | "listDistributors" => (),
-        _ => return Err("Неизвестная команда UnifiedPush".into()),
+        _ => return Err(crate::language::text("Unknown UnifiedPush command").into()),
     }
     push.call(&id, json!({"action":"status"})).await
 }
