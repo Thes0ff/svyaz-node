@@ -374,7 +374,13 @@ fn prepare_video(
     _work_dir: &Path,
 ) -> Result<PreparedMedia> {
     // A one-minute 480x480 @ 700 kbps note is ~5 MB; 64 MB is a hard safety cap.
-    validate_mobile_payload("видео", mime, "video/", &bytes, 64 * 1024 * 1024)?;
+    validate_mobile_payload(
+        crate::i18n::text("видео", "video"),
+        mime,
+        "video/",
+        &bytes,
+        64 * 1024 * 1024,
+    )?;
     let edge = matches!(kind, MediaKind::VideoNote).then_some(VIDEO_NOTE_EDGE as i64);
     Ok(PreparedMedia {
         bytes,
@@ -429,7 +435,13 @@ fn prepare_voice(mime: &str, bytes: Vec<u8>, work_dir: &Path) -> Result<Prepared
 /// Android: the recorder already produced Opus/AAC audio, so forward it as-is.
 #[cfg(target_os = "android")]
 fn prepare_voice(mime: &str, bytes: Vec<u8>, _work_dir: &Path) -> Result<PreparedMedia> {
-    validate_mobile_payload("аудио", mime, "audio/", &bytes, 12 * 1024 * 1024)?;
+    validate_mobile_payload(
+        crate::i18n::text("аудио", "audio"),
+        mime,
+        "audio/",
+        &bytes,
+        12 * 1024 * 1024,
+    )?;
     Ok(PreparedMedia {
         bytes,
         mime: base_mime(mime, "audio/webm"),
@@ -447,16 +459,25 @@ fn validate_mobile_payload(
     max_bytes: usize,
 ) -> Result<()> {
     if bytes.is_empty() {
-        return Err(anyhow!("пустой {label} поток"));
+        return Err(anyhow!(crate::i18n::format_text(
+            "пустой {} поток",
+            "Empty {} stream",
+            &[label]
+        )));
     }
     if bytes.len() > max_bytes {
-        return Err(anyhow!(
-            "{label} больше {} МБ — уменьшите битрейт/длительность",
-            max_bytes / (1024 * 1024)
-        ));
+        return Err(anyhow!(crate::i18n::format_text(
+            "{} больше {} МБ — уменьшите битрейт/длительность",
+            "{} exceeds {} MB; lower the bitrate or duration",
+            &[label, &(max_bytes / (1024 * 1024)).to_string()],
+        )));
     }
     if !base_mime(mime, "").starts_with(mime_prefix) {
-        return Err(anyhow!("неподдерживаемый MIME {label}: '{mime}'"));
+        return Err(anyhow!(crate::i18n::format_text(
+            "неподдерживаемый MIME {}: '{}'",
+            "Unsupported MIME for {}: '{}'",
+            &[label, mime]
+        )));
     }
     Ok(())
 }

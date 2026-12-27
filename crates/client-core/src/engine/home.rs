@@ -173,7 +173,10 @@ impl WsWorker {
         };
         for node in nodes.into_iter().filter(|n| n.enabled) {
             if node.root != self.root.public_b64() {
-                warn!("[lan] привязка личности устарела");
+                warn!(
+                    "[lan] {}",
+                    crate::i18n::text("привязка личности устарела", "identity binding is outdated")
+                );
                 continue;
             }
             for multicast in [false, true] {
@@ -190,7 +193,13 @@ impl WsWorker {
                     let Ok(Some(session)) =
                         tokio::time::timeout(Duration::from_secs(8), login).await
                     else {
-                        warn!("[lan] узел недоступен, не прошёл проверку или отклонил привязку");
+                        warn!(
+                            "[lan] {}",
+                            crate::i18n::text(
+                                "узел недоступен, не прошёл проверку или отклонил привязку",
+                                "node is unavailable, failed verification, or rejected the binding"
+                            )
+                        );
                         continue;
                     };
                     if !self.db.lan_nodes().is_ok_and(|list| list.contains(&node)) {
@@ -198,13 +207,19 @@ impl WsWorker {
                     }
                     self.lan_active.store(true, Ordering::SeqCst);
                     self.set_state(ConnectionState::Connected);
-                    info!("[lan] подключён домашний узел");
+                    info!(
+                        "[lan] {}",
+                        crate::i18n::text("подключён домашний узел", "connected to home node")
+                    );
                     let _ = self.events.send(EngineEvent::Connection { online: true });
                     self.prepared = self.home_loop(session).await;
                     self.set_state(ConnectionState::Disconnected);
                     self.lan_active.store(false, Ordering::SeqCst);
                     let _ = self.events.send(EngineEvent::Connection { online: false });
-                    info!("[lan] возврат к основному узлу");
+                    info!(
+                        "[lan] {}",
+                        crate::i18n::text("возврат к основному узлу", "returned to primary node")
+                    );
                     return true;
                 }
             }

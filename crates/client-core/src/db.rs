@@ -1041,13 +1041,13 @@ impl ClientDb {
             "SELECT c.id, c.title, c.peer_id, c.last_message_at, c.unread, c.last_seq, c.kind,
                     c.role, c.peer_online, c.peer_last_seen_at,
                     (SELECT CASE
-                        WHEN m.status = 'failed' THEN 'Не отправлено'
-                        WHEN m.decrypt_error IS NOT NULL THEN '⚠ не расшифровано'
-                        WHEN m.kind = 'call' THEN '📞 Звонок'
+                        WHEN m.status = 'failed' THEN ?1
+                        WHEN m.decrypt_error IS NOT NULL THEN ?2
+                        WHEN m.kind = 'call' THEN ?3
                         WHEN m.body IS NOT NULL AND m.body <> '' THEN m.body
-                        WHEN m.media_id IS NOT NULL AND m.encrypted = 1 THEN '🔒 медиа'
-                        WHEN m.media_id IS NOT NULL THEN 'медиа'
-                        WHEN m.encrypted = 1 THEN '🔒 сообщение'
+                        WHEN m.media_id IS NOT NULL AND m.encrypted = 1 THEN ?4
+                        WHEN m.media_id IS NOT NULL THEN ?5
+                        WHEN m.encrypted = 1 THEN ?6
                         ELSE '' END
                      FROM messages m
                      WHERE m.chat_id = c.id AND m.deleted = 0
@@ -1075,46 +1075,57 @@ impl ClientDb {
              END ASC, c.last_message_at DESC, c.title ASC",
         )?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok(ChatView {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    peer_id: r.get(2)?,
-                    last_message_at: r.get(3)?,
-                    unread: r.get(4)?,
-                    last_seq: r.get(5)?,
-                    kind: r.get(6)?,
-                    role: ChatMemberRole::from_str_opt(&r.get::<_, String>(7)?).unwrap_or_default(),
-                    peer_online: r.get::<_, i64>(8)? != 0,
-                    peer_presence_status: r
-                        .get::<_, Option<String>>(26)?
-                        .as_deref()
-                        .and_then(PresenceStatus::parse),
-                    peer_last_seen_at: r.get(9)?,
-                    last_message: r.get(10)?,
-                    pinned_message_id: r.get(11)?,
-                    avatar_id: r.get(12)?,
-                    avatar_hash: r.get(13)?,
-                    muted: r.get::<_, i64>(14)? != 0,
-                    draft: r.get(15)?,
-                    description: r.get(16)?,
-                    peer_read_seq: r.get(17)?,
-                    is_pinned_chat: r.get::<_, i64>(18)? != 0,
-                    is_archived: r.get::<_, i64>(19)? != 0,
-                    disappear_ttl_secs: r.get(20)?,
-                    is_channel: r.get::<_, i64>(21)? != 0,
-                    comments_enabled: r.get::<_, i64>(22)? != 0,
-                    is_official: r.get::<_, i64>(23)? != 0,
-                    marked_unread: r.get::<_, i64>(24)? != 0,
-                    cleared_before_seq: r.get(25)?,
-                    last_message_sender_id: r.get(27)?,
-                    peer_node_id: r.get(28)?,
-                    peer_node_name: r.get(29)?,
-                    request_state: r.get(30)?,
-                    owner_node_id: r.get(31)?,
-                    owner_node_name: r.get(32)?,
-                })
-            })?
+            .query_map(
+                params![
+                    crate::i18n::text("Не отправлено", "Not sent"),
+                    crate::i18n::text("⚠ не расшифровано", "⚠ Could not decrypt"),
+                    crate::i18n::text("📞 Звонок", "📞 Call"),
+                    crate::i18n::text("🔒 медиа", "🔒 Media"),
+                    crate::i18n::text("медиа", "Media"),
+                    crate::i18n::text("🔒 сообщение", "🔒 Message"),
+                ],
+                |r| {
+                    Ok(ChatView {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        peer_id: r.get(2)?,
+                        last_message_at: r.get(3)?,
+                        unread: r.get(4)?,
+                        last_seq: r.get(5)?,
+                        kind: r.get(6)?,
+                        role: ChatMemberRole::from_str_opt(&r.get::<_, String>(7)?)
+                            .unwrap_or_default(),
+                        peer_online: r.get::<_, i64>(8)? != 0,
+                        peer_presence_status: r
+                            .get::<_, Option<String>>(26)?
+                            .as_deref()
+                            .and_then(PresenceStatus::parse),
+                        peer_last_seen_at: r.get(9)?,
+                        last_message: r.get(10)?,
+                        pinned_message_id: r.get(11)?,
+                        avatar_id: r.get(12)?,
+                        avatar_hash: r.get(13)?,
+                        muted: r.get::<_, i64>(14)? != 0,
+                        draft: r.get(15)?,
+                        description: r.get(16)?,
+                        peer_read_seq: r.get(17)?,
+                        is_pinned_chat: r.get::<_, i64>(18)? != 0,
+                        is_archived: r.get::<_, i64>(19)? != 0,
+                        disappear_ttl_secs: r.get(20)?,
+                        is_channel: r.get::<_, i64>(21)? != 0,
+                        comments_enabled: r.get::<_, i64>(22)? != 0,
+                        is_official: r.get::<_, i64>(23)? != 0,
+                        marked_unread: r.get::<_, i64>(24)? != 0,
+                        cleared_before_seq: r.get(25)?,
+                        last_message_sender_id: r.get(27)?,
+                        peer_node_id: r.get(28)?,
+                        peer_node_name: r.get(29)?,
+                        request_state: r.get(30)?,
+                        owner_node_id: r.get(31)?,
+                        owner_node_name: r.get(32)?,
+                    })
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1655,8 +1666,12 @@ impl ClientDb {
             return Ok(false);
         }
         if let Some((root, req)) = outgoing {
-            let raw =
-                serde_json::to_string(req).map_err(|_| ClientDbError::Invalid("E2EE".into()))?;
+            let raw = serde_json::to_string(req).map_err(|_| {
+                ClientDbError::Invalid(
+                    crate::i18n::text("Ошибка сериализации E2EE", "E2EE serialization failed")
+                        .into(),
+                )
+            })?;
             tx.execute(
                 "INSERT INTO lan_outbox(message_id,root,request) VALUES(?,?,?)",
                 params![id, root, raw],

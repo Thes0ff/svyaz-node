@@ -27,3 +27,12 @@ pub fn text(ru: &'static str, en: &'static str) -> &'static str {
 pub fn accept_language() -> &'static str {
     text("ru", "en")
 }
+
+/// Localize a static template and replace each `{}` with the matching value.
+pub fn format_text(ru: &'static str, en: &'static str, values: &[&str]) -> String {
+    let mut result = text(ru, en).to_owned();
+    for value in values {
+        result = result.replacen("{}", value, 1);
+    }
+    result
+}

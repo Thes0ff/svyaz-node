@@ -390,8 +390,12 @@ impl Transport {
         match config {
             Some(config) => {
                 if let Some(db) = &self.db {
-                    let encoded = serde_json::to_string(&config)
-                        .map_err(|e| EngineError::Other(format!("transport config: {e}")))?;
+                    let encoded = serde_json::to_string(&config).map_err(|e| {
+                        EngineError::Other(format!(
+                            "{}: {e}",
+                            crate::i18n::text("настройки транспорта", "Transport settings")
+                        ))
+                    })?;
                     db.set_setting(SETTING_DPI_CONFIG, &encoded)?;
                 }
                 let changed = self.config() != Some(config.clone());
@@ -434,15 +438,28 @@ impl Transport {
         }
         slot.connection = None;
 
-        let key = parse_key_hex(&config.key_hex)
-            .map_err(|e| EngineError::Other(format!("UDP-транспорт ключ: {e}")))?;
+        let key = parse_key_hex(&config.key_hex).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("UDP-транспорт, ключ", "UDP transport key")
+            ))
+        })?;
         if slot.endpoint.is_none() {
             let socket =
                 ObfuscatedUdpSocket::bind("0.0.0.0:0".parse().expect("valid bind addr"), key)
                     .await
-                    .map_err(|e| EngineError::Other(format!("UDP-транспорт сокет: {e}")))?;
-            let endpoint = client_endpoint(socket)
-                .map_err(|e| EngineError::Other(format!("UDP-транспорт endpoint: {e}")))?;
+                    .map_err(|e| {
+                        EngineError::Other(format!(
+                            "{}: {e}",
+                            crate::i18n::text("UDP-транспорт, сокет", "UDP transport socket")
+                        ))
+                    })?;
+            let endpoint = client_endpoint(socket).map_err(|e| {
+                EngineError::Other(format!(
+                    "{}: {e}",
+                    crate::i18n::text("UDP-транспорт, endpoint", "UDP transport endpoint")
+                ))
+            })?;
             slot.endpoint = Some(endpoint);
         }
         let endpoint = slot
@@ -450,22 +467,37 @@ impl Transport {
             .as_ref()
             .expect("endpoint was just installed")
             .clone();
-        let pin = parse_fingerprint_hex(&config.cert_blake3)
-            .map_err(|e| EngineError::Other(format!("UDP-транспорт сертификат: {e}")))?;
-        let tls = client_config(pin)
-            .map_err(|e| EngineError::Other(format!("UDP-транспорт TLS: {e}")))?;
+        let pin = parse_fingerprint_hex(&config.cert_blake3).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("UDP-транспорт, сертификат", "UDP transport certificate")
+            ))
+        })?;
+        let tls = client_config(pin).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("UDP-транспорт, TLS", "UDP transport TLS")
+            ))
+        })?;
         let addr = resolve(&config.host, config.udp_port).await?;
         let attempt = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect(&endpoint, &tls, addr)).await;
         let conn = match attempt {
             Ok(Ok(conn)) => conn,
             Ok(Err(error)) => {
                 slot.endpoint = None;
-                return Err(EngineError::Other(format!("UDP-транспорт: {error}")));
+                return Err(EngineError::Other(format!(
+                    "{}: {error}",
+                    crate::i18n::text("UDP-транспорт", "UDP transport")
+                )));
             }
             Err(_) => {
                 slot.endpoint = None;
                 return Err(EngineError::Other(
-                    "UDP-транспорт: UDP не отвечает (таймаут)".into(),
+                    crate::i18n::text(
+                        "UDP-транспорт: UDP не отвечает (таймаут)",
+                        "UDP transport: UDP did not respond (timed out)",
+                    )
+                    .into(),
                 ));
             }
         };
@@ -481,13 +513,21 @@ impl Transport {
         base: &str,
     ) -> Result<WebSocketStream<QuicBiStream>, EngineError> {
         let config = self.config().ok_or_else(|| {
-            EngineError::Other("UDP-транспорт: нет сохранённой конфигурации".into())
+            EngineError::Other(
+                crate::i18n::text(
+                    "UDP-транспорт: нет сохранённой конфигурации",
+                    "UDP transport: saved configuration is missing",
+                )
+                .into(),
+            )
         })?;
         let conn = self.connection(&config).await?;
-        let (send, recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| EngineError::Other(format!("UDP-транспорт stream: {e}")))?;
+        let (send, recv) = conn.open_bi().await.map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("UDP-транспорт, поток", "UDP transport stream")
+            ))
+        })?;
         let url = format!("{}/ws", ws_base(base));
         let (socket, _response) =
             tokio_tungstenite::client_async(url, QuicBiStream::new(send, recv))
@@ -503,9 +543,20 @@ async fn resolve(host: &str, port: u16) -> Result<std::net::SocketAddr, EngineEr
     }
     tokio::net::lookup_host((host.trim(), port))
         .await
-        .map_err(|e| EngineError::Other(format!("UDP-транспорт: {host}: {e}")))?
+        .map_err(|e| {
+            EngineError::Other(format!(
+                "{} {host}: {e}",
+                crate::i18n::text("UDP-транспорт", "UDP transport")
+            ))
+        })?
         .next()
-        .ok_or_else(|| EngineError::Other(format!("UDP-транспорт: {host} не разрешается")))
+        .ok_or_else(|| {
+            EngineError::Other(format!(
+                "{}: {host} {}",
+                crate::i18n::text("UDP-транспорт", "UDP transport"),
+                crate::i18n::text("не разрешается", "cannot be resolved")
+            ))
+        })
 }
 
 /// WebSocket over HTTPS (TCP + TLS), the universal fallback.

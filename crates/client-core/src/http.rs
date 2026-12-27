@@ -479,8 +479,11 @@ impl RequestBuilder {
                 self.headers.insert(name, value);
             }
             _ => {
-                self.error
-                    .get_or_insert_with(|| Error::Unavailable("некорректный заголовок".into()));
+                self.error.get_or_insert_with(|| {
+                    Error::Unavailable(
+                        crate::i18n::text("некорректный заголовок", "Invalid header").into(),
+                    )
+                });
             }
         }
         self
@@ -576,7 +579,13 @@ impl RequestBuilder {
             TransportMode::Https => self.send_https().await,
             TransportMode::DpiQuic => {
                 let config = config.ok_or_else(|| {
-                    Error::Unavailable("UDP-транспорт включён, но сервер его не публикует".into())
+                    Error::Unavailable(
+                        crate::i18n::text(
+                            "UDP-транспорт включён, но сервер его не публикует",
+                            "UDP transport is enabled but not published by the server",
+                        )
+                        .into(),
+                    )
                 })?;
                 let connection = transport
                     .connection(&config)
@@ -619,8 +628,9 @@ impl RequestBuilder {
             "DELETE" => self.client.https.delete(&self.url),
             "HEAD" => self.client.https.head(&self.url),
             other => self.client.https.request(
-                Method::from_bytes(other.as_bytes())
-                    .map_err(|e| Error::Hyper(format!("метод: {e}")))?,
+                Method::from_bytes(other.as_bytes()).map_err(|e| {
+                    Error::Hyper(format!("{}: {e}", crate::i18n::text("метод", "Method")))
+                })?,
                 &self.url,
             ),
         };
@@ -639,8 +649,12 @@ impl RequestBuilder {
     }
 
     async fn send_quic(self, connection: quinn::Connection) -> Result<Response, Error> {
-        let url = reqwest::Url::parse(&self.url)
-            .map_err(|e| Error::Hyper(format!("адрес запроса: {e}")))?;
+        let url = reqwest::Url::parse(&self.url).map_err(|e| {
+            Error::Hyper(format!(
+                "{}: {e}",
+                crate::i18n::text("адрес запроса", "Request URL")
+            ))
+        })?;
         let mut path = url.path().to_string();
         if let Some(query) = url.query() {
             path.push('?');
@@ -659,9 +673,9 @@ impl RequestBuilder {
         for (name, value) in self.headers.iter() {
             builder = builder.header(name, value);
         }
-        let request = builder
-            .body(self.body)
-            .map_err(|e| Error::Hyper(format!("запрос: {e}")))?;
+        let request = builder.body(self.body).map_err(|e| {
+            Error::Hyper(format!("{}: {e}", crate::i18n::text("запрос", "Request")))
+        })?;
         let client = messeger_transport::QuicHttpClient::new(connection);
         let response = client
             .request(request)

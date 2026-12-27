@@ -1527,8 +1527,7 @@ impl Engine {
                 .unwrap_or(0);
             if stored_user.trim().is_empty() || stored_node.trim().is_empty() {
                 return Err(EngineError::Other(
-                        "на этом устройстве нет данных о прежнем аккаунте — сначала импортируйте снимок"
-                            .into(),
+                        crate::i18n::text("на этом устройстве нет данных о прежнем аккаунте — сначала импортируйте снимок", "No previous account data exists on this device; import a snapshot first").into(),
                     ));
             }
             (stored_user, stored_node, stored_url, stored_seq)
@@ -1709,7 +1708,10 @@ impl Engine {
         }
         self.profile.set_setting("server_url", trimmed)?;
         *self.server_url.write().unwrap_or_else(|p| p.into_inner()) = trimmed.to_string();
-        self.log(format!("адрес сервера: {trimmed}"));
+        self.log(format!(
+            "{}: {trimmed}",
+            crate::i18n::text("адрес сервера", "Server address")
+        ));
         Ok(trimmed.to_string())
     }
 
@@ -1765,10 +1767,10 @@ impl Engine {
         }
         match std::env::consts::OS {
             "android" => "Android".to_string(),
-            "windows" => "Windows ПК".to_string(),
+            "windows" => crate::i18n::text("Windows ПК", "Windows PC").to_string(),
             "macos" => "Mac".to_string(),
             "ios" => "iPhone".to_string(),
-            "linux" => "Linux ПК".to_string(),
+            "linux" => crate::i18n::text("Linux ПК", "Linux PC").to_string(),
             other => other.to_string(),
         }
     }
@@ -1855,20 +1857,35 @@ impl Engine {
                 .is_none_or(|id| id.trim().is_empty())
             {
                 return Err(EngineError::Other(
-                    "Отсутствует идентификатор устройства".into(),
+                    crate::i18n::text(
+                        "Отсутствует идентификатор устройства",
+                        "Device ID is missing",
+                    )
+                    .into(),
                 ));
             }
             Arc::new(key)
         } else if db.get_setting("device_id")?.is_some() {
-            return Err(EngineError::Other("Отсутствует ключ устройства".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text("Отсутствует ключ устройства", "Device key is missing").into(),
+            ));
         } else if legacy {
             // Upgrade only a legacy device with a matching saved session.
-            let key = crate::crypto::load_identity(&self.profile)?
-                .ok_or_else(|| EngineError::Other("Отсутствует ключ устройства".into()))?;
-            let id = self
-                .profile
-                .get_setting("device_id")?
-                .ok_or_else(|| EngineError::Other("Отсутствует идентификатор устройства".into()))?;
+            let key = crate::crypto::load_identity(&self.profile)?.ok_or_else(|| {
+                EngineError::Other(
+                    crate::i18n::text("Отсутствует ключ устройства", "Device key is missing")
+                        .into(),
+                )
+            })?;
+            let id = self.profile.get_setting("device_id")?.ok_or_else(|| {
+                EngineError::Other(
+                    crate::i18n::text(
+                        "Отсутствует идентификатор устройства",
+                        "Device ID is missing",
+                    )
+                    .into(),
+                )
+            })?;
             crate::crypto::persist_device(db, &key, Some(&id))?;
             Arc::new(key)
         } else {
@@ -1954,8 +1971,11 @@ impl Engine {
         });
         self.emit(EngineEvent::Log {
             message: format!(
-                "вход: {} (профиль «{}»)",
-                data.user.username, self.cfg.profile
+                "{}: {} ({} «{}»)",
+                crate::i18n::text("вход", "signed in"),
+                data.user.username,
+                crate::i18n::text("профиль", "profile"),
+                self.cfg.profile
             ),
         });
         if imported || escrow_new {
@@ -2133,8 +2153,12 @@ impl Engine {
                 });
             }
         }
-        let data: LoginResponse = serde_json::from_slice(&bytes)
-            .map_err(|e| EngineError::Other(format!("ответ сервера: {e}")))?;
+        let data: LoginResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("ответ сервера", "Server response")
+            ))
+        })?;
         Ok(LoginOutcome::Done(Box::new(
             self.finish_auth(data, generation).await?,
         )))
@@ -2196,8 +2220,12 @@ impl Engine {
             }
             return Err(api_error_from(bytes, status));
         }
-        let data: LoginResponse = serde_json::from_slice(&bytes)
-            .map_err(|e| EngineError::Other(format!("ответ сервера: {e}")))?;
+        let data: LoginResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("ответ сервера", "Server response")
+            ))
+        })?;
         self.finish_auth(data, generation).await
     }
 
@@ -2306,8 +2334,12 @@ impl Engine {
                 message,
             });
         }
-        let data: LoginResponse = serde_json::from_slice(&bytes)
-            .map_err(|e| EngineError::Other(format!("ответ сервера: {e}")))?;
+        let data: LoginResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("ответ сервера", "Server response")
+            ))
+        })?;
         self.finish_auth(data, generation).await
     }
 
@@ -2601,7 +2633,9 @@ impl Engine {
         identity: crate::crypto::IdentityKeys,
     ) -> Result<(), EngineError> {
         if device_id.trim().is_empty() {
-            return Err(EngineError::Other("пустой идентификатор устройства".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text("пустой идентификатор устройства", "Device ID is empty").into(),
+            ));
         }
         crate::crypto::persist_device(&self.db(), &identity, Some(device_id))?;
         self.stop_ws();
@@ -2838,14 +2872,22 @@ impl Engine {
         let config: serde_json::Value = parse_json(resp).await?;
         if config["enabled"] != true || config["wake_only"] != true {
             return Err(EngineError::Other(
-                "Узел не поддерживает фоновые уведомления UnifiedPush".into(),
+                crate::i18n::text(
+                    "Узел не поддерживает фоновые уведомления UnifiedPush",
+                    "Node does not support background UnifiedPush notifications",
+                )
+                .into(),
             ));
         }
         config["public_key"]
             .as_str()
             .filter(|s| s.len() == 87)
             .map(str::to_owned)
-            .ok_or_else(|| EngineError::Other("Некорректный ключ VAPID".into()))
+            .ok_or_else(|| {
+                EngineError::Other(
+                    crate::i18n::text("Некорректный ключ VAPID", "Invalid VAPID key").into(),
+                )
+            })
     }
 
     #[cfg(target_os = "android")]
@@ -2882,7 +2924,11 @@ impl Engine {
         let result: serde_json::Value = parse_json(request.send().await?).await?;
         if result["sent"] != true {
             return Err(EngineError::Other(
-                "Push-сервер не подтвердил приём уведомления".into(),
+                crate::i18n::text(
+                    "Push-сервер не подтвердил приём уведомления",
+                    "Push server did not confirm notification delivery",
+                )
+                .into(),
             ));
         }
         Ok(())
@@ -3338,7 +3384,11 @@ impl Engine {
         backup.identity_secret.zeroize();
         stored?;
         self.emit(EngineEvent::Log {
-            message: "получена резервная копия ключей: старая история будет расшифрована".into(),
+            message: crate::i18n::text(
+                "получена резервная копия ключей: старая история будет расшифрована",
+                "Key backup received; old history will be decrypted",
+            )
+            .into(),
         });
         Ok(true)
     }
@@ -3438,9 +3488,9 @@ impl Engine {
         };
         self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db()
-            .chat(&chat.id)?
-            .ok_or_else(|| EngineError::Other("чат не сохранился".into()))
+        self.db().chat(&chat.id)?.ok_or_else(|| {
+            EngineError::Other(crate::i18n::text("чат не сохранился", "Chat was not saved").into())
+        })
     }
 
     async fn post_create_chat(
@@ -3538,7 +3588,15 @@ impl Engine {
         data: serde_json::Value,
     ) -> Result<serde_json::Value, EngineError> {
         use base64::Engine as _;
-        let invalid = || EngineError::Other("Некорректный запрос настроек узла".into());
+        let invalid = || {
+            EngineError::Other(
+                crate::i18n::text(
+                    "Некорректный запрос настроек узла",
+                    "Invalid node settings request",
+                )
+                .into(),
+            )
+        };
         let valid_id = |s: &str| {
             !s.is_empty()
                 && s.bytes()
@@ -3608,7 +3666,11 @@ impl Engine {
             "nodes" => self.http.get(nodes),
             "add" => self.http.post(nodes).json(&data),
             "remove" => self.http.delete(nodes).json(&data),
-            _ => return Err(EngineError::Other("Неизвестная команда моста".into())),
+            _ => {
+                return Err(EngineError::Other(
+                    crate::i18n::text("Неизвестная команда моста", "Unknown bridge command").into(),
+                ))
+            }
         };
         let response = self.authed(request)?.send().await?;
         if response.status().as_u16() == 204 {
@@ -3691,9 +3753,9 @@ impl Engine {
         let chat: ChatDto = parse_json(resp).await?;
         self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db()
-            .chat(&chat.id)?
-            .ok_or_else(|| EngineError::Other("чат не сохранился".into()))
+        self.db().chat(&chat.id)?.ok_or_else(|| {
+            EngineError::Other(crate::i18n::text("чат не сохранился", "Chat was not saved").into())
+        })
     }
 
     /// Declining drops the request locally; `block_user` also blocks the sender.
@@ -3796,9 +3858,11 @@ impl Engine {
         let chat: ChatDto = parse_json(resp).await?;
         self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db()
-            .chat(&chat.id)?
-            .ok_or_else(|| EngineError::Other("группа не сохранилась".into()))
+        self.db().chat(&chat.id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("группа не сохранилась", "Group was not saved").into(),
+            )
+        })
     }
 
     /// Toggle the news-channel flags of a regular group. Only the owner/admin
@@ -3823,9 +3887,11 @@ impl Engine {
         let chat: ChatDto = parse_json(resp).await?;
         self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db()
-            .chat(&chat.id)?
-            .ok_or_else(|| EngineError::Other("канал не сохранился".into()))
+        self.db().chat(&chat.id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("канал не сохранился", "Channel was not saved").into(),
+            )
+        })
     }
 
     /// Passive federation status of a group. A local group answers with
@@ -3932,9 +3998,11 @@ impl Engine {
         let chat: ChatDto = parse_json(resp).await?;
         self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db()
-            .chat(&chat.id)?
-            .ok_or_else(|| EngineError::Other("группа не сохранилась".into()))
+        self.db().chat(&chat.id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("группа не сохранилась", "Group was not saved").into(),
+            )
+        })
     }
 
     /// Decline an invitation; returns the remaining incoming invites.
@@ -4011,9 +4079,9 @@ impl Engine {
         let chat: ChatDto = parse_json(resp).await?;
         self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db()
-            .chat(&chat.id)?
-            .ok_or_else(|| EngineError::Other("чат не сохранился".into()))
+        self.db().chat(&chat.id)?.ok_or_else(|| {
+            EngineError::Other(crate::i18n::text("чат не сохранился", "Chat was not saved").into())
+        })
     }
 
     /// Mark a chat as read and remember it as the visible one.
@@ -4179,7 +4247,11 @@ impl Engine {
     ) -> Result<(), EngineError> {
         if invitee_ids.is_empty() {
             return Err(EngineError::Other(
-                "выберите хотя бы одного участника".into(),
+                crate::i18n::text(
+                    "выберите хотя бы одного участника",
+                    "Select at least one participant",
+                )
+                .into(),
             ));
         }
         // A running mic test holds the microphone in exclusive mode on some
@@ -4210,7 +4282,11 @@ impl Engine {
                 call_id: call_id.to_string(),
             });
             return Err(EngineError::Other(
-                "вы уже участвуете в другом звонке".into(),
+                crate::i18n::text(
+                    "вы уже участвуете в другом звонке",
+                    "You are already in another call",
+                )
+                .into(),
             ));
         }
         self.audio.stop_mic_test();
@@ -4301,7 +4377,13 @@ impl Engine {
         challenge: &str,
     ) -> Result<(), EngineError> {
         if challenge.is_empty() || challenge.len() > 128 {
-            return Err(EngineError::Other("invalid call challenge".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text(
+                    "Некорректный ключ проверки звонка",
+                    "Invalid call challenge",
+                )
+                .into(),
+            ));
         }
         self.send_client_event(ClientEvent::GroupCallSecureJoin {
             chat_id: chat_id.to_string(),
@@ -4361,15 +4443,27 @@ impl Engine {
 
     fn send_client_event(&self, event: ClientEvent) -> Result<(), EngineError> {
         if self.lan_active.load(Ordering::SeqCst) {
-            return Err(EngineError::Other("Нужен основной узел".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text("Нужен основной узел", "A primary node is required").into(),
+            ));
         }
         let guard = self.ws_tx.lock().unwrap_or_else(|p| p.into_inner());
         match guard.as_ref() {
             Some(tx) => tx.send(event).map_err(|_| {
-                EngineError::Other("нет соединения с relay — звонок недоступен".into())
+                EngineError::Other(
+                    crate::i18n::text(
+                        "нет соединения с relay — звонок недоступен",
+                        "No relay connection; call is unavailable",
+                    )
+                    .into(),
+                )
             }),
             None => Err(EngineError::Other(
-                "нет соединения с relay — звонок недоступен".into(),
+                crate::i18n::text(
+                    "нет соединения с relay — звонок недоступен",
+                    "No relay connection; call is unavailable",
+                )
+                .into(),
             )),
         }
     }
@@ -4397,12 +4491,15 @@ impl Engine {
         let me = self.require_me()?;
         let body = body.trim();
         if body.is_empty() {
-            return Err(EngineError::Other("пустое сообщение".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text("пустое сообщение", "Message is empty").into(),
+            ));
         }
-        let existing = self
-            .db()
-            .message(message_id)?
-            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        let existing = self.db().message(message_id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("сообщение не найдено", "Message not found").into(),
+            )
+        })?;
         self.db().ensure_legacy(&existing.chat_id)?;
         let chat = self.db().chat(&existing.chat_id)?;
         let is_official = chat.as_ref().is_some_and(|c| c.is_channel && c.is_official);
@@ -4410,17 +4507,29 @@ impl Engine {
         if is_official {
             if !is_admin {
                 return Err(EngineError::Other(
-                    "редактировать посты канала может только администратор".into(),
+                    crate::i18n::text(
+                        "редактировать посты канала может только администратор",
+                        "Only an administrator can edit channel posts",
+                    )
+                    .into(),
                 ));
             }
         } else if existing.sender_id != me.id {
             return Err(EngineError::Other(
-                "редактировать можно только свои сообщения".into(),
+                crate::i18n::text(
+                    "редактировать можно только свои сообщения",
+                    "You can only edit your own messages",
+                )
+                .into(),
             ));
         }
         if existing.kind != "text" {
             return Err(EngineError::Other(
-                "это сообщение нельзя редактировать".into(),
+                crate::i18n::text(
+                    "это сообщение нельзя редактировать",
+                    "This message cannot be edited",
+                )
+                .into(),
             ));
         }
         let resp = if is_official {
@@ -4456,8 +4565,11 @@ impl Engine {
             .apply_edit(message_id, body, envelope_json.as_deref(), edited_at)?;
         self.emit_message(message_id);
         self.emit_chats();
-        self.message(message_id)?
-            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))
+        self.message(message_id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("сообщение не найдено", "Message not found").into(),
+            )
+        })
     }
 
     /// Delete a message. `for_everyone` asks the relay first (author or group
@@ -4468,10 +4580,11 @@ impl Engine {
         for_everyone: bool,
     ) -> Result<(), EngineError> {
         let me = self.require_me()?;
-        let existing = self
-            .db()
-            .message(message_id)?
-            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        let existing = self.db().message(message_id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("сообщение не найдено", "Message not found").into(),
+            )
+        })?;
         if for_everyone {
             self.db().ensure_legacy(&existing.chat_id)?;
             let resp = self
@@ -4557,9 +4670,9 @@ impl Engine {
         let chat: ChatDto = parse_json(resp).await?;
         self.db().upsert_chat(&chat)?;
         self.emit_chats();
-        self.db()
-            .chat(chat_id)?
-            .ok_or_else(|| EngineError::Other("чат не найден".into()))
+        self.db().chat(chat_id)?.ok_or_else(|| {
+            EngineError::Other(crate::i18n::text("чат не найден", "Chat not found").into())
+        })
     }
 
     pub async fn update_chat_description(
@@ -4740,8 +4853,12 @@ impl Engine {
             chats: db.list_chats()?,
             messages: db.all_messages(10_000)?,
         };
-        let json = serde_json::to_string(&payload)
-            .map_err(|e| EngineError::Other(format!("sync payload: {e}")))?;
+        let json = serde_json::to_string(&payload).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("пакет синхронизации", "Sync bundle")
+            ))
+        })?;
         let bundle = crate::crypto::export_sync_bundle(passphrase, &json)?;
         let resp = request
             .json(&SyncBundleRequest {
@@ -4768,12 +4885,20 @@ impl Engine {
         let bundle: Option<SyncBundleDto> = parse_json(resp).await?;
         let Some(bundle) = bundle else {
             return Err(EngineError::Other(
-                "нет доступного пакета синхронизации (он живёт 15 минут)".into(),
+                crate::i18n::text(
+                    "нет доступного пакета синхронизации (он живёт 15 минут)",
+                    "No sync bundle is available (bundles expire after 15 minutes)",
+                )
+                .into(),
             ));
         };
         let json = crate::crypto::import_sync_bundle(&bundle.bundle, passphrase)?;
-        let payload: SyncBundleFile = serde_json::from_str(&json)
-            .map_err(|e| EngineError::Other(format!("sync payload: {e}")))?;
+        let payload: SyncBundleFile = serde_json::from_str(&json).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("пакет синхронизации", "Sync bundle")
+            ))
+        })?;
         for chat in &payload.chats {
             db.insert_synced_chat(chat)?;
         }
@@ -4790,10 +4915,9 @@ impl Engine {
     /// Local disappearing-message TTL for one chat.
     pub fn set_disappear_ttl(&self, chat_id: &str, ttl_secs: i64) -> Result<ChatView, EngineError> {
         self.db().set_disappear_ttl(chat_id, ttl_secs)?;
-        let chat = self
-            .db()
-            .chat(chat_id)?
-            .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
+        let chat = self.db().chat(chat_id)?.ok_or_else(|| {
+            EngineError::Other(crate::i18n::text("чат не найден", "Chat not found").into())
+        })?;
         self.emit_chats();
         Ok(chat)
     }
@@ -4826,7 +4950,11 @@ impl Engine {
         let filename = release.filename.trim();
         if !Self::safe_update_filename(filename) {
             return Err(EngineError::Other(
-                "недопустимое имя файла обновления".into(),
+                crate::i18n::text(
+                    "недопустимое имя файла обновления",
+                    "Invalid update filename",
+                )
+                .into(),
             ));
         }
         let mut resp = self
@@ -4835,9 +4963,10 @@ impl Engine {
             .send()
             .await?;
         if !resp.status().is_success() {
-            return Err(EngineError::Other(format!(
+            return Err(EngineError::Other(crate::i18n::format_text(
                 "загрузка обновления: HTTP {}",
-                resp.status()
+                "Update download: HTTP {}",
+                &[&resp.status().to_string()],
             )));
         }
         let dir = self.cfg.profile_dir.join("updates");
@@ -4866,7 +4995,11 @@ impl Engine {
         if !digest.eq_ignore_ascii_case(expected_sha256) {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(EngineError::Other(
-                "контрольная сумма обновления не совпадает".into(),
+                crate::i18n::text(
+                    "контрольная сумма обновления не совпадает",
+                    "Update checksum does not match",
+                )
+                .into(),
             ));
         }
         tokio::fs::rename(&tmp, &path).await?;
@@ -4893,22 +5026,35 @@ impl Engine {
         let name = filename.trim();
         if !Self::safe_update_filename(name) {
             return Err(EngineError::Other(
-                "недопустимое имя файла обновления".into(),
+                crate::i18n::text(
+                    "недопустимое имя файла обновления",
+                    "Invalid update filename",
+                )
+                .into(),
             ));
         }
-        let parsed = reqwest::Url::parse(url.trim())
-            .map_err(|_| EngineError::Other("недопустимый адрес обновления".into()))?;
+        let parsed = reqwest::Url::parse(url.trim()).map_err(|_| {
+            EngineError::Other(
+                crate::i18n::text("недопустимый адрес обновления", "Invalid update URL").into(),
+            )
+        })?;
         let loopback = matches!(
             parsed.host_str(),
             Some("localhost") | Some("127.0.0.1") | Some("[::1]")
         );
         if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback)) {
             return Err(EngineError::Other(
-                "обновления загружаются только по HTTPS".into(),
+                crate::i18n::text(
+                    "обновления загружаются только по HTTPS",
+                    "Updates must be downloaded over HTTPS",
+                )
+                .into(),
             ));
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(EngineError::Other("недопустимый адрес обновления".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text("недопустимый адрес обновления", "Invalid update URL").into(),
+            ));
         }
         // Release assets may redirect to a separate HTTPS download host.
         let mut resp = update_client(Duration::from_secs(180))?
@@ -4916,9 +5062,10 @@ impl Engine {
             .send()
             .await?;
         if !resp.status().is_success() {
-            return Err(EngineError::Other(format!(
+            return Err(EngineError::Other(crate::i18n::format_text(
                 "загрузка обновления: HTTP {}",
-                resp.status()
+                "Update download: HTTP {}",
+                &[&resp.status().to_string()],
             )));
         }
         let dir = self.cfg.profile_dir.join("updates");
@@ -4947,7 +5094,11 @@ impl Engine {
         if !digest.eq_ignore_ascii_case(expected_sha256) {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(EngineError::Other(
-                "контрольная сумма обновления не совпадает".into(),
+                crate::i18n::text(
+                    "контрольная сумма обновления не совпадает",
+                    "Update checksum does not match",
+                )
+                .into(),
             ));
         }
         tokio::fs::rename(&tmp, &path).await?;
@@ -4959,28 +5110,49 @@ impl Engine {
     /// credentials, HTTPS-only redirects and a 512 KiB cap. The returned
     /// text is parsed by `updateFeed.ts`, which also compares versions.
     pub async fn fetch_update_manifest(&self, url: &str) -> Result<String, EngineError> {
-        let parsed = reqwest::Url::parse(url.trim())
-            .map_err(|_| EngineError::Other("недопустимый адрес ленты обновлений".into()))?;
+        let parsed = reqwest::Url::parse(url.trim()).map_err(|_| {
+            EngineError::Other(
+                crate::i18n::text(
+                    "недопустимый адрес ленты обновлений",
+                    "Invalid update feed URL",
+                )
+                .into(),
+            )
+        })?;
         let loopback = matches!(
             parsed.host_str(),
             Some("localhost") | Some("127.0.0.1") | Some("[::1]")
         );
         if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback)) {
             return Err(EngineError::Other(
-                "лента обновлений должна быть HTTPS".into(),
+                crate::i18n::text(
+                    "лента обновлений должна быть HTTPS",
+                    "Update feed must use HTTPS",
+                )
+                .into(),
             ));
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(EngineError::Other(
-                "недопустимый адрес ленты обновлений".into(),
+                crate::i18n::text(
+                    "недопустимый адрес ленты обновлений",
+                    "Invalid update feed URL",
+                )
+                .into(),
             ));
         }
         let client = update_client(Duration::from_secs(15))?;
         // Resolve siblings before redirects: each GitHub asset has its own CDN URL.
         let sibling = |name| {
-            parsed
-                .join(name)
-                .map_err(|_| EngineError::Other("недопустимый адрес ленты обновлений".into()))
+            parsed.join(name).map_err(|_| {
+                EngineError::Other(
+                    crate::i18n::text(
+                        "недопустимый адрес ленты обновлений",
+                        "Invalid update feed URL",
+                    )
+                    .into(),
+                )
+            })
         };
         let sums_url = sibling("SHA256SUMS.txt")?;
         let sig_url = sibling("SHA256SUMS.txt.sig")?;
@@ -4995,12 +5167,32 @@ impl Engine {
             std::str::from_utf8(&signature).unwrap_or_default(),
             messeger_shared::SERVER_RELEASE_PUBKEY_B64,
         )?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| EngineError::Other("манифест обновлений повреждён".into()))?;
-        let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|_| EngineError::Other("манифест обновлений повреждён".into()))?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            EngineError::Other(
+                crate::i18n::text(
+                    "манифест обновлений повреждён",
+                    "Update manifest is corrupted",
+                )
+                .into(),
+            )
+        })?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
+            EngineError::Other(
+                crate::i18n::text(
+                    "манифест обновлений повреждён",
+                    "Update manifest is corrupted",
+                )
+                .into(),
+            )
+        })?;
         if !value.is_object() {
-            return Err(EngineError::Other("манифест обновлений повреждён".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text(
+                    "манифест обновлений повреждён",
+                    "Update manifest is corrupted",
+                )
+                .into(),
+            ));
         }
         Ok(text)
     }
@@ -5174,10 +5366,11 @@ impl Engine {
         dir: &std::path::Path,
     ) -> Result<DownloadedFile, EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let view = self
-            .db()
-            .message(message_id)?
-            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        let view = self.db().message(message_id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("сообщение не найдено", "Message not found").into(),
+            )
+        })?;
         let chat_id = view.chat_id.clone();
 
         if let Some(existing) = self.downloaded_file(message_id)? {
@@ -5197,10 +5390,11 @@ impl Engine {
             return Ok(existing);
         }
 
-        let media_id = view
-            .media_id
-            .clone()
-            .ok_or_else(|| EngineError::Other("у сообщения нет файла".into()))?;
+        let media_id = view.media_id.clone().ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("у сообщения нет файла", "Message has no file").into(),
+            )
+        })?;
         let mime = view
             .media_mime
             .clone()
@@ -5239,11 +5433,18 @@ impl Engine {
                     received: 0,
                     total: total_hint,
                     saved: None,
-                    error: Some("Срок хранения файла на сервере истёк"),
+                    error: Some(crate::i18n::text(
+                        "Срок хранения файла на сервере истёк",
+                        "File retention period on the server has expired",
+                    )),
                 },
             );
             return Err(EngineError::Other(
-                "срок хранения файла на сервере истёк".into(),
+                crate::i18n::text(
+                    "срок хранения файла на сервере истёк",
+                    "File retention period on the server has expired",
+                )
+                .into(),
             ));
         }
 
@@ -5251,8 +5452,13 @@ impl Engine {
         // envelope means a legacy open blob: the relay body is the file itself.
         let payload = match self.db().message_envelope(message_id)? {
             Some(raw) => {
-                let envelope: messeger_shared::E2eEnvelope = serde_json::from_str(&raw)
-                    .map_err(|e| EngineError::Other(format!("E2E-конверт: {e}")))?;
+                let envelope: messeger_shared::E2eEnvelope =
+                    serde_json::from_str(&raw).map_err(|e| {
+                        EngineError::Other(format!(
+                            "{}: {e}",
+                            crate::i18n::text("E2E-конверт", "E2E envelope")
+                        ))
+                    })?;
                 let me = self.require_me()?;
                 let device_id = self.device_id();
                 let bytes =
@@ -5271,8 +5477,12 @@ impl Engine {
                         other => other?,
                     };
                 Some(
-                    serde_json::from_slice::<MessagePayload>(&bytes)
-                        .map_err(|e| EngineError::Other(format!("E2E payload: {e}")))?,
+                    serde_json::from_slice::<MessagePayload>(&bytes).map_err(|e| {
+                        EngineError::Other(format!(
+                            "{}: {e}",
+                            crate::i18n::text("пакет E2E", "E2E payload")
+                        ))
+                    })?,
                 )
             }
             None => None,
@@ -5361,7 +5571,9 @@ impl Engine {
                         error: None,
                     },
                 );
-                Err(EngineError::Other("скачивание отменено".into()))
+                Err(EngineError::Other(
+                    crate::i18n::text("скачивание отменено", "Download cancelled").into(),
+                ))
             }
             Err(BlobSaveError::Expired) => {
                 let _ = self.db().set_media_state_for_message(message_id, "expired");
@@ -5374,12 +5586,19 @@ impl Engine {
                         received: 0,
                         total: total_hint,
                         saved: None,
-                        error: Some("Срок хранения файла на сервере истёк"),
+                        error: Some(crate::i18n::text(
+                            "Срок хранения файла на сервере истёк",
+                            "File retention period on the server has expired",
+                        )),
                     },
                 );
                 self.emit_message(message_id);
                 Err(EngineError::Other(
-                    "срок хранения файла на сервере истёк".into(),
+                    crate::i18n::text(
+                        "срок хранения файла на сервере истёк",
+                        "File retention period on the server has expired",
+                    )
+                    .into(),
                 ))
             }
             Err(BlobSaveError::Failed(message)) => {
@@ -5422,10 +5641,15 @@ impl Engine {
             size as i64,
             mime,
         )?;
-        let row = self
-            .db()
-            .downloaded_file(message_id)?
-            .ok_or_else(|| EngineError::Other("не удалось сохранить запись о файле".into()))?;
+        let row = self.db().downloaded_file(message_id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text(
+                    "не удалось сохранить запись о файле",
+                    "Could not save file record",
+                )
+                .into(),
+            )
+        })?;
         emit_file_progress(
             &self.events,
             message_id,
@@ -5567,13 +5791,17 @@ impl Engine {
         // Skip individual stale devices, never an entire recipient.
         if !is_saved && (!peer_with_key || missing_peer_key) {
             return Err(EngineError::Other(
-                "у получателя нет ни одного устройства с ключом E2E — попросите его войти в приложение"
+                crate::i18n::text("у получателя нет ни одного устройства с ключом E2E — попросите его войти в приложение", "The recipient has no device with an E2E key; ask them to sign in to the app")
                     .into(),
             ));
         }
         if recipients.is_empty() {
             return Err(EngineError::Other(
-                "в чате нет получателей с ключами E2E".into(),
+                crate::i18n::text(
+                    "в чате нет получателей с ключами E2E",
+                    "No chat members have E2E keys",
+                )
+                .into(),
             ));
         }
         Ok(recipients)
@@ -5793,7 +6021,9 @@ impl Engine {
         let me = self.require_me()?;
         let body = body.trim();
         if body.is_empty() {
-            return Err(EngineError::Other("пустое сообщение".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text("пустое сообщение", "Message is empty").into(),
+            ));
         }
         if self.lan_active.load(Ordering::SeqCst) {
             if kind != MessageKind::Text || thread_root_id.is_some() || forwarded_from.is_some() {
@@ -5809,7 +6039,11 @@ impl Engine {
                 || client_id.is_some()
             {
                 return Err(EngineError::Other(
-                    "Bluetooth поддерживает только простой текст личного чата".into(),
+                    crate::i18n::text(
+                        "Bluetooth поддерживает только простой текст личного чата",
+                        "Bluetooth supports only plain text in private chats",
+                    )
+                    .into(),
                 ));
             }
             return self.send_ble(chat_id, body, generation);
@@ -5879,9 +6113,11 @@ impl Engine {
             Ok(()) => {
                 self.db().set_message_status(&id, "sent")?;
                 self.emit_message(&id);
-                Ok(self
-                    .message(&id)?
-                    .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?)
+                Ok(self.message(&id)?.ok_or_else(|| {
+                    EngineError::Other(
+                        crate::i18n::text("сообщение не найдено", "Message not found").into(),
+                    )
+                })?)
             }
             Err(e) => {
                 self.db().set_message_status(&id, "failed")?;
@@ -5962,7 +6198,9 @@ impl Engine {
         let (base, token, _) = self.session_parts()?;
         let me = self.require_me()?;
         if bytes.is_empty() {
-            return Err(EngineError::Other("пустой файл".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text("пустой файл", "File is empty").into(),
+            ));
         }
         // The official channel publishes plaintext only; encrypted attachments
         // must never leak into it.
@@ -5974,7 +6212,11 @@ impl Engine {
                 .unwrap_or(false)
         {
             return Err(EngineError::Other(
-                "вложения в комментариях официального канала пока недоступны".into(),
+                crate::i18n::text(
+                    "вложения в комментариях официального канала пока недоступны",
+                    "Attachments in official-channel comments are not available yet",
+                )
+                .into(),
             ));
         }
         let message_id = uuid::Uuid::new_v4().to_string();
@@ -5987,9 +6229,18 @@ impl Engine {
             prepare_media(kind_for_job, &mime, bytes, &work_dir)
         })
         .await
-        .map_err(|e| EngineError::Other(format!("подготовка медиа: {e}")))?;
-        let prepared: PreparedMedia =
-            prepare.map_err(|e| EngineError::Other(format!("сжатие: {e}")))?;
+        .map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("подготовка медиа", "Media preparation")
+            ))
+        })?;
+        let prepared: PreparedMedia = prepare.map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("сжатие", "Compression")
+            ))
+        })?;
 
         self.check_generation(generation)?;
         let sha256 = hex::encode(Sha256::digest(&prepared.bytes));
@@ -6056,8 +6307,12 @@ impl Engine {
             min_protocol_version: None,
         };
         let envelope = encrypt_message(&payload, chat_id, &recipients)?;
-        let envelope_json = serde_json::to_string(&envelope)
-            .map_err(|e| EngineError::Other(format!("e2e envelope: {e}")))?;
+        let envelope_json = serde_json::to_string(&envelope).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("конверт E2E", "E2E envelope")
+            ))
+        })?;
 
         // Only the plaintext copy is cached locally; the relay gets ciphertext.
         let outcome: StoreOutcome = self
@@ -6072,12 +6327,15 @@ impl Engine {
                 &sha256,
                 true,
             )
-            .map_err(|e| EngineError::Other(format!("кэш: {e}")))?;
+            .map_err(|e| {
+                EngineError::Other(format!("{}: {e}", crate::i18n::text("кэш", "Cache")))
+            })?;
         if outcome.eviction.over_limit {
-            let message = format!(
+            let message = crate::i18n::text(
                 "Файл {} больше лимита кэша — оставлен локально без вытеснения. Увеличьте лимит в настройках.",
-                messeger_shared::format_bytes(size_bytes as u64)
-            );
+                "File {} exceeds the cache limit and was kept locally without eviction. Increase the limit in Settings.",
+            )
+            .replace("{}", &messeger_shared::format_bytes(size_bytes as u64));
             info!("[client] {message}");
             self.emit(EngineEvent::Warning {
                 message: message.clone(),
@@ -6127,7 +6385,12 @@ impl Engine {
         );
         let file_part = crate::http::Part::stream_with_length(body, total)
             .mime_str("application/octet-stream")
-            .map_err(|e| EngineError::Other(format!("multipart: {e}")))?;
+            .map_err(|e| {
+                EngineError::Other(format!(
+                    "{}: {e}",
+                    crate::i18n::text("многокомпонентный запрос", "Multipart request")
+                ))
+            })?;
         let form = crate::http::Form::new()
             .text("chat_id", chat_id.to_string())
             .text("message_id", message_id.clone())
@@ -6187,8 +6450,11 @@ impl Engine {
                 self.emit_message(&message_id);
                 self.emit_chats();
                 self.emit_storage();
-                self.message(&message_id)?
-                    .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))
+                self.message(&message_id)?.ok_or_else(|| {
+                    EngineError::Other(
+                        crate::i18n::text("сообщение не найдено", "Message not found").into(),
+                    )
+                })
             }
             Err(_) if cancel.load(Ordering::SeqCst) => {
                 // The user gave up on this upload: drop the local draft row.
@@ -6201,7 +6467,9 @@ impl Engine {
                 });
                 self.emit_chats();
                 self.emit_storage();
-                Err(EngineError::Other("загрузка отменена".into()))
+                Err(EngineError::Other(
+                    crate::i18n::text("загрузка отменена", "Download cancelled").into(),
+                ))
             }
             Err(e) => {
                 self.emit_upload(&message_id, chat_id, "failed", 0, total);
@@ -6260,8 +6528,12 @@ impl Engine {
             min_protocol_version: None,
         };
         let envelope = encrypt_message(&payload, chat_id, &recipients)?;
-        let envelope_json = serde_json::to_string(&envelope)
-            .map_err(|e| EngineError::Other(format!("e2e envelope: {e}")))?;
+        let envelope_json = serde_json::to_string(&envelope).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("конверт E2E", "E2E envelope")
+            ))
+        })?;
 
         // The plaintext copy stays in the normal cache; the relay gets chunks.
         let outcome: StoreOutcome = self
@@ -6276,12 +6548,15 @@ impl Engine {
                 &sha256,
                 true,
             )
-            .map_err(|e| EngineError::Other(format!("кэш: {e}")))?;
+            .map_err(|e| {
+                EngineError::Other(format!("{}: {e}", crate::i18n::text("кэш", "Cache")))
+            })?;
         if outcome.eviction.over_limit {
-            let message = format!(
+            let message = crate::i18n::text(
                 "Файл {} больше лимита кэша — оставлен локально без вытеснения. Увеличьте лимит в настройках.",
-                messeger_shared::format_bytes(size_bytes as u64)
-            );
+                "File {} exceeds the cache limit and was kept locally without eviction. Increase the limit in Settings.",
+            )
+            .replace("{}", &messeger_shared::format_bytes(size_bytes as u64));
             info!("[client] {message}");
             self.emit(EngineEvent::Warning { message });
         }
@@ -6434,7 +6709,10 @@ impl Engine {
         let container = std::fs::read(&row.container_path)?;
         let ranges = chunk_frame_ranges(&container)?;
         if ranges.len() as i64 != row.chunk_count {
-            return Err(EngineError::Other("контейнер медиа изменился".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text("контейнер медиа изменился", "Media container has changed")
+                    .into(),
+            ));
         }
         let chunk_count = ranges.len() as u32;
         let bytes_total = container.len() as u64;
@@ -6633,8 +6911,11 @@ impl Engine {
                 self.emit_message(&row.message_id);
                 self.emit_chats();
                 self.emit_storage();
-                self.message(&row.message_id)?
-                    .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))
+                self.message(&row.message_id)?.ok_or_else(|| {
+                    EngineError::Other(
+                        crate::i18n::text("сообщение не найдено", "Message not found").into(),
+                    )
+                })
             }
             Err(e) => {
                 let cancelled = is_upload_cancelled(&e);
@@ -6679,15 +6960,20 @@ impl Engine {
     /// Retry an unfinished chunked upload from the first missing frame.
     pub async fn resume_upload(&self, message_id: &str) -> Result<MessageView, EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let row = self
-            .db()
-            .pending_upload(message_id)?
-            .ok_or_else(|| EngineError::Other("нет незавершённой загрузки".into()))?;
+        let row = self.db().pending_upload(message_id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("нет незавершённой загрузки", "No pending upload").into(),
+            )
+        })?;
         if !std::path::Path::new(&row.container_path).exists() {
             self.db().delete_pending_upload(message_id)?;
             self.cas_release_message(message_id);
             return Err(EngineError::Other(
-                "черновик загрузки потерян — отправьте файл заново".into(),
+                crate::i18n::text(
+                    "черновик загрузки потерян — отправьте файл заново",
+                    "Upload draft was lost; send the file again",
+                )
+                .into(),
             ));
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -6721,8 +7007,12 @@ impl Engine {
 
     fn cas_pin_message(&self, message_id: &str, bytes: &[u8]) -> Result<u64, EngineError> {
         let report = self.cas().put_plaintext(bytes)?;
-        let json = serde_json::to_string(&report.hashes)
-            .map_err(|e| EngineError::Other(format!("cas refs: {e}")))?;
+        let json = serde_json::to_string(&report.hashes).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("ссылки CAS", "CAS references")
+            ))
+        })?;
         self.db()
             .set_setting(&format!("cas_refs:{message_id}"), &json)?;
         Ok(report.saved_bytes)
@@ -6798,17 +7088,28 @@ impl Engine {
         target_chat_id: &str,
     ) -> Result<MessageView, EngineError> {
         let me = self.require_me()?;
-        let view = self
-            .db()
-            .message(message_id)?
-            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
+        let view = self.db().message(message_id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("сообщение не найдено", "Message not found").into(),
+            )
+        })?;
         if view.decrypt_error.is_some() {
             return Err(EngineError::Other(
-                "нельзя переслать нерасшифрованное сообщение".into(),
+                crate::i18n::text(
+                    "нельзя переслать нерасшифрованное сообщение",
+                    "Cannot forward an undecrypted message",
+                )
+                .into(),
             ));
         }
         if view.kind == "call" || view.kind == "system" {
-            return Err(EngineError::Other("это сообщение нельзя переслать".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text(
+                    "это сообщение нельзя переслать",
+                    "This message cannot be forwarded",
+                )
+                .into(),
+            ));
         }
         let author = match view.forwarded_from.as_deref() {
             Some(name) if !name.is_empty() && name != "Вы" => name.to_owned(),
@@ -6822,17 +7123,25 @@ impl Engine {
         if view.kind == "media" {
             if view.media_state != "local" {
                 return Err(EngineError::Other(
-                    "нельзя переслать медиа, которого нет в локальном кэше".into(),
+                    crate::i18n::text(
+                        "нельзя переслать медиа, которого нет в локальном кэше",
+                        "Cannot forward media that is not in the local cache",
+                    )
+                    .into(),
                 ));
             }
             let payload = self.media_payload(message_id)?;
-            let b64 = payload
-                .data_b64
-                .ok_or_else(|| EngineError::Other("файл недоступен".into()))?;
+            let b64 = payload.data_b64.ok_or_else(|| {
+                EngineError::Other(
+                    crate::i18n::text("файл недоступен", "File is unavailable").into(),
+                )
+            })?;
             use base64::Engine as _;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64)
-                .map_err(|e| EngineError::Other(format!("файл: {e}")))?;
+                .map_err(|e| {
+                    EngineError::Other(format!("{}: {e}", crate::i18n::text("файл", "File")))
+                })?;
             let kind: MediaKind = view
                 .media_kind
                 .as_deref()
@@ -6857,7 +7166,11 @@ impl Engine {
         let body = view.body.clone().unwrap_or_default();
         if body.trim().is_empty() {
             return Err(EngineError::Other(
-                "сообщение не содержит текста для пересылки".into(),
+                crate::i18n::text(
+                    "сообщение не содержит текста для пересылки",
+                    "Message has no text to forward",
+                )
+                .into(),
             ));
         }
         self.send_text_inner(
@@ -6878,7 +7191,7 @@ impl Engine {
                 return member.username;
             }
         }
-        "пользователь".to_string()
+        crate::i18n::text("пользователь", "user").to_string()
     }
 
     // -- avatars / pins ---------------------------------------------------
@@ -6911,7 +7224,8 @@ impl Engine {
         if !resp.status().is_success() {
             return Err(EngineError::Api {
                 code: resp.status().as_u16().to_string(),
-                message: "не удалось загрузить аватар".into(),
+                message: crate::i18n::text("не удалось загрузить аватар", "Could not load avatar")
+                    .into(),
             });
         }
         let bytes = resp.bytes().await?.to_vec();
@@ -6958,7 +7272,8 @@ impl Engine {
         if !resp.status().is_success() {
             return Err(EngineError::Api {
                 code: resp.status().as_u16().to_string(),
-                message: "не удалось удалить аватар".into(),
+                message: crate::i18n::text("не удалось удалить аватар", "Could not delete avatar")
+                    .into(),
             });
         }
         self.set_my_avatar_local(None, None);
@@ -7017,7 +7332,8 @@ impl Engine {
         if !resp.status().is_success() {
             return Err(EngineError::Api {
                 code: resp.status().as_u16().to_string(),
-                message: "не удалось удалить аватар".into(),
+                message: crate::i18n::text("не удалось удалить аватар", "Could not delete avatar")
+                    .into(),
             });
         }
         self.db().set_chat_avatar(chat_id, None, None)?;
@@ -7063,10 +7379,9 @@ impl Engine {
 
     pub fn set_chat_muted(&self, chat_id: &str, muted: bool) -> Result<ChatView, EngineError> {
         self.db().set_chat_muted(chat_id, muted)?;
-        let chat = self
-            .db()
-            .chat(chat_id)?
-            .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
+        let chat = self.db().chat(chat_id)?.ok_or_else(|| {
+            EngineError::Other(crate::i18n::text("чат не найден", "Chat not found").into())
+        })?;
         self.emit_chats();
         Ok(chat)
     }
@@ -7084,10 +7399,9 @@ impl Engine {
         pinned: bool,
     ) -> Result<ChatView, EngineError> {
         self.db().set_chat_pinned_chat(chat_id, pinned)?;
-        let chat = self
-            .db()
-            .chat(chat_id)?
-            .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
+        let chat = self.db().chat(chat_id)?.ok_or_else(|| {
+            EngineError::Other(crate::i18n::text("чат не найден", "Chat not found").into())
+        })?;
         self.emit_chats();
         Ok(chat)
     }
@@ -7099,10 +7413,9 @@ impl Engine {
         archived: bool,
     ) -> Result<ChatView, EngineError> {
         self.db().set_chat_archived(chat_id, archived)?;
-        let chat = self
-            .db()
-            .chat(chat_id)?
-            .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
+        let chat = self.db().chat(chat_id)?.ok_or_else(|| {
+            EngineError::Other(crate::i18n::text("чат не найден", "Chat not found").into())
+        })?;
         self.emit_chats();
         Ok(chat)
     }
@@ -7115,10 +7428,9 @@ impl Engine {
         unread: bool,
     ) -> Result<ChatView, EngineError> {
         self.db().set_chat_marked_unread(chat_id, unread)?;
-        let chat = self
-            .db()
-            .chat(chat_id)?
-            .ok_or_else(|| EngineError::Other("чат не найден".into()))?;
+        let chat = self.db().chat(chat_id)?.ok_or_else(|| {
+            EngineError::Other(crate::i18n::text("чат не найден", "Chat not found").into())
+        })?;
         self.emit_chats();
         Ok(chat)
     }
@@ -7188,11 +7500,14 @@ impl Engine {
 
     pub fn set_cache_limit(&self, requested: u64) -> Result<StorageStats, EngineError> {
         let (limit, report) = self.cache().set_limit(requested)?;
-        self.log(format!(
+        self.log(crate::i18n::format_text(
             "лимит кэша: {} (вытеснено файлов: {}, освобождено {})",
-            messeger_shared::format_bytes(limit),
-            report.evicted.len(),
-            messeger_shared::format_bytes(report.bytes_freed)
+            "Cache limit: {} ({} files evicted, {} freed)",
+            &[
+                &messeger_shared::format_bytes(limit),
+                &report.evicted.len().to_string(),
+                &messeger_shared::format_bytes(report.bytes_freed),
+            ],
         ));
         let stats = self.cache().stats()?;
         self.emit(EngineEvent::Storage(stats.clone()));
@@ -7201,7 +7516,11 @@ impl Engine {
 
     pub fn clear_cache(&self) -> Result<StorageStats, EngineError> {
         let ids = self.cache().clear_all()?;
-        self.log(format!("кэш очищен: {} файлов", ids.len()));
+        self.log(crate::i18n::format_text(
+            "кэш очищен: {} файлов",
+            "Cache cleared: {} files",
+            &[&ids.len().to_string()],
+        ));
         let stats = self.cache().stats()?;
         self.emit(EngineEvent::Storage(stats.clone()));
         Ok(stats)
@@ -7218,15 +7537,19 @@ impl Engine {
         let report = self
             .cache()
             .clear_filtered(chat_id.as_deref(), &types, include_protected)?;
-        self.log(format!(
+        let protected_status = if include_protected {
+            crate::i18n::text("тоже удалены", "also removed")
+        } else {
+            crate::i18n::text("сохранены", "retained")
+        };
+        self.log(crate::i18n::format_text(
             "выборочная очистка: {} файлов, {} · защищённые {}",
-            report.evicted.len(),
-            messeger_shared::format_bytes(report.bytes_freed),
-            if include_protected {
-                "тоже удалены"
-            } else {
-                "сохранены"
-            }
+            "Selective cleanup: {} files, {} · protected files {}",
+            &[
+                &report.evicted.len().to_string(),
+                &messeger_shared::format_bytes(report.bytes_freed),
+                protected_status,
+            ],
         ));
         let stats = self.cache().stats()?;
         self.emit(EngineEvent::Storage(stats.clone()));
@@ -7239,15 +7562,24 @@ impl Engine {
         message_id: &str,
         protected: bool,
     ) -> Result<StorageStats, EngineError> {
-        let view = self
-            .db()
-            .message(message_id)?
-            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
-        let media_id = view
-            .media_id
-            .ok_or_else(|| EngineError::Other("у сообщения нет медиа".into()))?;
+        let view = self.db().message(message_id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("сообщение не найдено", "Message not found").into(),
+            )
+        })?;
+        let media_id = view.media_id.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("у сообщения нет медиа", "Message has no media").into(),
+            )
+        })?;
         if !self.cache().set_protected(&media_id, protected)? {
-            return Err(EngineError::Other("медиа ещё не сохранено в кэше".into()));
+            return Err(EngineError::Other(
+                crate::i18n::text(
+                    "медиа ещё не сохранено в кэше",
+                    "Media has not been saved to the cache yet",
+                )
+                .into(),
+            ));
         }
         let stats = self.cache().stats()?;
         self.emit(EngineEvent::Storage(stats.clone()));
@@ -7290,14 +7622,16 @@ impl Engine {
         message_id: &str,
     ) -> Result<MediaPayload, EngineError> {
         let (base, token, history) = self.session_parts()?;
-        let view = self
-            .db()
-            .message(message_id)?
-            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
-        let media_id = view
-            .media_id
-            .clone()
-            .ok_or_else(|| EngineError::Other("у сообщения нет медиа".into()))?;
+        let view = self.db().message(message_id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("сообщение не найдено", "Message not found").into(),
+            )
+        })?;
+        let media_id = view.media_id.clone().ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("у сообщения нет медиа", "Message has no media").into(),
+            )
+        })?;
         if view.media_state == "local" {
             return self.media_payload(message_id);
         }
@@ -7323,8 +7657,13 @@ impl Engine {
         let me = self.require_me()?;
         let payload = match self.db().message_envelope(message_id)? {
             Some(raw) => {
-                let envelope: messeger_shared::E2eEnvelope = serde_json::from_str(&raw)
-                    .map_err(|e| EngineError::Other(format!("E2E-конверт: {e}")))?;
+                let envelope: messeger_shared::E2eEnvelope =
+                    serde_json::from_str(&raw).map_err(|e| {
+                        EngineError::Other(format!(
+                            "{}: {e}",
+                            crate::i18n::text("E2E-конверт", "E2E envelope")
+                        ))
+                    })?;
                 let device_id = self.device_id();
                 let bytes =
                     match self
@@ -7342,8 +7681,12 @@ impl Engine {
                         other => other?,
                     };
                 Some(
-                    serde_json::from_slice::<MessagePayload>(&bytes)
-                        .map_err(|e| EngineError::Other(format!("E2E payload: {e}")))?,
+                    serde_json::from_slice::<MessagePayload>(&bytes).map_err(|e| {
+                        EngineError::Other(format!(
+                            "{}: {e}",
+                            crate::i18n::text("пакет E2E", "E2E payload")
+                        ))
+                    })?,
                 )
             }
             None => None,
@@ -7468,12 +7811,17 @@ impl Engine {
         let Some(raw) = self.db().message_envelope(message_id)? else {
             return self.preview_payload(message_id);
         };
-        let view = self
-            .db()
-            .message(message_id)?
-            .ok_or_else(|| EngineError::Other("сообщение не найдено".into()))?;
-        let envelope: messeger_shared::E2eEnvelope = serde_json::from_str(&raw)
-            .map_err(|e| EngineError::Other(format!("E2E-конверт: {e}")))?;
+        let view = self.db().message(message_id)?.ok_or_else(|| {
+            EngineError::Other(
+                crate::i18n::text("сообщение не найдено", "Message not found").into(),
+            )
+        })?;
+        let envelope: messeger_shared::E2eEnvelope = serde_json::from_str(&raw).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("E2E-конверт", "E2E envelope")
+            ))
+        })?;
         let me = self.require_me()?;
         let device_id = self.device_id();
         let bytes = match self
@@ -7486,8 +7834,12 @@ impl Engine {
             }
             other => other?,
         };
-        let payload: MessagePayload = serde_json::from_slice(&bytes)
-            .map_err(|e| EngineError::Other(format!("E2E payload: {e}")))?;
+        let payload: MessagePayload = serde_json::from_slice(&bytes).map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("пакет E2E", "E2E payload")
+            ))
+        })?;
         ensure_preview_cached(
             &self.http,
             &base,
@@ -7719,7 +8071,11 @@ fn update_checksum(value: &str) -> Result<&str, EngineError> {
     let value = value.trim();
     if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(EngineError::Other(
-            "недопустимая контрольная сумма обновления".into(),
+            crate::i18n::text(
+                "недопустимая контрольная сумма обновления",
+                "Invalid update checksum",
+            )
+            .into(),
         ));
     }
     Ok(value)
@@ -7727,9 +8083,20 @@ fn update_checksum(value: &str) -> Result<&str, EngineError> {
 
 fn release_network_error(error: reqwest::Error) -> EngineError {
     EngineError::Other(if error.is_timeout() {
-        "истекло время ожидания ответа ленты обновлений".into()
+        crate::i18n::text(
+            "истекло время ожидания ответа ленты обновлений",
+            "Timed out waiting for the update feed",
+        )
+        .into()
     } else {
-        format!("нет связи с лентой обновлений: {}", error.without_url())
+        format!(
+            "{}: {}",
+            crate::i18n::text(
+                "нет связи с лентой обновлений",
+                "Could not reach update feed"
+            ),
+            error.without_url()
+        )
     })
 }
 
@@ -7744,16 +8111,21 @@ async fn fetch_release_file(
         .await
         .map_err(release_network_error)?;
     if !resp.status().is_success() {
-        return Err(EngineError::Other(format!(
+        return Err(EngineError::Other(crate::i18n::format_text(
             "лента обновлений ответила HTTP {}",
-            resp.status()
+            "Update feed returned HTTP {}",
+            &[&resp.status().to_string()],
         )));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(release_network_error)? {
         if bytes.len() + chunk.len() > limit {
             return Err(EngineError::Other(
-                "файл ленты обновлений слишком большой".into(),
+                crate::i18n::text(
+                    "файл ленты обновлений слишком большой",
+                    "Update feed file is too large",
+                )
+                .into(),
             ));
         }
         bytes.extend_from_slice(&chunk);
@@ -7768,10 +8140,23 @@ fn verify_update_manifest(
     public_key: &str,
 ) -> Result<(), EngineError> {
     messeger_crypto::verify_identity_signature(public_key, sums, signature).map_err(|_| {
-        EngineError::Other("недействительная подпись списка контрольных сумм".into())
+        EngineError::Other(
+            crate::i18n::text(
+                "недействительная подпись списка контрольных сумм",
+                "Invalid checksum-list signature",
+            )
+            .into(),
+        )
     })?;
-    let list = std::str::from_utf8(sums)
-        .map_err(|_| EngineError::Other("повреждён список контрольных сумм".into()))?;
+    let list = std::str::from_utf8(sums).map_err(|_| {
+        EngineError::Other(
+            crate::i18n::text(
+                "повреждён список контрольных сумм",
+                "Checksum list is corrupted",
+            )
+            .into(),
+        )
+    })?;
     let mut hashes = list
         .lines()
         .filter_map(|line| line.strip_suffix("  latest.json"));
@@ -7782,7 +8167,11 @@ fn verify_update_manifest(
         || hashes.next().is_some()
     {
         return Err(EngineError::Other(
-            "контрольная сумма latest.json отсутствует или не совпадает".into(),
+            crate::i18n::text(
+                "контрольная сумма latest.json отсутствует или не совпадает",
+                "Checksum for latest.json is missing or does not match",
+            )
+            .into(),
         ));
     }
     Ok(())
@@ -7823,7 +8212,15 @@ async fn dial_https_ws(url: &str) -> Result<HttpsWs, EngineError> {
     let (socket, _) =
         tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url))
             .await
-            .map_err(|_| EngineError::Other("ws connect: timeout".into()))?
+            .map_err(|_| {
+                EngineError::Other(
+                    crate::i18n::text(
+                        "истекло время подключения WebSocket",
+                        "WebSocket connection timed out",
+                    )
+                    .into(),
+                )
+            })?
             .map_err(|error| EngineError::Other(format!("ws connect: {error}")))?;
     Ok(socket)
 }
@@ -7866,7 +8263,12 @@ async fn solve_pow(params: PowParamsResponse, timestamp: i64) -> Result<PowStamp
         }
     })
     .await
-    .map_err(|error| EngineError::Other(format!("proof-of-work: {error}")))
+    .map_err(|error| {
+        EngineError::Other(format!(
+            "{}: {error}",
+            crate::i18n::text("проверка доказательства работы", "Proof-of-work check")
+        ))
+    })
 }
 
 fn leading_zero_bits(bytes: &[u8]) -> u32 {
@@ -8215,7 +8617,10 @@ async fn ingest_message(
                         payload = Some(parsed);
                     }
                     Err(e) => {
-                        let message = format!("некорректный E2E payload: {e}");
+                        let message = format!(
+                            "{}: {e}",
+                            crate::i18n::text("некорректный E2E payload", "Invalid E2E payload")
+                        );
                         decrypt_error = Some(message.clone());
                         let _ = events.send(EngineEvent::IntegrityError {
                             message_id: msg.id.clone(),
@@ -8369,7 +8774,12 @@ async fn upload_encrypted_preview(
     let length = ciphertext.len() as u64;
     let part = crate::http::Part::stream_with_length(ciphertext.into(), length)
         .mime_str("application/octet-stream")
-        .map_err(|e| EngineError::Other(format!("multipart: {e}")))?;
+        .map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("многокомпонентный запрос", "Multipart request")
+            ))
+        })?;
     let form = crate::http::Form::new()
         .text("chat_id", chat_id.to_string())
         .text("kind", MediaKind::Photo.as_str().to_string())
@@ -8407,7 +8817,12 @@ fn cache_preview_locally(
 ) -> Result<(), EngineError> {
     let path = cache
         .store_preview(&preview.media_id, &preview.mime, &preview.bytes)
-        .map_err(|e| EngineError::Other(format!("кэш превью: {e}")))?;
+        .map_err(|e| {
+            EngineError::Other(format!(
+                "{}: {e}",
+                crate::i18n::text("кэш превью", "Preview cache")
+            ))
+        })?;
     db.upsert_media_preview(&MediaPreviewRow {
         message_id: message_id.to_string(),
         preview_media_id: preview.media_id.clone(),
@@ -8419,7 +8834,12 @@ fn cache_preview_locally(
         sha256: preview.sha256.clone(),
         created_at: now_ms(),
     })
-    .map_err(|e| EngineError::Other(format!("кэш превью: {e}")))
+    .map_err(|e| {
+        EngineError::Other(format!(
+            "{}: {e}",
+            crate::i18n::text("кэш превью", "Preview cache")
+        ))
+    })
 }
 
 /// Fetch + decrypt an incoming preview once. Missing/gone previews are silent:
@@ -8518,7 +8938,11 @@ async fn store_incoming(
             debug!("relay no longer holds media {}", media.media_id);
             db.set_media_state_for_message(message_id, "expired")?;
             let _ = events.send(EngineEvent::Warning {
-                message: "Файл больше не доступен на сервере (истёк срок хранения).".into(),
+                message: crate::i18n::text(
+                    "Файл больше не доступен на сервере (истёк срок хранения).",
+                    "File is no longer available on the server (retention period expired).",
+                )
+                .into(),
             });
             return Ok(());
         }
@@ -8526,18 +8950,28 @@ async fn store_incoming(
 
     let (bytes, mime, sha, duration_ms) = match payload {
         Some(payload) => {
-            let key = payload
-                .media_key_b64
-                .as_deref()
-                .ok_or_else(|| EngineError::Other("E2E payload без media_key".into()))?;
-            let nonce = payload
-                .media_nonce_b64
-                .as_deref()
-                .ok_or_else(|| EngineError::Other("E2E payload без media_nonce".into()))?;
+            let key = payload.media_key_b64.as_deref().ok_or_else(|| {
+                EngineError::Other(
+                    crate::i18n::text("E2E payload без media_key", "E2E payload has no media_key")
+                        .into(),
+                )
+            })?;
+            let nonce = payload.media_nonce_b64.as_deref().ok_or_else(|| {
+                EngineError::Other(
+                    crate::i18n::text(
+                        "E2E payload без media_nonce",
+                        "E2E payload has no media_nonce",
+                    )
+                    .into(),
+                )
+            })?;
             let plaintext = match decrypt_media(&raw, key, nonce) {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    let message = format!("медиа не расшифровано: {e}");
+                    let message = format!(
+                        "{}: {e}",
+                        crate::i18n::text("медиа не расшифровано", "Media could not be decrypted")
+                    );
                     let _ = events.send(EngineEvent::IntegrityError {
                         message_id: message_id.to_string(),
                         message: message.clone(),
@@ -8549,7 +8983,11 @@ async fn store_incoming(
             match payload.media_plaintext_sha256.as_deref() {
                 Some(expected) if expected == actual => {}
                 Some(_) => {
-                    let message = "хеш расшифрованного файла не совпадает".to_string();
+                    let message = crate::i18n::text(
+                        "хеш расшифрованного файла не совпадает",
+                        "Decrypted file hash does not match",
+                    )
+                    .to_string();
                     let _ = events.send(EngineEvent::IntegrityError {
                         message_id: message_id.to_string(),
                         message: message.clone(),
@@ -8557,7 +8995,11 @@ async fn store_incoming(
                     return Err(EngineError::Other(message));
                 }
                 None => {
-                    let message = "в E2E payload нет хеша медиа".to_string();
+                    let message = crate::i18n::text(
+                        "в E2E payload нет хеша медиа",
+                        "E2E payload has no media hash",
+                    )
+                    .to_string();
                     let _ = events.send(EngineEvent::IntegrityError {
                         message_id: message_id.to_string(),
                         message: message.clone(),
@@ -8592,15 +9034,16 @@ async fn store_incoming(
             &sha,
             true,
         )
-        .map_err(|e| EngineError::Other(format!("кэш: {e}")))?;
+        .map_err(|e| EngineError::Other(format!("{}: {e}", crate::i18n::text("кэш", "Cache"))))?;
     if payload.is_some() {
         let name = payload.and_then(|p| p.media_file_name.as_deref());
         let _ = db.set_message_media_meta(message_id, &mime, bytes.len() as i64, duration_ms, name);
     }
     if outcome.eviction.over_limit {
-        let message = format!(
+        let message = crate::i18n::format_text(
             "Входящий файл {} больше лимита кэша — оставлен локально без вытеснения старых файлов.",
-            messeger_shared::format_bytes(bytes.len() as u64)
+            "Incoming file {} exceeds the cache limit and was kept locally without evicting older files.",
+            &[&messeger_shared::format_bytes(bytes.len() as u64)],
         );
         warn!("{message}");
         let _ = events.send(EngineEvent::Warning { message });
@@ -8680,7 +9123,11 @@ async fn download_blob_resumable(
             if retried {
                 return Err(EngineError::Api {
                     code: status.as_u16().to_string(),
-                    message: "не удалось возобновить скачивание".into(),
+                    message: crate::i18n::text(
+                        "не удалось возобновить скачивание",
+                        "Could not resume download",
+                    )
+                    .into(),
                 });
             }
             retried = true;
@@ -8728,10 +9175,10 @@ fn file_name_for(view: &MessageView, mime: &str) -> String {
     }
     let ext = crate::cache::ext_for_mime(mime);
     let stem = match view.media_kind.as_deref() {
-        Some("audio") => "аудио",
-        Some("video") => "видео",
-        Some("photo") => "фото",
-        _ => "файл",
+        Some("audio") => crate::i18n::text("аудио", "audio"),
+        Some("video") => crate::i18n::text("видео", "video"),
+        Some("photo") => crate::i18n::text("фото", "photo"),
+        _ => crate::i18n::text("файл", "file"),
     };
     format!("{stem}.{ext}")
 }
@@ -8744,20 +9191,29 @@ fn safe_media_id(media_id: &str) -> String {
 }
 
 fn io_fail(e: std::io::Error) -> BlobSaveError {
-    BlobSaveError::Failed(format!("файл: {e}"))
+    BlobSaveError::Failed(format!("{}: {e}", crate::i18n::text("файл", "File")))
 }
 
 /// Human-readable text of a save failure for the engine error channel.
 fn blob_save_message(error: BlobSaveError) -> String {
     match error {
-        BlobSaveError::Expired => "срок хранения файла на сервере истёк".into(),
-        BlobSaveError::Cancelled => "скачивание отменено".into(),
+        BlobSaveError::Expired => crate::i18n::text(
+            "срок хранения файла на сервере истёк",
+            "File retention period on the server has expired",
+        )
+        .into(),
+        BlobSaveError::Cancelled => {
+            crate::i18n::text("скачивание отменено", "Download cancelled").into()
+        }
         BlobSaveError::Failed(message) => message,
     }
 }
 
 fn crypto_fail(e: CryptoError) -> BlobSaveError {
-    BlobSaveError::Failed(format!("расшифровка: {e}"))
+    BlobSaveError::Failed(format!(
+        "{}: {e}",
+        crate::i18n::text("расшифровка", "Decryption")
+    ))
 }
 
 fn publish_download(
@@ -8808,7 +9264,10 @@ fn download_partial(
             }
         }
     }
-    Err(BlobSaveError::Failed(format!("ответ сервера: {status}")))
+    Err(BlobSaveError::Failed(format!(
+        "{}: {status}",
+        crate::i18n::text("ответ сервера", "Server response")
+    )))
 }
 
 /// One progress frame for an attachment download.
@@ -8842,9 +9301,19 @@ fn verify_plaintext_sha(payload: &MessagePayload, actual: &str) -> Result<(), Bl
     match payload.media_plaintext_sha256.as_deref() {
         Some(expected) if expected == actual => Ok(()),
         Some(_) => Err(BlobSaveError::Failed(
-            "хеш расшифрованного файла не совпадает".into(),
+            crate::i18n::text(
+                "хеш расшифрованного файла не совпадает",
+                "Decrypted file hash does not match",
+            )
+            .into(),
         )),
-        None => Err(BlobSaveError::Failed("в E2E payload нет хеша медиа".into())),
+        None => Err(BlobSaveError::Failed(
+            crate::i18n::text(
+                "в E2E payload нет хеша медиа",
+                "E2E payload has no media hash",
+            )
+            .into(),
+        )),
     }
 }
 
@@ -8857,14 +9326,24 @@ fn decrypt_part_to_file(
 ) -> Result<u64, BlobSaveError> {
     use std::io::{BufReader, BufWriter, Read as _, Write as _};
 
-    let key_b64 = payload
-        .media_key_b64
-        .as_deref()
-        .ok_or_else(|| BlobSaveError::Failed("в E2E payload нет ключа медиа".into()))?;
-    let nonce_b64 = payload
-        .media_nonce_b64
-        .as_deref()
-        .ok_or_else(|| BlobSaveError::Failed("в E2E payload нет nonce медиа".into()))?;
+    let key_b64 = payload.media_key_b64.as_deref().ok_or_else(|| {
+        BlobSaveError::Failed(
+            crate::i18n::text(
+                "в E2E payload нет ключа медиа",
+                "E2E payload has no media key",
+            )
+            .into(),
+        )
+    })?;
+    let nonce_b64 = payload.media_nonce_b64.as_deref().ok_or_else(|| {
+        BlobSaveError::Failed(
+            crate::i18n::text(
+                "в E2E payload нет nonce медиа",
+                "E2E payload has no media nonce",
+            )
+            .into(),
+        )
+    })?;
 
     // Peek at the magic bytes without holding the file in memory.
     let mut magic = [0u8; 8];
@@ -8872,7 +9351,9 @@ fn decrypt_part_to_file(
         let mut probe = std::fs::File::open(part).map_err(io_fail)?;
         let got = probe.read(&mut magic).map_err(io_fail)?;
         if got != magic.len() {
-            return Err(BlobSaveError::Failed("файл на сервере обрезан".into()));
+            return Err(BlobSaveError::Failed(
+                crate::i18n::text("файл на сервере обрезан", "Server file is truncated").into(),
+            ));
         }
     }
 
@@ -8883,7 +9364,11 @@ fn decrypt_part_to_file(
         let header = crate::crypto::read_chunked_header(&mut src).map_err(crypto_fail)?;
         if header.base_nonce != nonce {
             return Err(BlobSaveError::Failed(
-                "nonce контейнера не совпадает с сообщением".into(),
+                crate::i18n::text(
+                    "nonce контейнера не совпадает с сообщением",
+                    "Container nonce does not match the message",
+                )
+                .into(),
             ));
         }
         let mut dst = BufWriter::new(out);
@@ -8909,17 +9394,29 @@ fn decrypt_part_to_file(
         let mut extra = [0u8; 1];
         if src.read(&mut extra).unwrap_or(0) != 0 {
             return Err(BlobSaveError::Failed(
-                "лишние байты после фрагментов".into(),
+                crate::i18n::text(
+                    "лишние байты после фрагментов",
+                    "Extra bytes after media chunks",
+                )
+                .into(),
             ));
         }
         if size != header.plaintext_size {
             return Err(BlobSaveError::Failed(
-                "размер после расшифровки не совпадает".into(),
+                crate::i18n::text(
+                    "размер после расшифровки не совпадает",
+                    "Decrypted size does not match",
+                )
+                .into(),
             ));
         }
         if blake.finalize().as_bytes() != &header.root {
             return Err(BlobSaveError::Failed(
-                "хеш контейнера медиа не совпадает".into(),
+                crate::i18n::text(
+                    "хеш контейнера медиа не совпадает",
+                    "Media container hash does not match",
+                )
+                .into(),
             ));
         }
         verify_plaintext_sha(payload, &hex::encode(sha.finalize()))?;
@@ -8971,10 +9468,9 @@ async fn download_blob_to_part(
         if start > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={start}-"));
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| BlobSaveError::Failed(format!("сеть: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            BlobSaveError::Failed(format!("{}: {e}", crate::i18n::text("сеть", "Network")))
+        })?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
             let _ = std::fs::remove_file(part);
@@ -8994,7 +9490,11 @@ async fn download_blob_to_part(
             start = 0;
             if retried {
                 return Err(BlobSaveError::Failed(
-                    "не удалось возобновить скачивание".into(),
+                    crate::i18n::text(
+                        "не удалось возобновить скачивание",
+                        "Could not resume download",
+                    )
+                    .into(),
                 ));
             }
             retried = true;
@@ -9029,11 +9529,9 @@ async fn download_blob_to_part(
         .map_err(io_fail)?;
         let mut received = if partial { start } else { 0 };
         let mut body = resp;
-        while let Some(chunk) = body
-            .chunk()
-            .await
-            .map_err(|e| BlobSaveError::Failed(format!("сеть: {e}")))?
-        {
+        while let Some(chunk) = body.chunk().await.map_err(|e| {
+            BlobSaveError::Failed(format!("{}: {e}", crate::i18n::text("сеть", "Network")))
+        })? {
             if cancel.load(Ordering::SeqCst) {
                 let _ = file.flush();
                 return Err(BlobSaveError::Cancelled);
@@ -9183,7 +9681,11 @@ async fn pull_auto_history(
         .await;
     if merged > 0 {
         let _ = events.send(EngineEvent::Log {
-            message: format!("история синхронизирована: {merged} сообщений"),
+            message: crate::i18n::format_text(
+                "история синхронизирована: {} сообщений",
+                "History synced: {} messages",
+                &[&merged.to_string()],
+            ),
         });
         debug!("[sync] merged {merged} messages for device {device_id}");
     }
@@ -9279,7 +9781,15 @@ where
             }
         }
     }
-    Err(last.unwrap_or_else(|| EngineError::Other("device key publication failed".into())))
+    Err(last.unwrap_or_else(|| {
+        EngineError::Other(
+            crate::i18n::text(
+                "не удалось опубликовать ключ устройства",
+                "Failed to publish device key",
+            )
+            .into(),
+        )
+    }))
 }
 
 /// Both public routes share a single deadline. Missing or invalid responses
@@ -9599,7 +10109,11 @@ impl WsWorker {
                 Ok(0) => {}
                 Ok(n) => {
                     let _ = events.send(EngineEvent::Log {
-                        message: format!("догрузка после переподключения: {n} сообщений"),
+                        message: crate::i18n::format_text(
+                            "догрузка после переподключения: {} сообщений",
+                            "Catch-up after reconnect: {} messages",
+                            &[&n.to_string()],
+                        ),
                     });
                 }
                 Err(e) => debug!("[ws] catch-up failed: {e}"),
@@ -9619,7 +10133,15 @@ impl WsWorker {
                 self.token
             )))
             .await
-            .map_err(|_| EngineError::Other("ошибка авторизации WebSocket".into()))?;
+            .map_err(|_| {
+                EngineError::Other(
+                    crate::i18n::text(
+                        "ошибка авторизации WebSocket",
+                        "WebSocket authentication failed",
+                    )
+                    .into(),
+                )
+            })?;
         let mut authenticated = false;
         let auth_deadline = tokio::time::Instant::now() + WS_CONNECT_TIMEOUT;
 
@@ -9632,12 +10154,12 @@ impl WsWorker {
                     break;
                 }
                 _ = tokio::time::sleep_until(auth_deadline), if !authenticated => {
-                    return Err(EngineError::Other("истекло время авторизации WebSocket".into()));
+                    return Err(EngineError::Other(crate::i18n::text("истекло время авторизации WebSocket", "WebSocket authentication timed out").into()));
                 }
                 outgoing = self.rx.recv(), if authenticated => {
                     let Some(event) = outgoing else { break };
                     let payload = serde_json::to_string(&event)
-                        .map_err(|e| EngineError::Other(format!("ws encode: {e}")))?;
+                        .map_err(|e| EngineError::Other(format!("{}: {e}", crate::i18n::text("кодирование WebSocket", "WebSocket encoding"))))?;
                     if socket
                         .send(tokio_tungstenite::tungstenite::Message::Text(payload))
                         .await
@@ -9649,7 +10171,7 @@ impl WsWorker {
                 }
                 frame = socket.next() => {
                     let Some(frame) = frame else { break };
-                    let frame = frame.map_err(|e| EngineError::Other(format!("ws frame: {e}")))?;
+                    let frame = frame.map_err(|e| EngineError::Other(format!("{}: {e}", crate::i18n::text("кадр WebSocket", "WebSocket frame"))))?;
                     match frame {
                         tokio_tungstenite::tungstenite::Message::Text(t) => t,
                         tokio_tungstenite::tungstenite::Message::Close(_) => break,
@@ -9746,8 +10268,11 @@ impl WsWorker {
                     username,
                     public_key,
                 } => {
-                    let message =
-                        format!("{username} сменил ключ E2E — старые сообщения больше не читаются");
+                    let message = crate::i18n::format_text(
+                        "{} сменил ключ E2E — старые сообщения больше не читаются",
+                        "{} changed their E2E key; old messages can no longer be read",
+                        &[&username],
+                    );
                     let _ = self.events.send(EngineEvent::PeerKeyChanged {
                         user_id,
                         username,
@@ -9878,7 +10403,11 @@ impl WsWorker {
                         self.apply_cleared_before_seq(&chat.id, chat.cleared_before_seq);
                     }
                     let _ = self.events.send(EngineEvent::Log {
-                        message: format!("добавлен в группу «{}»", chat.title),
+                        message: crate::i18n::format_text(
+                            "добавлен в группу «{}»",
+                            "Added to group “{}”",
+                            &[&chat.title],
+                        ),
                     });
                     if let Ok(chats) = self.db.list_chats() {
                         let _ = self.events.send(EngineEvent::Chats(chats));
@@ -9938,7 +10467,11 @@ impl WsWorker {
                 ServerEvent::ChatRemoved { chat_id } => {
                     if let Ok(Some(chat)) = self.db.chat(&chat_id) {
                         let _ = self.events.send(EngineEvent::Log {
-                            message: format!("вы больше не участник «{}»", chat.title),
+                            message: crate::i18n::format_text(
+                                "вы больше не участник «{}»",
+                                "You are no longer a member of “{}”",
+                                &[&chat.title],
+                            ),
                         });
                     }
                     let _ = self.cache.remove_for_chat(&chat_id);
@@ -10218,7 +10751,11 @@ impl WsWorker {
                     // trigger for the silent history hand-off to a new own device.
                     self.push_history_to(&members).await;
                     let _ = self.events.send(EngineEvent::Log {
-                        message: "ключи устройств обновлены".into(),
+                        message: crate::i18n::text(
+                            "ключи устройств обновлены",
+                            "Device keys updated",
+                        )
+                        .into(),
                     });
                 }
                 ServerEvent::AutoHistorySyncReady {

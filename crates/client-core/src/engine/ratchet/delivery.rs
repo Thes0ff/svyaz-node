@@ -247,7 +247,10 @@ impl State<'_> {
     }
     pub(super) fn receive(&self, chat: &str, seq: i64, packet: &Packet) -> Result<()> {
         let Ok(WireEnvelope::Ratchet(e)) = WireEnvelope::parse(&packet.packet) else {
-            anyhow::bail!("invalid packet")
+            anyhow::bail!(
+                "{}",
+                crate::i18n::text("некорректный пакет", "Invalid packet")
+            )
         };
         ensure!(
             e.chat_id == chat && e.event_id == packet.event_id && e.epoch == packet.epoch,
@@ -392,7 +395,7 @@ impl Vault {
             let mut envelope = s.envelope(&current);
             s.fanout_target(&current, &mut envelope, "call-key", &body, &claims, Some(&address))?;
             ensure!(matches!(&envelope.payload, Payload::Olm(parts) if parts.len() == 1 && parts[0].to == address), "invalid call fanout");
-            ensure!(envelope.valid(), "invalid call packet");
+            ensure!(envelope.valid(), "{}", crate::i18n::text("некорректный пакет звонка", "Invalid call packet"));
             Ok(serde_json::to_string(&envelope)?)
         })
     }
@@ -418,7 +421,7 @@ impl Vault {
                     && envelope.chat_id == chat
                     && envelope.epoch == p.epoch
                     && envelope.roster_hash == p.hash(),
-                "invalid call packet"
+                crate::i18n::text("некорректный пакет звонка", "Invalid call packet")
             );
             let sender = p
                 .roster
@@ -430,7 +433,10 @@ impl Vault {
                 .map(|(cert, _)| cert)
                 .context("untrusted call sender")?;
             let Payload::Olm(parts) = &envelope.payload else {
-                anyhow::bail!("invalid call packet")
+                anyhow::bail!(
+                    "{}",
+                    crate::i18n::text("некорректный пакет звонка", "Invalid call packet")
+                )
             };
             let plain = s.open_olm_target(&p, &envelope, parts, sender, "call-key", true)?;
             Ok(serde_json::from_slice(plain.as_slice())?)

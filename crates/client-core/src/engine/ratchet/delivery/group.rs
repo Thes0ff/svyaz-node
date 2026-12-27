@@ -206,7 +206,10 @@ impl Vault {
     }
     pub(crate) fn open_typing(&self, db: &Db, packet: &str) -> Result<(String, bool)> {
         let Ok(WireEnvelope::Ratchet(e)) = WireEnvelope::parse(packet) else {
-            anyhow::bail!("invalid ephemeral packet")
+            anyhow::bail!(
+                "{}",
+                crate::i18n::text("некорректный одноразовый пакет", "Invalid ephemeral packet")
+            )
         };
         self.write(db, |s| {
             let p = s.current(&e.chat_id)?;
@@ -226,7 +229,13 @@ impl Vault {
                 ciphertext,
             } = &e.payload
             else {
-                anyhow::bail!("expected typing session")
+                anyhow::bail!(
+                    "{}",
+                    crate::i18n::text(
+                        "ожидалась сессия индикатора набора текста",
+                        "Expected typing session"
+                    )
+                )
             };
             let body = s.open_room(&e, sender, session_id, ciphertext, true)?;
             let event: EventV1 = serde_json::from_slice(body.as_slice())?;

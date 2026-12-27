@@ -71,7 +71,15 @@ pub fn load_account(vault: &Vault, db: &ClientDb) -> Result<Account> {
     vault.write(db, |state| {
         let pickle = state
             .get::<AccountPickle>(ACCOUNT_KIND, ACCOUNT_ID)?
-            .ok_or_else(|| anyhow!("ratchet account is not initialized"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    crate::i18n::text(
+                        "аккаунт Ratchet не инициализирован",
+                        "Ratchet account is not initialized"
+                    )
+                )
+            })?;
         Ok(Account::from_pickle(pickle))
     })
 }
@@ -130,7 +138,13 @@ pub fn verify_capabilities(
     now_ms: u64,
 ) -> Result<()> {
     if !messeger_crypto::ratchet::verify_capabilities(public_key, node_id, capabilities, now_ms) {
-        bail!("invalid, stale, or mismatched E2EE capabilities");
+        bail!(
+            "{}",
+            crate::i18n::text(
+                "возможности E2EE неверны, устарели или не совпадают",
+                "Invalid, stale, or mismatched E2EE capabilities"
+            )
+        );
     }
     Ok(())
 }
@@ -144,12 +158,22 @@ pub fn inspect_certificate(
     bundle: &KeyBundle,
     now_ms: u64,
 ) -> Result<TrustDecision> {
-    messeger_crypto::ratchet::verify_bundle(root_public_key, bundle, now_ms)
-        .context("device certificate or one-time key signature verification failed")?;
+    messeger_crypto::ratchet::verify_bundle(root_public_key, bundle, now_ms).context(
+        crate::i18n::text(
+            "не удалось проверить сертификат устройства или подпись одноразового ключа",
+            "Device certificate or one-time key signature verification failed",
+        ),
+    )?;
     let identity = &bundle.cert.address.identity_id;
     if let Some(pinned) = pins.roots.get(identity) {
         if pinned != root_public_key {
-            bail!("identity root changed without a verified migration");
+            bail!(
+                "{}",
+                crate::i18n::text(
+                    "корневой ключ личности изменился без подтверждённого переноса",
+                    "Identity root changed without a verified migration"
+                )
+            );
         }
     }
     let fingerprint = messeger_crypto::fingerprint(root_public_key);
@@ -159,19 +183,43 @@ pub fn inspect_certificate(
         .iter()
         .any(|address| address == &bundle.cert.address)
     {
-        bail!("device generation has been revoked");
+        bail!(
+            "{}",
+            crate::i18n::text(
+                "поколение устройства отозвано",
+                "Device generation has been revoked"
+            )
+        );
     }
     if let Some(existing) = pins.devices.get(&key) {
         if existing.root_public_key != root_public_key {
-            bail!("device identity root changed without verified migration");
+            bail!(
+                "{}",
+                crate::i18n::text(
+                    "корневой ключ устройства изменился без подтверждённого переноса",
+                    "Device identity root changed without verified migration"
+                )
+            );
         }
         if bundle.cert.address.generation < existing.generation {
-            bail!("device generation rollback detected");
+            bail!(
+                "{}",
+                crate::i18n::text(
+                    "обнаружен откат поколения устройства",
+                    "Device generation rollback detected"
+                )
+            );
         }
         if bundle.cert.address.generation == existing.generation
             && bundle.cert != existing.certificate
         {
-            bail!("device certificate changed within a pinned generation");
+            bail!(
+                "{}",
+                crate::i18n::text(
+                    "сертификат устройства изменился в закреплённом поколении",
+                    "Device certificate changed within a pinned generation"
+                )
+            );
         }
         Ok(TrustDecision::Existing)
     } else {
@@ -195,7 +243,13 @@ pub fn accept_first_use(
 ) -> Result<()> {
     let fingerprint = messeger_crypto::fingerprint(root_public_key);
     if !constant_time_eq(fingerprint.as_bytes(), expected_fingerprint.as_bytes()) {
-        bail!("TOFU fingerprint does not match the confirmed fingerprint");
+        bail!(
+            "{}",
+            crate::i18n::text(
+                "отпечаток TOFU не совпадает с подтверждённым",
+                "TOFU fingerprint does not match the confirmed fingerprint"
+            )
+        );
     }
     messeger_crypto::ratchet::verify_bundle(root_public_key, bundle, now_ms)?;
     vault.write(db, |state| {
@@ -205,12 +259,24 @@ pub fn accept_first_use(
         let identity = bundle.cert.address.identity_id.clone();
         if let Some(existing) = pins.roots.get(&identity) {
             if existing != root_public_key {
-                anyhow::bail!("identity root changed without a verified migration");
+                anyhow::bail!(
+                    "{}",
+                    crate::i18n::text(
+                        "корневой ключ личности изменился без подтверждённого переноса",
+                        "Identity root changed without a verified migration"
+                    )
+                );
             }
         }
         let key = device_key(&bundle.cert.address);
         if pins.revoked.contains(&bundle.cert.address) {
-            anyhow::bail!("device generation has been revoked");
+            anyhow::bail!(
+                "{}",
+                crate::i18n::text(
+                    "поколение устройства отозвано",
+                    "Device generation has been revoked"
+                )
+            );
         }
         if let Some(old) = pins.devices.get(&key) {
             if old.root_public_key != root_public_key
@@ -218,7 +284,13 @@ pub fn accept_first_use(
                 || (bundle.cert.address.generation == old.generation
                     && bundle.cert != old.certificate)
             {
-                anyhow::bail!("device pin conflict or generation rollback");
+                anyhow::bail!(
+                    "{}",
+                    crate::i18n::text(
+                        "конфликт закрепления устройства или откат поколения",
+                        "Device pin conflict or generation rollback"
+                    )
+                );
             }
         }
         pins.roots.insert(identity, root_public_key.to_owned());
@@ -239,7 +311,10 @@ pub fn accept_first_use(
 /// TOFUed.
 pub fn revoke_device(vault: &Vault, db: &ClientDb, address: DeviceAddress) -> Result<()> {
     if !address.valid() {
-        bail!("invalid device address");
+        bail!(
+            "{}",
+            crate::i18n::text("некорректный адрес устройства", "Invalid device address")
+        );
     }
     vault.write(db, |state| {
         let mut pins = state
@@ -299,7 +374,13 @@ pub async fn fetch_certificate(
         .await?;
     let bundle: KeyBundle = require_success(response).await?;
     if bundle.cert.address != *address {
-        bail!("server returned a certificate for a different device address");
+        bail!(
+            "{}",
+            crate::i18n::text(
+                "сервер вернул сертификат для другого адреса устройства",
+                "Server returned a certificate for a different device address"
+            )
+        );
     }
     let trust = inspect_certificate(pins, root_public_key, &bundle, now_ms)?;
     Ok((bundle, trust))
@@ -317,7 +398,13 @@ pub async fn claim_one_time_key(
     chat_id: &str,
 ) -> Result<SignedPreKey> {
     if request_id.is_empty() || request_id.len() > 128 {
-        bail!("invalid OTK claim request ID");
+        bail!(
+            "{}",
+            crate::i18n::text(
+                "некорректный ID запроса одноразового ключа",
+                "Invalid one-time-key claim request ID"
+            )
+        );
     }
     let response = http
         .post(endpoint(base_url, "/api/e2ee/claim"))
@@ -334,8 +421,12 @@ pub async fn claim_one_time_key(
         cert: pinned_certificate,
         keys: vec![claimed.clone()],
     };
-    messeger_crypto::ratchet::verify_bundle(root_public_key, &bundle, super::now())
-        .context("claimed OTK signature verification failed")?;
+    messeger_crypto::ratchet::verify_bundle(root_public_key, &bundle, super::now()).context(
+        crate::i18n::text(
+            "не удалось проверить подпись полученного одноразового ключа",
+            "Claimed one-time-key signature verification failed",
+        ),
+    )?;
     Ok(claimed)
 }
 
@@ -356,7 +447,8 @@ pub async fn publish_account(
     let staged = vault.write(db, |state| {
         anyhow::ensure!(
             &address == state.address && address.identity_id == root.identity_id(),
-            "wrong device"
+            "{}",
+            crate::i18n::text("неверное устройство", "Wrong device")
         );
         // First account creation and first pickle write are in one Vault
         // transaction. Existing pickles are never replaced through an API.
@@ -375,11 +467,12 @@ pub async fn publish_account(
             Some(cert) => {
                 if cert.address != address {
                     anyhow::bail!(
-                        "local certificate generation changed; a new ratchet account is required"
+                        "{}",
+                        crate::i18n::text("поколение локального сертификата изменилось; требуется новый аккаунт Ratchet", "Local certificate generation changed; a new Ratchet account is required")
                     );
                 }
                 if cert.expires_at <= now_ms {
-                    anyhow::bail!("local certificate expired; a new device generation is required");
+                    anyhow::bail!("{}", crate::i18n::text("срок локального сертификата истёк; требуется новое поколение устройства", "Local certificate expired; a new device generation is required"));
                 }
                 cert
             }
@@ -402,7 +495,7 @@ pub async fn publish_account(
         }
         let pending = match pending {
             Some(pending) if pending.cert == cert => pending,
-            Some(_) => anyhow::bail!("pending OTK batch belongs to another device certificate"),
+            Some(_) => anyhow::bail!("{}", crate::i18n::text("ожидающая партия одноразовых ключей относится к другому сертификату устройства", "Pending one-time-key batch belongs to another device certificate")),
             _ => {
                 let pending = PendingPublication {
                     cert: cert.clone(),
@@ -413,7 +506,7 @@ pub async fn publish_account(
             }
         };
         if pending.otk_expires_at <= now_ms {
-            anyhow::bail!("pending OTK batch expired; a new device generation is required");
+            anyhow::bail!("{}", crate::i18n::text("срок ожидающей партии одноразовых ключей истёк; требуется новое поколение устройства", "Pending one-time-key batch expired; a new device generation is required"));
         }
         let bundle = messeger_crypto::ratchet::publication(
             &mut account,
@@ -439,15 +532,29 @@ pub async fn publish_account(
         .await?;
     let ack: PublishAck = require_success(response).await?;
     if !ack.stored {
-        bail!("server did not acknowledge the OTK publication");
+        bail!(
+            "{}",
+            crate::i18n::text(
+                "сервер не подтвердил публикацию одноразовых ключей",
+                "Server did not acknowledge one-time-key publication"
+            )
+        );
     }
     if ack.key_count != ack.public_keys.len() {
-        bail!("server OTK acknowledgement count does not match its public_keys list");
+        bail!("{}", crate::i18n::text("число подтверждённых сервером одноразовых ключей не совпадает со списком public_keys", "Server one-time-key acknowledgement count does not match its public_keys list"));
     }
     let updated = vault.write(db, |state| {
         let pickle = state
             .get::<AccountPickle>(ACCOUNT_KIND, ACCOUNT_ID)?
-            .ok_or_else(|| anyhow!("ratchet account disappeared during publication"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    crate::i18n::text(
+                        "аккаунт Ratchet исчез во время публикации",
+                        "Ratchet account disappeared during publication"
+                    )
+                )
+            })?;
         let mut account = Account::from_pickle(pickle);
         let ok = messeger_crypto::ratchet::acknowledge_one_time_key_batch(
             &mut account,
@@ -461,7 +568,13 @@ pub async fn publish_account(
         Ok(ok)
     })?;
     if !updated {
-        bail!("OTK pool changed before acknowledgement; keys remain unpublished");
+        bail!(
+            "{}",
+            crate::i18n::text(
+                "пул одноразовых ключей изменился до подтверждения; ключи не опубликованы",
+                "One-time-key pool changed before acknowledgement; keys remain unpublished"
+            )
+        );
     }
     Ok(true)
 }
@@ -473,12 +586,12 @@ pub async fn require_success<T: serde::de::DeserializeOwned>(
 ) -> Result<T> {
     let status = response.status();
     if !status.is_success() {
-        bail!("E2EE HTTP {status}");
+        bail!("{}: {status}", crate::i18n::text("E2EE, HTTP", "E2EE HTTP"));
     }
-    response
-        .json()
-        .await
-        .context("invalid directory response JSON")
+    response.json().await.context(crate::i18n::text(
+        "некорректный JSON ответа каталога",
+        "Invalid directory response JSON",
+    ))
 }
 
 fn endpoint(base: &str, path: &str) -> String {

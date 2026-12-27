@@ -74,7 +74,10 @@ impl State<'_> {
                 }
                 Ok(())
             }
-            _ => anyhow::bail!("invalid key control"),
+            _ => anyhow::bail!(
+                "{}",
+                crate::i18n::text("некорректное управление ключом", "Invalid key control")
+            ),
         }
     }
 }
