@@ -174,3 +174,112 @@ test("call click starts capture synchronously, with one owner even after cancell
   assert.equal(stops, 1);
   assert.equal(cancelled.take("room", "audio"), undefined);
 });
+
+function track(kind) {
+  return { kind, id: kind, readyState: 'live', stop() { this.readyState = 'ended'; } };
+}
+class Stream {
+  constructor(tracks = []) { this.tracks = tracks; }
+  getTracks() { return this.tracks; }
+  getAudioTracks() { return this.tracks.filter(t => t.kind === 'audio'); }
+  getVideoTracks() { return this.tracks.filter(t => t.kind === 'video'); }
+  addTrack(t) { this.tracks.push(t); }
+  removeTrack(t) { this.tracks = this.tracks.filter(x => x !== t); }
+}
+class Peer {
+  signalingState = 'stable';
+  slots = [];
+  getTransceivers() { return this.slots; }
+  addTrack(t) { this.addTransceiver(t.kind, { direction: 'sendrecv' }).sender.track = t; }
+  addTransceiver(kind, { direction }) {
+    const slot = { direction, receiver: { track: track(kind) },
+      sender: { track: null, async replaceTrack(t) { this.track = t; } } };
+    this.slots.push(slot);
+    return slot;
+  }
+  createOffer() { return { type: 'offer', sdp: 'v=0\r\nm=audio 9 RTP\r\n' + (this.slots.length > 1 ? 'm=video 9 RTP\r\n' : '') }; }
+  createAnswer() { return { ...this.createOffer(), type: 'answer' }; }
+  setLocalDescription({ type }) {
+    this.signalingState = type === 'offer' ? 'have-local-offer' : 'stable';
+    if (type === 'answer') this.connect();
+  }
+  setRemoteDescription({ type, sdp }) {
+    if (sdp.includes('m=video') && this.slots.length === 1) this.addTransceiver('video', { direction: 'recvonly' });
+    this.signalingState = type === 'offer' ? 'have-remote-offer' : 'stable';
+    if (type === 'answer') this.connect();
+  }
+  connect() {
+    for (const slot of this.slots) {
+      slot.currentDirection = slot.direction;
+      this.ontrack({ streams: [], track: slot.receiver.track });
+    }
+  }
+}
+
+async function audioPair(legacy = false) {
+  async function endpoint(myId, other) {
+    const p = { signals: [], errors: [], captures: [], mic: track('audio') };
+    const { WebRtcCall } = load('services/webrtcCall', {
+      async captureMedia(options) {
+        p.captures.push(options);
+        if (p.deny) throw new DOMException('Denied', 'NotAllowedError');
+        p.camera = track('video');
+        return new Stream([p.camera]);
+      }, isAccessError: () => true,
+    }, { window: { setTimeout, clearTimeout }, MediaStream: Stream, RTCPeerConnection: Peer });
+    p.call = new WebRtcCall({ myId, kind: 'audio', callId: 'room', iceServers: [],
+      initialCapture: Promise.resolve(new Stream([p.mic])), handlers: {
+        onChange: snapshot => p.view = snapshot, onError: message => p.errors.push(message),
+        onSignal: (_, signal) => p.signals.push(signal), onMediaState: flags => p.flags = flags,
+      } });
+    await p.call.start();
+    await p.call.ensurePeer(other, myId < other);
+    return p;
+  }
+  const a = await endpoint('a', 'b'), b = await endpoint('b', 'a');
+  for (const signal of a.signals.splice(0)) await b.call.handleSignal('a', signal);
+  for (const signal of b.signals.splice(0)) {
+    if (legacy && signal.type === 'answer') signal.data.sdp = 'v=0\r\nm=audio 9 RTP\r\n';
+    await a.call.handleSignal('b', signal);
+  }
+  return [a, b];
+}
+
+test('audio camera on/off keeps remote audio and never opens the other camera', async () => {
+  const [a, b] = await audioPair();
+  const remote = b.view.peers[0].stream;
+  for (const enabled of [true, false, true, false]) {
+    await a.call.setVideoEnabled(enabled);
+    assert.equal(a.flags.camera_on, enabled);
+    assert.equal(a.camera.readyState, enabled ? 'live' : 'ended');
+    assert.equal(a.view.localStream.getVideoTracks().length, Number(enabled));
+    for (const signal of a.signals.splice(0)) await b.call.handleSignal('a', signal);
+    assert.equal(b.view.peers[0].videoEnabled, enabled);
+    assert.equal(b.view.peers[0].stream, remote);
+    assert.equal(b.view.peers[0].hasVideo, true);
+    assert.equal(b.captures.length, 0);
+    assert.equal(a.mic.readyState, 'live');
+  }
+  assert.ok(a.captures.every(c => c.audio === false));
+});
+
+test('simultaneous camera upgrades reuse negotiated slots without glare', async () => {
+  const pair = await audioPair();
+  await Promise.all(pair.map(p => p.call.setVideoEnabled(true)));
+  for (const p of pair) {
+    assert.equal(p.view.videoEnabled, true);
+    assert.deepEqual(p.signals.map(s => s.type), ['media_state']);
+  }
+});
+
+test('permission denial and legacy answers preserve audio and explain failure', async () => {
+  for (const legacy of [false, true]) {
+    const [a] = await audioPair(legacy);
+    a.deny = true;
+    await a.call.setVideoEnabled(true);
+    assert.equal(a.captures.length, Number(!legacy));
+    assert.match(a.errors[0], /камер|видео/i);
+    assert.equal(a.view.videoEnabled, false);
+    assert.equal(a.mic.readyState, 'live');
+  }
+});
