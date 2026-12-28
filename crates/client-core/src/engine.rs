@@ -7633,6 +7633,15 @@ impl Engine {
         &self,
         message_id: &str,
     ) -> Result<MediaPayload, EngineError> {
+        self.download_deferred_media_meta(message_id).await?;
+        self.media_payload(message_id)
+    }
+
+    /// The shell loads the cached bytes separately over raw IPC.
+    pub async fn download_deferred_media_meta(
+        &self,
+        message_id: &str,
+    ) -> Result<MediaPayload, EngineError> {
         let (base, token, history) = self.session_parts()?;
         let view = self.db().message(message_id)?.ok_or_else(|| {
             EngineError::Other(
@@ -7644,11 +7653,8 @@ impl Engine {
                 crate::i18n::text("у сообщения нет медиа", "Message has no media").into(),
             )
         })?;
-        if view.media_state == "local" {
-            return self.media_payload(message_id);
-        }
-        if view.media_state == "expired" {
-            return self.media_payload(message_id);
+        if view.media_state == "local" || view.media_state == "expired" {
+            return self.media_payload_meta(message_id);
         }
         let kind: MediaKind = view
             .media_kind
@@ -7703,6 +7709,28 @@ impl Engine {
             }
             None => None,
         };
+        let mut last_emit = std::time::Instant::now();
+        let mut last_percent = u64::MAX;
+        let mut progress = |received: u64, total: u64| {
+            let percent = received.saturating_mul(100).checked_div(total).unwrap_or(0);
+            if last_emit.elapsed() < Duration::from_millis(100) && percent == last_percent {
+                return;
+            }
+            last_emit = std::time::Instant::now();
+            last_percent = percent;
+            emit_file_progress(
+                &self.events,
+                message_id,
+                &view.chat_id,
+                FileProgress {
+                    stage: "downloading",
+                    received,
+                    total,
+                    saved: None,
+                    error: None,
+                },
+            );
+        };
         store_incoming(
             &self.http,
             &base,
@@ -7714,10 +7742,11 @@ impl Engine {
             message_id,
             &view.chat_id,
             payload.as_ref(),
+            Some(&mut progress),
         )
         .await?;
         self.emit_message(message_id);
-        self.media_payload(message_id)
+        self.media_payload_meta(message_id)
     }
 
     /// Status/metadata of a media message without the (potentially huge)
@@ -8744,6 +8773,7 @@ async fn ingest_message(
             &msg.id,
             &msg.chat_id,
             payload.as_ref(),
+            None,
         )
         .await?;
     }
@@ -8938,12 +8968,22 @@ async fn store_incoming(
     message_id: &str,
     chat_id: &str,
     payload: Option<&MessagePayload>,
+    progress: Option<&mut (dyn FnMut(u64, u64) + Send + '_)>,
 ) -> Result<(), EngineError> {
     if db.media_row_by_message(message_id)?.is_some() {
         return Ok(());
     }
-    let raw = match download_blob_resumable(http, base, token, &media.media_id, cache.media_dir())
-        .await?
+    let report_decrypting = progress.is_some();
+    let raw = match download_blob_resumable(
+        http,
+        base,
+        token,
+        &media.media_id,
+        cache.media_dir(),
+        media.size_bytes.max(0) as u64,
+        progress,
+    )
+    .await?
     {
         Some(raw) => raw,
         None => {
@@ -8959,6 +8999,21 @@ async fn store_incoming(
             return Ok(());
         }
     };
+
+    if report_decrypting {
+        emit_file_progress(
+            events,
+            message_id,
+            chat_id,
+            FileProgress {
+                stage: "decrypting",
+                received: raw.len() as u64,
+                total: raw.len() as u64,
+                saved: None,
+                error: None,
+            },
+        );
+    }
 
     let (bytes, mime, sha, duration_ms) = match payload {
         Some(payload) => {
@@ -9069,7 +9124,11 @@ async fn store_incoming(
             base.trim_end_matches('/'),
             media.media_id
         );
-        let ack = http.post(ack_url).bearer_auth(token).send().await;
+        let mut request = http.post(ack_url).bearer_auth(token);
+        if report_decrypting {
+            request = request.timeout(Duration::from_secs(5));
+        }
+        let ack = request.send().await;
         match ack {
             Ok(r) if r.status().is_success() => {}
             Ok(r) => warn!("ack rejected: {}", r.status()),
@@ -9095,6 +9154,8 @@ async fn download_blob_resumable(
     token: &str,
     media_id: &str,
     media_dir: &std::path::Path,
+    total_hint: u64,
+    mut progress: Option<&mut (dyn FnMut(u64, u64) + Send + '_)>,
 ) -> Result<Option<Vec<u8>>, EngineError> {
     use std::io::Write as _;
 
@@ -9145,22 +9206,51 @@ async fn download_blob_resumable(
             retried = true;
             continue;
         }
-        if status == reqwest::StatusCode::PARTIAL_CONTENT {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&part)?;
-            let mut body = resp;
-            while let Some(chunk) = body.chunk().await? {
-                file.write_all(&chunk)?;
-            }
-            file.sync_all().ok();
-            let bytes = std::fs::read(&part)?;
+        if status == reqwest::StatusCode::OK && progress.is_none() {
+            let bytes = resp.bytes().await?.to_vec();
             let _ = std::fs::remove_file(&part);
             return Ok(Some(bytes));
         }
-        if status.is_success() {
-            let bytes = resp.bytes().await?.to_vec();
+        if status == reqwest::StatusCode::PARTIAL_CONTENT || status == reqwest::StatusCode::OK {
+            let range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok());
+            let partial = download_partial(status, range, start)
+                .map_err(|err| EngineError::Other(blob_save_message(err)))?;
+            let offset = if partial { start } else { 0 };
+            let declared = range
+                .and_then(|value| value.split_once('/'))
+                .and_then(|(_, size)| size.parse::<u64>().ok())
+                .or_else(|| resp.content_length().map(|len| offset.saturating_add(len)));
+            let total = declared.unwrap_or(total_hint);
+            let mut received = offset;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(partial)
+                .truncate(!partial)
+                .open(&part)?;
+            let mut body = resp;
+            while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), body.chunk())
+                .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??
+            {
+                file.write_all(&chunk)?;
+                received = received.saturating_add(chunk.len() as u64);
+                if let Some(progress) = progress.as_deref_mut() {
+                    progress(received, total);
+                }
+            }
+            drop(file);
+            if declared.is_some_and(|size| received < size) {
+                if received <= start {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+                start = received;
+                continue;
+            }
+            let bytes = std::fs::read(&part)?;
             let _ = std::fs::remove_file(&part);
             return Ok(Some(bytes));
         }
@@ -11185,6 +11275,59 @@ mod tests {
         assert!(super::download_partial(S::PARTIAL_CONTENT, Some("bytes 0-7/8"), 4).is_err());
         assert!(super::download_partial(S::PARTIAL_CONTENT, Some("bytes 4-7/8"), 4).unwrap());
         assert!(!super::download_partial(S::OK, None, 4).unwrap());
+    }
+
+    #[tokio::test]
+    async fn deferred_blob_download_reports_progress_for_full_and_resumed_ranges() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("media.download"), b"abc").unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = [0; 1024];
+            let n = stream.read(&mut req).await.unwrap();
+            assert!(String::from_utf8_lossy(&req[..n]).contains("range: bytes=3-"));
+            stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef").await.unwrap();
+            drop(stream);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut req).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc")
+                .await
+                .unwrap();
+        });
+        let http = HttpClient::builder().build().unwrap();
+        let mut frames = Vec::new();
+        let result = download_blob_resumable(
+            &http,
+            &base,
+            "token",
+            "media",
+            dir.path(),
+            0,
+            Some(&mut |received, total| frames.push((received, total))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), b"abcdef");
+        assert_eq!(frames.last(), Some(&(6, 6)));
+        frames.clear();
+        let result = download_blob_resumable(
+            &http,
+            &base,
+            "token",
+            "media",
+            dir.path(),
+            0,
+            Some(&mut |received, total| frames.push((received, total))),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.unwrap(), b"abc");
+        assert_eq!(frames.last(), Some(&(3, 0)));
     }
 
     #[test]

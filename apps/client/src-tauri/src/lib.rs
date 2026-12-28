@@ -3003,7 +3003,7 @@ async fn download_deferred_media(
 ) -> Result<MediaPayload, String> {
     let engine = state.engine.clone();
     engine
-        .download_deferred_media(&message_id)
+        .download_deferred_media_meta(&message_id)
         .await
         .map_err(err)
 }
