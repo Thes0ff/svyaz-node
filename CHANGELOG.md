@@ -6,6 +6,7 @@ Highlights by tag, newest first. Follow a version for release notes, upgrade ins
 
 ## 1.x
 
+- [v1.2.5](./docs/releases/v1.2.5.en.md) — Bug reports and suggestions go to an encrypted developer mailbox. Complaints stay with the node administrator. Desktop adds a reader inbox, and users can preview filtered logs before attaching them.
 - [v1.2.4](./docs/releases/v1.2.4.en.md) — User and directory searches now ignore case in Latin and Cyrillic text. Fixed invitations from the directory and kept remote accounts that differ only by case separate in search results.
 - [v1.2.3](./docs/releases/v1.2.3.en.md) — Deferred media downloads now show progress and the decryption stage. You can retry failed downloads, and finishing a download no longer switches chats.
 - [v1.2.2](./docs/releases/v1.2.2.en.md) — Added camera controls in compatible one-to-one WebRTC audio calls, per-participant volume and recent nodes. Direct chats and profiles now display saved display names instead of usernames, while keeping usernames for search and contact export.
