@@ -35,6 +35,7 @@ import NodePackSummary from "./NodePackSummary";
 import BridgeSettings from "./BridgeSettings";
 import SecuritySettings from "./SecuritySettings";
 import Avatar from "./Avatar";
+import { profileName } from "../chatAvatar";
 import { categories, parameters, settingsResults, type Destination } from "../settingsNavigation";
 import "../settings.css";
 import "../adminSettings.css";
@@ -2424,7 +2425,7 @@ export default function SettingsScreen({
                         user={me}
                         avatarId={me?.avatar_id}
                         hash={me?.avatar_hash}
-                        name={me?.username ?? tr("SettingsScreen1245")}
+                        name={me ? profileName(me) : tr("SettingsScreen1245")}
                       />
                       <PerkBadge user={me} />
                       <div className="profile-actions">

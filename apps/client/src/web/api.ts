@@ -59,6 +59,7 @@ export interface ChatDto {
   kind: "direct" | "group" | "saved";
   title: string;
   peer_id: string | null;
+  peer_username?: string | null;
   /** Direct chat with a user of another node (stage 2B federation badge). */
   peer_node_id?: string | null;
   peer_node_name?: string | null;

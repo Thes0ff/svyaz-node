@@ -1,4 +1,16 @@
 import { t as tr } from "./i18n.ts";
+
+export function profileName(user: { username: string; display_name?: string | null }): string {
+  return user.display_name?.trim() || user.username;
+}
+
+export function initialsOf(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
+}
+
 // Group-avatar rules shared by the modal, the chat header and the list rows.
 //
 // DOM-free and dependency-free so the Node test runner can import it directly.

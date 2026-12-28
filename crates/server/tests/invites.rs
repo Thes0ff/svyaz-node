@@ -257,6 +257,7 @@ async fn registration_display_name_is_visible_in_dm_and_user_search() {
         .expect("DM json");
     assert_eq!(chat.peer_id.as_deref(), Some(bob.user.id.as_str()));
     assert_eq!(chat.title, "Bobby Display");
+    assert_eq!(chat.peer_username.as_deref(), Some("bob"));
 
     let returning = login(&client, &base, "bob").await;
     assert_eq!(returning.user.display_name, "Bobby Display");

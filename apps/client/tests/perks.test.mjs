@@ -97,11 +97,14 @@ test('settings render the account ID and only offer reset for an active perk', (
 });
 
 test('initials get a frame with no extra avatar wrapper, hidden after expiry', () => {
-  const avatar = component('Avatar', {'./PerkBadge': component('PerkBadge'), '../bridge': {}});
+  const avatar = component('Avatar', {
+    './PerkBadge': component('PerkBadge'), '../bridge': {}, '../chatAvatar': require('../src/chatAvatar.ts'),
+  });
   const render = end => renderToStaticMarkup(createElement(avatar.default, {
     name:'Алиса', user:{perk_tier:'architect', perk_expires_at:end},
   }));
   assert.match(render(null), /data-perk="architect"/);
+  assert.match(render(null), />АЛ<\/span>/);
   assert.equal(render(null).match(/<span/g).length, 1);
   assert.doesNotMatch(render(1), /data-perk=/);
 });

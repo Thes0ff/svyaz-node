@@ -2,6 +2,7 @@ import { t as tr } from "../i18n.ts";
 import { useMemo, useState } from "react";
 import type { ChatView, MessageView } from "../types";
 import Avatar from "./Avatar";
+import { matchesChatName } from "../chatSort";
 import Icon from "./Icon";
 
 export default function ForwardModal({
@@ -19,7 +20,7 @@ export default function ForwardModal({
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     if (!needle) return chats;
-    return chats.filter((chat) => chat.title.toLowerCase().includes(needle));
+    return chats.filter((chat) => matchesChatName(chat, needle));
   }, [chats, query]);
 
   if (!message) return null;

@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "../bridge";
 import type { DirectorySearchResult, UserSearchResult } from "../types";
 import Avatar from "./Avatar";
+import { profileName } from "../chatAvatar";
 import Icon from "./Icon";
 
 /** A directory row becomes a pickable entry whose `username` is already the
@@ -11,7 +12,7 @@ function directoryRow(row: DirectorySearchResult): UserSearchResult {
   return {
     user_id: `remote:${row.canonical_address}`,
     username: row.canonical_address,
-    display_name: row.display_name || row.username,
+    display_name: profileName(row),
     avatar_id: null,
     avatar_hash: row.avatar_hash ?? null,
     node_id: row.node_id,
@@ -106,7 +107,7 @@ export default function UserPicker({
         <div className="chips user-picker-chips">
           {selected.map((user) => (
             <span className="chip" key={user.user_id}>
-              {user.display_name || user.username}
+              {profileName(user)}
               <span className="muted small"> @{user.username}</span>
               {user.node_id && (
                 <span className="node-badge" title={tr("UserPicker1488", { v0: user.node_name || user.node_id })}>
@@ -171,10 +172,10 @@ export default function UserPicker({
                   user={user}
                   avatarId={user.avatar_id}
                   hash={user.avatar_hash}
-                  name={user.username}
+                  name={profileName(user)}
                 />
                 <span className="user-picker-main">
-                  <span className="user-picker-name">{user.display_name || user.username}</span>
+                  <span className="user-picker-name">{profileName(user)}</span>
                   <span className="muted small">
                     @{user.username}
                     {user.node_id && (

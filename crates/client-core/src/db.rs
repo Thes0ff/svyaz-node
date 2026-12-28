@@ -34,6 +34,8 @@ pub struct ChatView {
     pub kind: String,
     pub title: String,
     pub peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_username: Option<String>,
     /// Direct chat with a user of another node: the peer's canonical node id and
     /// a human name for the compact federation badge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -751,6 +753,7 @@ impl ClientDb {
         )?;
         // Stage 2B: a direct chat with a user of another node carries the peer's
         // node id and name for the compact federation badge.
+        ensure_column(&conn, "chats", "peer_username", "TEXT")?;
         ensure_column(&conn, "chats", "peer_node_id", "TEXT")?;
         ensure_column(&conn, "chats", "owner_node_id", "TEXT")?;
         ensure_column(&conn, "chats", "owner_node_name", "TEXT")?;
@@ -948,11 +951,12 @@ impl ClientDb {
             "INSERT INTO chats (id, kind, peer_id, title, last_message_at, unread, last_seq, role,
                     peer_online, peer_presence_status, peer_last_seen_at, pinned_message_id, avatar_id,
                     avatar_hash, description, peer_read_seq, is_channel, comments_enabled, is_official,
-                    peer_node_id, peer_node_name, request_state, owner_node_id, owner_node_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                    peer_node_id, peer_node_name, request_state, owner_node_id, owner_node_name, peer_username)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 peer_id = excluded.peer_id,
+                peer_username = COALESCE(excluded.peer_username, chats.peer_username),
                 title = excluded.title,
                 role = excluded.role,
                 -- A list_chats/sync snapshot can be older than a live WS event
@@ -1019,7 +1023,8 @@ impl ClientDb {
                 chat.peer_node_name,
                 chat.request_state,
                 chat.owner_node_id,
-                chat.owner_node_name
+                chat.owner_node_name,
+                chat.peer_username
             ],
         )?;
         // Refresh the preview line from the newest surviving stored message.
@@ -1062,7 +1067,7 @@ impl ClientDb {
                        AND m.thread_root_id IS NULL
                      ORDER BY m.created_at DESC, m.seq DESC LIMIT 1),
                     c.peer_node_id, c.peer_node_name, c.request_state,
-                    c.owner_node_id, c.owner_node_name
+                    c.owner_node_id, c.owner_node_name, c.peer_username
              FROM chats c
              -- A DM deleted from this device stays hidden until it gets a message.
              WHERE c.hidden = 0
@@ -1123,6 +1128,7 @@ impl ClientDb {
                         request_state: r.get(30)?,
                         owner_node_id: r.get(31)?,
                         owner_node_name: r.get(32)?,
+                        peer_username: r.get(33)?,
                     })
                 },
             )?
@@ -1742,6 +1748,7 @@ impl ClientDb {
         conn.execute(
             "UPDATE chats
                 SET peer_node_id = ?2,
+                    peer_username = ?4,
                     peer_node_name = CASE WHEN ?3 <> '' THEN ?3 ELSE peer_node_name END,
                     title = CASE
                         WHEN title = ?5 OR title = ?6 OR title = '' THEN ?4
@@ -2363,11 +2370,12 @@ impl ClientDb {
                 (id, kind, peer_id, title, last_message_at, unread, last_seq, role,
                  peer_online, peer_last_seen_at, pinned_message_id, avatar_id, avatar_hash,
                  description, peer_read_seq, peer_node_id, peer_node_name, request_state,
-                 owner_node_id, owner_node_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 owner_node_id, owner_node_name, peer_username)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 peer_id = excluded.peer_id,
+                peer_username = COALESCE(excluded.peer_username, chats.peer_username),
                 title = excluded.title,
                 role = excluded.role,
                 peer_last_seen_at = COALESCE(excluded.peer_last_seen_at, chats.peer_last_seen_at),
@@ -2402,6 +2410,7 @@ impl ClientDb {
                 chat.request_state,
                 chat.owner_node_id,
                 chat.owner_node_name,
+                chat.peer_username,
             ],
         )?;
         Ok(())
@@ -4001,6 +4010,7 @@ pub(crate) mod tests {
             kind: ChatKind::Direct,
             title: "peer".into(),
             peer_id: Some("u2".into()),
+            peer_username: None,
             peer_node_id: None,
             peer_node_name: None,
             owner_node_id: None,

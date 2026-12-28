@@ -14,6 +14,7 @@ export interface SortableChat {
   id: string;
   kind: string;
   title: string;
+  peer_username?: string | null;
   last_message_at: number;
   is_official?: boolean;
   is_pinned_chat?: boolean;
@@ -72,6 +73,11 @@ export function sortChats<T extends SortableChat>(chats: readonly T[]): T[] {
   return [...chats].sort(compareChats);
 }
 
+export function matchesChatName(chat: SortableChat, query: string): boolean {
+  return chat.title.toLowerCase().includes(query) ||
+    (chat.kind === "direct" && !!chat.peer_username?.toLowerCase().includes(query));
+}
+
 /**
  * Tab + search visibility. The official channel is filtered like any other
  * chat: it disappears in “Личные” (it is a group) and matches the query by
@@ -83,7 +89,7 @@ export function chatPassesFilter(
   needle = "",
 ): boolean {
   const query = needle.trim().toLowerCase();
-  if (query && !chat.title.toLowerCase().includes(query)) return false;
+  if (query && !matchesChatName(chat, query)) return false;
   if (filter === "archive") return chat.is_archived === true;
   if (chat.is_archived === true) return false;
   if (filter === "direct") return chat.kind === "direct";

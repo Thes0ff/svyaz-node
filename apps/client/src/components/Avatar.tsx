@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "../bridge";
+import { initialsOf } from "../chatAvatar";
 import type { Perk } from "../types";
 import { usePerk } from "./PerkBadge";
 
@@ -7,13 +8,6 @@ import { usePerk } from "./PerkBadge";
 // are never shown and no explicit invalidation is needed.
 const cache = new Map<string, string>();
 const inflight = new Map<string, Promise<string>>();
-
-export function initialsOf(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "?";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
-}
 
 function colorFor(seed: string): string {
   let hash = 0;

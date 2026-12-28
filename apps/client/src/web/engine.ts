@@ -4082,13 +4082,14 @@ export class WebEngine {
 
   private static directChatHandle(chat: ChatView): string | null {
     if (chat.kind !== "direct") return null;
-    const title = chat.title.trim();
-    if (!title) return null;
+    // Older nodes supplied only the local login as the DM title.
+    const username = (chat.peer_username ?? chat.title).trim();
+    if (!username) return null;
     const node = (chat.peer_node_id ?? "").trim();
     if (node) {
-      return title.includes("@") ? title : `${title}@${node}`;
+      return username.includes("@") ? username : `${username}@${node}`;
     }
-    return title;
+    return username;
   }
 
   /** Build the plaintext portable account snapshot; callers encrypt it. */

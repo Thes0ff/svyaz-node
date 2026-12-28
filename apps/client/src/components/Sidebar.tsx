@@ -6,7 +6,7 @@ import {
   sortChats,
   type ChatFilter,
 } from "../chatSort";
-import { chatRowEqual } from "../chatAvatar";
+import { chatRowEqual, profileName } from "../chatAvatar";
 import { showsOwnPrefix } from "../chatPreview";
 import { showsManualUnreadDot, type ChatMenuActionId } from "../chatMenu";
 import { formatTime, plainPreview } from "../format";
@@ -455,6 +455,7 @@ export default function Sidebar({
   const closeMenu = useEvent(() => setMenuTarget(null));
   const runChatAction = useEvent((id: ChatMenuActionId, chat: ChatView) => onChatAction(id, chat));
   const savedGesture = useChatMenuGesture(savedChat?.id ?? "", requestMenu);
+  const myName = profileName(me);
 
   return (
     <aside className="sidebar">
@@ -466,12 +467,12 @@ export default function Sidebar({
               user={me}
               avatarId={me.avatar_id}
               hash={me.avatar_hash}
-              name={me.username}
+              name={myName}
             />
             <span className={`profile-presence ${connState}`} aria-hidden="true" />
           </span>
           <div className="profile-chip-text">
-            <div className="me">{me.username}</div>
+            <div className="me" title={me.username}>{myName}</div>
             <div className={`conn-state ${connState}`} role="status" title={connLabel}>
               {connLabel}
             </div>

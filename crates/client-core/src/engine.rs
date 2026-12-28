@@ -1184,8 +1184,9 @@ impl Engine {
         if chat.kind != "direct" {
             return None;
         }
-        let title = chat.title.trim();
-        if title.is_empty() {
+        // Legacy snapshots only carried the login in the local DM title.
+        let username = chat.peer_username.as_deref().unwrap_or(&chat.title).trim();
+        if username.is_empty() {
             return None;
         }
         if let Some(node) = chat
@@ -1194,13 +1195,13 @@ impl Engine {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            if title.contains('@') {
-                Some(title.to_string())
+            if username.contains('@') {
+                Some(username.to_string())
             } else {
-                Some(format!("{title}@{node}"))
+                Some(format!("{username}@{node}"))
             }
         } else {
-            Some(title.to_string())
+            Some(username.to_string())
         }
     }
 

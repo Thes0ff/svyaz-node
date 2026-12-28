@@ -3847,11 +3847,9 @@ impl Db {
             )?;
             let peer = if kind == ChatKind::Direct {
                 conn.query_row(
-                    "SELECT u.id,
-                            CASE WHEN u.remote_node_id IS NOT NULL AND u.display_name <> ''
-                                 THEN u.display_name ELSE u.username END,
+                    "SELECT u.id, u.username,
                             u.last_seen_at, u.avatar_id, u.avatar_hash,
-                            u.remote_node_id, ru.node_name
+                            u.remote_node_id, ru.node_name, u.display_name
                      FROM chat_members cm JOIN users u ON u.id = cm.user_id
                      LEFT JOIN remote_users ru ON ru.user_id = u.id
                      WHERE cm.chat_id = ?1 AND cm.user_id <> ?2 LIMIT 1",
@@ -3859,7 +3857,7 @@ impl Db {
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
+                            (r.get::<_, String>(1)?, r.get::<_, String>(7)?),
                             r.get::<_, i64>(2)?,
                             r.get::<_, Option<String>>(3)?,
                             r.get::<_, Option<String>>(4)?,
@@ -3910,14 +3908,23 @@ impl Db {
                     }
                 }
             });
+            let (title, peer_username) = match &peer {
+                Some((_, (username, display_name), ..)) => {
+                    let name = display_name.trim();
+                    let title = if name.is_empty() {
+                        username.as_str()
+                    } else {
+                        name
+                    };
+                    (title.to_owned(), Some(username.clone()))
+                }
+                None => (chat_title, None),
+            };
             out.push(ChatDto {
                 id: chat_id,
                 kind,
-                title: match &peer {
-                    Some((_, name, _, _, _, _, _)) => name.clone(),
-                    // Group chats keep the title chosen by the creator.
-                    None => chat_title,
-                },
+                title,
+                peer_username,
                 peer_id: peer.as_ref().map(|(id, _, _, _, _, _, _)| id.clone()),
                 peer_node_id: peer
                     .as_ref()
@@ -8396,6 +8403,25 @@ pub(crate) fn test_envelope(chat: &str, sender: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_dm_reads_current_display_name_without_rewriting_profile() -> DbResult<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("names.db"))?;
+        let me = db.get_or_create_user("alice")?;
+        let peer = db.get_or_create_user("bob")?;
+        let id = db.get_or_create_direct_chat(&me.id, &peer.id)?;
+        for (stored, expected) in [("", "bob"), (" \t\u{a0}", "bob"), (" Bobby ", "Bobby")] {
+            db.conn().execute(
+                "UPDATE users SET display_name = ?1 WHERE id = ?2",
+                params![stored, peer.id],
+            )?;
+            let chats = db.chats_for_user(&me.id)?;
+            assert_eq!(chats.iter().find(|c| c.id == id).unwrap().title, expected);
+            assert_eq!(db.user_by_id(&peer.id)?.unwrap().display_name, stored);
+        }
+        Ok(())
+    }
 
     #[test]
     fn ratchet_catalog_migration_is_additive_and_idempotent() -> DbResult<()> {

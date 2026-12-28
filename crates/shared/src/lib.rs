@@ -706,6 +706,9 @@ pub struct ChatDto {
     pub kind: ChatKind,
     pub title: String,
     pub peer_id: Option<String>,
+    /// Login or federated handle. The visible title need not be unique.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_username: Option<String>,
     /// Direct chat with a user of another node: the peer's canonical node id.
     /// `None` for local chats, so an old relay and a local chat stay unchanged.
     #[serde(default)]

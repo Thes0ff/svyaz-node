@@ -274,6 +274,7 @@ export class WebStore {
       kind: dto.kind,
       title: dto.title,
       peer_id: dto.peer_id ?? null,
+      peer_username: dto.peer_username ?? existing?.peer_username ?? null,
       peer_node_id: dto.peer_node_id ?? existing?.peer_node_id ?? null,
       peer_node_name: dto.peer_node_name ?? existing?.peer_node_name ?? null,
       owner_node_id: dto.owner_node_id ?? existing?.owner_node_id ?? null,
@@ -342,6 +343,7 @@ export class WebStore {
     const updated: ChatView = {
       ...chat,
       peer_node_id: newNodeId,
+      peer_username: newTitle,
       peer_node_name: newNodeName !== "" ? newNodeName : chat.peer_node_name,
       title,
     };

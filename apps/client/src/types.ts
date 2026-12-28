@@ -119,6 +119,7 @@ export interface ChatView {
   kind: "direct" | "group" | "saved";
   title: string;
   peer_id: string | null;
+  peer_username?: string | null;
   /** Direct chat with a user of another node: canonical node id for the badge. */
   peer_node_id?: string | null;
   /** Human node name shown next to the federation badge. */
