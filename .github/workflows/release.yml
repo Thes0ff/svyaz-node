@@ -91,6 +91,10 @@ jobs:
 
   web:
     name: PWA bundle
+    env:
+      VITE_DEVELOPER_FEEDBACK_URL: ${{ vars.VITE_DEVELOPER_FEEDBACK_URL }}
+      VITE_DEVELOPER_FEEDBACK_KEY_ID: ${{ vars.VITE_DEVELOPER_FEEDBACK_KEY_ID }}
+      VITE_DEVELOPER_FEEDBACK_PUBLIC_KEY_B64: ${{ vars.VITE_DEVELOPER_FEEDBACK_PUBLIC_KEY_B64 }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -120,6 +124,13 @@ jobs:
 
   desktop:
     name: Desktop ${{ matrix.os }}
+    env:
+      VITE_DEVELOPER_FEEDBACK_URL: ${{ vars.VITE_DEVELOPER_FEEDBACK_URL }}
+      VITE_DEVELOPER_FEEDBACK_KEY_ID: ${{ vars.VITE_DEVELOPER_FEEDBACK_KEY_ID }}
+      VITE_DEVELOPER_FEEDBACK_PUBLIC_KEY_B64: ${{ vars.VITE_DEVELOPER_FEEDBACK_PUBLIC_KEY_B64 }}
+      SVYAZ_DEV_FEEDBACK_URL: ${{ vars.SVYAZ_DEV_FEEDBACK_URL }}
+      SVYAZ_DEV_FEEDBACK_KEY_ID: ${{ vars.SVYAZ_DEV_FEEDBACK_KEY_ID }}
+      SVYAZ_DEV_FEEDBACK_PUBLIC_KEY_B64: ${{ vars.SVYAZ_DEV_FEEDBACK_PUBLIC_KEY_B64 }}
     needs: [prepare, web]
     if: ${{ needs.prepare.outputs.desktop == 'true' }}
     timeout-minutes: 60
@@ -236,6 +247,13 @@ jobs:
 
   android:
     name: Android APK
+    env:
+      VITE_DEVELOPER_FEEDBACK_URL: ${{ vars.VITE_DEVELOPER_FEEDBACK_URL }}
+      VITE_DEVELOPER_FEEDBACK_KEY_ID: ${{ vars.VITE_DEVELOPER_FEEDBACK_KEY_ID }}
+      VITE_DEVELOPER_FEEDBACK_PUBLIC_KEY_B64: ${{ vars.VITE_DEVELOPER_FEEDBACK_PUBLIC_KEY_B64 }}
+      SVYAZ_DEV_FEEDBACK_URL: ${{ vars.SVYAZ_DEV_FEEDBACK_URL }}
+      SVYAZ_DEV_FEEDBACK_KEY_ID: ${{ vars.SVYAZ_DEV_FEEDBACK_KEY_ID }}
+      SVYAZ_DEV_FEEDBACK_PUBLIC_KEY_B64: ${{ vars.SVYAZ_DEV_FEEDBACK_PUBLIC_KEY_B64 }}
     needs: [prepare, web]
     if: ${{ needs.prepare.outputs.android == 'true' }}
     runs-on: ubuntu-latest
