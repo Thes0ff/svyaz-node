@@ -793,7 +793,7 @@ fn build_state_inner(config: &ServerConfig, fixture: bool) -> Result<Arc<AppStat
     let calls = CallManager::new();
     let (notes_tx, notes_rx) = tokio::sync::mpsc::unbounded_channel();
     calls.attach_notes(notes_tx);
-    let dpi = dpi::prepare(&config).context("prepare anti-DPI transport")?;
+    let dpi = dpi::prepare(&config).context("prepare adaptive QUIC transport")?;
     let media = media::prepare(&config);
     let federation = federation::FederationState::new().context("init federation client")?;
 

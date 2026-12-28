@@ -84,10 +84,10 @@ pub fn prepare(config: &ServerConfig) -> Result<Option<Arc<DpiServer>>> {
     let identity = load_or_create_identity(&config.data_dir)?;
 
     let socket = std::net::UdpSocket::bind(listen_addr)
-        .with_context(|| format!("bind anti-DPI UDP listener {listen_addr}"))?;
+        .with_context(|| format!("bind adaptive QUIC UDP listener {listen_addr}"))?;
     socket
         .set_nonblocking(true)
-        .context("make anti-DPI UDP listener non-blocking")?;
+        .context("make adaptive QUIC UDP listener non-blocking")?;
     let udp_port = socket.local_addr()?.port();
     let public_host = config
         .dpi_public_host
@@ -123,9 +123,9 @@ pub fn spawn(state: &Arc<AppState>, app: Router) -> Result<()> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take()
-        .context("anti-DPI UDP socket was already handed to the endpoint")?;
+        .context("adaptive QUIC UDP socket was already handed to the endpoint")?;
     let socket = tokio::net::UdpSocket::from_std(std_socket)
-        .context("attach anti-DPI UDP socket to the tokio runtime")?;
+        .context("attach adaptive QUIC UDP socket to the tokio runtime")?;
     let socket = ObfuscatedUdpSocket::wrap(socket, dpi.key);
     let endpoint = server_endpoint(socket, &dpi.identity).map_err(|e| anyhow::anyhow!("{e}"))?;
     info!("[dpi] QUIC endpoint ready on udp://{}", dpi.listen_addr);
@@ -249,7 +249,7 @@ fn load_or_create_identity(data_dir: &Path) -> Result<ServerIdentity> {
         }
     }
     let identity = messeger_transport::generate_identity()
-        .map_err(|e| anyhow::anyhow!("generate anti-DPI certificate: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("generate adaptive QUIC certificate: {e}"))?;
     write_secret(&cert_path, &identity.cert_der)?;
     write_secret(&key_path, &identity.key_der)?;
     Ok(identity)

@@ -216,6 +216,20 @@ class Peer {
   }
 }
 
+test('camera before the first peer connection explains setup and skips capture', async () => {
+  const errors = [], captures = [];
+  const { WebRtcCall } = load('services/webrtcCall', {
+    captureMedia: options => captures.push(options),
+  }, { window: { setTimeout, clearTimeout }, MediaStream: Stream });
+  const call = new WebRtcCall({ myId: 'a', kind: 'audio', callId: 'room', iceServers: [],
+    initialCapture: Promise.resolve(new Stream([track('audio')])),
+    handlers: { onChange() {}, onSignal() {}, onMediaState() {}, onError: message => errors.push(message) } });
+  await call.start();
+  await call.setVideoEnabled(true);
+  assert.match(errors[0], /соединение ещё устанавливается/i);
+  assert.equal(captures.length, 0);
+});
+
 async function audioPair(legacy = false) {
   async function endpoint(myId, other) {
     const p = { signals: [], errors: [], captures: [], mic: track('audio') };

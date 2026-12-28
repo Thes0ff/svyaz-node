@@ -441,7 +441,7 @@ export class WebRtcCall {
     if (this.stopped || this.screenTrack || this.screenStarting || this.switchingCamera) return;
     if (!enable && !this.videoEnabled) return;
     if (this.kind === "audio" && !this.canSendCamera()) {
-      this.handlers.onError(tr("callCameraUnsupported"));
+      this.handlers.onError(tr(this.pcs.size === 0 ? "callCameraConnecting" : "callCameraUnsupported"));
       return;
     }
     this.switchingCamera = true;

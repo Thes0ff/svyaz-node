@@ -3,7 +3,7 @@
 //!
 //! The relay serves the *same* HTTP router over two front doors. These tests
 //! drive a real engine against a real relay to prove the cascade picks the
-//! anti-DPI path when it is usable and never stalls the connection when it is
+//! adaptive QUIC path when it is usable and never stalls the connection when it is
 //! not.
 
 use std::sync::Arc;
@@ -61,7 +61,7 @@ async fn auto_uses_the_obfuscated_quic_transport_when_udp_works() {
     assert_eq!(settings.mode, TransportMode::Auto, "default mode is auto");
     assert!(
         settings.server_dpi_available,
-        "the relay advertises the anti-DPI listener"
+        "the relay advertises the adaptive QUIC listener"
     );
     assert!(settings.udp_port.is_some(), "the UDP port is discovered");
     assert_eq!(
@@ -71,7 +71,7 @@ async fn auto_uses_the_obfuscated_quic_transport_when_udp_works() {
     );
 
     // REST through the same QUIC connection: a sync round-trip must succeed
-    // and keep the anti-DPI path active.
+    // and keep the adaptive QUIC path active.
     alice.sync_all().await.expect("sync over quic");
     assert_eq!(
         alice.get_transport_settings().await.active_transport,
@@ -182,7 +182,7 @@ async fn https_and_dpi_modes_pin_one_front_door() {
     assert_eq!(settings.active_transport, ActiveTransport::Https);
     assert_eq!(settings.mode, TransportMode::Https);
 
-    // Pin anti-DPI: the cached discovery lets it dial QUIC immediately.
+    // Pin adaptive QUIC: the cached discovery lets it dial QUIC immediately.
     alice
         .set_transport_mode(TransportMode::DpiQuic)
         .await

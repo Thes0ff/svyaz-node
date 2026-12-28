@@ -10033,7 +10033,7 @@ impl WsWorker {
                             return Ok(TransportWs::Quic(Box::new(socket)));
                         }
                         Err(error) => {
-                            debug!("[ws] anti-DPI socket failed: {error}");
+                            debug!("[ws] adaptive QUIC socket failed: {error}");
                             transport.note_quic_failure();
                         }
                     }
