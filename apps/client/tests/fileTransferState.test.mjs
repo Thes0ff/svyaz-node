@@ -13,11 +13,59 @@ import {
   formatTransferProgress,
   platformSecondAction,
   resolveFileTransfer,
+  runDeferredDownload,
+  inlineTransfer,
   storageLocation,
   transferPercent,
 } from "../src/fileTransferState.ts";
 
 const SIZE = 274 * 1024 * 1024;
+
+test("inline video: immediate progress, remount, one request, decrypt and play", async () => {
+  const active = new Set();
+  let state, finish, requests = 0;
+  const click = () => runDeferredDownload(active, "video", SIZE, () => {
+    requests++;
+    return new Promise(resolve => { finish = resolve; });
+  }, next => { state = next; });
+  const pending = click();
+  assert.equal(inlineTransfer(state).percent, 0);
+  state = { stage: "downloading", received: SIZE / 2, total: SIZE };
+  assert.equal(inlineTransfer(state).percent, 50);
+  await click();
+  assert.equal(requests, 1);
+  assert.match(inlineTransfer(state).progress, /50%/);
+  state = { stage: "decrypting", received: SIZE, total: SIZE };
+  assert.match(inlineTransfer(state).status, /Расшифровка|Decrypting/);
+  assert.equal(inlineTransfer(state).progress, null);
+  finish({ status: "local" });
+  assert.equal(await pending, "local");
+  assert.equal(state, null);
+  assert.equal(active.size, 0);
+});
+
+test("inline media: indeterminate size still counts bytes", () => {
+  for (const total of [0, undefined, Infinity, NaN]) {
+    const view = inlineTransfer({ stage: "downloading", received: 1024 * 1024, total });
+    assert.equal(view.total, 0);
+    assert.match(view.progress, /1[.,]0/);
+    assert.doesNotMatch(view.progress, /%|NaN|Infinity/);
+  }
+});
+
+test("inline media: silent failure and decryption rejection both allow retry", async () => {
+  const active = new Set();
+  let state;
+  const click = request => runDeferredDownload(active, "v", 0, request, next => { state = next; });
+  for (const request of [async () => ({ status: "deferred" }), async () => { throw Error("decrypt"); }]) {
+    await click(request);
+    assert.equal(state.stage, "failed");
+    assert.ok(inlineTransfer(state).error);
+    assert.equal(inlineTransfer(state).primary.action, "download");
+  }
+  assert.equal(await click(async () => ({ status: "local" })), "local");
+  assert.equal(state, null);
+});
 
 function resolve(input, platform = "windows") {
   return resolveFileTransfer(input, platform);
