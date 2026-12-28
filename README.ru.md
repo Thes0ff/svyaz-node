@@ -153,7 +153,7 @@ pnpm --dir apps/client build:web
 
 ## Лицензии при публикации
 
-Проект распространяется по MIT (`Copyright (c) 2026 Thes0ff`). Рядом с бинарниками и APK публикуйте `LICENSE`, `THIRD_PARTY_NOTICES.md` и всю папку [LICENSES](LICENSES/README.md), сохраняя структуру ссылок. Сверьте комплект с составом сборки и обеспечьте доступ к соответствующим исходникам MPL, включая ваши изменения.
+Проект распространяется по MIT (`Copyright (c) 2026 Thes0ff`). Workflow `Release` упаковывает `LICENSE`, `THIRD_PARTY_NOTICES.md` и всю папку [LICENSES](LICENSES/README.md) в `svyaz-third-party-licenses-<тег>.zip` рядом с бинарниками и APK и в каталог `licenses/` внутри `svyaz-web-dist.tar.gz`. При распространении бинарников и APK приложите ZIP. Сверьте комплект с составом сборки и обеспечьте доступ к соответствующим исходникам MPL, включая ваши изменения.
 
 ## Поддержка проекта
 

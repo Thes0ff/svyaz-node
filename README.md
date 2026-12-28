@@ -153,7 +153,7 @@ See `docs/` for subsystem documentation, the offline BLE protocol and plans for 
 
 ## Redistribution
 
-Svyaz is distributed under MIT (`Copyright (c) 2026 Thes0ff`). Include `LICENSE`, `THIRD_PARTY_NOTICES.md` and the entire [LICENSES directory](LICENSES/README.md) alongside binaries and APKs, preserving relative paths. Check the bundle against each build and provide access to corresponding MPL sources, including your modifications.
+Svyaz is distributed under MIT (`Copyright (c) 2026 Thes0ff`). The `Release` workflow packages `LICENSE`, `THIRD_PARTY_NOTICES.md` and the entire [LICENSES directory](LICENSES/README.md) in `svyaz-third-party-licenses-<tag>.zip` alongside binaries and APKs and under `licenses/` in `svyaz-web-dist.tar.gz`. Keep the ZIP with redistributed binaries and APKs. Check the bundle against each build and provide access to corresponding MPL sources, including your modifications.
 
 ## Support the project
 

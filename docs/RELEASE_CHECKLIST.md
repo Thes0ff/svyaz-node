@@ -67,7 +67,8 @@ pnpm --dir apps/client build:web
 ## 5. Артефакты
 
 - [ ] `svyaz-server-linux-x86_64`, `svyaz-server-linux-aarch64` (musl).
-- [ ] `svyaz-web-dist.tar.gz` (распаковывается в корень веб-каталога).
+- [ ] `svyaz-third-party-licenses-<тег>.zip` приложен к релизу и учтён в `SHA256SUMS.txt`.
+- [ ] `svyaz-web-dist.tar.gz` содержит `index.html` в корне и тот же комплект в `licenses/`. Проверять файлы после распаковки: при прямой навигации на текст лицензии `sw.js` может сохранить его как офлайн-копию `/`.
 - [ ] Windows NSIS + `.sig`, Linux AppImage + `.sig`.
 - [ ] Android APK (arm64, `minSdk 28`, пакет `app.svyaz.node`).
 - [ ] `SHA256SUMS.txt`, `SHA256SUMS.txt.sig` и `latest.json` приложены к релизу.

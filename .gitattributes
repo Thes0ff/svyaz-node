@@ -2,3 +2,5 @@
 /.github/release-notes.sh text eol=lf
 /deploy/*.sh text eol=lf
 /deploy/svyaz-update*.example text eol=lf
+# Preserve the final blank line in the upstream LLVM exception verbatim.
+/LICENSES/target-lexicon-0.13.5-LICENSE.txt text eol=lf whitespace=-blank-at-eof

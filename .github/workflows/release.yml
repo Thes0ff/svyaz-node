@@ -4,6 +4,7 @@ name: Release
 #
 #   svyaz-server-linux-x86_64 / -aarch64   static node binaries
 #   svyaz-web-dist.tar.gz                 PWA build for `SVYAZ_WEB_DIR`
+#   svyaz-third-party-licenses-<tag>.zip   license texts and notices
 #   Svyaz_<version>_x64-setup.exe         signed Windows installer (+ .sig)
 #   Svyaz_<version>_amd64.AppImage        signed Linux AppImage (+ .sig)
 #   Svyaz_<version>_amd64.deb             Linux deb package
@@ -107,7 +108,10 @@ jobs:
       - working-directory: apps/client
         run: pnpm build:web
       - name: Pack web bundle
-        run: tar -czf svyaz-web-dist.tar.gz -C apps/client/dist-web .
+        run: |
+          mkdir apps/client/dist-web/licenses
+          cp -R LICENSE THIRD_PARTY_NOTICES.md LICENSES apps/client/dist-web/licenses/
+          tar -czf svyaz-web-dist.tar.gz -C apps/client/dist-web .
       - uses: actions/upload-artifact@v4
         with:
           name: svyaz-web-dist
@@ -373,6 +377,16 @@ jobs:
           REPO: ${{ github.repository }}
           VERSION: ${{ github.ref_name }}
         run: node scripts/release-manifest.mjs dist
+      - name: Pack third-party licenses
+        run: |
+          for file in LICENSE THIRD_PARTY_NOTICES.md LICENSES/README.md \
+            LICENSES/Apache-2.0.txt LICENSES/MPL-2.0.txt LICENSES/Unicode-3.0.txt \
+            LICENSES/datasketches-0.5.0-NOTICE.txt; do
+            test -s "$file" || { echo "Missing or empty: $file"; exit 1; }
+          done
+          # Manual runs can use branch names containing slashes.
+          python3 -m zipfile -c "dist/svyaz-third-party-licenses-${GITHUB_REF_NAME//\//-}.zip" \
+            LICENSE THIRD_PARTY_NOTICES.md LICENSES
       - name: Write SHA256SUMS.txt
         run: |
           cmp install.sh deploy/install.sh
@@ -413,13 +427,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
           sparse-checkout: |
-            docs/releases
-            .github
+            /docs/releases/
+            /.github/
+            /LICENSE
+            /THIRD_PARTY_NOTICES.md
+            /LICENSES/
       - uses: actions/download-artifact@v4
         with:
           name: svyaz-release
           path: dist
+      - name: Verify license bundles before publication
+        run: |
+          archive="svyaz-third-party-licenses-${GITHUB_REF_NAME}.zip"
+          for asset in "$archive" svyaz-web-dist.tar.gz; do
+            checksum=$(cd dist && sha256sum -- "$asset")
+            grep -Fxq -- "$checksum" dist/SHA256SUMS.txt
+          done
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          python3 -m zipfile -e "dist/$archive" "$tmp/zip"
+          tar -xzf dist/svyaz-web-dist.tar.gz -C "$tmp" ./licenses
+          for path in LICENSE THIRD_PARTY_NOTICES.md LICENSES; do
+            diff -r "$path" "$tmp/zip/$path"
+            diff -r "$path" "$tmp/licenses/$path"
+          done
       - name: Publish release notes and assets
         env:
           GH_TOKEN: ${{ github.token }}
