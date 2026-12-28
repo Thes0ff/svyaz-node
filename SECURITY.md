@@ -1,11 +1,96 @@
-# Безопасность «Связь»
+**English** | [Русский](#политика-безопасности)
+
+## Security Policy
+
+Svyaz is a self-hosted messenger. Each node has its own operator. The software
+author does not operate other people's servers. This policy explains how to
+report a vulnerability, where the trust boundaries lie and which security
+properties every release must preserve.
+
+### Reporting a vulnerability
+
+1. **Do not open a public issue** or publish details until the vulnerability is fixed.
+2. Use the contact listed by the node operator under “Contact for complaints
+   and requests” in the node's legal documents, or contact the fork author
+   privately on GitHub (Security → Report a vulnerability) if enabled.
+3. Include the version (`Settings → About`), platform, steps to reproduce,
+   expected and actual behavior, and impact on data confidentiality.
+
+Remove tokens, keys and user data from examples. Include your contact details,
+your terms for disclosing the report and whether you would like credit after the fix.
+
+### Threat model
+
+| Threat | Mitigation |
+| --- | --- |
+| Access to node storage | For E2EE messages, `messages.body = NULL`. Encrypted files are stored in `blobs/`. Consider the key recovery mode (see below). |
+| Node impersonation during connection | Signed `/api/node/info` (Ed25519), trust-on-first-use (TOFU) pinning of the key and fingerprint, and recomputation of `node_id` |
+| Forged S2S event | `svyaz-s2s-v1` signature, timestamp within ±5 minutes, single-use nonce and checks against `sender_node_id` spoofing |
+| First-contact spam | Proof of work, a Requests folder and a limit of one message until the request is accepted |
+| Device theft | The local database has no password. Keys are wrapped using a master key or recovery code. A PIN locks the interface. |
+| Update tampering | The independent client update feed uses an Ed25519 signature on `SHA256SUMS.txt` and SHA-256 hashes of the manifest and downloads. Tauri Updater uses separate artifact signatures. |
+| Session secret exposed through SQLite or a URL | `sessions.token` stores a SHA-256 hash. The client sends the secret in the first `/ws` frame. When upgrading, check old proxy logs and backups: the migration does not scrub them. |
+| Untrusted federation peer | `disabled`/`allowlist`/`blocklist`/`open` policy, a pinned peer key and an SSRF filter |
+
+In `server` recovery mode (the default), the node can decrypt the stored backup
+of the device secret and access data protected by that key. Switching to `strict`
+clears the `identity_backup` field and prevents new uploads of that backup.
+Older database backups may still contain it. In both modes the node can see
+participant and chat IDs, timestamps and sizes. Official channel posts and
+system events may be in plaintext. Also consider whether you trust the node
+that serves the PWA.
+
+### Bridge trust boundary (§7.10)
+
+A bridge node (VPS) serves home servers behind CGNAT. It **does not extend**
+end-to-end encryption (E2E):
+
+* E2E envelopes and encrypted media pass through without decryption. The node's
+  keys are never sent to the bridge.
+* TLS terminates at the VPS, so the bridge operator can see HTTP headers,
+  session tokens and request metadata. Use a trusted VPS.
+* The public URL `https://<VPS>/bridge/<home_node_id>` uses a single origin.
+  The same VPS serves static assets and the PWA. IndexedDB and the TOFU pin
+  are scoped by home node prefix.
+* The bridge forwards only `/api/*` and `/ws`. The S2S signature covers the path
+  **without** the `/bridge/<id>` prefix. The bridge strips only that prefix.
+
+### Guest calls
+
+* A guest link grants access only to an active SFU room. The node stores a
+  SHA-256 hash of the token and shows the token in the URL only once.
+* A `role=guest` JWT lasts one hour and allows only ICE and WebSocket signaling
+  for its room. Other APIs return `403 guest_forbidden`.
+* **DTLS-SRTP terminates at the SFU.** The node operator can access audio and
+  video in guest calls and in regular SFU calls without frame-level E2EE.
+  The [experimental profile](docs/architecture/sfu-frame-implementation.md)
+  is off by default. Direct one-to-one calls do not use the SFU.
+
+### Secrets and logs
+
+* Never log passwords, keys, setup links or account snapshot contents. Use only
+  session token prefixes for diagnostics. Exclude paths containing guest tokens
+  from proxy logs.
+* Never commit `server.env` or `.secrets/`.
+* The node's legal documents and news are public. Keep users' personal data out of them.
+
+### Supported versions
+
+Only the latest minor release receives security fixes. Update the node and
+clients: older builds do not receive patches.
+
+---
+
+[English](#security-policy) | **Русский**
+
+## Политика безопасности
 
 «Связь» — self-hosted мессенджер: у каждого узла свой оператор, а автор ПО не
 является оператором чужих серверов. Этот документ объясняет, как сообщить об
 уязвимости, что считается границей доверия и какие свойства обязаны
 сохраняться в любом релизе.
 
-## Как сообщить об уязвимости
+### Как сообщить об уязвимости
 
 1. **Не создавайте публичный issue** и не публикуйте детали до исправления.
 2. Напишите на контакт, указанный оператором узла (поле «Контакт для жалоб и
@@ -18,7 +103,7 @@
 Удалите из примеров токены, ключи и данные пользователей. Укажите, как с вами
 связаться, условия раскрытия отчёта и хотите ли вы упоминания после исправления.
 
-## Модель угроз
+### Модель угроз
 
 | Угроза | Защита |
 | --- | --- |
@@ -39,7 +124,7 @@
 и размеры. Публикации официального канала и системные события могут быть
 открытыми. Учитывайте также доверие к узлу, с которого загружается PWA.
 
-## Граница доверия моста (§7.10)
+### Граница доверия моста (§7.10)
 
 Узел-мост (VPS) нужен домашним серверам за CGNAT, но **не расширяет** E2E:
 
@@ -52,7 +137,7 @@
 * Мост пропускает только `/api/*` и `/ws`; S2S-подпись покрывает путь **без**
   префикса `/bridge/<id>`, мост снимает только его.
 
-## Гостевые звонки
+### Гостевые звонки
 
 * Гостевая ссылка даёт вход только в активную SFU-комнату; токен хранится на
   узле как SHA-256, в URL показывается один раз.
@@ -63,7 +148,7 @@
   покадрового E2EE. [Экспериментальный профиль](docs/architecture/sfu-frame-implementation.md)
   выключен по умолчанию. Прямые звонки 1-на-1 не проходят через SFU.
 
-## Секреты и логи
+### Секреты и логи
 
 * Не записывайте в логи пароли, ключи, setup-ссылки и содержимое снимка
   аккаунта. Для диагностики используйте только префиксы токенов сессий.
@@ -72,7 +157,7 @@
 * Правовые документы и новости узла — публичные данные; не вставляйте в них
   персональные данные пользователей.
 
-## Поддерживаемые версии
+### Поддерживаемые версии
 
 Исправления безопасности выходят в последнем минорном релизе. Обновляйте узел
 и клиентов: старые сборки не получают патчи.
