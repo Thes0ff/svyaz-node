@@ -68,7 +68,7 @@ pnpm --dir apps/client build:web
 
 - [ ] `svyaz-server-linux-x86_64`, `svyaz-server-linux-aarch64` (musl).
 - [ ] `svyaz-third-party-licenses-<тег>.zip` приложен к релизу и учтён в `SHA256SUMS.txt`.
-- [ ] `svyaz-web-dist.tar.gz` содержит `index.html` в корне и тот же комплект в `licenses/`. Проверять файлы после распаковки: при прямой навигации на текст лицензии `sw.js` может сохранить его как офлайн-копию `/`.
+- [ ] `svyaz-web-dist.tar.gz` содержит `index.html` в корне и тот же комплект в `licenses/`. После распаковки проверить комплект и убедиться, что открытие `/licenses/LICENSES/Apache-2.0.txt` не меняет офлайн-копию `/`. В уже установленных PWA исключение `/licenses/` вступит в силу после обновления и активации `sw.js` в следующем релизе.
 - [ ] Windows NSIS + `.sig`, Linux AppImage + `.sig`.
 - [ ] Android APK (arm64, `minSdk 28`, пакет `app.svyaz.node`).
 - [ ] `SHA256SUMS.txt`, `SHA256SUMS.txt.sig` и `latest.json` приложены к релизу.
