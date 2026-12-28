@@ -4276,7 +4276,6 @@ button.link:hover:not(:disabled) {
 .md-body {
   display: flex;
   flex-direction: column;
-  gap: 2px;
 }
 
 .md-line {
@@ -4309,11 +4308,6 @@ button.link:hover:not(:disabled) {
   padding: 2px 0 2px 10px;
   border-left: 3px solid color-mix(in srgb, var(--accent) 55%, transparent);
   color: var(--muted);
-}
-
-.md-quote p {
-  margin: 0;
-  white-space: pre-wrap;
 }
 
 .md-link {

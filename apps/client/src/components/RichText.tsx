@@ -70,13 +70,21 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
   return nodes;
 }
 
+// Paragraph elements add extra newlines when copying a selection in Chromium.
+function renderLine(line: string, key: string) {
+  if (!line.trimStart()) {
+    return <div className="md-line md-blank" aria-hidden="true" key={key}><br /></div>;
+  }
+  return <div className="md-line" key={key}>{renderInline(line, key)}</div>;
+}
+
 /**
  * Parse the whole body once per text change. The result is a React tree, so a
  * re-render of the surrounding bubble (new props, menu state, …) reuses it
  * instead of re-running the regexes and rebuilding every block.
  */
 function parseBody(text: string): ReactNode[] {
-  const lines = text.split("\n");
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
   let key = 0;
@@ -109,24 +117,15 @@ function parseBody(text: string): ReactNode[] {
       }
       blocks.push(
         <blockquote className="md-quote" key={`b${key++}`}>
-          {body.map((entry, index) => (
-            <p key={`q${index}`}>{renderInline(entry, `b${key}-${index}`)}</p>
-          ))}
+          {body.map((entry, index) => renderLine(entry, `q${index}`))}
         </blockquote>,
       );
       continue;
     }
 
-    if (trimmed === "") {
-      i += 1;
-      continue;
-    }
-
-    blocks.push(
-      <p className="md-line" key={`b${key++}`}>
-        {renderInline(line, `b${key}`)}
-      </p>,
-    );
+    // A final newline terminates the preceding line.
+    if (line === "" && i === lines.length - 1) break;
+    blocks.push(renderLine(line, `b${key++}`));
     i += 1;
   }
 
