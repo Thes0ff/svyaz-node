@@ -8407,7 +8407,7 @@ mod tests {
     #[test]
     fn existing_dm_reads_current_display_name_without_rewriting_profile() -> DbResult<()> {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("names.db"))?;
+        let db = Db::open(dir.path().join("names.db"))?;
         let me = db.get_or_create_user("alice")?;
         let peer = db.get_or_create_user("bob")?;
         let id = db.get_or_create_direct_chat(&me.id, &peer.id)?;

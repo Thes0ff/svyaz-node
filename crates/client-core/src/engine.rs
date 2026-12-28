@@ -11010,7 +11010,7 @@ mod tests {
     #[test]
     fn direct_chat_handle_survives_display_name_and_sync() {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::db::ClientDb::open(&dir.path().join("client.db")).unwrap();
+        let db = crate::db::ClientDb::open(dir.path().join("client.db")).unwrap();
         let legacy = crate::db::tests::clear_test_chat("c");
         db.upsert_chat(&legacy).unwrap();
         let old = db.list_chats().unwrap().remove(0);
@@ -11026,7 +11026,7 @@ mod tests {
             .unwrap();
         let chat = db.list_chats().unwrap().remove(0);
         assert_eq!(chat.title, "Анна Петрова");
-        let other = crate::db::ClientDb::open(&dir.path().join("other.db")).unwrap();
+        let other = crate::db::ClientDb::open(dir.path().join("other.db")).unwrap();
         other.insert_synced_chat(&chat).unwrap();
         let synced = other.list_chats().unwrap().remove(0);
         assert_eq!(
