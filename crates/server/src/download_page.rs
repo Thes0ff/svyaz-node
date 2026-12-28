@@ -2,8 +2,7 @@
 //!
 //! Rendered on the fly from the self-hosted release manifest as one
 //! self-contained HTML document: inline CSS/SVG/script, no SPA, no WASM. The
-//! relay never sees anything about the visitor beyond the `User-Agent` header,
-//! which is only used to put the matching platform card first.
+//! `User-Agent` header determines which platform card appears first.
 
 use messeger_shared::ReleaseInfo;
 
@@ -102,12 +101,11 @@ pub fn format_date(uploaded_at_ms: i64) -> String {
 
 const LOGO: &str = r##"<svg class="logo" viewBox="0 0 512 512" width="64" height="64" aria-hidden="true"><rect width="512" height="512" rx="116" fill="#2F66E6"/><path d="M366.3 169.8A140 140 0 1 0 366.3 342.2" fill="none" stroke="#FFFFFF" stroke-width="58" stroke-linecap="round"/><circle cx="384" cy="256" r="31" fill="#3AD29F"/></svg>"##;
 
-/// The one donation link of a node (see `AGENTS.md`, «Точки размещения
-/// BOOSTY_URL»). An operator replaces the placeholder with their own page.
+const RELEASES_URL: &str = "https://github.com/Thes0ff/svyaz-node/releases";
 const BOOSTY_URL: &str = "https://boosty.to/svyaznode";
-const SUPPORT_TITLE: &str = "Наш Boosty";
-const SUPPORT_TEXT: &str = "«Связь» — независимый проект: серверы, звонки и разработка живут на добровольную поддержку. Рекламы и платных подписок внутри мессенджера нет. Если «Связь» вам полезна, поддержите её на Boosty.";
-const SUPPORT_CTA: &str = "Перейти на Boosty";
+const SUPPORT_TITLE: &str = "Поддержка проекта";
+const SUPPORT_TEXT: &str = "Добровольные взносы помогают финансировать разработку и тестовые стенды. Для самостоятельной установки узла взносы не требуются.";
+const SUPPORT_CTA: &str = "Наш Boosty";
 const ICON_HEART: &str = r##"<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.8 5.6a5.5 5.5 0 0 0-7.8 0L12 6.6l-1-1a5.5 5.5 0 0 0-7.8 7.8l8.8 8.8 8.8-8.8a5.5 5.5 0 0 0 0-7.8Z"/></svg>"##;
 
 const FAVICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='116' fill='%232F66E6'/%3E%3Cpath d='M366.3 169.8A140 140 0 1 0 366.3 342.2' fill='none' stroke='%23FFF' stroke-width='58' stroke-linecap='round'/%3E%3Ccircle cx='384' cy='256' r='31' fill='%233AD29F'/%3E%3C/svg%3E";
@@ -168,11 +166,12 @@ const STEP_BELL: &str = r##"<svg class="i" viewBox="0 0 24 24" fill="none" strok
 fn release_block(release: Option<&ReleaseInfo>, label: &str, memo: &str) -> String {
     use crate::api::language::label as local;
     let Some(release) = release else {
-        let missing = local("Релиз ещё не опубликован.", "No release published yet.");
-        let soon = local("Скоро будет доступно", "Coming soon");
+        let missing = local(
+            "Сборка пока не опубликована на этом узле",
+            "No build has been published on this node yet",
+        );
         return format!(
-            "<p class=\"meta\">{missing}</p>\
-             <span class=\"btn disabled\" role=\"status\">{soon}</span>\
+            "<span class=\"btn disabled\" role=\"status\">{missing}</span>\
              <p class=\"hint\">{}</p>",
             esc(memo)
         );
@@ -213,7 +212,7 @@ fn card(id: &str, icon: &str, title: &str, primary: bool, order: usize, body: &s
 
 fn ios_body(base: &str, testflight: Option<&str>) -> String {
     if !russian() {
-        let mut html = String::from("<p class=\"meta\">Install directly from Safari without the App Store.</p><a class=\"btn\" href=\"/\">Open Svyaz in Safari</a><ol class=\"steps\">");
+        let mut html = String::from("<p class=\"meta\">Add the web app (PWA) to your Home Screen from Safari.</p><a class=\"btn\" href=\"/\">Open Svyaz in Safari</a><ol class=\"steps\">");
         for (index, (icon, step)) in [
             (
                 STEP_SAFARI,
@@ -229,7 +228,7 @@ fn ios_body(base: &str, testflight: Option<&str>) -> String {
             ),
             (
                 STEP_BELL,
-                "Open Svyaz from your Home Screen and allow notifications for messages and calls."
+                "Open Svyaz from your Home Screen and allow notifications if prompted. Availability depends on your iOS version, browser and node settings."
                     .to_owned(),
             ),
         ]
@@ -251,7 +250,7 @@ fn ios_body(base: &str, testflight: Option<&str>) -> String {
         return html;
     }
     let mut out = String::from(
-        "<p class=\"meta\">Работает как обычное приложение — без App Store, прямо из Safari.</p>\
+        "<p class=\"meta\">Добавьте веб-версию (PWA) на экран «Домой» из Safari.</p>\
          <a class=\"btn\" href=\"/\">Открыть «Связь» в Safari</a>\
          <ol class=\"steps\">",
     );
@@ -270,7 +269,7 @@ fn ios_body(base: &str, testflight: Option<&str>) -> String {
         ),
         (
             STEP_BELL,
-            "Запустите «Связь» с рабочего стола и разрешите уведомления — тогда будут приходить уведомления о сообщениях и звонках.",
+            "Откройте «Связь» с экрана «Домой» и разрешите уведомления, если появится запрос. Доступность уведомлений зависит от версии iOS, браузера и настроек узла.",
         ),
     ];
     for (index, (icon, text)) in steps.iter().enumerate() {
@@ -323,7 +322,7 @@ pub fn render_download_page(
             &release_block(
                 android,
                 label("Скачать для Android (APK)", "Download for Android (APK)"),
-                label("Разрешите установку из браузера. На Android 14+ после входа включите в Настройки → Уведомления пункт «Звонки на весь экран», чтобы входящие звонки открывались поверх блокировки.", "Allow installation from your browser. On Android 14+, enable full-screen calls under Settings → Notifications to show calls on the lock screen."),
+                label("Перед установкой проверьте источник APK и сверьте SHA-256 файла с подписанным списком SHA256SUMS.txt для этой версии. Только после проверки разрешите установку из браузера, если Android запросит разрешение. На Android 14+ для звонков поверх экрана блокировки включите «Звонки на весь экран» в разделе «Настройки → Уведомления».", "Before installing, verify the APK source and compare its SHA-256 checksum with the signed SHA256SUMS.txt for this version. Only then allow installation from your browser if Android prompts you. On Android 14+, enable full-screen calls under Settings → Notifications to show calls on the lock screen."),
             ),
         ),
         card(
@@ -335,7 +334,7 @@ pub fn render_download_page(
             &release_block(
                 windows,
                 label("Скачать для Windows (EXE)", "Download for Windows (EXE)"),
-                label("Если Windows SmartScreen покажет предупреждение, нажмите «Подробнее» → «Выполнить в любом случае».", "If Windows SmartScreen displays a warning, verify the installer before choosing More info → Run anyway."),
+                label("Перед запуском проверьте источник установщика и сверьте SHA-256 файла с подписанным списком SHA256SUMS.txt для этой версии. Если SmartScreen выдаст предупреждение и вы не уверены в подлинности файла, отмените запуск.", "Before running the installer, verify its source and compare its SHA-256 checksum with the signed SHA256SUMS.txt for this version. If SmartScreen warns you and you are unsure the file is genuine, cancel the launch."),
             ),
         ),
         card(
@@ -369,18 +368,31 @@ pub fn render_download_page(
 
     let lang = label("ru", "en");
     let brand = label("Связь", "Svyaz");
-    let lead = label("Мессенджер со сквозным шифрованием. Выберите своё устройство и установите приложение за минуту.", "End-to-end encrypted messaging. Choose your device to install the app.");
+    let lead = label(
+        "«Связь» поддерживает сквозное шифрование переписки. Выберите приложение для своего устройства или откройте веб-версию.",
+        "Svyaz supports end-to-end encryption for messages. Choose an app for your device or open the web app.",
+    );
+    let linux = label(
+        "Linux x64 (AppImage / DEB) — скачать на GitHub Releases",
+        "Linux x64 (AppImage / DEB) — download from GitHub Releases",
+    );
     let web = label("Открыть веб-версию в браузере", "Open web app in browser");
     let checksums = label("Контрольные суммы SHA-256", "SHA-256 checksums");
-    let support_title = label(SUPPORT_TITLE, "Our Boosty");
-    let support_text = label(SUPPORT_TEXT, "Svyaz is independent. Voluntary contributions fund servers, calls and development. The messenger contains no ads or paid subscriptions.");
-    let support_cta = label(SUPPORT_CTA, "Visit Boosty");
-    let title = label(
-        "Скачать «Связь» — мессенджер для Android, Windows и iPhone",
-        "Download Svyaz for Android, Windows and iPhone",
+    let signed_sums = label(
+        "Для сборок проекта выберите нужную версию и проверьте подпись SHA256SUMS.txt с помощью SHA256SUMS.txt.sig в",
+        "For project builds, select the matching release and verify the signature of SHA256SUMS.txt using SHA256SUMS.txt.sig on",
     );
-    let description =
-        label("Защищённый мессенджер «Связь»: сообщения и звонки со сквозным шифрованием. Установите приложение для Android, Windows или iPhone.", "Secure messaging and calls with Svyaz for Android, Windows and iPhone.");
+    let support_title = label(SUPPORT_TITLE, "Support the project");
+    let support_text = label(SUPPORT_TEXT, "Voluntary contributions help fund development and test environments. No contribution is required to host your own node.");
+    let support_cta = label(SUPPORT_CTA, "Our Boosty");
+    let title = label(
+        "Скачать «Связь» для Android, Windows и Linux или открыть веб-версию",
+        "Download Svyaz for Android, Windows and Linux or open the web app",
+    );
+    let description = label(
+        "«Связь» — мессенджер для самостоятельного размещения с поддержкой сквозного шифрования переписки. На iPhone и iPad доступна веб-версия (PWA).",
+        "Svyaz is a self-hosted messenger that supports end-to-end encryption for messages. Use the web app (PWA) on iPhone and iPad.",
+    );
     let detected_attr = match detected {
         Platform::Other => "other",
         _ => "known",
@@ -407,13 +419,15 @@ pub fn render_download_page(
 <body><main data-detected=\"{detected_attr}\">\n\
 <header>{LOGO}<h1>{brand}</h1><p class=\"lead\">{lead}</p></header>\n\
 <div class=\"cards\" id=\"cards\">{cards}</div>\n\
-<footer><a class=\"btn ghost\" href=\"/\">{web}</a>\n\
+<footer><a class=\"btn ghost\" href=\"{RELEASES_URL}/latest\" rel=\"noopener noreferrer\">{linux}</a>\n\
+<a class=\"btn ghost\" href=\"/\">{web}</a>\n\
 <section class=\"support\" aria-label=\"{support_title}\">\n\
 <div class=\"support-head\">{ICON_HEART}<h2>{support_title}</h2></div>\n\
 <p>{support_text}</p>\n\
 <a class=\"btn\" href=\"{BOOSTY_URL}\" target=\"_blank\" rel=\"noopener noreferrer\">{support_cta}</a>\n\
 </section>\n\
-<details><summary>{checksums}</summary>{sums}</details></footer>\n\
+<details><summary>{checksums}</summary>{sums}\
+<p class=\"hint\">{signed_sums} <a href=\"{RELEASES_URL}\" rel=\"noopener noreferrer\">GitHub Releases</a>.</p></details></footer>\n\
 </main>\n\
 <script>\n\
 (function(){{var m=document.querySelector('main');if(m.dataset.detected!=='other')return;\n\
@@ -486,6 +500,6 @@ mod tests {
         assert!(!html.contains("svyaz-0.1.3.bin"));
         assert!(html.contains("Первая &lt;версия&gt;"));
         assert!(html.contains("order:0"));
-        assert!(html.contains("Скоро будет доступно"));
+        assert!(html.contains("Сборка пока не опубликована на этом узле"));
     }
 }

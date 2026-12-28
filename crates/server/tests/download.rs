@@ -106,7 +106,11 @@ async fn download_page_without_releases_shows_stubs_and_iphone_steps() {
         .unwrap()
         .starts_with("text/html"));
     let html = resp.text().await.expect("html");
-    assert_eq!(html.matches("Скоро будет доступно").count(), 2);
+    assert_eq!(
+        html.matches("Сборка пока не опубликована на этом узле")
+            .count(),
+        2
+    );
     assert!(html.contains("Открыть «Связь» в Safari"));
     assert!(html.contains("На экран «Домой»"));
     assert!(html.contains("Поделиться"));
@@ -170,7 +174,7 @@ async fn download_page_lists_published_releases_with_sha_and_order() {
     assert!(html.contains("Тестовый релиз"));
     assert!(html.contains(&exe_sha));
     assert!(html.contains(&apk_sha));
-    assert!(!html.contains("Скоро будет доступно"));
+    assert!(!html.contains("Сборка пока не опубликована на этом узле"));
     // Android visitor: the Android card is first and marked as primary.
     assert!(html.contains("class=\"card primary\" id=\"android\" style=\"order:0\""));
     assert!(html.contains("id=\"windows\" style=\"order:1\""));
