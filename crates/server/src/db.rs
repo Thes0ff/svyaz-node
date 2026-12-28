@@ -5,9 +5,10 @@
 
 use messeger_shared::{
     now_ms, AdminUserDto, BlockedUserDto, ChatDto, ChatKind, ChatMemberDevice, ChatMemberKey,
-    ChatMemberRole, E2eEnvelope, FeedbackKind, FeedbackReportDto, FeedbackRequest, GroupInviteDto,
-    GroupInviteInfo, GroupInviteStatus, InviteCodeInfo, MediaInfo, MediaKind, MessageDeletionDto,
-    MessageDto, MessageKind, PendingMediaItem, ReactionDto, SessionInfo, SyncBundleDto, UserDto,
+    ChatMemberRole, DeveloperFeedbackEnvelope, DeveloperFeedbackRecord, DeveloperFeedbackStatus,
+    E2eEnvelope, FeedbackKind, FeedbackReportDto, FeedbackRequest, GroupInviteDto, GroupInviteInfo,
+    GroupInviteStatus, InviteCodeInfo, MediaInfo, MediaKind, MessageDeletionDto, MessageDto,
+    MessageKind, PendingMediaItem, ReactionDto, SessionInfo, SyncBundleDto, UserDto,
     UserSearchResult, SESSION_TTL_MS, SYNC_BUNDLE_TTL_MS,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
@@ -759,6 +760,18 @@ impl Db {
              );
              CREATE INDEX IF NOT EXISTS idx_feedback_reports_created
                  ON feedback_reports(status, created_at);",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS developer_feedback (
+                 id            TEXT PRIMARY KEY,
+                 key_id        TEXT NOT NULL,
+                 envelope_json TEXT NOT NULL,
+                 status        TEXT NOT NULL DEFAULT 'new',
+                 created_at    INTEGER NOT NULL,
+                 resolved_at   INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_developer_feedback_status_created
+                 ON developer_feedback(status, created_at);",
         )?;
         // Stage 12: channels, post comments and the built-in «Объявления узла»
         // Связи» feed. All columns are additive so an old database keeps
@@ -2622,6 +2635,89 @@ impl Db {
             params![id, status, resolved_at],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Store only the encrypted developer-feedback envelope. Expired rows are
+    /// removed before enforcing the hard inbox cap.
+    pub fn insert_developer_feedback(
+        &self,
+        envelope: &DeveloperFeedbackEnvelope,
+    ) -> DbResult<Option<String>> {
+        const HARD_CAP: i64 = 10_000;
+
+        let now = now_ms();
+        let serialized = serde_json::to_string(envelope)
+            .map_err(|error| DbError::Invalid(format!("serialize developer feedback: {error}")))?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        purge_mailbox(&tx, now)?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM developer_feedback", [], |row| {
+            row.get(0)
+        })?;
+        if count >= HARD_CAP {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO developer_feedback
+                 (id, key_id, envelope_json, status, created_at, resolved_at)
+             VALUES (?1, ?2, ?3, 'new', ?4, NULL)",
+            params![id, envelope.kid, serialized, now],
+        )?;
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    /// Return developer feedback newest-first, with unresolved rows first.
+    pub fn list_developer_feedback(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> DbResult<Vec<DeveloperFeedbackRecord>> {
+        self.purge_expired_developer_feedback()?;
+        let limit = limit.clamp(1, 200) as i64;
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, key_id, envelope_json, status, created_at, resolved_at
+             FROM developer_feedback
+             ORDER BY status ASC, created_at DESC, id DESC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = stmt.query_map(params![limit, offset], map_developer_feedback)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    pub fn set_developer_feedback_status(
+        &self,
+        id: &str,
+        status: DeveloperFeedbackStatus,
+    ) -> DbResult<bool> {
+        let conn = self.conn();
+        purge_mailbox(&conn, now_ms())?;
+        let status_text = match status {
+            DeveloperFeedbackStatus::New => "new",
+            DeveloperFeedbackStatus::Resolved => "resolved",
+        };
+        let resolved_at = (status == DeveloperFeedbackStatus::Resolved).then(now_ms);
+        let changed = conn.execute(
+            "UPDATE developer_feedback SET status = ?2, resolved_at = ?3 WHERE id = ?1",
+            params![id, status_text, resolved_at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_developer_feedback(&self, id: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        purge_mailbox(&conn, now_ms())?;
+        let changed = conn.execute("DELETE FROM developer_feedback WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn purge_expired_developer_feedback(&self) -> DbResult<()> {
+        purge_mailbox(&self.conn(), now_ms())
     }
 
     pub fn admin_users(&self) -> DbResult<Vec<AdminUserDto>> {
@@ -8132,6 +8228,42 @@ impl Db {
         )?;
         Ok(count > 0)
     }
+}
+
+fn purge_mailbox(conn: &Connection, now: i64) -> DbResult<()> {
+    const TTL_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+    conn.execute(
+        "DELETE FROM developer_feedback WHERE created_at < ?1",
+        [now - TTL_MS],
+    )?;
+    Ok(())
+}
+
+fn map_developer_feedback(r: &Row<'_>) -> rusqlite::Result<DeveloperFeedbackRecord> {
+    let envelope_json: String = r.get(2)?;
+    let envelope = serde_json::from_str(&envelope_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let raw_status: String = r.get(3)?;
+    let status = match raw_status.as_str() {
+        "new" => DeveloperFeedbackStatus::New,
+        "resolved" => DeveloperFeedbackStatus::Resolved,
+        _ => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                3,
+                rusqlite::types::Type::Text,
+                format!("unknown developer-feedback status: {raw_status}").into(),
+            ));
+        }
+    };
+    Ok(DeveloperFeedbackRecord {
+        id: r.get(0)?,
+        key_id: r.get(1)?,
+        envelope,
+        status,
+        created_at: r.get(4)?,
+        resolved_at: r.get(5)?,
+    })
 }
 
 fn map_federation_peer(r: &Row<'_>) -> rusqlite::Result<FederationPeer> {

@@ -861,6 +861,66 @@ pub const FEEDBACK_MAX_CONTACT: usize = 200;
 pub const FEEDBACK_MAX_LOGS: usize = 64 * 1024;
 pub const FEEDBACK_MAX_META: usize = 500;
 
+/// Maximum HTTP body size including JSON and base64 overhead.
+pub const DEVELOPER_FEEDBACK_MAX_BODY: usize = 327_680;
+pub const DEVELOPER_FEEDBACK_MAX_KID: usize = 64;
+pub const DEVELOPER_FEEDBACK_MAX_TEXT_CHARS: usize = 4_000;
+pub const DEVELOPER_FEEDBACK_MAX_CONTACT_CHARS: usize = 200;
+pub const DEVELOPER_FEEDBACK_MAX_LOGS_BYTES: usize = 65_536;
+pub const DEVELOPER_FEEDBACK_MAX_PLATFORM_CHARS: usize = 500;
+pub const DEVELOPER_FEEDBACK_MAX_APP_VERSION_CHARS: usize = 64;
+
+/// Category of a report sent to the software developers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeveloperFeedbackKind {
+    Bug,
+    Suggestion,
+}
+
+/// Plaintext for local sealing and opening only. Never submitted as an API body.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeveloperFeedbackPayload {
+    pub kind: DeveloperFeedbackKind,
+    pub text: String,
+    pub contact: Option<String>,
+    pub logs: Option<String>,
+    pub platform: String,
+    pub app_version: String,
+}
+
+/// Processing state for a developer-feedback report.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeveloperFeedbackStatus {
+    New,
+    Resolved,
+}
+
+/// Versioned, opaque payload encrypted to the developer's X25519 public key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeveloperFeedbackEnvelope {
+    pub v: u8,
+    pub kid: String,
+    pub epk: String,
+    pub nonce: String,
+    pub ciphertext: String,
+}
+
+/// Developer-feedback inbox record. Times are Unix milliseconds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeveloperFeedbackRecord {
+    pub id: String,
+    pub key_id: String,
+    pub envelope: DeveloperFeedbackEnvelope,
+    pub status: DeveloperFeedbackStatus,
+    pub created_at: i64,
+    pub resolved_at: Option<i64>,
+}
+
 /// «Жалобы и предложения»: what the user is reporting.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

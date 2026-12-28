@@ -40,6 +40,12 @@ participant and chat IDs, timestamps and sizes. Official channel posts and
 system events may be in plaintext. Also consider whether you trust the node
 that serves the PWA.
 
+### Developer mailbox
+
+Only the designated receiver should set `DEVELOPER_FEEDBACK_RECEIVER_ENABLED=true` and list accepted key IDs in `DEVELOPER_FEEDBACK_ALLOWED_KEY_IDS` (comma-separated). Public submissions are unauthenticated. The receiver checks the envelope structure but cannot verify the encrypted content or sender. It sees timing, size and IP address (used for rate limiting in memory; proxies may log it). The mailbox stores ciphertext, key ID, record ID, status and timestamps. Entries older than 90 days are removed on submission or listing. At 10,000 entries new submissions are refused.
+
+`DEVELOPER_FEEDBACK_READER_USER_IDS` grants access to list, update and delete by exact account ID (comma-separated). An empty list denies everyone, including node admins. Keep the decryption key offline: `svyaz-server developer-feedback-keygen` prints both keys to stdout. Never commit or log the output. Compromise of the private key exposes retained reports for that key. Optional `DEVELOPER_FEEDBACK_URL` permits the specified HTTP(S) origin in the PWA connection policy; it triggers no upload.
+
 ### Bridge trust boundary (§7.10)
 
 A bridge node (VPS) serves home servers behind CGNAT. It **does not extend**
@@ -123,6 +129,12 @@ clients: older builds do not receive patches.
 содержать. В обоих режимах видны идентификаторы участников и чатов, время
 и размеры. Публикации официального канала и системные события могут быть
 открытыми. Учитывайте также доверие к узлу, с которого загружается PWA.
+
+### Ящик разработчика
+
+Только на узле приёма задайте `DEVELOPER_FEEDBACK_RECEIVER_ENABLED=true` и перечислите допустимые идентификаторы ключей через запятую в `DEVELOPER_FEEDBACK_ALLOWED_KEY_IDS`. Приём публичный, без аутентификации. Узел проверяет структуру конверта, но не может проверить зашифрованное содержимое или отправителя. Ему видны время, размер и IP-адрес (для ограничения частоты в памяти; прокси может вести журналы). Ящик хранит шифротекст, идентификаторы ключа и записи, статус и время. При вставке или запросе списка удаляются записи старше 90 дней. При 10 000 записях приём останавливается.
+
+`DEVELOPER_FEEDBACK_READER_USER_IDS` разрешает просмотр, изменение статуса и удаление по точному ID аккаунта (список через запятую). Пустой список запрещает доступ всем, включая администраторов узла. Храните ключ расшифровки офлайн: `svyaz-server developer-feedback-keygen` выводит оба ключа в stdout. Не сохраняйте вывод в Git или журналах. Утечка приватного ключа раскрывает сохранённые обращения для этого ключа. Необязательный `DEVELOPER_FEEDBACK_URL` разрешает указанный HTTP(S) origin в политике подключений PWA. Само задание адреса не запускает отправку.
 
 ### Граница доверия моста (§7.10)
 

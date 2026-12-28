@@ -76,6 +76,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::info;
 
 pub(crate) mod call_keys;
+mod developer_feedback;
 mod e2ee;
 pub(crate) mod guests;
 mod lan;
@@ -211,6 +212,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/feedback", post(submit_feedback))
         .route("/api/admin/feedback", get(list_feedback))
         .route("/api/admin/feedback/{id}", patch(update_feedback))
+        .merge(developer_feedback::reader_routes(state.clone()))
         .route("/api/invites/validate/{code}", get(validate_invite))
         .route("/invite/{code}", get(invite_page))
         .route("/download", get(download_page))
@@ -366,7 +368,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn(guests::isolate))
         .layer(DefaultBodyLimit::max(json_limit))
         .layer(cors_layer())
-        .layer(middleware::from_fn(security_headers))
+        // Only this public route bypasses bearer isolation and the normal CORS layer.
+        .merge(developer_feedback::public_routes())
+        .layer(middleware::from_fn_with_state(
+            state
+                .config
+                .developer_feedback_url
+                .as_deref()
+                .and_then(developer_feedback::origin),
+            security_headers,
+        ))
         .layer(middleware::from_fn(client_ip_middleware))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -392,7 +403,11 @@ async fn client_ip_middleware(
 }
 
 /// Baseline hardening headers for every response (JSON and the invite page).
-async fn security_headers(req: Request<Body>, next: Next) -> Response {
+async fn security_headers(
+    State(feedback_origin): State<Option<String>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
     let path = req.uri().path().to_string();
     let is_invite_page = path.starts_with("/invite/") || path == "/download";
     // Everything outside the API, the socket and the invite landing page is the
@@ -450,10 +465,17 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
     } else {
         "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
     };
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(csp),
-    );
+    let policy = feedback_origin
+        .filter(|_| is_web_app)
+        .and_then(|origin| {
+            HeaderValue::from_str(&csp.replace(
+                "connect-src 'self'",
+                &format!("connect-src 'self' {origin}"),
+            ))
+            .ok()
+        })
+        .unwrap_or_else(|| HeaderValue::from_static(csp));
+    headers.insert(header::CONTENT_SECURITY_POLICY, policy);
     response
 }
 
@@ -14523,6 +14545,10 @@ pub fn default_test_config(dir: impl Into<std::path::PathBuf>) -> ServerConfig {
         bridge: Default::default(),
         update_feed_url: None,
         update_allow_private_net: true,
+        developer_feedback_receiver_enabled: false,
+        developer_feedback_allowed_key_ids: Vec::new(),
+        developer_feedback_reader_user_ids: Vec::new(),
+        developer_feedback_url: None,
     }
 }
 

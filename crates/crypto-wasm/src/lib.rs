@@ -64,6 +64,26 @@ fn js_err(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
 
+/// Seal a strict developer-feedback payload for the pinned developer key.
+/// `public_b64` is the raw 32-byte X25519 public key, standard base64 encoded.
+#[wasm_bindgen]
+pub fn seal_developer_feedback(
+    public_b64: &str,
+    kid: &str,
+    payload_json: &str,
+) -> Result<String, JsValue> {
+    let public_bytes = B64.decode(public_b64.trim()).map_err(js_err)?;
+    let public: [u8; 32] = public_bytes
+        .try_into()
+        .map_err(|_| js_err("developer feedback public key must be 32 bytes"))?;
+    let payload: messeger_shared::DeveloperFeedbackPayload =
+        serde_json::from_str(payload_json).map_err(js_err)?;
+    let envelope =
+        messeger_crypto::developer_feedback::seal_developer_feedback(&public, kid, &payload)
+            .map_err(js_err)?;
+    serde_json::to_string(&envelope).map_err(js_err)
+}
+
 #[derive(Deserialize)]
 struct RecipientJson {
     user_id: String,

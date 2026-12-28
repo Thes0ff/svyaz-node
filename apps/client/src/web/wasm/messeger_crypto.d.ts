@@ -157,6 +157,12 @@ export function sanitize_avatar(bytes: Uint8Array | number[]): SanitizedImageJs;
  */
 export function sanitize_image(bytes: Uint8Array | number[], max_dimension: number, jpeg_quality: number, force_jpeg: boolean): SanitizedImageJs;
 
+/**
+ * Seal a strict developer-feedback payload for the pinned developer key.
+ * `public_b64` is the raw 32-byte X25519 public key, standard base64 encoded.
+ */
+export function seal_developer_feedback(public_b64: string, kid: string, payload_json: string): string;
+
 export function seal_history_for_device(public_key_b64: string, plaintext: string): string;
 
 export function sha256_hex(bytes: Uint8Array | number[]): string;
@@ -228,6 +234,7 @@ export interface InitOutput {
     readonly sanitizedimagejs_sanitizedSize: (a: number) => number;
     readonly sanitizedimagejs_strippedMetadata: (a: number) => number;
     readonly sanitizedimagejs_width: (a: number) => number;
+    readonly seal_developer_feedback: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly seal_history_for_device: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly sha256_hex: (a: number, b: number) => [number, number];
     readonly unwrap_identity_with_recovery_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];

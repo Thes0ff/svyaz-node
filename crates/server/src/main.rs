@@ -33,6 +33,22 @@ struct Cli {
 mod release;
 
 fn main() -> Result<()> {
+    if std::env::args().skip(1).eq(["developer-feedback-keygen"]) {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        eprintln!(
+            "{}",
+            local(
+                "Не публикуйте приватный ключ и не добавляйте его в Git!",
+                "Keep the private key secret. Never commit it!"
+            )
+        );
+        let (secret, public) =
+            messeger_crypto::developer_feedback::generate_developer_feedback_keypair();
+        let private = zeroize::Zeroizing::new(STANDARD.encode(secret.as_slice()));
+        println!("public_key_b64={}", STANDARD.encode(public));
+        println!("private_key_b64={}", private.as_str());
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("diagnose-ports") {
         return diagnose_ports();
     }
@@ -244,6 +260,7 @@ Usage: svyaz-server [options]
   release-sign (--key-env NAME | --key PATH) --file PATH --out PATH
   release-verify --file PATH --sig PATH
   diagnose-ports                List local listeners (Linux) as JSON
+  developer-feedback-keygen     Print a new X25519 key pair (contains a secret)
 
 Environment: SVYAZ_LANG=en|ru, SVYAZ_DATA_DIR, SVYAZ_BIND, SVYAZ_BIND_ADDR, SVYAZ_PORT,
   SVYAZ_PUBLIC_URL, SVYAZ_NODE_NAME, SVYAZ_REGISTRATION_MODE=invite_only|open,
@@ -273,6 +290,7 @@ On first start the server creates a node key and prints a svyaz-node://setup?…
          \x20 svyaz-server release-keygen --out PATH\n\
          \x20 svyaz-server release-sign (--key-env NAME | --key PATH) --file PATH --out PATH\n\
          \x20 svyaz-server diagnose-ports        локальные слушатели (Linux), JSON\n\
+         \x20 svyaz-server developer-feedback-keygen  вывести пару X25519 (содержит секрет)\n\
          \x20 --setup-stdin                     32 случайных байта в hex через stdin\n\
          \x20 svyaz-server release-verify --file PATH --sig PATH\n\
          \x20 svyaz-server --version           версия сервера\n\

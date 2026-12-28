@@ -199,6 +199,11 @@ pub struct ServerConfig {
     /// for the update feed so a local mock server can be used. Never enable in
     /// production.
     pub update_allow_private_net: bool,
+    pub developer_feedback_receiver_enabled: bool,
+    pub developer_feedback_allowed_key_ids: Vec<String>,
+    pub developer_feedback_reader_user_ids: Vec<String>,
+    /// Optional PWA connect-src destination. The server never contacts it.
+    pub developer_feedback_url: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -272,6 +277,10 @@ impl Default for ServerConfig {
             bridge: Default::default(),
             update_feed_url: Some(DEFAULT_UPDATE_FEED_URL.to_string()),
             update_allow_private_net: false,
+            developer_feedback_receiver_enabled: false,
+            developer_feedback_allowed_key_ids: Vec::new(),
+            developer_feedback_reader_user_ids: Vec::new(),
+            developer_feedback_url: None,
         }
     }
 }
@@ -292,7 +301,17 @@ impl ServerConfig {
     /// `SVYAZ_BIND_ADDR` is accepted as an alias of `SVYAZ_BIND` for operator
     /// scripts that predate the rename.
     pub fn from_env() -> Result<Self, String> {
-        let mut cfg = Self::default();
+        let mut cfg = Self {
+            developer_feedback_receiver_enabled: env_flag("DEVELOPER_FEEDBACK_RECEIVER_ENABLED"),
+            developer_feedback_allowed_key_ids: env_nonempty("DEVELOPER_FEEDBACK_ALLOWED_KEY_IDS")
+                .map(|s| split_csv(&s))
+                .unwrap_or_default(),
+            developer_feedback_reader_user_ids: env_nonempty("DEVELOPER_FEEDBACK_READER_USER_IDS")
+                .map(|s| split_csv(&s))
+                .unwrap_or_default(),
+            developer_feedback_url: env_nonempty("DEVELOPER_FEEDBACK_URL"),
+            ..Self::default()
+        };
         if let Ok(dir) = env_any(&["SVYAZ_DATA_DIR", "MESSENGER_DATA_DIR", "MESSEGER_DATA_DIR"]) {
             cfg.data_dir = PathBuf::from(dir);
         }
@@ -398,10 +417,10 @@ impl ServerConfig {
             }
         }
         if let Ok(raw) = env_any(&["MESSEGER_STUN_URLS", "MESSENGER_STUN_URLS"]) {
-            cfg.stun_urls = split_urls(&raw);
+            cfg.stun_urls = split_csv(&raw);
         }
         if let Ok(raw) = env_any(&["MESSEGER_TURN_URLS", "MESSENGER_TURN_URLS"]) {
-            cfg.turn_urls = split_urls(&raw);
+            cfg.turn_urls = split_csv(&raw);
         }
         if let Ok(secret) = env_any(&["MESSEGER_TURN_SECRET", "MESSENGER_TURN_SECRET"]) {
             if !secret.trim().is_empty() {
@@ -674,6 +693,7 @@ pub struct AppState {
     /// «Жалобы и предложения»: a few reports per IP/user per window, so the
     /// public endpoint cannot be used to flood the admin inbox or the disk.
     pub feedback_rate: auth::RateLimiter,
+    pub developer_feedback_rate: auth::RateLimiter,
     /// Argon2 work, capped so a login burst cannot exhaust RAM/CPU.
     pub argon: auth::Argon2Hasher,
     /// Server master key: seals TOTP secrets and the normal-mode identity escrow.
@@ -744,6 +764,11 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
 }
 
 fn build_state_inner(config: &ServerConfig, fixture: bool) -> Result<Arc<AppState>> {
+    if config.developer_feedback_receiver_enabled
+        && config.developer_feedback_allowed_key_ids.is_empty()
+    {
+        tracing::warn!("DEVELOPER_FEEDBACK_ALLOWED_KEY_IDS is empty; submissions will receive 503");
+    }
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
     let mut config = config.clone();
@@ -811,6 +836,7 @@ fn build_state_inner(config: &ServerConfig, fixture: bool) -> Result<Arc<AppStat
         ),
         attempts: auth::AttemptLimiter::new(),
         feedback_rate: auth::RateLimiter::new(FEEDBACK_RATE_MAX, FEEDBACK_RATE_WINDOW_SECS),
+        developer_feedback_rate: auth::RateLimiter::new(5, 600),
         argon: auth::Argon2Hasher::new(config.argon2_concurrency),
         secrets,
         apns: apns::Apns::from_config(config.apns.as_ref()),
@@ -1039,7 +1065,7 @@ fn env_flag(key: &str) -> bool {
     )
 }
 
-fn split_urls(raw: &str) -> Vec<String> {
+fn split_csv(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|item| item.trim())
         .filter(|item| !item.is_empty())

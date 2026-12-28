@@ -54,6 +54,7 @@ export const sanitizedimagejs_originalSize: (a: number) => number;
 export const sanitizedimagejs_sanitizedSize: (a: number) => number;
 export const sanitizedimagejs_strippedMetadata: (a: number) => number;
 export const sanitizedimagejs_width: (a: number) => number;
+export const seal_developer_feedback: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const seal_history_for_device: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const sha256_hex: (a: number, b: number) => [number, number];
 export const unwrap_identity_with_recovery_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];

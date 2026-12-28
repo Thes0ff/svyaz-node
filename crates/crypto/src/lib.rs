@@ -31,6 +31,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub mod ble;
 mod chunked;
+pub mod developer_feedback;
 pub mod ratchet;
 mod secret;
 pub use chunked::{
