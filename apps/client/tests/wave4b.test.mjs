@@ -239,7 +239,8 @@ async function audioPair(legacy = false) {
   const a = await endpoint('a', 'b'), b = await endpoint('b', 'a');
   for (const signal of a.signals.splice(0)) await b.call.handleSignal('a', signal);
   for (const signal of b.signals.splice(0)) {
-    if (legacy && signal.type === 'answer') signal.data.sdp = 'v=0\r\nm=audio 9 RTP\r\n';
+    // A legacy client can accept a video m-line for screen sharing.
+    if (legacy && signal.type === 'answer') signal.data.sdp = signal.data.sdp.replace(/^a=x-svyaz-camera:1\r\n/m, '');
     await a.call.handleSignal('b', signal);
   }
   return [a, b];
@@ -270,6 +271,21 @@ test('simultaneous camera upgrades reuse negotiated slots without glare', async 
     assert.equal(p.view.videoEnabled, true);
     assert.deepEqual(p.signals.map(s => s.type), ['media_state']);
   }
+});
+
+test('camera unplugged during a call restores audio layout and allows retry', async () => {
+  const [a] = await audioPair();
+  await a.call.setVideoDevice('preferred');
+  assert.equal(a.captures.length, 0);
+  await a.call.setVideoEnabled(true);
+  a.camera.readyState = 'ended';
+  a.camera.onended?.();
+  assert.equal(a.flags.camera_on, false);
+  assert.equal(a.view.localStream.getVideoTracks().length, 0);
+  assert.equal(a.mic.readyState, 'live');
+  assert.match(a.errors[0], /камер/i);
+  await a.call.setVideoEnabled(true);
+  assert.equal(a.flags.camera_on, true);
 });
 
 test('permission denial and legacy answers preserve audio and explain failure', async () => {
