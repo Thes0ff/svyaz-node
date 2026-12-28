@@ -73,9 +73,11 @@ export function sortChats<T extends SortableChat>(chats: readonly T[]): T[] {
   return [...chats].sort(compareChats);
 }
 
-export function matchesChatName(chat: SortableChat, query: string): boolean {
-  return chat.title.toLowerCase().includes(query) ||
-    (chat.kind === "direct" && !!chat.peer_username?.toLowerCase().includes(query));
+export function matchesChatName(chat: SortableChat, needle: string): boolean {
+  const query = needle.trim().toLowerCase();
+  if (chat.title.toLowerCase().includes(query)) return true;
+  const login = query.replace(/^@\s*/, "");
+  return chat.kind === "direct" && !!login && !!chat.peer_username?.toLowerCase().includes(login);
 }
 
 /**
@@ -88,8 +90,7 @@ export function chatPassesFilter(
   filter: ChatFilter,
   needle = "",
 ): boolean {
-  const query = needle.trim().toLowerCase();
-  if (query && !matchesChatName(chat, query)) return false;
+  if (needle && !matchesChatName(chat, needle)) return false;
   if (filter === "archive") return chat.is_archived === true;
   if (chat.is_archived === true) return false;
   if (filter === "direct") return chat.kind === "direct";

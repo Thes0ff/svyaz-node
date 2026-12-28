@@ -7,6 +7,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mergeUserResults, inviteUsers } from "../src/userSearch.ts";
 import {
   CHAT_RANK_NORMAL,
   CHAT_RANK_OFFICIAL,
@@ -20,6 +21,22 @@ import {
   showsPinMark,
   sortChats,
 } from "../src/chatSort.ts";
+
+test("picker keeps case-distinct identities and invites by original address or local ID", async () => {
+  const local = [{ username: "3Pex", user_id: "local" }];
+  const directory = ["Alice", "alice", "Alice"].map(username => ({
+    username, node_id: "node", canonical_address: `${username}@node`, display_name: "Александр",
+  }));
+  const users = mergeUserResults(local, directory);
+  assert.deepEqual(users.map(u => u.username), ["3Pex", "Alice@node", "alice@node"]);
+  const calls = [];
+  await inviteUsers("chat", users, async (command, args) => { calls.push([command, args]); return []; });
+  assert.deepEqual(calls, [
+    ["add_member", { chatId: "chat", username: "Alice@node" }],
+    ["add_member", { chatId: "chat", username: "alice@node" }],
+    ["invite_to_group", { chatId: "chat", userIds: ["local"] }],
+  ]);
+});
 
 test("shared sidebar and forwarding search matches Unicode, handles and literal punctuation", () => {
   const dm = chat({ kind: "direct", title: "Александр", peer_username: "3Pex@Node.Domain" });

@@ -18,6 +18,7 @@ import Avatar, { useAvatarUrl } from "./Avatar";
 import PerkBadge from "./PerkBadge";
 import Icon, { type IconName } from "./Icon";
 import UserPicker from "./UserPicker";
+import { inviteUsers } from "../userSearch";
 
 function makeTABS(): { id: string; label: string; icon: IconName }[] { return [
   { id: "photo", label: tr("App2"), icon: "image" },
@@ -265,11 +266,8 @@ export default function ChatInfoModal({
     setInviteBusy(true);
     setInviteError(null);
     try {
-      const rows = await invoke<GroupInviteInfo[]>("invite_to_group", {
-        chatId: chat.id,
-        userIds: inviteSelected.map((user) => user.user_id),
-      });
-      setInvites(rows);
+      const rows = await inviteUsers(chat.id, inviteSelected, invoke);
+      if (rows) setInvites(rows);
       setInviteSelected([]);
       setInviteOpen(false);
     } catch (err) {

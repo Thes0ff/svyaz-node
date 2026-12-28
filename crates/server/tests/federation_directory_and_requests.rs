@@ -590,9 +590,17 @@ async fn directory_gossips_only_signed_public_discoverable_records() {
     assert_eq!(hit.node_id, a.node_id());
     assert_eq!(hit.node_fingerprint, a.fingerprint());
     assert_eq!(hit.canonical_address, format!("alice@{}", a.node_id()));
-    let address = format!("ALIce@{}", a.node_id());
+    let address = format!("ALIce@{}", a.node_id().to_uppercase());
     assert_eq!(
         directory_search(&client, &b, &bob.login.token, &address)
+            .await
+            .len(),
+        1
+    );
+
+    let by_url = format!("ALIce@{}", a.base.to_uppercase());
+    assert_eq!(
+        directory_search(&client, &b, &bob.login.token, &by_url)
             .await
             .len(),
         1

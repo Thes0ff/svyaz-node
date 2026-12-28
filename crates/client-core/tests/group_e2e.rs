@@ -25,6 +25,43 @@ fn find(list: Vec<MessageView>, id: &str) -> Option<MessageView> {
 }
 
 #[tokio::test]
+async fn mixed_case_contact_lookup_and_group_invite() {
+    let server = tempfile::tempdir().unwrap();
+    let (addr, _handle) = spawn_test_server(default_test_config(server.path()))
+        .await
+        .unwrap();
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let alice = engine(a.path(), "alice", format!("http://{addr}"));
+    let peer = engine(b.path(), "peer", format!("http://{addr}"));
+    alice
+        .register("alice", "password-123", None, None)
+        .await
+        .unwrap();
+    let user = peer
+        .register("3Pex", "password-123", None, None)
+        .await
+        .unwrap();
+    peer.set_profile(Some("Александр"), None).await.unwrap();
+    for query in ["3PEX", " @3pex ", "pE", "александр"] {
+        let hits = alice.search_users(query, None).await.unwrap();
+        assert_eq!(hits.len(), 1, "{query}");
+        assert_eq!(hits[0].user_id, user.id);
+    }
+    let dm = alice.create_chat("3pex").await.unwrap();
+    assert_eq!(dm.peer_username.as_deref(), Some("3Pex"));
+    assert_eq!(dm.title, "Александр");
+    let group = alice
+        .create_group_chat("Рабочий Чат", None, &[])
+        .await
+        .unwrap();
+    alice.add_member(&group.id, " @3PEX ").await.unwrap();
+    let invites = peer.group_invites().await.unwrap();
+    assert_eq!(invites[0].chat_id, group.id);
+    assert_eq!(invites[0].chat_title, "Рабочий Чат");
+}
+
+#[tokio::test]
 async fn group_message_and_media_are_readable_only_by_members() {
     let server_dir = tempfile::tempdir().expect("server dir");
     let (addr, _handle) = spawn_test_server(default_test_config(server_dir.path()))

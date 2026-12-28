@@ -18,6 +18,26 @@ function load(name) {
 }
 const { WebStore } = load("db");
 const { WebEngine } = load("engine");
+test("web contact lookup preserves case and encodes Unicode and literal search characters", async () => {
+  const calls = [];
+  const engine = Object.assign(Object.create(WebEngine.prototype), {
+    api: {
+      get: async path => calls.push(new URL(path, "https://localhost").searchParams.get("q")),
+      post: async (path, body) => calls.push([path, body]),
+    },
+    storeChat: dto => dto,
+  });
+  await engine.searchUsers("  @3PeX  ");
+  await engine.searchUsers(" Александр_%\\ ");
+  await engine.directorySearch(" User@Node.Domain ");
+  await engine.createChat("3Pex");
+  await engine.addMember("group", "Alice@node");
+  assert.deepEqual(calls, ["@3PeX", "Александр_%\\", "User@Node.Domain",
+    ["/api/chats", { peer_username: "3Pex" }],
+    ["/api/chats/group/members", { username: "Alice@node" }],
+  ]);
+});
+
 const row = { id: "m", chat_id: "c", media_id: "b", seq: 1, created_at: 1, body: "old" };
 
 function fixture() {

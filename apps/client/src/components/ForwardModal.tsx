@@ -18,7 +18,7 @@ export default function ForwardModal({
 }) {
   const [query, setQuery] = useState("");
   const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase();
+    const needle = query.trim();
     if (!needle) return chats;
     return chats.filter((chat) => matchesChatName(chat, needle));
   }, [chats, query]);

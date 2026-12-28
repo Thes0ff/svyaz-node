@@ -2346,8 +2346,29 @@ pub async fn fetch_user_keys(
     peer: &FederationPeer,
     username: &str,
 ) -> Result<FederatedUserKeys, FederationError> {
+    request_user_keys(state, peer, username, false).await
+}
+
+/// Only interactive lookup may return a differently cased canonical username.
+pub(crate) async fn lookup_user_keys(
+    state: &AppState,
+    peer: &FederationPeer,
+    username: &str,
+) -> Result<FederatedUserKeys, FederationError> {
+    request_user_keys(state, peer, username, true).await
+}
+
+async fn request_user_keys(
+    state: &AppState,
+    peer: &FederationPeer,
+    username: &str,
+    lookup: bool,
+) -> Result<FederatedUserKeys, FederationError> {
     enforce_outbound_policy(state, peer)?;
-    let path = user_keys_path(username);
+    let mut path = user_keys_path(username);
+    if lookup {
+        path.push_str("?lookup=1");
+    }
     let headers = sign_s2s_request(&state.node, "GET", &path, b"", &state.advertised_url());
     let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
     let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
@@ -2372,6 +2393,11 @@ pub async fn fetch_user_keys(
         .map_err(|e| FederationError::InvalidNodeInfo(format!("ключи пользователя: {e}")))?;
     if keys.node_id != peer.node_id {
         return Err(FederationError::NodeIdMismatch);
+    }
+    if keys.username != username
+        && !(lookup && keys.username.to_lowercase() == username.to_lowercase())
+    {
+        return Err(FederationError::UserNotFound(username.to_string()));
     }
     Ok(keys)
 }

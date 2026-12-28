@@ -13,6 +13,7 @@ import Avatar from "./Avatar";
 import PerkBadge from "./PerkBadge";
 import Icon from "./Icon";
 import UserPicker from "./UserPicker";
+import { inviteUsers } from "../userSearch";
 
 export default function GroupInfoModal({
   open,
@@ -134,20 +135,8 @@ export default function GroupInfoModal({
     setInviteBusy(true);
     setInviteError(null);
     try {
-      // Remote directory rows are added directly on the owner node; local
-      // accounts keep the pending-invite flow.
-      const remote = inviteSelected.filter((user) => Boolean(user.node_id));
-      for (const user of remote) {
-        await invoke("add_member", { chatId: chat.id, username: user.username });
-      }
-      const local = inviteSelected.filter((user) => !user.node_id);
-      if (local.length > 0) {
-        const rows = await invoke<GroupInviteInfo[]>("invite_to_group", {
-          chatId: chat.id,
-          userIds: local.map((user) => user.user_id),
-        });
-        setInvites(rows);
-      }
+      const rows = await inviteUsers(chat.id, inviteSelected, invoke);
+      if (rows) setInvites(rows);
       setInviteSelected([]);
       setInviteOpen(false);
     } catch (err) {

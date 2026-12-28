@@ -4153,7 +4153,7 @@ async fn resolve_remote_group_member(
     let peer = resolve_peer(state, node_ref)
         .await
         .map_err(federation_resolve_error)?;
-    let keys = federation::fetch_user_keys(state, &peer, name)
+    let keys = federation::lookup_user_keys(state, &peer, name)
         .await
         .map_err(federation_resolve_error)?;
     // A group invitation is a first contact too: honour the recipient's policy
@@ -4184,7 +4184,7 @@ async fn resolve_remote_group_member(
         .db
         .ensure_remote_user_with_identity(
             &peer.node_id,
-            name,
+            &keys.username,
             &keys.display_name,
             keys.avatar_hash.as_deref(),
             &peer.node_name,
@@ -5465,11 +5465,16 @@ fn dispatch_group_action_event(
 /// (domain, base URL or canonical `node_id`). Usernames never contain `@`, so
 /// the first one is always the separator.
 fn split_remote_handle(raw: &str) -> Option<(String, String)> {
-    let raw = raw.trim();
+    let raw = crate::db::search_input(raw);
     let (name, node) = raw.split_once('@')?;
     let name = valid_username(name)?;
     let node = node.trim().trim_end_matches('/');
-    (!node.is_empty()).then(|| (name, node.to_string()))
+    let node = if node.len() == 32 && node.to_ascii_lowercase().starts_with("svyaz1") {
+        node.to_ascii_lowercase()
+    } else {
+        node.to_owned()
+    };
+    (!node.is_empty()).then_some((name, node))
 }
 
 /// `true` when a node reference points back at this very node, so the caller
@@ -5605,7 +5610,13 @@ async fn federation_user_keys(
     federation::verify_s2s_request(&state, &headers, "GET", &path_and_query, b"")
         .await
         .map_err(federation_api_error)?;
-    let user = state.db.find_user_by_username(&username)?.ok_or_else(|| {
+    // Signed opt-in keeps older peers and identity migration on exact lookup.
+    let user = if uri.query() == Some("lookup=1") {
+        state.db.lookup_local_recipient(&username)?
+    } else {
+        state.db.find_user_by_username(&username)?
+    }
+    .ok_or_else(|| {
         federation_api_error(federation::FederationError::UserNotFound(username.clone()))
     })?;
     if state.db.remote_node_id_for_user(&user.id)?.is_some() {
@@ -5706,7 +5717,7 @@ async fn federation_resolve_user(
     Json(req): Json<ResolveUserRequest>,
 ) -> Result<Json<FederatedUserInfo>, ApiError> {
     let _me = require_user(&state, &headers)?;
-    let raw = req.handle.trim();
+    let raw = crate::db::search_input(&req.handle);
     if raw.is_empty() {
         return Err(ApiError::bad_request("укажите никнейм или никнейм@узел"));
     }
@@ -5715,9 +5726,10 @@ async fn federation_resolve_user(
             let peer = resolve_peer(&state, &node_ref)
                 .await
                 .map_err(federation_resolve_error)?;
-            let keys = federation::fetch_user_keys(&state, &peer, &name)
+            let keys = federation::lookup_user_keys(&state, &peer, &name)
                 .await
                 .map_err(federation_resolve_error)?;
+            let name = keys.username.clone();
             let remote_seq = keys
                 .migration_cert
                 .as_ref()
@@ -5773,7 +5785,7 @@ async fn federation_resolve_user(
         .ok_or_else(|| ApiError::bad_request("некорректный никнейм"))?;
     let user = state
         .db
-        .find_user_by_username(&name)?
+        .lookup_local_recipient(&name)?
         .ok_or_else(|| ApiError::not_found(format!("пользователь {name} ещё не входил")))?;
     if state.db.remote_node_id_for_user(&user.id)?.is_some() {
         return Err(ApiError::not_found(format!(
@@ -6077,7 +6089,7 @@ async fn directory_search(
     Query(q): Query<DirectorySearchQuery>,
 ) -> Result<Json<Vec<DirectorySearchResult>>, ApiError> {
     let me = require_user(&state, &headers)?;
-    let needle = q.q.trim();
+    let needle = crate::db::search_input(&q.q);
     if needle.chars().count() < 2 {
         return Ok(Json(Vec::new()));
     }
@@ -6088,7 +6100,22 @@ async fn directory_search(
         .purge_directory_cache(now, state.config.directory_cache_max);
     let mut out: Vec<DirectorySearchResult> = Vec::new();
     let own_node = state.node.node_id();
-    for user in state.db.search_discoverable_users(needle, &me.id, limit)? {
+    // Use only known peer bindings. Directory searches never contact a typed host.
+    let mut local_query = needle.to_owned();
+    let mut remote_query = needle.to_owned();
+    if let Some((name, node)) = split_remote_handle(needle) {
+        if node_ref_is_self(&state, &node) {
+            local_query = name;
+        } else if let Ok(url) = federation::normalize_base_url(&node) {
+            if let Some(peer) = state.db.federation_peer_by_base_url(&url)? {
+                remote_query = format!("{name}@{}", peer.node_id);
+            }
+        }
+    }
+    for user in state
+        .db
+        .search_discoverable_users(&local_query, &me.id, limit)?
+    {
         out.push(DirectorySearchResult {
             canonical_address: format!("{}@{own_node}", user.username),
             username: user.username,
@@ -6099,7 +6126,7 @@ async fn directory_search(
             avatar_hash: user.avatar_hash,
         });
     }
-    for row in state.db.search_directory(needle, now, limit)? {
+    for row in state.db.search_directory(&remote_query, now, limit)? {
         if out
             .iter()
             .any(|entry| entry.canonical_address == row.canonical_address)
@@ -6178,13 +6205,16 @@ async fn pow_params(
     let peer = resolve_peer(&state, &node_ref)
         .await
         .map_err(federation_resolve_error)?;
+    let keys = federation::lookup_user_keys(&state, &peer, &name)
+        .await
+        .map_err(federation_resolve_error)?;
     let sender = state
         .db
         .canonical_user_handle(&me.id, &state.node.node_id())?
         .ok_or_else(|| ApiError::internal("own handle missing"))?;
     Ok(Json(PowParamsResponse {
         sender,
-        recipient: format!("{name}@{}", peer.node_id),
+        recipient: format!("{}@{}", keys.username, peer.node_id),
         difficulty_bits: state.config.pow_difficulty_bits,
     }))
 }
@@ -10289,16 +10319,17 @@ async fn create_chat(
     Json(req): Json<CreateChatRequest>,
 ) -> Result<Json<ChatDto>, ApiError> {
     let me = require_user(&state, &headers)?;
-    let raw = req.peer_username.trim();
+    let raw = crate::db::search_input(&req.peer_username);
     // `name@node` opens (or reuses) a direct chat with a user of another node.
     if let Some((name, node_ref)) = split_remote_handle(raw) {
         if !node_ref_is_self(&state, &node_ref) {
             let peer = resolve_peer(&state, &node_ref)
                 .await
                 .map_err(federation_resolve_error)?;
-            let keys = federation::fetch_user_keys(&state, &peer, &name)
+            let keys = federation::lookup_user_keys(&state, &peer, &name)
                 .await
                 .map_err(federation_resolve_error)?;
+            let name = keys.username.clone();
             let remote_seq = keys
                 .migration_cert
                 .as_ref()
@@ -10408,7 +10439,7 @@ async fn create_chat(
         .ok_or_else(|| ApiError::bad_request("некорректный никнейм собеседника"))?;
     let peer = state
         .db
-        .find_user_by_username(&peer_name)?
+        .lookup_local_recipient(&peer_name)?
         .filter(|peer| {
             state
                 .db
@@ -10482,12 +10513,10 @@ fn resolve_invitees(
         if raw.is_empty() {
             continue;
         }
-        let name = valid_username(raw)
+        let name = valid_username(crate::db::search_input(raw))
             .ok_or_else(|| ApiError::bad_request(format!("некорректный никнейм: {raw}")))?;
-        if name.eq_ignore_ascii_case(&me.username) {
-            continue;
-        }
-        match state.db.find_user_by_username(&name)? {
+        match state.db.lookup_local_recipient(&name)? {
+            Some(user) if user.id == me.id => continue,
             Some(user) => {
                 if !out.contains(&user.id) {
                     out.push(user.id);
@@ -10566,11 +10595,9 @@ async fn create_group_chat(
     let mut local_names: Vec<String> = Vec::new();
     for raw in &legacy_names {
         match split_remote_handle(raw) {
+            Some((name, node)) if node_ref_is_self(&state, &node) => local_names.push(name),
             Some((name, node)) => {
-                if !remote_handles
-                    .iter()
-                    .any(|(n, d)| n.eq_ignore_ascii_case(&name) && *d == node)
-                {
+                if !remote_handles.iter().any(|(n, d)| *n == name && *d == node) {
                     remote_handles.push((name, node));
                 }
             }
@@ -10583,13 +10610,11 @@ async fn create_group_chat(
     // leave a half-created group behind.
     let mut remote_members: Vec<(FederationPeer, FederatedUserKeys)> = Vec::new();
     for (name, node) in &remote_handles {
-        if name.eq_ignore_ascii_case(&me.username) {
-            continue;
-        }
         let (peer, keys) = resolve_remote_group_member(&state, name, node).await?;
-        if !remote_members.iter().any(|(p, k)| {
-            p.node_id == peer.node_id && k.username.eq_ignore_ascii_case(&keys.username)
-        }) {
+        if !remote_members
+            .iter()
+            .any(|(p, k)| p.node_id == peer.node_id && k.username == keys.username)
+        {
             remote_members.push((peer, keys));
         }
     }
@@ -11169,12 +11194,13 @@ async fn add_member(
 ) -> Result<Json<Vec<ChatMemberKey>>, ApiError> {
     let me = require_user(&state, &headers)?;
     require_group_admin(&state, &chat_id, &me)?;
-    let username = req.username.trim();
-    if let Some((name, node_ref)) = split_remote_handle(username) {
-        if name.eq_ignore_ascii_case(&me.username) {
-            return Err(ApiError::bad_request("это вы"));
-        }
-        let (peer, keys) = resolve_remote_group_member(&state, &name, &node_ref).await?;
+    let username = crate::db::search_input(&req.username);
+    let handle = split_remote_handle(username);
+    if let Some((name, node_ref)) = handle
+        .as_ref()
+        .filter(|(_, node)| !node_ref_is_self(&state, node))
+    {
+        let (peer, keys) = resolve_remote_group_member(&state, name, node_ref).await?;
         let member = federation::GroupMemberPayload {
             node_id: peer.node_id.clone(),
             username: keys.username.clone(),
@@ -11235,7 +11261,8 @@ async fn add_member(
         )?;
         return Ok(Json(state.db.chat_member_keys(&chat_id)?));
     }
-    let Some(user) = state.db.find_user_by_username(username)? else {
+    let username = handle.as_ref().map_or(username, |(name, _)| name);
+    let Some(user) = state.db.lookup_local_recipient(username)? else {
         return Err(ApiError::not_found("пользователь не найден"));
     };
     if is_foreign_group(&state, &chat_id) {

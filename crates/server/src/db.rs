@@ -338,6 +338,15 @@ impl Db {
 
     fn migrate(&self) -> DbResult<()> {
         let mut conn = self.conn();
+        // SQLite's built-in lower() only handles ASCII. Keep filtering before
+        // LIMIT, without materializing the whole directory in Rust.
+        conn.create_scalar_function(
+            "search_lower",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(ctx.get_raw(0).as_str()?.to_lowercase()),
+        )?;
         conn.execute_batch(include_str!("policies.sql"))?;
         conn.execute_batch(include_str!("guests.sql"))?;
         conn.execute_batch(include_str!("lan_pair.sql"))?;
@@ -1071,6 +1080,31 @@ impl Db {
     }
 
     // -- users ------------------------------------------------------------
+
+    /// Only for human-entered recipients. Authentication and protocol identities
+    /// must keep using the exact, case-sensitive lookup.
+    pub fn lookup_local_recipient(&self, username: &str) -> DbResult<Option<UserDto>> {
+        let name = username.trim();
+        if name.is_empty() || name.contains('@') {
+            return Ok(None);
+        }
+        if let Some(user) = self.find_user_by_username(name)? {
+            return Ok(Some(user));
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, username, display_name, created_at, public_key, is_server_admin,
+                    avatar_id, avatar_hash, bio, read_receipts_enabled, discoverable, dm_privacy,
+                    legal_accepted_version, legal_accepted_at, perk_tier, perk_expires_at
+             FROM users WHERE remote_node_id IS NULL AND search_lower(username) = ?1 LIMIT 2",
+        )?;
+        let mut rows = stmt.query_map([name.to_lowercase()], map_user)?;
+        let first = rows.next().transpose()?;
+        if rows.next().transpose()?.is_some() {
+            return Ok(None);
+        }
+        Ok(first)
+    }
 
     pub fn find_user_by_username(&self, username: &str) -> DbResult<Option<UserDto>> {
         let conn = self.conn();
@@ -3109,16 +3143,11 @@ impl Db {
         exclude_id: &str,
         limit: i64,
     ) -> DbResult<Vec<UserSearchResult>> {
-        let needle = query.trim().to_lowercase();
+        let needle = search_input(query).to_lowercase();
         if needle.is_empty() {
             return Ok(Vec::new());
         }
-        // Escape LIKE wildcards so a literal `%` or `_` does not match everything.
-        let escaped = needle
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
+        // instr treats %, _ and backslash literally, without LIKE escaping.
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT u.id, u.username, u.display_name, u.avatar_id, u.avatar_hash,
@@ -3126,8 +3155,7 @@ impl Db {
              FROM users u
               WHERE u.id <> ?1
                 AND u.remote_node_id IS NULL
-                AND (LOWER(u.username) LIKE ?2 ESCAPE '\\'
-                    OR LOWER(u.display_name) LIKE ?2 ESCAPE '\\')
+                AND (instr(search_lower(u.username), ?2) OR instr(search_lower(u.display_name), ?2))
                AND NOT EXISTS (
                     SELECT 1 FROM blocked_users b
                     WHERE (b.blocker_id = ?1 AND b.blocked_id = u.id)
@@ -3138,7 +3166,7 @@ impl Db {
         )?;
         let now = now_ms();
         let rows = stmt
-            .query_map(params![exclude_id, pattern, limit.clamp(1, 50)], |r| {
+            .query_map(params![exclude_id, needle, limit.clamp(1, 50)], |r| {
                 let end: Option<i64> = r.get(6)?;
                 let expired = end.is_some_and(|expires| expires <= now);
                 Ok(UserSearchResult {
@@ -7937,15 +7965,10 @@ impl Db {
         now: i64,
         limit: i64,
     ) -> DbResult<Vec<DirectoryRow>> {
-        let needle = query.trim().to_lowercase();
+        let needle = search_input(query).to_lowercase();
         if needle.is_empty() {
             return Ok(Vec::new());
         }
-        let escaped = needle
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT node_id, username, display_name, avatar_hash, node_name, node_public_key,
@@ -7953,12 +7976,12 @@ impl Db {
                     identity_pubkey, migration_cert
                FROM federation_directory_cache
               WHERE expires_at > ?1
-                AND (LOWER(username) LIKE ?2 ESCAPE '\\'
-                     OR LOWER(display_name) LIKE ?2 ESCAPE '\\')
+                AND (instr(search_lower(CASE WHEN instr(?2, '@') THEN canonical_address ELSE username END), ?2)
+                     OR instr(search_lower(display_name), ?2))
               ORDER BY username LIMIT ?3",
         )?;
         let rows = stmt
-            .query_map(params![now, pattern, limit], map_directory_row)?
+            .query_map(params![now, needle, limit], map_directory_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -7970,15 +7993,10 @@ impl Db {
         exclude_id: &str,
         limit: i64,
     ) -> DbResult<Vec<UserDto>> {
-        let needle = query.trim().to_lowercase();
+        let needle = search_input(query).to_lowercase();
         if needle.is_empty() {
             return Ok(Vec::new());
         }
-        let escaped = needle
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT u.id, u.username, u.display_name, u.created_at, u.public_key,
@@ -7989,8 +8007,7 @@ impl Db {
               WHERE u.id <> ?1
                 AND u.remote_node_id IS NULL
                 AND u.discoverable = 1
-                AND (LOWER(u.username) LIKE ?2 ESCAPE '\\'
-                     OR LOWER(u.display_name) LIKE ?2 ESCAPE '\\')
+                AND (instr(search_lower(u.username), ?2) OR instr(search_lower(u.display_name), ?2))
                 AND NOT EXISTS (
                     SELECT 1 FROM blocked_users b
                      WHERE (b.blocker_id = ?1 AND b.blocked_id = u.id)
@@ -7998,7 +8015,7 @@ impl Db {
               ORDER BY u.username LIMIT ?3",
         )?;
         let rows = stmt
-            .query_map(params![exclude_id, pattern, limit], map_user)?
+            .query_map(params![exclude_id, needle, limit], map_user)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -8130,6 +8147,11 @@ fn map_federation_peer(r: &Row<'_>) -> rusqlite::Result<FederationPeer> {
         last_seen_at: r.get(8)?,
         last_error: r.get(9)?,
     })
+}
+
+pub(crate) fn search_input(raw: &str) -> &str {
+    let text = raw.trim();
+    text.strip_prefix('@').unwrap_or(text).trim_start()
 }
 
 fn map_directory_row(r: &Row<'_>) -> rusqlite::Result<DirectoryRow> {

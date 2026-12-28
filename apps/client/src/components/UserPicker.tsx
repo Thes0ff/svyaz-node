@@ -6,19 +6,7 @@ import Avatar from "./Avatar";
 import { profileName } from "../chatAvatar";
 import Icon from "./Icon";
 
-/** A directory row becomes a pickable entry whose `username` is already the
- * canonical `name@node` address, so the same picker can add a remote member. */
-function directoryRow(row: DirectorySearchResult): UserSearchResult {
-  return {
-    user_id: `remote:${row.canonical_address}`,
-    username: row.canonical_address,
-    display_name: profileName(row),
-    avatar_id: null,
-    avatar_hash: row.avatar_hash ?? null,
-    node_id: row.node_id,
-    node_name: row.node_name,
-  };
-}
+import { mergeUserResults } from "../userSearch";
 
 /**
  * Shared “add people” picker: server-side search by username/display name,
@@ -64,16 +52,7 @@ export default function UserPicker({
             invoke<DirectorySearchResult[]>("directory_search", { query: value }).catch(
               () => [] as DirectorySearchResult[],
             ),
-          ]).then(([local, remote]) => {
-            const seen = new Set(local.map((row) => row.username.toLowerCase()));
-            const merged = [...local];
-            for (const row of remote) {
-              if (seen.has(row.canonical_address.toLowerCase())) continue;
-              seen.add(row.canonical_address.toLowerCase());
-              merged.push(directoryRow(row));
-            }
-            return merged;
-          })
+          ]).then(([local, remote]) => mergeUserResults(local, remote))
         : invoke<UserSearchResult[]>("recent_contacts");
       void request
         .then((rows) => {
