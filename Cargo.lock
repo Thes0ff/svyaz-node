@@ -3459,7 +3459,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-audio-engine"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "cpal",
  "ndk",
@@ -3471,7 +3471,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-client"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3505,7 +3505,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-client-core"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-crypto"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -3573,7 +3573,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-media-sanitize"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "image",
  "serde_json",
@@ -3582,7 +3582,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-media-sfu"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3602,7 +3602,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-native-call"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "hmac 0.12.1",
  "md-5",
@@ -3619,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-server"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -3674,7 +3674,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-shared"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "base64 0.22.1",
  "semver",
@@ -3687,7 +3687,7 @@ dependencies = [
 
 [[package]]
 name = "messeger-transport"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "blake3",
  "bytes",

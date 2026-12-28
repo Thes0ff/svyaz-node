@@ -96,7 +96,7 @@ import { sliceAround } from "../messageJump";
 import { probeCompatibility } from "./compatibility";
 
 const PROTOCOL_VERSION = 2;
-const APP_VERSION = "1.2.6";
+const APP_VERSION = "1.2.7";
 
 /** Call-related error codes (stage 3B); the PWA resets its call UI on them. */
 const CALL_ERROR_CODES = new Set([
