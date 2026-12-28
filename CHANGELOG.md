@@ -6,6 +6,7 @@ Highlights by tag, newest first. Follow a version for release notes, upgrade ins
 
 ## 1.x
 
+- [v1.2.2](./docs/releases/v1.2.2.en.md) — Added camera controls in compatible one-to-one WebRTC audio calls, per-participant volume and recent nodes. Direct chats and profiles now display saved display names instead of usernames, while keeping usernames for search and contact export.
 - [v1.2.1](./docs/releases/v1.2.1.en.md) — Fixed Android crashes when opening or sharing downloads. Added MIME type fallback and localized errors.
 - [v1.2.0](./docs/releases/v1.2.0.en.md) — Added English and Russian language selection, localized installers and language preferences for APNs notifications.
 - [v1.1.0](./docs/releases/v1.1.0.en.md) — Added HTTPS for public IPv4, TURN over TLS, SSH setup and cloud-init. Setup tokens expire after 60 minutes.
