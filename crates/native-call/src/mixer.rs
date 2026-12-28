@@ -178,6 +178,21 @@ mod tests {
     }
 
     #[test]
+    fn participant_gain_is_applied_before_mixing() {
+        let mut mixer = Mixer::new();
+        push_track(&mut mixer, 1, 220.0, 5);
+        mixer.set_volume(1, 0);
+        let mut out = [0.0; FRAME];
+        mixer.mix_frame_20ms(&mut out);
+        assert!(out.iter().all(|v| *v == 0.0));
+        push_track(&mut mixer, 2, 440.0, 5);
+        mixer.set_volume(2, 200);
+        mixer.mix_frame_20ms(&mut out);
+        mixer.mix_frame_20ms(&mut out);
+        assert!(out.iter().any(|v| v.abs() > 0.5));
+    }
+
+    #[test]
     fn three_tracks_mix_without_clipping_or_nan() {
         let mut mixer = Mixer::new();
         push_track(&mut mixer, 1, 220.0, 4);
