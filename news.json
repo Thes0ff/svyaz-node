@@ -98,9 +98,18 @@
       "revision": 1,
       "server_version": "1.2.1",
       "title": "Связь / Svyaz 1.2.1 — Файлы Android / Android downloads"
+    },
+    {
+      "body": "RU: В аудиозвонках 1:1 теперь можно включать камеру, если оба участника используют совместимую версию WebRTC. Добавили индивидуальную громкость собеседников до 200% на поддерживаемых устройствах, разные сигналы завершения и обрыва звонка, а также историю недавних узлов. Личные чаты и профиль теперь показывают сохранённые отображаемые имена вместо логинов; логины сохраняются для поиска и экспорта контактов. Обновили страницу загрузки, добавили ссылку на Linux x64 и исправили офлайн-кэш PWA при открытии лицензий. Для получения всех изменений обновите узел, веб-версию и приложения.\n\nEN: You can now turn on your camera during one-to-one audio calls when both participants use compatible WebRTC clients. Added individual participant volume up to 200% on supported devices, distinct sounds for normal call endings and connection failures, and recent node history. Direct chats and profiles now display saved display names instead of usernames, while keeping usernames for search and contact export. Updated the download page with a Linux x64 link and fixed PWA offline caching when opening license files. Update your node, web bundle and apps to receive all changes.",
+      "id": "release-v1.2.2",
+      "kind": "release",
+      "published_at": 1798465872123,
+      "revision": 1,
+      "server_version": "1.2.2",
+      "title": "Связь / Svyaz 1.2.2 — Камера и звук звонков / Call video and audio"
     }
   ],
   "schema": 1,
-  "signature": "dVmu6Du6NQxkC9cmKvmaETrkL8J+0bPB7QO3l3bU0DOFnRmq3MvaMAiycnE0PSb8YV7RtdLlvVJdQsE9pC88CA==",
+  "signature": "Db8z/tby0T3ZI6ulXf0qiuUr5vNOm9RWZ3YDvHMIVpEfLrWJGu8XU6HUuPgtdFLzIOUddCN5/ec7Uau6XTmWBQ==",
   "supporters": []
 }
