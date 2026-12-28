@@ -125,9 +125,18 @@
       "revision": 1,
       "server_version": "1.2.4",
       "title": "Связь / Svyaz 1.2.4 — Регистронезависимый поиск / Case-insensitive search"
+    },
+    {
+      "body": "RU: Разделили маршруты обратной связи: жалобы по-прежнему уходят администратору текущего узла (/api/feedback), а сообщения об ошибках и предложения шифруются на клиенте (X25519 + HKDF-SHA256 + XChaCha20-Poly1305) и отправляются в изолированный ящик разработчика (/api/developer-feedback) без токена сессии, cookie и редиректов (при сбое обращение не пересылается оператору узла). На сервере приёмник по умолчанию выключен и хранит только шифротекст, метаданные статуса и ID ключа (до 90 дней, потолок 2 000 записей / 256 МиБ, отдельный лимит 5 запросов за 600 с на IP). Администраторы узлов могут запретить исходящую отправку флагом developer_feedback_enabled=false (по умолчанию true). В Desktop появился закрытый раздел «Настройки → О приложении и поддержка → Входящие разработчика» для локальной расшифровки обращений в памяти по файлу приватного ключа (доступ ограничен точным ID читателя). Усилена очистка диагностических логов: рекурсивная обработка вложенных полей, повторная очистка старых записей и ограничение экспорта до 65 536 байт UTF-8 с сохранением заголовка без полного user_agent; прикрепление логов выключено по умолчанию и доступно с предпросмотром. Для работы нового маршрута и политики обновите и серверы, и клиенты.\n\nEN: Feedback routes are now separated: complaints continue going to the current node administrator (/api/feedback), while bug reports and suggestions are encrypted on the client (X25519 + HKDF-SHA256 + XChaCha20-Poly1305) and sent to an isolated developer mailbox (/api/developer-feedback) without session tokens, cookies or redirects (with no fallback to the node operator on failure). On the server the receiver is off by default and stores only ciphertext, status metadata and key ID (90-day retention, 2,000-entry / 256 MiB cap, separate 5 per 600 s IP rate limit). Node admins can disable outbound submissions with developer_feedback_enabled=false (default: true). Desktop adds a restricted \"Settings → About and support → Developer inbox\" view that decrypts reports in memory using a local private key file (access requires an exact reader account ID). Diagnostic log scrubbing is strengthened with recursive field cleaning, re-sanitizing stored entries and a 65,536-byte UTF-8 bounded export that preserves the header without the full user_agent; log attachment is off by default with a preview. Update both servers and clients to use the new route and policy.",
+      "id": "release-v1.2.5",
+      "kind": "release",
+      "published_at": 1798493078832,
+      "revision": 1,
+      "server_version": "1.2.5",
+      "title": "Связь / Svyaz 1.2.5 — Зашифрованный ящик разработчика / Encrypted developer mailbox"
     }
   ],
   "schema": 1,
-  "signature": "tW8mBQr0PeDUQVCv3BCjIip2LQjEFzihHhzUtavw00ULNQuuOTqlNMi1bVWIo2Fy/3XJzS7ncd9mQOKjMdUPBw==",
+  "signature": "me15/ya83ITn82e+/Gu7LFQQyiU1WI0H6Dod7Lqff5cWZVH8XdKmCjYT0bdCOiB+ame8+WPzJ+bGF9kNjNOkBw==",
   "supporters": []
 }
