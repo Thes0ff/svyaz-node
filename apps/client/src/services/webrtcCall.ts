@@ -384,6 +384,19 @@ export class WebRtcCall {
     this.emit();
   }
 
+  private watchCamera(track: MediaStreamTrack): void {
+    // Explicit stop() does not fire ended. A revoked permission or unplugged
+    // device does; leave the negotiated sender available for a later retry.
+    track.onended = () => {
+      if (this.stopped || !this.localStream?.getVideoTracks().includes(track)) return;
+      this.localStream.removeTrack(track);
+      this.videoEnabled = false;
+      this.cameraAvailable = false;
+      this.publishCamera();
+      this.handlers.onError(tr("callCameraLost"));
+    };
+  }
+
   /** Switch microphone without restarting the call. */
   async setAudioDevice(deviceId?: string, enable = false): Promise<void> {
     if (this.switchingMicrophone) return;
@@ -450,8 +463,10 @@ export class WebRtcCall {
       const old = this.localStream.getVideoTracks()[0];
       await this.setOutgoingVideoTrack(track, this.localStream, true);
       if (this.stopped) { track.stop(); return; }
+      if (track.readyState === "ended") throw new Error();
       if (old) this.localStream.removeTrack(old);
       this.localStream.addTrack(track);
+      this.watchCamera(track);
       old?.stop();
       this.videoEnabled = true;
       this.cameraAvailable = true;
@@ -528,7 +543,10 @@ export class WebRtcCall {
         return;
       }
       this.localStream?.removeTrack(current);
-      if (result.track) this.localStream?.addTrack(result.track);
+      if (result.track) {
+        this.localStream?.addTrack(result.track);
+        this.watchCamera(result.track);
+      }
       this.facingMode = result.facing;
       if (result.ok) this.videoDeviceId = undefined;
       if (!result.track) {
@@ -760,6 +778,7 @@ export class WebRtcCall {
       this.audioEnabled = Boolean(this.localStream?.getAudioTracks().length);
       this.cameraAvailable = Boolean(this.localStream?.getVideoTracks().length);
       this.videoEnabled = this.cameraAvailable;
+      for (const track of this.localStream?.getVideoTracks() ?? []) this.watchCamera(track);
     };
     return run();
   }

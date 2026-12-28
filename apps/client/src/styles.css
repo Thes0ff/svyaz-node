@@ -2338,6 +2338,13 @@ button.link:hover:not(:disabled) {
   border-radius: 20px;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .call-tile video,
+  .call-tile-avatar {
+    animation: ui-fade 160ms ease-out;
+  }
+}
+
 .call-tile video {
   position: absolute;
   inset: 0;
