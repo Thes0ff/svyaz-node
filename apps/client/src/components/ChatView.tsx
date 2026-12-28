@@ -48,6 +48,7 @@ import type {
   UploadState,
 } from "../types";
 import Composer, { type PendingMedia } from "./Composer";
+import { groupAlbums } from "../mediaAlbum";
 import Avatar from "./Avatar";
 import type { LightboxItem } from "./Lightbox";
 import MessageBubble, { FILE_ACTION_ICON, type ReplyPreview } from "./MessageBubble";
@@ -122,6 +123,7 @@ function metricsOf(el: HTMLElement): ScrollMetrics {
 
 interface MessageFeedProps {
   messages: MessageView[];
+  unread: number;
   media: Record<string, LoadedMedia>;
   uploads?: Record<string, UploadState>;
   fileTransfers?: Record<string, FileTransferView>;
@@ -156,6 +158,7 @@ interface MessageFeedProps {
  */
 function MessageFeed({
   messages,
+  unread,
   media,
   uploads,
   fileTransfers,
@@ -182,14 +185,24 @@ function MessageFeed({
   contentRef,
 }: MessageFeedProps) {
   useSyncExternalStore(subscribeLanguage, locale, locale);
+  const rows = useMemo(() => {
+    let remaining = unread;
+    let unreadId: string | undefined;
+    for (let i = messages.length - 1; i >= 0 && remaining > 0; i--) {
+      const m = messages[i];
+      if (!m.is_mine && !m.deleted && m.kind !== "system" && --remaining === 0) unreadId = m.id;
+    }
+    return groupAlbums(messages, unreadId);
+  }, [messages, unread]);
   let currentDay = "";
   return (
     <div className="messages-content" ref={contentRef}>
-      {messages.map((message, index) => {
+      {rows.map(({message, album}, index) => {
         const key = dayKey(message.created_at);
         const showDivider = key !== currentDay && message.kind !== "system";
         if (message.kind !== "system") currentDay = key;
-        const prev = index > 0 ? messages[index - 1] : null;
+        const previous = rows[index - 1];
+        const prev = previous?.album ? previous.album[previous.album.length - 1] : previous?.message ?? null;
         const joined =
           !showDivider &&
           message.kind !== "system" &&
@@ -207,6 +220,10 @@ function MessageFeed({
             <MessageBubble
               joined={joined}
               m={message}
+              album={album}
+              albumMedia={album ? media : undefined}
+              albumUploads={album ? uploads : undefined}
+              albumTransfers={album ? fileTransfers : undefined}
               media={media[message.id]}
               isGroup={isGroup}
               isChannel={isChannel}
@@ -217,7 +234,7 @@ function MessageFeed({
               senderAvatar={avatars.get(message.sender_id)}
               meId={meId}
               peerReadSeq={peerReadSeq}
-              highlight={highlightId === message.id}
+              highlight={highlightId === message.id || !!album?.some(item => item.id === highlightId)}
               replyPreview={replyPreviews.get(message.id) ?? null}
               onOpenPhoto={onOpenPhoto}
               onReact={onReact}
@@ -1313,6 +1330,7 @@ export default function ChatView({
           )}
           <MemoMessageFeed
             messages={visibleMessages}
+            unread={chat.unread}
             media={media}
             uploads={uploads}
             fileTransfers={fileTransfers}

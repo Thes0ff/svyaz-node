@@ -22,6 +22,8 @@ export interface LightboxItem {
   mime: string | null;
   size: number | null;
   message: MessageView;
+  /** Available locally loaded album items, in message order. */
+  album?: LightboxItem[];
 }
 
 type TargetKind = "bar" | "image" | "background" | "other";
@@ -60,7 +62,7 @@ const WHEEL_SENSITIVITY = 0.0018;
 
 function classifyTarget(target: EventTarget | null, root: HTMLElement, image: HTMLImageElement | null): TargetKind {
   if (!(target instanceof Element)) return "other";
-  if (target.closest(".lightbox-bar")) return "bar";
+  if (target.closest(".lightbox-bar, .lightbox-nav, video")) return "bar";
   if (image && (target === image || target.closest("img") === image)) return "image";
   if (target.closest(".lightbox-stage")) return "background";
   if (target === root || target.closest(".lightbox-hint")) return "background";
@@ -89,6 +91,10 @@ export default function Lightbox({
   const [zoom, setZoomState] = useState<ZoomState>(IDENTITY_STATE);
   const [animated, setAnimated] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const album = item?.album?.length ? item.album : item ? [item] : [];
+  const albumIndex = album.findIndex(entry => entry.message.id === (selectedId ?? item?.message.id));
+  const currentItem = album[albumIndex] ?? item;
 
   const applyZoom = useCallback((next: ZoomState, animate = false) => {
     zoomRef.current = next;
@@ -135,11 +141,18 @@ export default function Lightbox({
     applyZoom(IDENTITY_STATE);
   }, [applyZoom]);
 
+  const moveAlbum = useCallback((direction: number) => {
+    if (album.length < 2) return;
+    resetZoom();
+    setSelectedId(album[(albumIndex + direction + album.length) % album.length].message.id);
+  }, [album, albumIndex, resetZoom]);
+
   // Every newly opened photo starts at a clean 1× fit.
   useEffect(() => {
+    setSelectedId(null);
     if (!item) return;
     resetZoom();
-  }, [item?.url, resetZoom]);
+  }, [item?.url, item?.message.id, resetZoom]);
 
   useEffect(
     () => () => {
@@ -154,6 +167,12 @@ export default function Lightbox({
       if (event.key === "Escape") {
         event.preventDefault();
         onClose();
+        return;
+      }
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        if (album.length < 2) return;
+        event.preventDefault();
+        moveAlbum(event.key === "ArrowRight" ? 1 : -1);
         return;
       }
       if (event.key === "0") {
@@ -172,7 +191,7 @@ export default function Lightbox({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [item, onClose, applyZoom, geometry]);
+  }, [item, album.length, onClose, applyZoom, geometry, moveAlbum]);
 
   // Native non-passive wheel listener: React registers wheel handlers as
   // passive at the root, where `preventDefault()` is ignored.
@@ -360,7 +379,7 @@ export default function Lightbox({
     lastTapRef.current = { at: now, ...point };
   };
 
-  if (!item) return null;
+  if (!item || !currentItem) return null;
 
   const cursor = grabbing ? "grabbing" : zoom.scale > MIN_SCALE ? "grab" : "zoom-in";
 
@@ -378,28 +397,29 @@ export default function Lightbox({
     >
       <div className="lightbox-bar">
         <div className="lightbox-meta">
-          <span className="lightbox-type">{item.mime ?? "image"}</span>
-          {item.size ? <span className="muted">{formatBytes(item.size)}</span> : null}
-          <span className="muted">{formatTime(item.message.created_at)}</span>
+          <span className="lightbox-type">{currentItem.mime ?? "image"}</span>
+          {currentItem.size ? <span className="muted">{formatBytes(currentItem.size)}</span> : null}
+          <span className="muted">{formatTime(currentItem.message.created_at)}</span>
+          {album.length > 1 && <span className="muted">{albumIndex + 1} / {album.length}</span>}
         </div>
         <div className="lightbox-actions">
-          {onExport && item.message.media_state === "local" && (
+          {onExport && currentItem.message.media_state === "local" && (
             <button
               type="button"
               className="lightbox-save"
-              onClick={() => onExport(item.message)}
+              onClick={() => onExport(currentItem.message)}
             >
               <Icon name="download" size={14} /> {tr("ChatInfoModal290")}
             </button>
           )}
-          {onToggleProtect && item.message.media_state === "local" && (
+          {onToggleProtect && currentItem.message.media_state === "local" && (
             <button
               type="button"
               className="lightbox-save"
               title={tr("Lightbox627")}
-              onClick={() => onToggleProtect(item.message, !item.message.media_protected)}
+              onClick={() => onToggleProtect(currentItem.message, !currentItem.message.media_protected)}
             >
-              {item.message.media_protected ? (
+              {currentItem.message.media_protected ? (
                 <>
                   <Icon name="shield" size={14} /> {tr("Lightbox628")}
                 </>
@@ -415,10 +435,21 @@ export default function Lightbox({
           </button>
         </div>
       </div>
+      {album.length > 1 && <>
+        <button type="button" className="lightbox-nav previous" aria-label={tr("albumPrevious")} onClick={() => moveAlbum(-1)}><Icon name="chevron-left" size={22} /></button>
+        <button type="button" className="lightbox-nav next" aria-label={tr("albumNext")} onClick={() => moveAlbum(1)}><Icon name="chevron-right" size={22} /></button>
+      </>}
       <div className="lightbox-stage" ref={stageRef}>
-        <img
+        {currentItem.message.media_kind === "video" ? <video
+          key={currentItem.url}
+          className="lightbox-image lightbox-video"
+          src={currentItem.url}
+          controls
+          playsInline
+          preload="metadata"
+        /> : <img
           ref={imageRef}
-          src={item.url}
+          src={currentItem.url}
           alt={tr("Lightbox631")}
           className="lightbox-image"
           draggable={false}
@@ -428,13 +459,13 @@ export default function Lightbox({
             transition: animated ? "transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1)" : "none",
             cursor,
           }}
-        />
+        />}
       </div>
-      <div className="lightbox-hint muted small">
+      {currentItem.message.media_kind !== "video" && <div className="lightbox-hint muted small">
         {window.matchMedia("(pointer: coarse)").matches
           ? tr("Lightbox632")
           : tr("Lightbox633")}
-      </div>
+      </div>}
     </div>
   );
 }

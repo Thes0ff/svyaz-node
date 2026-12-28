@@ -151,6 +151,14 @@ pub struct MessageView {
     /// File name of that downloaded copy (as shown to the user).
     #[serde(default)]
     pub file_saved_name: Option<String>,
+    /// Shared identifier for media sent as one album.
+    #[serde(default)]
+    pub album_id: Option<String>,
+    /// Plaintext media dimensions used to keep the message layout stable.
+    #[serde(default)]
+    pub media_width: Option<i64>,
+    #[serde(default)]
+    pub media_height: Option<i64>,
 }
 
 /// One decrypted file saved into the user's download folder.
@@ -282,6 +290,12 @@ pub struct PendingUploadRow {
     pub forwarded_from: Option<String>,
     /// Channel post this media belongs to as a comment (`None` for a feed post).
     pub thread_root_id: Option<String>,
+    /// Reply target is retained so a resumed upload publishes the same relation.
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    /// Album identity survives a restart along with the encrypted envelope.
+    #[serde(default)]
+    pub album_id: Option<String>,
     pub plaintext_sha256: String,
     pub ciphertext_sha256: String,
     pub ciphertext_blake3: String,
@@ -779,6 +793,9 @@ impl ClientDb {
             "views_count",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        ensure_column(&conn, "messages", "album_id", "TEXT")?;
+        ensure_column(&conn, "messages", "media_width", "INTEGER")?;
+        ensure_column(&conn, "messages", "media_height", "INTEGER")?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_messages_thread
                  ON messages(chat_id, thread_root_id, seq);
@@ -854,6 +871,8 @@ impl ClientDb {
         // table does not exist yet, and `ALTER TABLE` on it would fail.
         ensure_column(&conn, "pending_uploads", "thread_root_id", "TEXT")?;
         ensure_column(&conn, "pending_uploads", "preview_media_id", "TEXT")?;
+        ensure_column(&conn, "pending_uploads", "reply_to_message_id", "TEXT")?;
+        ensure_column(&conn, "pending_uploads", "album_id", "TEXT")?;
         Ok(())
     }
 
@@ -1318,7 +1337,44 @@ impl ClientDb {
         decrypt_error: Option<&str>,
         requires_update: bool,
     ) -> ClientDbResult<bool> {
+        self.upsert_message_with_payload(
+            msg,
+            my_user_id,
+            decrypted_body,
+            decrypt_error,
+            requires_update,
+            None,
+        )
+    }
+
+    pub(crate) fn upsert_message_with_payload(
+        &self,
+        msg: &MessageDto,
+        my_user_id: &str,
+        decrypted_body: Option<&str>,
+        decrypt_error: Option<&str>,
+        requires_update: bool,
+        payload: Option<&messeger_crypto::MessagePayload>,
+    ) -> ClientDbResult<bool> {
         let media = msg.media.clone();
+        let visual = media.as_ref().filter(|m| {
+            matches!(
+                m.kind,
+                messeger_shared::MediaKind::Photo | messeger_shared::MediaKind::Video
+            )
+        });
+        let album_id = visual
+            .and(payload)
+            .and_then(|p| p.album_id.as_deref())
+            .filter(|id| messeger_crypto::valid_album_id(id));
+        let width = visual
+            .and_then(|m| m.width)
+            .filter(|v| *v > 0)
+            .or_else(|| payload.and_then(|p| p.preview_width));
+        let height = visual
+            .and_then(|m| m.height)
+            .filter(|v| *v > 0)
+            .or_else(|| payload.and_then(|p| p.preview_height));
         let encrypted = msg.e2e.is_some();
         let envelope = msg.e2e.as_ref().and_then(|e| serde_json::to_string(e).ok());
         let body = decrypted_body
@@ -1341,10 +1397,14 @@ impl ClientDb {
                 (id, chat_id, sender_id, kind, body, media_id, media_kind, media_mime,
                  media_size, media_duration_ms, created_at, seq, status, media_state,
                  e2e_envelope, encrypted, decrypt_error, reply_to_message_id, edited_at,
-                 deleted, reactions, requires_update, thread_root_id, comments_count, views_count)
+                 deleted, reactions, requires_update, thread_root_id, comments_count, views_count,
+                 album_id, media_width, media_height)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'sent', ?13, ?14,
-                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
              ON CONFLICT(id) DO UPDATE SET
+                album_id = COALESCE(excluded.album_id, messages.album_id),
+                media_width = COALESCE(excluded.media_width, messages.media_width),
+                media_height = COALESCE(excluded.media_height, messages.media_height),
                 body = COALESCE(excluded.body, messages.body),
                 media_id = COALESCE(excluded.media_id, messages.media_id),
                 media_kind = COALESCE(excluded.media_kind, messages.media_kind),
@@ -1397,6 +1457,9 @@ impl ClientDb {
                 msg.thread_root_id,
                 msg.comments_count,
                 msg.views_count,
+                album_id,
+                width,
+                height,
             ],
         )?;
         conn.execute(
@@ -1461,6 +1524,10 @@ impl ClientDb {
             file_name,
             caption,
             None,
+            None,
+            None,
+            None,
+            None,
         )
     }
 
@@ -1481,18 +1548,26 @@ impl ClientDb {
         file_name: Option<&str>,
         caption: Option<&str>,
         thread_root_id: Option<&str>,
+        album_id: Option<&str>,
+        reply_to_message_id: Option<&str>,
+        width: Option<i64>,
+        height: Option<i64>,
     ) -> ClientDbResult<()> {
         let conn = self.conn();
         conn.execute(
             "INSERT INTO messages
                 (id, chat_id, sender_id, kind, body, media_id, media_kind, media_mime,
                  media_size, media_duration_ms, created_at, seq, status, media_state, encrypted,
-                 media_name, thread_root_id)
+                  media_name, thread_root_id, album_id, reply_to_message_id, media_width, media_height)
              VALUES (?1, ?2, ?3, 'media', ?11, ?4, ?5, ?6, ?7, ?8, ?9, 0, 'sending', 'local', 1,
-                     ?10, ?12)
+                      ?10, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(id) DO UPDATE SET media_state = 'local', status = 'sending',
-                 body = COALESCE(excluded.body, messages.body),
-                 media_name = COALESCE(excluded.media_name, messages.media_name)",
+                  body = COALESCE(excluded.body, messages.body),
+                  media_name = COALESCE(excluded.media_name, messages.media_name),
+                  album_id = COALESCE(excluded.album_id, messages.album_id),
+                  reply_to_message_id = COALESCE(excluded.reply_to_message_id, messages.reply_to_message_id),
+                  media_width = COALESCE(excluded.media_width, messages.media_width),
+                  media_height = COALESCE(excluded.media_height, messages.media_height)",
             params![
                 id,
                 chat_id,
@@ -1506,6 +1581,10 @@ impl ClientDb {
                 file_name,
                 caption,
                 thread_root_id,
+                album_id,
+                reply_to_message_id,
+                width,
+                height,
             ],
         )?;
         conn.execute(
@@ -2315,16 +2394,19 @@ impl ClientDb {
                 (id, chat_id, sender_id, kind, body, media_id, media_kind, media_mime,
                  media_size, media_duration_ms, created_at, seq, status, media_state,
                  encrypted, decrypt_error, reply_to_message_id, edited_at, deleted,
-                 reactions, media_name, forwarded_from, requires_update)
+                  reactions, media_name, forwarded_from, requires_update, album_id, media_width, media_height)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                      ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
              ON CONFLICT(id) DO UPDATE SET
                 body = COALESCE(excluded.body, messages.body),
                 media_id = COALESCE(excluded.media_id, messages.media_id),
                 media_kind = COALESCE(excluded.media_kind, messages.media_kind),
                 media_mime = COALESCE(excluded.media_mime, messages.media_mime),
                 media_size = COALESCE(excluded.media_size, messages.media_size),
-                media_duration_ms = COALESCE(excluded.media_duration_ms, messages.media_duration_ms),
+                 media_duration_ms = COALESCE(excluded.media_duration_ms, messages.media_duration_ms),
+                 album_id = COALESCE(excluded.album_id, messages.album_id),
+                 media_width = COALESCE(excluded.media_width, messages.media_width),
+                 media_height = COALESCE(excluded.media_height, messages.media_height),
                 media_name = COALESCE(excluded.media_name, messages.media_name),
                 forwarded_from = COALESCE(excluded.forwarded_from, messages.forwarded_from),
                 decrypt_error = CASE WHEN excluded.body IS NOT NULL THEN NULL
@@ -2354,6 +2436,9 @@ impl ClientDb {
                 view.media_name,
                 view.forwarded_from,
                 if view.requires_update { 1 } else { 0 },
+                view.album_id,
+                view.media_width,
+                view.media_height,
             ],
         )?;
         drop(conn);
@@ -2900,9 +2985,9 @@ impl ClientDb {
                  height, caption, forwarded_from, plaintext_sha256, ciphertext_sha256,
                  ciphertext_blake3, ciphertext_size, plaintext_size, local_media_id, chunk_count,
                  container_path, envelope_json, state, attempts, created_at, updated_at,
-                 thread_root_id, preview_media_id)
+                  thread_root_id, preview_media_id, reply_to_message_id, album_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+                      ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
              ON CONFLICT(message_id) DO UPDATE SET
                 upload_id = excluded.upload_id,
                 ciphertext_sha256 = excluded.ciphertext_sha256,
@@ -2915,8 +3000,10 @@ impl ClientDb {
                 envelope_json = excluded.envelope_json,
                 state = excluded.state,
                 attempts = excluded.attempts,
-                preview_media_id = excluded.preview_media_id,
-                updated_at = excluded.updated_at",
+                 preview_media_id = excluded.preview_media_id,
+                 reply_to_message_id = excluded.reply_to_message_id,
+                 album_id = excluded.album_id,
+                 updated_at = excluded.updated_at",
             params![
                 row.message_id,
                 row.chat_id,
@@ -2944,6 +3031,8 @@ impl ClientDb {
                 row.updated_at,
                 row.thread_root_id,
                 row.preview_media_id,
+                row.reply_to_message_id,
+                row.album_id,
             ],
         )?;
         Ok(())
@@ -2957,7 +3046,8 @@ impl ClientDb {
                         width, height, caption, forwarded_from, plaintext_sha256,
                         ciphertext_sha256, ciphertext_blake3, ciphertext_size, plaintext_size,
                         local_media_id, chunk_count, container_path, envelope_json, state,
-                        attempts, created_at, updated_at, thread_root_id, preview_media_id
+                        attempts, created_at, updated_at, thread_root_id, preview_media_id,
+                        reply_to_message_id, album_id
                  FROM pending_uploads WHERE message_id = ?1",
                 params![message_id],
                 map_pending_upload,
@@ -2972,7 +3062,8 @@ impl ClientDb {
                     width, height, caption, forwarded_from, plaintext_sha256,
                     ciphertext_sha256, ciphertext_blake3, ciphertext_size, plaintext_size,
                     local_media_id, chunk_count, container_path, envelope_json, state,
-                    attempts, created_at, updated_at, thread_root_id, preview_media_id
+                    attempts, created_at, updated_at, thread_root_id, preview_media_id,
+                    reply_to_message_id, album_id
              FROM pending_uploads ORDER BY created_at ASC",
         )?;
         let rows = stmt
@@ -3607,7 +3698,8 @@ const MESSAGE_COLUMNS: &str =
     m.forwarded_from, m.requires_update, m.thread_root_id, m.comments_count,
     m.views_count,
     (SELECT df.path FROM downloaded_files df WHERE df.message_id = m.id LIMIT 1),
-    (SELECT df.file_name FROM downloaded_files df WHERE df.message_id = m.id LIMIT 1)";
+     (SELECT df.file_name FROM downloaded_files df WHERE df.message_id = m.id LIMIT 1),
+     m.album_id, m.media_width, m.media_height";
 
 fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageView> {
     let media_id: Option<String> = r.get(5)?;
@@ -3656,6 +3748,9 @@ fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageView> {
             .map(|path| Path::new(path).exists())
             .unwrap_or(false),
         file_saved_name: r.get(29)?,
+        album_id: r.get(30)?,
+        media_width: r.get(31)?,
+        media_height: r.get(32)?,
     })
 }
 
@@ -3704,6 +3799,8 @@ fn map_pending_upload(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingUploadRo
         updated_at: r.get(23)?,
         thread_root_id: r.get(24)?,
         preview_media_id: r.get(25)?,
+        reply_to_message_id: r.get(26)?,
+        album_id: r.get(27)?,
     })
 }
 
@@ -3820,6 +3917,108 @@ pub(crate) mod tests {
         assert_eq!(stored.media_size, Some(633));
         assert!(stored.encrypted);
         assert_eq!(stored.body.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn media_album_and_dimensions_survive_resync_and_local_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ClientDb::open(dir.path().join("client.db")).unwrap();
+        let mut dto = encrypted_media_message();
+        let media = dto.media.as_mut().unwrap();
+        media.kind = messeger_shared::MediaKind::Photo;
+        media.width = Some(1200);
+        media.height = Some(800);
+        let mut payload = messeger_crypto::MessagePayload::text("caption");
+        payload.album_id = Some("album-a".into());
+        db.upsert_message_with_payload(
+            &dto,
+            "u1",
+            Some(&payload.body),
+            None,
+            false,
+            Some(&payload),
+        )
+        .unwrap();
+        let synced = db.message("msg1").unwrap().unwrap();
+        assert_eq!(synced.album_id, payload.album_id);
+        db.insert_synced_message(&synced).unwrap();
+
+        // A replay of server history must not erase the local decrypted metadata.
+        db.upsert_message(&dto, "u1", Some("caption"), None, false)
+            .unwrap();
+        db.apply_edit("msg1", "edited caption", None, 2).unwrap();
+        let stored = db.message("msg1").unwrap().unwrap();
+        assert_eq!(stored.body.as_deref(), Some("edited caption"));
+        assert_eq!(stored.album_id.as_deref(), Some("album-a"));
+        assert_eq!(stored.media_width, Some(1200));
+        assert_eq!(stored.media_height, Some(800));
+    }
+
+    #[test]
+    fn media_album_migration_is_additive_and_repeatable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.db");
+        let db = ClientDb::open(&path).unwrap();
+        db.upsert_message(&encrypted_media_message(), "u1", Some("kept"), None, false)
+            .unwrap();
+        assert_eq!(db.message("msg1").unwrap().unwrap().album_id, None);
+        // Recreate the pre-album schema in this disposable fixture only.
+        db.conn()
+            .execute_batch(
+                "ALTER TABLE messages DROP COLUMN album_id;
+            ALTER TABLE messages DROP COLUMN media_width;
+            ALTER TABLE messages DROP COLUMN media_height;
+            ALTER TABLE pending_uploads DROP COLUMN reply_to_message_id;
+            ALTER TABLE pending_uploads DROP COLUMN album_id;",
+            )
+            .unwrap();
+        drop(db);
+        let db = ClientDb::open(&path).unwrap();
+        db.migrate().unwrap();
+        let old = db.message("msg1").unwrap().unwrap();
+        assert_eq!(old.body.as_deref(), Some("kept"));
+        assert_eq!(old.album_id, None);
+        assert!(db.pending_uploads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_upload_round_trip_keeps_album_and_reply_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ClientDb::open(dir.path().join("client.db")).unwrap();
+        let row = PendingUploadRow {
+            message_id: "m1".into(),
+            chat_id: "c1".into(),
+            upload_id: None,
+            kind: "photo".into(),
+            mime: "image/jpeg".into(),
+            file_name: None,
+            duration_ms: None,
+            width: Some(640),
+            height: Some(480),
+            caption: None,
+            forwarded_from: None,
+            thread_root_id: None,
+            reply_to_message_id: Some("reply-1".into()),
+            album_id: Some("album-1".into()),
+            plaintext_sha256: "plain".into(),
+            ciphertext_sha256: "cipher".into(),
+            ciphertext_blake3: "blake3".into(),
+            ciphertext_size: 12,
+            plaintext_size: 8,
+            local_media_id: "local-m1".into(),
+            chunk_count: 1,
+            container_path: "container".into(),
+            envelope_json: "{}".into(),
+            preview_media_id: None,
+            state: "uploading".into(),
+            attempts: 0,
+            created_at: 1,
+            updated_at: 1,
+        };
+        db.upsert_pending_upload(&row).unwrap();
+        let stored = db.pending_upload("m1").unwrap().unwrap();
+        assert_eq!(stored.album_id.as_deref(), Some("album-1"));
+        assert_eq!(stored.reply_to_message_id.as_deref(), Some("reply-1"));
     }
 
     /// Legacy plaintext messages keep the relay metadata as before.

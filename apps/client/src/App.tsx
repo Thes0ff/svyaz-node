@@ -8,6 +8,8 @@ import CallOverlay from "./components/CallOverlay";
 import CallStartModal from "./components/CallStartModal";
 import { fetchMedia } from "./mediaIpc";
 import { MediaLru } from "./mediaLru";
+import { groupAlbums, planMedia } from "./mediaAlbum";
+import { mediaKindForFile } from "./attach";
 import { commentBeforeSeq, HIGHLIGHT_MS } from "./messageJump";
 import {
   isDetachedFromTail,
@@ -409,7 +411,14 @@ export default function App() {
         const message = mediaQueueItemsRef.current.get(id);
         if (!message) return { status: "missing" };
         try {
-          return await fetchMedia(message);
+          const entry = await fetchMedia(message);
+          // A tile can finish downloading while its preview is still being read.
+          const latest = mediaQueueItemsRef.current.get(id);
+          if (message.media_state !== "local" && latest?.media_state === "local" && entry.status !== "local") {
+            if (entry.url) URL.revokeObjectURL(entry.url);
+            return await fetchMedia(latest);
+          }
+          return entry;
         } catch {
           return { status: "missing" };
         } finally {
@@ -511,11 +520,15 @@ export default function App() {
         // Stage 2D: photos also load when the original is missing — the queue
         // then resolves their encrypted preview thumbnail.
         if (message.media_kind !== "photo" && message.media_state !== "local") continue;
-        if (mediaQueueItemsRef.current.has(message.id)) continue;
+        if (mediaQueueItemsRef.current.has(message.id)) {
+          if (message.media_state === "local") mediaQueueItemsRef.current.set(message.id, message);
+          continue;
+        }
         if (message.media_state === "local") {
           // A thumbnail placeholder must not shadow the original that just
           // landed in the cache.
           const existing = lru.peek(message.id);
+          if (message.album_id && existing?.status === "local" && existing.url) continue;
           if (existing?.preview) lru.delete(message.id);
         } else if (lru.has(message.id)) {
           continue;
@@ -906,7 +919,7 @@ export default function App() {
             const target = commentsTargetRef.current;
             if (target && message.chat_id === target.chat_id && isCommentOf(message, target.id)) {
               setComments((current) => mergeComment(current, message));
-              if (message.media_state === "local") void loadMediaFor([message]);
+              if (message.media_state === "local" || message.album_id) void loadMediaFor([message]);
             }
             return;
           }
@@ -951,7 +964,7 @@ export default function App() {
             break;
           }
           setMessages((current) => upsert(current, message));
-          if (message.media_state === "local") void loadMediaFor([message]);
+          if (message.media_state === "local" || message.album_id) void loadMediaFor([message]);
           if (message.sender_id !== meRef.current?.id) {
             // The chat is on screen: advance the shared read position.
             void invoke("mark_chat_read", { chatId: message.chat_id }).catch(() => undefined);
@@ -1868,13 +1881,14 @@ export default function App() {
     if (!lru) return;
     const keep: string[] = [];
     for (const message of messages) {
-      if (message.media_state === "local") keep.push(message.id);
+      if (message.media_state === "local" || (message.album_id && lru.peek(message.id)?.preview)) keep.push(message.id);
       else lru.delete(message.id);
     }
     for (const comment of comments) {
-      if (comment.media_state === "local") keep.push(comment.id);
+      if (comment.media_state === "local" || (comment.album_id && lru.peek(comment.id)?.preview)) keep.push(comment.id);
     }
     if (lightbox?.message?.id) keep.push(lightbox.message.id);
+    for (const entry of lightbox?.album ?? []) keep.push(entry.message.id);
     lru.pin(keep);
     const snapshot = lru.snapshot();
     const previous = mediaRef.current;
@@ -1920,6 +1934,10 @@ export default function App() {
     if (!commentsTarget) return null;
     return messages.find((item) => item.id === commentsTarget.id) ?? commentsTarget;
   }, [commentsTarget, messages]);
+
+  const postAlbum = useMemo(() => commentsPost?.album_id
+    ? groupAlbums(messages).find(row => row.album?.some(m => m.id === commentsPost.id))?.album
+    : undefined, [commentsPost, messages]);
 
   const commentAuthors = useMemo(() => {
     const map = new Map<string, string>();
@@ -2538,8 +2556,8 @@ export default function App() {
     setBusy(true);
     setError(null);
     try {
-      let first = true;
-      for (const item of items) {
+      for (const entry of planMedia(items, caption, replyTo?.id)) {
+        const { item } = entry;
         // The signed node profile may be stale; photos can also shrink locally.
         const limit = pinnedNode?.policies?.max_upload_mb;
         if (limit && item.kind === "file" && item.file.size >= limit * 1024 ** 2) {
@@ -2554,11 +2572,12 @@ export default function App() {
           mime: item.file.type || "application/octet-stream",
           dataB64: data,
           durationMs: item.durationMs ?? null,
-          caption: first && caption ? caption : null,
+          caption: entry.caption,
+          albumId: entry.albumId,
+          replyTo: entry.replyTo,
         });
         if (pendingAttachment.current?.item === item) item.onQueued?.();
         pendingAttachment.current = null;
-        first = false;
       }
       setReplyTo(null);
       stopTyping();
@@ -3249,16 +3268,13 @@ export default function App() {
     const post = commentsTargetRef.current;
     if (!post || files.length === 0) return false;
     try {
-      let first = true;
-      for (const file of files) {
+      const items = files.map(file => {
         const type = file.type || "application/octet-stream";
-        const kind = type.startsWith("image/")
-          ? "photo"
-          : type.startsWith("video/")
-            ? "video"
-            : type.startsWith("audio/")
-              ? "audio"
-              : "file";
+        const kind = mediaKindForFile(file);
+        return { file, type, kind };
+      });
+      for (const entry of planMedia(items, caption)) {
+        const {file, type, kind} = entry.item;
         const data = await fileToBase64(file);
         const created = await invoke<MessageView>("send_post_comment_media", {
           chatId: post.chat_id,
@@ -3267,9 +3283,9 @@ export default function App() {
           filename: file.name || "media",
           mime: type,
           dataB64: data,
-          caption: first && caption ? caption : null,
+          caption: entry.caption,
+          albumId: entry.albumId,
         });
-        first = false;
         setComments((current) => mergeComment(current, created));
       }
       return true;
@@ -3745,6 +3761,12 @@ export default function App() {
                 chat={activeChat}
                 post={commentsPost}
                 media={media[commentsPost.id]}
+                album={postAlbum}
+                albumMedia={media}
+                albumUploads={uploads}
+                onDownloadDeferred={(message) => void downloadDeferred(message)}
+                onExport={(message) => void exportMedia(message)}
+                onForward={setForwardTarget}
                 comments={comments}
                 highlightId={commentsHighlightId}
                 meId={me.id}

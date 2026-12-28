@@ -63,6 +63,9 @@ fn fixture(chat_id: &str, seq: i64, body: &str) -> MessageView {
         views_count: 0,
         file_downloaded: false,
         file_saved_name: None,
+        album_id: None,
+        media_width: None,
+        media_height: None,
     }
 }
 

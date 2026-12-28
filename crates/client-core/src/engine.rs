@@ -6162,6 +6162,34 @@ impl Engine {
         duration_ms: Option<i64>,
         caption: Option<&str>,
     ) -> Result<MessageView, EngineError> {
+        self.send_media_with_options(
+            chat_id,
+            kind,
+            filename,
+            mime,
+            bytes,
+            duration_ms,
+            caption,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Send media with optional album and reply relationships.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_media_with_options(
+        &self,
+        chat_id: &str,
+        kind: MediaKind,
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+        duration_ms: Option<i64>,
+        caption: Option<&str>,
+        album_id: Option<&str>,
+        reply_to_message_id: Option<&str>,
+    ) -> Result<MessageView, EngineError> {
         self.send_media_inner(
             chat_id,
             kind,
@@ -6172,6 +6200,8 @@ impl Engine {
             caption,
             None,
             None,
+            album_id,
+            reply_to_message_id,
         )
         .await
     }
@@ -6190,6 +6220,33 @@ impl Engine {
         duration_ms: Option<i64>,
         caption: Option<&str>,
     ) -> Result<MessageView, EngineError> {
+        self.send_post_comment_media_with_album(
+            chat_id,
+            post_id,
+            kind,
+            filename,
+            mime,
+            bytes,
+            duration_ms,
+            caption,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_post_comment_media_with_album(
+        &self,
+        chat_id: &str,
+        post_id: &str,
+        kind: MediaKind,
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+        duration_ms: Option<i64>,
+        caption: Option<&str>,
+        album_id: Option<&str>,
+    ) -> Result<MessageView, EngineError> {
         self.send_media_inner(
             chat_id,
             kind,
@@ -6200,6 +6257,8 @@ impl Engine {
             caption,
             None,
             Some(post_id),
+            album_id,
+            None,
         )
         .await
     }
@@ -6216,8 +6275,15 @@ impl Engine {
         caption: Option<&str>,
         forwarded_from: Option<&str>,
         thread_root_id: Option<&str>,
+        album_id: Option<&str>,
+        reply_to_message_id: Option<&str>,
     ) -> Result<MessageView, EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
+        let album_id = album_id.filter(|id| {
+            matches!(kind, MediaKind::Photo | MediaKind::Video)
+                && forwarded_from.is_none()
+                && messeger_crypto::valid_album_id(id)
+        });
         self.db().ensure_legacy(chat_id)?;
         let (base, token, _) = self.session_parts()?;
         let me = self.require_me()?;
@@ -6301,6 +6367,8 @@ impl Engine {
                     caption,
                     forwarded_from,
                     thread_root_id,
+                    album_id,
+                    reply_to_message_id,
                     &me,
                 )
                 .await;
@@ -6327,6 +6395,7 @@ impl Engine {
             preview_plaintext_sha256: preview_upload.as_ref().map(|p| p.sha256.clone()),
             preview_width: preview_upload.as_ref().and_then(|p| p.width),
             preview_height: preview_upload.as_ref().and_then(|p| p.height),
+            album_id: album_id.map(str::to_string),
             forwarded_from: forwarded_from.map(|s| s.to_string()),
             min_protocol_version: None,
         };
@@ -6380,6 +6449,10 @@ impl Engine {
             (kind == MediaKind::File && !filename.is_empty()).then_some(filename.as_str()),
             caption.filter(|c| !c.trim().is_empty()),
             thread_root_id,
+            album_id,
+            reply_to_message_id,
+            prepared.width,
+            prepared.height,
         )?;
         if let Some(author) = forwarded_from {
             self.db()
@@ -6432,6 +6505,10 @@ impl Engine {
                     .unwrap_or_default(),
             )
             .part("file", file_part);
+        let form = match reply_to_message_id {
+            Some(id) => form.text("reply_to_message_id", id.to_string()),
+            None => form,
+        };
         self.emit_upload(&message_id, chat_id, "uploading", 0, total);
 
         let result = async {
@@ -6520,6 +6597,8 @@ impl Engine {
         caption: Option<&str>,
         forwarded_from: Option<&str>,
         thread_root_id: Option<&str>,
+        album_id: Option<&str>,
+        reply_to_message_id: Option<&str>,
         me: &UserDto,
     ) -> Result<MessageView, EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
@@ -6548,6 +6627,7 @@ impl Engine {
             preview_plaintext_sha256: preview_upload.as_ref().map(|p| p.sha256.clone()),
             preview_width: preview_upload.as_ref().and_then(|p| p.width),
             preview_height: preview_upload.as_ref().and_then(|p| p.height),
+            album_id: album_id.map(str::to_string),
             forwarded_from: forwarded_from.map(|s| s.to_string()),
             min_protocol_version: None,
         };
@@ -6599,6 +6679,10 @@ impl Engine {
             (kind == MediaKind::File && !filename.is_empty()).then_some(filename.as_str()),
             caption.filter(|c| !c.trim().is_empty()),
             thread_root_id,
+            album_id,
+            reply_to_message_id,
+            prepared.width,
+            prepared.height,
         )?;
         if let Some(author) = forwarded_from {
             self.db()
@@ -6644,6 +6728,8 @@ impl Engine {
             caption: caption.filter(|c| !c.trim().is_empty()).map(str::to_string),
             forwarded_from: forwarded_from.map(str::to_string),
             thread_root_id: thread_root_id.map(str::to_string),
+            reply_to_message_id: reply_to_message_id.map(str::to_string),
+            album_id: album_id.map(str::to_string),
             plaintext_sha256: sha256,
             ciphertext_sha256: hex::encode(Sha256::digest(&container)),
             ciphertext_blake3: blake3::hash(&container).to_hex().to_string(),
@@ -6754,7 +6840,7 @@ impl Engine {
             sha256: Some(row.ciphertext_sha256.clone()),
             blake3: Some(row.ciphertext_blake3.clone()),
             e2e: Some(row.envelope_json.clone()),
-            reply_to_message_id: None,
+            reply_to_message_id: row.reply_to_message_id.clone(),
             thread_root_id: row.thread_root_id.clone(),
             preview_media_id: row.preview_media_id.clone(),
         };
@@ -7182,6 +7268,8 @@ impl Engine {
                     view.media_duration_ms,
                     view.body.as_deref(),
                     Some(&author),
+                    None,
+                    None,
                     None,
                 )
                 .await;
@@ -8704,12 +8792,13 @@ async fn ingest_message(
         payload.as_ref(),
     );
 
-    if !db.upsert_message(
+    if !db.upsert_message_with_payload(
         msg,
         me_id,
         decrypted_body.as_deref(),
         decrypt_error.as_deref(),
         requires_update,
+        payload.as_ref(),
     )? {
         return Ok(());
     }

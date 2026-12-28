@@ -3,11 +3,12 @@ import {
   memo,
   useEffect,
   useRef,
+  useState,
 } from "react";
 import { claimPlayback, releasePlayback } from "../audio";
 import { commentsFooterLabel, commentsFooterVisible } from "../channels";
 import { resolveFileTransfer, type FileAction, type FileTransferView } from "../fileTransferState";
-import { formatBytes, formatTime, senderColor as colorFor, systemText } from "../format";
+import { formatBytes, formatDuration, formatTime, senderColor as colorFor, systemText } from "../format";
 import type { E2eMemberInfo, LoadedMedia, MessageView, UploadState } from "../types";
 import PerkBadge from "./PerkBadge";
 import { uploadHint, uploadLabel, uploadPercent } from "../uploadProgress";
@@ -15,6 +16,8 @@ import Avatar from "./Avatar";
 import AudioFilePlayer from "./AudioFilePlayer";
 import Icon, { type IconName } from "./Icon";
 import type { LightboxItem } from "./Lightbox";
+import { albumLayout } from "../mediaAlbum";
+import "./mediaAlbum.css";
 import RichText from "./RichText";
 import { useMessageMenuGesture } from "./useMessageMenuGesture";
 import VideoNotePlayer from "./VideoNotePlayer";
@@ -107,6 +110,10 @@ function MessageBubble({
   commentsEnabled,
   onOpenComments,
   onRequestMenu,
+  album,
+  albumMedia,
+  albumUploads,
+  albumTransfers,
 }: {
   joined?: boolean;
   m: MessageView;
@@ -129,6 +136,11 @@ function MessageBubble({
   onDownloadDeferred: (m: MessageView) => void;
   /** Open the shared chat-level menu (right-click / long-press). */
   onRequestMenu: (m: MessageView, element: HTMLElement, point: { x: number; y: number } | null) => void;
+  /** Ordered media album including `m`; each tile retains its own state/actions. */
+  album?: MessageView[];
+  albumMedia?: Record<string, LoadedMedia>;
+  albumUploads?: Record<string, UploadState>;
+  albumTransfers?: Record<string, FileTransferView>;
   onRequestUpdate: () => void;
   upload?: UploadState;
   /** Resolved attachment state machine for `media_kind === "file"`. */
@@ -142,6 +154,7 @@ function MessageBubble({
   const channel = Boolean(isChannel);
   const layoutMine = mine && !channel;
   const gesture = useMessageMenuGesture(m, onRequestMenu);
+  const albumItems = album && album.length > 1 ? album : null;
 
   if (m.kind === "system") {
     return (
@@ -153,12 +166,15 @@ function MessageBubble({
 
   const reactions = m.reactions ?? [];
   const isMedia = m.kind === "media";
-  const directMedia =
+  const directMedia = !!albumItems ||
     media?.status === "local" &&
     (m.media_kind === "photo" || m.media_kind === "video");
   const noteMedia = media?.status === "local" && m.media_kind === "video_note";
   const bubbleMods = `${directMedia ? " bubble-visual" : ""}${noteMedia ? " bubble-note" : ""}`;
 
+  const status = albumItems?.some(item => item.status === "failed") ? "failed"
+    : albumItems?.some(item => item.status === "sending") ? "sending" : m.status;
+  const read = peerReadSeq && (albumItems ?? [m]).every(item => item.seq > 0 && peerReadSeq >= item.seq);
   const foot = (
     <div className="bubble-foot">
       {channel && (
@@ -174,14 +190,14 @@ function MessageBubble({
       )}
       {mine && !channel && m.status !== "ble_pending" && (
         <span
-          className={`status ${peerReadSeq && m.seq > 0 && peerReadSeq >= m.seq ? "read" : ""}`}
-          title={peerReadSeq && m.seq > 0 && peerReadSeq >= m.seq ? tr("MessageBubble788") : tr("MessageBubble789")}
+          className={`status ${read ? "read" : ""}`}
+          title={read ? tr("MessageBubble788") : tr("MessageBubble789")}
         >
-          {m.status === "sending" ? (
+          {status === "sending" ? (
             <Icon name="clock" size={12} />
-          ) : m.status === "failed" ? (
+          ) : status === "failed" ? (
             <Icon name="alert" size={12} />
-          ) : peerReadSeq && m.seq > 0 && peerReadSeq >= m.seq ? (
+          ) : read ? (
             <Icon name="check-check" size={14} />
           ) : (
             <Icon name="check" size={13} />
@@ -195,7 +211,7 @@ function MessageBubble({
     <div
       className={`bubble-row ${layoutMine ? "mine" : "theirs"} ${highlight ? "highlight" : ""}${joined ? " joined" : ""}${channel ? " channel" : ""}`}
       id={`msg-${m.id}`}
-      data-message-id={m.id}
+      data-message-id={albumItems ? undefined : m.id}
     >
       <div className="bubble-stack">
         {channel && channelTitle && (
@@ -263,6 +279,21 @@ function MessageBubble({
               <Icon name="alert" size={14} /> {tr("MessageBubble795")}
               <div className="muted small">{m.decrypt_error}</div>
             </div>
+          ) : albumItems ? (
+            <div className="bubble-visual-media album-wrap">
+              <AlbumMosaic
+                items={albumItems}
+                mediaById={albumMedia ?? {}}
+                uploadsById={albumUploads ?? {}}
+                transfersById={albumTransfers ?? {}}
+                onOpenPhoto={onOpenPhoto}
+                onDownloadDeferred={onDownloadDeferred}
+                onRequestMenu={onRequestMenu}
+                onCancelUpload={onCancelUpload}
+                onResumeUpload={onResumeUpload}
+              />
+              {!m.body?.trim() && foot}
+            </div>
           ) : isMedia ? (
             directMedia ? (
               <div className="bubble-visual-media">
@@ -294,7 +325,7 @@ function MessageBubble({
             </div>
           )}
 
-          {upload && mine && m.media_kind !== "file" && (
+          {!albumItems && upload && mine && m.media_kind !== "file" && (
             <div className="upload-progress" aria-live="polite">
               <div className="upload-progress-row">
                 <span className="upload-progress-text">{uploadLabel(upload)}</span>
@@ -330,6 +361,7 @@ function MessageBubble({
           {isMedia && m.body && m.body.trim() !== "" && (
             <div className="text media-caption">
               <RichText text={m.body} />
+              {albumItems && foot}
             </div>
           )}
 
@@ -704,6 +736,140 @@ function MediaContent({
         </a>
       );
   }
+}
+
+export function AlbumMosaic({
+  items,
+  mediaById,
+  uploadsById,
+  transfersById,
+  onOpenPhoto,
+  onDownloadDeferred,
+  onRequestMenu,
+  onCancelUpload,
+  onResumeUpload,
+  mirror,
+}: {
+  items: MessageView[];
+  mediaById: Record<string, LoadedMedia>;
+  uploadsById: Record<string, UploadState>;
+  transfersById: Record<string, FileTransferView>;
+  onOpenPhoto: (item: LightboxItem) => void;
+  onDownloadDeferred: (m: MessageView) => void;
+  onRequestMenu: (m: MessageView, element: HTMLElement, point: { x: number; y: number } | null) => void;
+  onCancelUpload?: (m: MessageView) => void;
+  onResumeUpload?: (m: MessageView) => void;
+  mirror?: boolean;
+}) {
+  const layout = albumLayout(items);
+  const lightboxItems = items.flatMap((message) => {
+    const media = mediaById[message.id];
+    if (!media?.url || media.status !== "local" || message.media_state !== "local") return [];
+    return [{ url: media.url, mime: message.media_mime ?? media.mime ?? null, size: message.media_size ?? media.size ?? null, message }];
+  });
+  return (
+    <div
+      className="media-album"
+      style={{ gridTemplateColumns: layout.columns, gridTemplateRows: layout.rows, aspectRatio: String(layout.aspectRatio) }}
+    >
+      {items.map((message, index) => (
+        <AlbumTile
+          key={message.id}
+          message={message}
+          media={mediaById[message.id]}
+          upload={uploadsById[message.id]}
+          fileTransfer={transfersById[message.id]}
+          cell={layout.cells[index]}
+          isFirst={mirror || index === 0}
+          onOpenPhoto={(item) => onOpenPhoto({ ...item, album: lightboxItems })}
+          onDownloadDeferred={onDownloadDeferred}
+          onRequestMenu={onRequestMenu}
+          onCancelUpload={onCancelUpload}
+          onResumeUpload={onResumeUpload}
+        />
+      ))}
+    </div>
+  );
+}
+
+function AlbumTile({
+  message,
+  media,
+  upload,
+  fileTransfer,
+  cell,
+  isFirst,
+  onOpenPhoto,
+  onDownloadDeferred,
+  onRequestMenu,
+  onCancelUpload,
+  onResumeUpload,
+}: {
+  message: MessageView;
+  media?: LoadedMedia;
+  upload?: UploadState;
+  fileTransfer?: FileTransferView;
+  cell?: { gridColumn: string; gridRow: string };
+  isFirst: boolean;
+  onOpenPhoto: (item: LightboxItem) => void;
+  onDownloadDeferred: (m: MessageView) => void;
+  onRequestMenu: (m: MessageView, element: HTMLElement, point: { x: number; y: number } | null) => void;
+  onCancelUpload?: (m: MessageView) => void;
+  onResumeUpload?: (m: MessageView) => void;
+}) {
+  const gesture = useMessageMenuGesture(message, onRequestMenu);
+  const video = message.media_kind === "video";
+  const url = media?.status === "local" && message.media_state === "local" ? media.url : null;
+  const expired = message.media_state === "expired";
+  const failed = fileTransfer?.error;
+  const downloadable = message.media_state === "deferred" || message.media_state === "evicted" || failed;
+  const [seconds, setSeconds] = useState(0);
+  const duration = message.media_duration_ms || seconds * 1000;
+  return (
+    <div
+      className="media-album-tile"
+      id={isFirst ? undefined : `msg-${message.id}`}
+      data-message-id={message.id}
+      style={cell}
+      onContextMenu={(event) => { event.stopPropagation(); gesture.onContextMenu(event); }}
+      onPointerDown={(event) => { event.stopPropagation(); gesture.onPointerDown(event); }}
+      onPointerMove={(event) => { event.stopPropagation(); gesture.onPointerMove(event); }}
+      onPointerUp={(event) => { event.stopPropagation(); gesture.onPointerUp(); }}
+      onPointerCancel={(event) => { event.stopPropagation(); gesture.onPointerCancel(); }}
+      onClickCapture={gesture.onClickCapture}
+    >
+      {media?.preview && media.url && <img className="album-cover" src={media.url} alt="" />}
+      {url ? (
+        <button type="button" className="album-open" aria-label={video ? tr("albumVideo") : tr("Lightbox631")}
+          onClick={() => onOpenPhoto({url, message, mime: message.media_mime, size: message.media_size})}>
+          {video ? <video className="album-cover" muted playsInline preload="metadata" src={url}
+            onLoadedMetadata={event => setSeconds(event.currentTarget.duration)} />
+            : <img className="album-cover" loading="lazy" src={url} alt="" />}
+          {video && <span className="album-play"><Icon name="play" size={20} /></span>}
+        </button>
+      ) : fileTransfer && !failed && !expired ? (
+        <div className="album-state" role="status">
+          <span>{fileTransfer.status}</span>
+          {fileTransfer.progress && <span>{fileTransfer.total ? fileTransfer.progress : formatBytes(fileTransfer.received)}</span>}
+          <progress aria-label={fileTransfer.status} max={100} value={fileTransfer.progress && fileTransfer.total ? fileTransfer.percent : undefined} />
+        </div>
+      ) : downloadable && !expired ? (
+        <button type="button" className="album-state" title={failed || tr("MessageBubble806")} onClick={() => onDownloadDeferred(message)}>
+          <Icon name="download" size={16} />
+          <span>{failed ? tr("MessageBubble796") : tr("MessageBubble806")}</span>
+          {!!message.media_size && <span>{formatBytes(message.media_size)}</span>}
+        </button>
+      ) : <div className="album-state">{expired ? tr("MessageBubble800") : media?.status === "missing" ? tr("MessageBubble812") : tr("MessageBubble811")}</div>}
+      {video && (duration > 0 || !url) && <span className="album-duration"><Icon name="play" size={11} />
+        {duration > 0 && Number.isFinite(duration) && formatDuration(duration)}</span>}
+      {upload && <>
+        <div className="media-album-upload" aria-label={uploadLabel(upload)}><div style={{ width: `${uploadPercent(upload)}%` }} /></div>
+        {upload.state === "failed" && onResumeUpload ? (
+          <button type="button" className="album-upload-action" onClick={() => onResumeUpload(message)}>{tr("MessageBubble796")}</button>
+        ) : onCancelUpload && <button type="button" className="album-upload-action" aria-label={tr("MessageBubble797")} onClick={() => onCancelUpload(message)}><Icon name="x" size={14} /></button>}
+      </>}
+    </div>
+  );
 }
 
 function ClipVideo({ id, url }: { id: string; url: string }) {

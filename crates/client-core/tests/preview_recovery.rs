@@ -82,6 +82,71 @@ where
 }
 
 #[tokio::test]
+async fn album_survives_e2e_delivery_but_not_individual_forwarding() {
+    let server = tempfile::tempdir().unwrap();
+    let (addr, _handle) = spawn_test_server(default_test_config(server.path()))
+        .await
+        .unwrap();
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice = engine(alice_dir.path(), "alice", format!("http://{addr}"));
+    let bob = engine(bob_dir.path(), "bob", format!("http://{addr}"));
+    alice
+        .register("alice", "password-123", None, None)
+        .await
+        .unwrap();
+    bob.register("bob", "password-123", None, None)
+        .await
+        .unwrap();
+    let chat = alice.create_chat("bob").await.unwrap();
+    bob.sync_all().await.unwrap();
+    bob.set_auto_download_max_bytes(0).unwrap();
+    let quote = alice.send_text(&chat.id, "quote", None).await.unwrap();
+    let mut ids = Vec::new();
+    for first in [true, false] {
+        let sent = alice
+            .send_media_with_options(
+                &chat.id,
+                MediaKind::Photo,
+                "photo.jpg".into(),
+                "image/jpeg".into(),
+                photo_fixture(),
+                None,
+                first.then_some("caption"),
+                Some("album-1"),
+                first.then_some(quote.id.as_str()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent.album_id.as_deref(), Some("album-1"));
+        ids.push(sent.id);
+    }
+    let forwarded = alice.forward_message(&ids[0], &chat.id).await.unwrap();
+    assert_eq!(forwarded.album_id, None);
+    bob.sync_all().await.unwrap();
+    wait_until(|| async {
+        let rows = bob.messages(&chat.id, 100).unwrap();
+        ids.iter().all(|id| {
+            rows.iter()
+                .any(|m| &m.id == id && m.media_state == "deferred")
+        })
+    })
+    .await;
+    for (index, id) in ids.iter().enumerate() {
+        let received = find(bob.messages(&chat.id, 100).unwrap(), id).unwrap();
+        assert_eq!(received.album_id.as_deref(), Some("album-1"));
+        assert_eq!(
+            received.reply_to_message_id.as_deref(),
+            (index == 0).then_some(quote.id.as_str())
+        );
+        assert_eq!(
+            received.body.as_deref().unwrap_or_default(),
+            if index == 0 { "caption" } else { "" }
+        );
+    }
+}
+
+#[tokio::test]
 async fn photo_preview_survives_cache_loss_and_flags_real_server_deletion() {
     let server_dir = tempfile::tempdir().expect("server dir");
     let (addr, _handle) = spawn_test_server(default_test_config(server_dir.path()))

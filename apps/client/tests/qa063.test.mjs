@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
+import { validAlbumId, visualKind } from "../src/mediaAlbum.ts";
 
 const read = p => russianSource(readFileSync(new URL("../src/" + p, import.meta.url), "utf8"));
 const app = read("App.tsx");
@@ -57,7 +58,7 @@ test("qa063_forward_author", async () => {
 });
 
 test("qa063_file_size", () => {
-  const view = method("makeView", { CHUNKED_THRESHOLD: 1048576 });
+  const view = method("makeView", { CHUNKED_THRESHOLD: 1048576, validAlbumId, visualKind });
   const size = (size_bytes, media_plaintext_size, mediaSize) => view.call({}, {
     kind: "media", media: { kind: "file", size_bytes }, e2e: {},
   }, { payload: { media_plaintext_size }, mediaSize }).media_size;

@@ -96,6 +96,9 @@ fn synced_text(id: &str, chat_id: &str, body: &str, created_at: i64, deleted: bo
         views_count: 0,
         file_downloaded: false,
         file_saved_name: None,
+        album_id: None,
+        media_width: None,
+        media_height: None,
     }
 }
 

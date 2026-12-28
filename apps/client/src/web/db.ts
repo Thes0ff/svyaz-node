@@ -67,6 +67,7 @@ export interface StoredUpload {
   width: number | null;
   height: number | null;
   caption: string | null;
+  reply_to_message_id?: string | null;
   forwarded_from: string | null;
   /** Stage 2D encrypted preview uploaded beside the original. */
   preview_media_id: string | null;
@@ -401,6 +402,9 @@ export class WebStore {
       body: message.body ?? existing?.body ?? null,
       media_id: message.media_id ?? existing?.media_id ?? null,
       media_kind: message.media_kind ?? existing?.media_kind ?? null,
+      album_id: message.album_id ?? existing?.album_id ?? null,
+      media_width: message.media_width ?? existing?.media_width ?? null,
+      media_height: message.media_height ?? existing?.media_height ?? null,
       media_mime: message.media_mime ?? existing?.media_mime ?? null,
       media_size: message.media_size ?? existing?.media_size ?? null,
       media_duration_ms: message.media_duration_ms ?? existing?.media_duration_ms ?? null,

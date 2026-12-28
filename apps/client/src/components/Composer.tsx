@@ -878,7 +878,7 @@ export default function Composer({
     event.target.value = "";
     if (files.length === 0) return;
     if (kind === "photo" || kind === "video" || kind === "file") {
-      addFiles(files.map((file) => file));
+      addFiles(files, kind === "file");
     } else {
       const file = files[0];
       void onSendMedia([{ kind, file }], "").then((ok) => {

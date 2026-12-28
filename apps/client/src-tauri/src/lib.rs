@@ -1882,12 +1882,13 @@ async fn send_post_comment_media(
     data_b64: String,
     duration_ms: Option<i64>,
     caption: Option<String>,
+    album_id: Option<String>,
 ) -> Result<MessageView, String> {
     let engine = state.engine.clone();
     let media_kind: MediaKind = kind.parse().map_err(err)?;
     let bytes = decode_payload(&data_b64)?;
     engine
-        .send_post_comment_media(
+        .send_post_comment_media_with_album(
             &chat_id,
             &post_id,
             media_kind,
@@ -1896,6 +1897,7 @@ async fn send_post_comment_media(
             bytes,
             duration_ms,
             caption.as_deref(),
+            album_id.as_deref(),
         )
         .await
         .map_err(err)
@@ -2182,12 +2184,14 @@ async fn send_media(
     data_b64: String,
     duration_ms: Option<i64>,
     caption: Option<String>,
+    album_id: Option<String>,
+    reply_to: Option<String>,
 ) -> Result<MessageView, String> {
     let engine = state.engine.clone();
     let media_kind: MediaKind = kind.parse().map_err(err)?;
     let bytes = decode_payload(&data_b64)?;
     engine
-        .send_media(
+        .send_media_with_options(
             &chat_id,
             media_kind,
             filename,
@@ -2195,6 +2199,8 @@ async fn send_media(
             bytes,
             duration_ms,
             caption.as_deref(),
+            album_id.as_deref(),
+            reply_to.as_deref(),
         )
         .await
         .map_err(err)

@@ -2,15 +2,16 @@ import { t as tr } from "../i18n.ts";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { commentsCountLabel } from "../channels";
 import { formatTime } from "../format";
+import { groupAlbums } from "../mediaAlbum";
 import { menuCapabilities, menuSurface } from "../messageMenu";
 import { centerScrollTop } from "../messageJump";
 import { clearTextSelectionDeferred } from "../selection";
-import type { ChatView, LoadedMedia, MessageView } from "../types";
+import type { ChatView, LoadedMedia, MessageView, UploadState } from "../types";
 import type { FileAction, FileTransferView } from "../fileTransferState";
 import Avatar from "./Avatar";
 import Icon from "./Icon";
 import type { LightboxItem } from "./Lightbox";
-import { FileCard } from "./MessageBubble";
+import { AlbumMosaic, FileCard } from "./MessageBubble";
 import MessageActionMenu, { type ActionMenuTarget } from "./MessageActionMenu";
 import RichText from "./RichText";
 import { useMessageMenuGesture } from "./useMessageMenuGesture";
@@ -56,13 +57,25 @@ function PostCard({
   post,
   media,
   fileTransfer,
+  album,
+  albumMedia,
+  albumUploads,
+  albumTransfers,
+  onDownloadDeferred,
+  onOpenPhoto,
   onRequestMenu,
   onFileAction,
 }: {
   chat: ChatView;
   post: MessageView;
   media?: LoadedMedia;
+  album?: MessageView[];
+  albumMedia?: Record<string, LoadedMedia>;
+  albumUploads?: Record<string, UploadState>;
+  albumTransfers?: Record<string, FileTransferView>;
   fileTransfer?: FileTransferView;
+  onDownloadDeferred?: (m: MessageView) => void;
+  onOpenPhoto: (item: LightboxItem) => void;
   onRequestMenu: RequestMenu;
   onFileAction?: (m: MessageView, action: FileAction) => void;
 }) {
@@ -81,10 +94,21 @@ function PostCard({
         <Avatar avatarId={chat.avatar_id} hash={chat.avatar_hash} name={chat.title} />
         <span className="comments-post-channel">{chat.title}</span>
       </div>
-      {post.kind === "media" && media?.status === "local" && post.media_kind === "photo" && (
+      {album && album.length > 1 ? (
+        <AlbumMosaic
+          items={album}
+          mirror
+          mediaById={albumMedia ?? (media ? { [post.id]: media } : {})}
+          uploadsById={albumUploads ?? {}}
+          transfersById={albumTransfers ?? {}}
+          onOpenPhoto={onOpenPhoto}
+          onDownloadDeferred={onDownloadDeferred ?? (() => undefined)}
+          onRequestMenu={onRequestMenu}
+        />
+      ) : post.kind === "media" && media?.status === "local" && post.media_kind === "photo" && (
         <img className="comments-post-photo" src={media.url} alt={tr("ChannelComments224")} />
       )}
-      {post.kind === "media" && post.media_kind === "file" ? (
+      {album?.length ? (album[0].body && <div className="comment-body"><RichText text={album[0].body} /></div>) : post.kind === "media" && post.media_kind === "file" ? (
         <FileCard m={post} view={fileTransfer} onAction={onFileAction} />
       ) : post.kind === "media" ? (
         <MediaLine message={post} />
@@ -107,18 +131,30 @@ function PostCard({
 
 function CommentRow({
   comment,
+  album,
+  albumMedia,
+  albumUploads,
+  albumTransfers,
   author,
   highlight,
   fileTransfer,
   onRequestMenu,
   onFileAction,
+  onOpenPhoto,
+  onDownloadDeferred,
 }: {
   comment: MessageView;
+  album?: MessageView[];
+  albumMedia?: Record<string, LoadedMedia>;
+  albumUploads?: Record<string, UploadState>;
+  albumTransfers?: Record<string, FileTransferView>;
   author: string;
   highlight?: boolean;
   fileTransfer?: FileTransferView;
   onRequestMenu: RequestMenu;
   onFileAction?: (m: MessageView, action: FileAction) => void;
+  onOpenPhoto: (item: LightboxItem) => void;
+  onDownloadDeferred?: (m: MessageView) => void;
 }) {
   const gesture = useMessageMenuGesture(comment, onRequestMenu);
   return (
@@ -140,16 +176,22 @@ function CommentRow({
           {formatTime(comment.created_at)}
         </span>
       </div>
-      {comment.body ? (
-        <div className="comment-body">
-          <RichText text={comment.body} />
-        </div>
-      ) : null}
-      {comment.kind === "media" && comment.media_kind === "file" ? (
+      {album && album.length > 1 ? (
+        <AlbumMosaic
+          items={album}
+          mediaById={albumMedia ?? {}}
+          uploadsById={albumUploads ?? {}}
+          transfersById={albumTransfers ?? {}}
+          onOpenPhoto={onOpenPhoto}
+          onDownloadDeferred={onDownloadDeferred ?? (() => undefined)}
+          onRequestMenu={onRequestMenu}
+        />
+      ) : comment.kind === "media" && comment.media_kind === "file" ? (
         <FileCard m={comment} view={fileTransfer} onAction={onFileAction} />
       ) : (
         <MediaLine message={comment} />
       )}
+      {comment.body && <div className="comment-body"><RichText text={comment.body} /></div>}
       {comment.status === "sending" && <span className="comment-pending">{tr("ChannelComments227")}</span>}
       {comment.status === "failed" && <span className="comment-pending failed">{tr("ChannelComments228")}</span>}
     </div>
@@ -160,6 +202,11 @@ export default function ChannelComments({
   chat,
   post,
   media,
+  album,
+  albumMedia,
+  albumUploads,
+  onForward,
+  onExport,
   comments,
   highlightId,
   meId,
@@ -173,6 +220,7 @@ export default function ChannelComments({
   onSendText,
   onSendMedia,
   onOpenPhoto,
+  onDownloadDeferred,
   onFileAction,
   onReact,
   onDelete,
@@ -180,6 +228,11 @@ export default function ChannelComments({
   chat: ChatView;
   post: MessageView;
   media?: LoadedMedia;
+  album?: MessageView[];
+  albumMedia?: Record<string, LoadedMedia>;
+  albumUploads?: Record<string, UploadState>;
+  onForward: (message: MessageView) => void;
+  onExport: (message: MessageView) => void;
   comments: MessageView[];
   highlightId?: string | null;
   meId: string;
@@ -193,6 +246,7 @@ export default function ChannelComments({
   onSendText: (body: string) => Promise<boolean>;
   onSendMedia: (files: File[], caption: string) => Promise<boolean>;
   onOpenPhoto: (item: LightboxItem) => void;
+  onDownloadDeferred?: (m: MessageView) => void;
   onFileAction?: (m: MessageView, action: FileAction) => void;
   onReact: (m: MessageView, emoji: string) => void;
   onDelete: (m: MessageView, forEveryone: boolean) => void;
@@ -236,26 +290,27 @@ export default function ChannelComments({
           isMine: m.is_mine,
           isGroup: chat.kind === "group",
           isAdmin: chat.role === "admin",
-          isChannelPost: m.id === post.id,
-          isComment: m.id !== post.id,
+          isChannelPost: !m.thread_root_id,
+          isComment: Boolean(m.thread_root_id),
           isOfficial: Boolean(chat.is_official),
           canPin: false,
           pinned: false,
           hasBody:
             (m.kind === "text" && Boolean(m.body?.trim())) ||
             (m.kind === "media" && Boolean(m.body?.trim())),
-          hasLocalMedia: false,
+          hasLocalMedia: m.kind === "media" && m.media_state === "local",
           mediaProtected: Boolean(m.media_protected),
           hasSelection: Boolean(selectionText),
           allowReply: false,
           allowEdit: false,
         }),
         meId,
+        media: albumMedia?.[m.id],
         author: m.is_mine ? tr("App26") : names.get(m.sender_id) ?? tr("CallOverlay173"),
         selectionText,
       });
     },
-    [chat.is_official, chat.kind, chat.role, meId, names, post.id],
+    [chat.is_official, chat.kind, chat.role, meId, names, albumMedia],
   );
 
   useEffect(() => {
@@ -377,6 +432,12 @@ export default function ChannelComments({
           chat={chat}
           post={post}
           media={media}
+          album={album}
+          albumMedia={albumMedia}
+          albumUploads={albumUploads}
+          albumTransfers={fileTransfers}
+          onDownloadDeferred={onDownloadDeferred}
+          onOpenPhoto={onOpenPhoto}
           fileTransfer={fileTransfers?.[post.id]}
           onRequestMenu={requestMenu}
           onFileAction={onFileAction}
@@ -399,23 +460,29 @@ export default function ChannelComments({
             {disabled ? tr("ChannelComments237") : tr("ChannelComments238")}
           </div>
         ) : (
-          comments.map((comment) => (
+          groupAlbums(comments).map(({message: comment, album: commentAlbum}) => (
             <CommentRow
               key={comment.id}
               comment={comment}
+              album={commentAlbum}
+              albumMedia={albumMedia}
+              albumUploads={albumUploads}
+              albumTransfers={fileTransfers}
               author={
                 comment.sender_id === meId
                   ? tr("App26")
                   : names.get(comment.sender_id) ?? tr("CallOverlay173")
               }
               fileTransfer={fileTransfers?.[comment.id]}
-              highlight={highlightId === comment.id}
+              highlight={highlightId === comment.id || commentAlbum?.some(m => m.id === highlightId)}
               onRequestMenu={requestMenu}
               onFileAction={onFileAction}
+              onOpenPhoto={onOpenPhoto}
+              onDownloadDeferred={onDownloadDeferred}
             />
           ))
         )}
-        {post.kind === "media" && media?.status === "local" && (
+        {(!album || album.length < 2) && post.kind === "media" && media?.status === "local" && (
           <button
             type="button"
             className="comments-post-open"
@@ -494,6 +561,8 @@ export default function ChannelComments({
           target={actionTarget}
           onClose={closeActionMenu}
           onReact={onReact}
+          onForward={onForward}
+          onExport={onExport}
           onDelete={onDelete}
         />
       )}

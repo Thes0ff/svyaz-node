@@ -398,6 +398,7 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
         bytes(args, "dataB64"),
         optNum(args, "durationMs"),
         optStr(args, "caption"),
+        optStr(args, "albumId"),
       ) satisfies Promise<MessageView>;
     case "mark_channel_views":
       return engine.markChannelViews(str(args, "chatId"), list(args, "messageIds"));
@@ -476,6 +477,10 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
         bytes(args, "dataB64"),
         optNum(args, "durationMs"),
         optStr(args, "caption"),
+        null,
+        null,
+        optStr(args, "albumId"),
+        optStr(args, "replyTo"),
       ) satisfies Promise<MessageView>;
     case "cancel_upload":
       return engine.cancelUpload(str(args, "messageId"));

@@ -74,6 +74,7 @@ import type {
 } from "../types";
 import type { E2eEnvelope } from "./envelope";
 import { resolveMediaMime } from "../media";
+import { validAlbumId, visualKind } from "../mediaAlbum";
 import type {
   ChannelViewCount,
   ChatDto,
@@ -135,6 +136,7 @@ export const AUTO_DOWNLOAD_STEPS = [0, 2 * 1024 * 1024, 5 * 1024 * 1024, 10 * 10
 type MediaProgress = (stage: "downloading" | "decrypting", received: number, total: number) => void;
 
 interface MessagePayload {
+  album_id?: string;
   body?: string;
   media_key_b64?: string;
   media_nonce_b64?: string;
@@ -1593,6 +1595,9 @@ export class WebEngine {
       is_mine: me?.id === dto.sender_id,
       kind: (["text", "media", "system", "call"].includes(dto.kind) ? dto.kind : "system") as MessageView["kind"],
       media_kind: media?.kind ?? null,
+      album_id: visualKind(media?.kind ?? null) ? validAlbumId(payload?.album_id) : null,
+      media_width: media?.width || payload?.preview_width || null,
+      media_height: media?.height || payload?.preview_height || null,
       body: options.body,
       media_id: media?.media_id ?? null,
       created_at: dto.created_at,
@@ -2253,11 +2258,12 @@ export class WebEngine {
     bytes: Uint8Array,
     durationMs: number | null,
     caption: string | null,
+    albumId: string | null = null,
   ): Promise<MessageView> {
     if (this.store.chat(chatId)?.is_official) {
       throw new Error(tr("engine1922"));
     }
-    return this.sendMedia(chatId, kind, filename, mime, bytes, durationMs, caption, null, postId);
+    return this.sendMedia(chatId, kind, filename, mime, bytes, durationMs, caption, null, postId, albumId);
   }
 
   /** Toggle news-channel flags. Only the owner/admin of a non-official channel may. */
@@ -2430,8 +2436,11 @@ export class WebEngine {
     caption: string | null,
     forwardedFrom: string | null = null,
     threadRootId: string | null = null,
+    albumId: string | null = null,
+    replyTo: string | null = null,
   ): Promise<MessageView> {
     const me = this.requireMe();
+    const album = visualKind(kind) && !forwardedFrom ? validAlbumId(albumId) : null;
     if (bytes.length === 0) throw new Error(tr("engine1923"));
     // Photos are stripped of EXIF/GPS and re-encoded locally before the bytes
     // are encrypted with the recipient keys. Non-images fall back untouched.
@@ -2464,6 +2473,8 @@ export class WebEngine {
         mediaHeight,
         preview,
         threadRootId,
+        album,
+        replyTo,
       );
     }
     const messageId = newId();
@@ -2474,6 +2485,7 @@ export class WebEngine {
     const recipients = await this.recipientsFor(chatId);
     const payload = {
       body: caption ?? "",
+      album_id: album ?? undefined,
       media_key_b64: encrypted.key_b64,
       media_nonce_b64: encrypted.nonce_b64,
       media_mime: mime,
@@ -2521,7 +2533,7 @@ export class WebEngine {
           duration_ms: durationMs,
         },
         e2e: envelope,
-        reply_to_message_id: null,
+        reply_to_message_id: replyTo,
         thread_root_id: threadRootId,
         edited_at: null,
         deleted: false,
@@ -2550,6 +2562,7 @@ export class WebEngine {
     form.set("duration_ms", String(durationMs ?? 0));
     form.set("e2e", JSON.stringify(envelope));
     if (threadRootId) form.set("thread_root_id", threadRootId);
+    if (replyTo) form.set("reply_to_message_id", replyTo);
     form.set(
       "file",
       new Blob([bytesPart(encrypted.ciphertext)], { type: "application/octet-stream" }),
@@ -2623,6 +2636,8 @@ export class WebEngine {
     mediaHeight: number | null,
     preview: PreparedPreview | null,
     threadRootId: string | null = null,
+    album: string | null = null,
+    replyTo: string | null = null,
   ): Promise<MessageView> {
     const me = this.requireMe();
     const messageId = newId();
@@ -2637,6 +2652,7 @@ export class WebEngine {
     const recipients = await this.recipientsFor(chatId);
     const payload = {
       body: caption ?? "",
+      album_id: album ?? undefined,
       media_key_b64: encrypted.key_b64,
       media_nonce_b64: encrypted.nonce_b64,
       media_mime: mime,
@@ -2684,7 +2700,7 @@ export class WebEngine {
           duration_ms: durationMs,
         },
         e2e: envelope,
-        reply_to_message_id: null,
+        reply_to_message_id: replyTo,
         thread_root_id: threadRootId,
         edited_at: null,
         deleted: false,
@@ -2715,6 +2731,7 @@ export class WebEngine {
       width: mediaWidth,
       height: mediaHeight,
       caption,
+      reply_to_message_id: replyTo,
       forwarded_from: forwardedFrom,
       preview_media_id: preview?.mediaId ?? null,
       thread_root_id: threadRootId,
@@ -2870,7 +2887,7 @@ export class WebEngine {
         sha256: record.container_sha256,
         blake3: record.container_blake3,
         e2e: JSON.stringify(record.envelope),
-        reply_to_message_id: null,
+        reply_to_message_id: record.reply_to_message_id ?? null,
         thread_root_id: record.thread_root_id ?? null,
         preview_media_id: record.preview_media_id ?? undefined,
       }, signal);

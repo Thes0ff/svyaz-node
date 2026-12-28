@@ -60,11 +60,31 @@ pub enum CryptoError {
 
 pub type CryptoResult<T> = Result<T, CryptoError>;
 
+pub fn valid_album_id(id: &str) -> bool {
+    id.chars().take(65).count() <= 64 && !id.trim().is_empty()
+}
+
+fn read_album_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    // Unknown metadata types must not make an otherwise readable message fail.
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(id) if valid_album_id(&id) => Some(id),
+        _ => None,
+    })
+}
+
 /// Plaintext that travels inside the encrypted message envelope.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MessagePayload {
     #[serde(default)]
     pub body: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_album_id"
+    )]
+    pub album_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_key_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

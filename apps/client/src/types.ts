@@ -368,6 +368,9 @@ export type MediaState =
   | "none";
 
 export interface MessageView {
+  album_id?: string | null;
+  media_width?: number | null;
+  media_height?: number | null;
   id: string;
   chat_id: string;
   sender_id: string;

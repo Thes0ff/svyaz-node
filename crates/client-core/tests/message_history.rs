@@ -59,6 +59,9 @@ fn fixture(chat_id: &str, sender_id: &str, seq: i64, body: &str, created_at: i64
         views_count: 0,
         file_downloaded: false,
         file_saved_name: None,
+        album_id: None,
+        media_width: None,
+        media_height: None,
     }
 }
 
