@@ -62,9 +62,45 @@
       "revision": 1,
       "server_version": "1.0.0",
       "title": "Связь 1.0.0 — крупные вложения, раздельные согласия и MIT"
+    },
+    {
+      "body": "RU: В чатах добавлены зоны перетаскивания для медиа, оригинальных файлов и ZIP-архивов. Установщик Windows теперь останавливает оставшийся процесс локального сервера перед заменой файлов.\n\nEN: Chats now support drag-and-drop zones for media, original files and ZIP bundles. The Windows installer stops a remaining local server process before replacing files.",
+      "id": "release-v1.0.1",
+      "kind": "release",
+      "published_at": 1798416998430,
+      "revision": 1,
+      "server_version": "1.0.1",
+      "title": "Связь / Svyaz 1.0.1 — Вложения и обновления / Attachments and updates"
+    },
+    {
+      "body": "RU: Добавлена настройка HTTPS для публичного IPv4 через Certbot 5.4 и новее, а также TURN по TCP/TLS для клиентов без UDP. Перед переходом с 1.0.1 рекомендуется резервная копия данных и конфигурации. Для обновления узла используйте sudo svyaz-update.\n\nEN: Added HTTPS setup for public IPv4 addresses with Certbot 5.4 or later and TURN over TCP/TLS for clients without UDP. Back up node data and configuration before upgrading from 1.0.1. Run sudo svyaz-update to upgrade the node.",
+      "id": "release-v1.1.0",
+      "kind": "release",
+      "published_at": 1798417054512,
+      "revision": 1,
+      "server_version": "1.1.0",
+      "title": "Связь / Svyaz 1.1.0 — HTTPS и TURN / HTTPS and TURN"
+    },
+    {
+      "body": "RU: На Desktop, Android и в Web/PWA можно выбрать русский, английский или автоматический язык интерфейса. При переключении сохраняются черновики и состояние сессии. Локализованы уведомления, форматы дат и чисел, серверный API и CLI.\n\nEN: Desktop, Android and Web/PWA now offer Russian, English and automatic language selection. Switching languages preserves drafts and session state. Notifications, date and number formats, the server API and CLI are localized.",
+      "id": "release-v1.2.0",
+      "kind": "release",
+      "published_at": 1798417056610,
+      "revision": 1,
+      "server_version": "1.2.0",
+      "title": "Связь / Svyaz 1.2.0 — Два языка / Two languages"
+    },
+    {
+      "body": "RU: На Android исправлен вылет при открытии скачанных файлов и отправке через «Поделиться». Улучшено определение типа файла по расширению, включая .txt, и исправлена обработка резервного каталога загрузок.\n\nEN: Fixed an Android crash when opening or sharing downloaded files. Improved file type detection by extension, including .txt, and corrected handling of the fallback downloads directory.",
+      "id": "release-v1.2.1",
+      "kind": "release",
+      "published_at": 1798417058588,
+      "revision": 1,
+      "server_version": "1.2.1",
+      "title": "Связь / Svyaz 1.2.1 — Файлы Android / Android downloads"
     }
   ],
   "schema": 1,
-  "signature": "/Zyv41K5/+docQ6cuL+grunn/IEjZBEtfuZCTguRU33V8hfYT06/IqkZ2R/E6yPp4OdS7sCElBmBR0f2aj8XAA==",
+  "signature": "dVmu6Du6NQxkC9cmKvmaETrkL8J+0bPB7QO3l3bU0DOFnRmq3MvaMAiycnE0PSb8YV7RtdLlvVJdQsE9pC88CA==",
   "supporters": []
 }
