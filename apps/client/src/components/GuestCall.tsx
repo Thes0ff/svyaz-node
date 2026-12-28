@@ -1,8 +1,11 @@
 import { t as tr } from "../i18n.ts";
+import { playCallSignal, unlockCallSounds } from "../audio.ts";
+import { RemoteAudio, VolumeMenu } from './PeerAudio';
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createSdpQueue, normalizeIceServers, parseOfferSlots, slotTransceiverIndex } from "../groupCall";
 import type { IceServerConfig } from "../types";
 import { parseNodeAddress } from "../nodeSetup.ts";
+import { createCallEndDeduper, createCallSessionId } from "../callEnd.ts";
 import { captureMedia, isAccessError } from "../permissions.ts";
 
 type Participant = {
@@ -31,6 +34,7 @@ export default function GuestCall({ base, token }: { base: string; token: string
   const [room, setRoom] = useState<RoomInfo | null>(null);
   const [name, setName] = useState("");
   const [participants, setParticipants] = useState<Participant[]>([]);
+  const [panel, setPanel] = useState<HTMLDivElement | null>(null);
   const [remoteStreams, setRemoteStreams] = useState<Record<number, MediaStream>>({});
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [micOn, setMicOn] = useState(true);
@@ -49,6 +53,10 @@ export default function GuestCall({ base, token }: { base: string; token: string
   const cameraIndex = useRef(1);
   const meter = useRef<HTMLMeterElement>(null);
   const activeRoom = useRef("");
+  const generation = useRef(0);
+  const endedSessions = useRef(createCallEndDeduper());
+  const wsTimeout = useRef<number | null>(null);
+  const iceTimeout = useRef<number | null>(null);
 
   const endpoint = (path: string) => {
     const address = parseNodeAddress(base);
@@ -112,7 +120,15 @@ export default function GuestCall({ base, token }: { base: string; token: string
     return () => { clearInterval(timer); void context.close(); };
   }, [localStream, joined]);
 
-  const cleanup = useCallback((notify: boolean) => {
+  const cleanup = useCallback((notify: boolean, signal?: "ended" | "dropped") => {
+    const roomId = activeRoom.current;
+    const sessionId = roomId ? createCallSessionId(roomId, generation.current) : null;
+    if (signal && sessionId && endedSessions.current.claim(sessionId)) playCallSignal(signal);
+    generation.current += 1;
+    if (wsTimeout.current !== null) window.clearTimeout(wsTimeout.current);
+    if (iceTimeout.current !== null) window.clearTimeout(iceTimeout.current);
+    wsTimeout.current = null;
+    iceTimeout.current = null;
     const ws = wsRef.current;
     if (notify && ws?.readyState === WebSocket.OPEN && activeRoom.current) {
       ws.send(JSON.stringify({ type: "group_call_leave", data: { chat_id: activeRoom.current } }));
@@ -153,19 +169,27 @@ export default function GuestCall({ base, token }: { base: string; token: string
   const join = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!room || busy || joined || wsRef.current) return;
+    const attempt = ++generation.current;
+    unlockCallSounds();
     setBusy(true); setError("");
     try {
       const media = localRef.current ?? await captureMedia({ audio: true, video: false });
+      if (attempt !== generation.current) {
+        media.getTracks().forEach(track => track.stop());
+        return;
+      }
       localRef.current = media;
       setLocalStream(media);
       const result = await request<{ token: string; guest_id: string; room_id: string; exp: number }>(
         `/api/guest/calls/${encodeURIComponent(token)}/join`,
         { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ display_name: name.trim() }) },
       );
+      if (attempt !== generation.current) return;
       const ice = await request<{ ice_servers: IceServerConfig[] }>(
         `/api/guest/rooms/${encodeURIComponent(result.room_id)}/ice`,
         { headers: { Authorization: `Bearer ${result.token}` } },
       );
+      if (attempt !== generation.current) return;
       const socketUrl = new URL(endpoint(`/ws/guest/${encodeURIComponent(result.room_id)}`));
       socketUrl.protocol = socketUrl.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(socketUrl);
@@ -188,17 +212,42 @@ export default function GuestCall({ base, token }: { base: string; token: string
         }
       };
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === "failed") setError(tr("GuestCall547"));
+        if (generation.current !== attempt) return;
+        if (pc.connectionState === "connected") {
+          if (iceTimeout.current !== null) window.clearTimeout(iceTimeout.current);
+          iceTimeout.current = null;
+        } else if (pc.connectionState === 'disconnected' && iceTimeout.current === null) {
+          iceTimeout.current = window.setTimeout(() => {
+            if (generation.current === attempt && pc.connectionState !== 'connected') cleanup(true, 'dropped');
+          }, 15_000);
+        } else if (pc.connectionState === "failed" || pc.connectionState === 'closed') {
+          setError(tr("GuestCall547"));
+          cleanup(true, "dropped");
+        }
       };
+      wsTimeout.current = window.setTimeout(() => {
+        if (generation.current !== attempt || ws.readyState === WebSocket.OPEN) return;
+        setError(tr("GuestCall552"));
+        cleanup(false, "dropped");
+      }, 10_000);
       ws.onopen = () => {
+        if (generation.current !== attempt) return;
+        if (wsTimeout.current !== null) window.clearTimeout(wsTimeout.current);
+        wsTimeout.current = null;
         ws.send(JSON.stringify({ token: result.token }));
         ws.send(JSON.stringify({ type: "group_call_join", data: { chat_id: result.room_id } }));
         ws.send(JSON.stringify({ type: "group_call_state", data: {
           chat_id: result.room_id, muted: !(media.getAudioTracks()[0]?.enabled ?? true),
           camera_on: media.getVideoTracks().length > 0, screen_sharing: false, audio_level: null,
         } }));
+        iceTimeout.current = window.setTimeout(() => {
+          if (generation.current !== attempt || pc.connectionState === "connected") return;
+          setError(tr("GuestCall547"));
+          cleanup(true, "dropped");
+        }, 20_000);
       };
       ws.onmessage = (message) => {
+        if (generation.current !== attempt) return;
         let event: { type?: string; data?: Record<string, unknown> };
         try { event = JSON.parse(String(message.data)); } catch { return; }
         const data = event.data ?? {};
@@ -225,24 +274,26 @@ export default function GuestCall({ base, token }: { base: string; token: string
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             ws.send(JSON.stringify({ type: "group_call_sdp", data: { chat_id: result.room_id, sdp: answer.sdp ?? "", kind: "answer" } }));
+            if (generation.current !== attempt) return;
             setJoined(true);
             setBusy(false);
-          }).catch(() => { if (wsRef.current === ws) { cleanup(true); setError(tr("GuestCall548")); } });
+          }).catch(() => { if (wsRef.current === ws) { cleanup(true, 'dropped'); setError(tr("GuestCall548")); } });
         } else if (event.type === "group_call_ice" && typeof data.candidate === "string") {
           const candidate = data.candidate;
           void queue.run(() => pc.addIceCandidate({ candidate, sdpMLineIndex: 0 })).catch(() => undefined);
         } else if (event.type === "group_call_ended" || event.type === "group_call_error") {
           setError(event.type === "group_call_ended" ? tr("GuestCall549") : tr("GuestCall550"));
-          cleanup(false);
+          cleanup(false, event.type === "group_call_ended" ? "ended" : "dropped");
         } else if (event.type === "error") {
           setError(tr("GuestCall551"));
-          cleanup(false);
+          cleanup(false, "dropped");
         }
       };
       ws.onerror = () => setError(tr("GuestCall552"));
-      ws.onclose = () => { if (wsRef.current === ws) { cleanup(false); setError(tr("GuestCall553")); } };
+      ws.onclose = () => { if (wsRef.current === ws) { cleanup(false, "dropped"); setError(tr("GuestCall553")); } };
     } catch (reason) {
-      cleanup(false);
+      if (attempt !== generation.current) return;
+      cleanup(false, "dropped");
       if (!isAccessError(reason)) setError(tr("GuestCall554"));
     }
   };
@@ -300,14 +351,15 @@ export default function GuestCall({ base, token }: { base: string; token: string
         </form> : <div style={{ display: "flex", justifyContent: "center", gap: 12 }}>
           <button type="button" style={buttonStyle} onClick={toggleMic}>{micOn ? tr("CallOverlay200") : tr("CallOverlay201")}</button>
           <button type="button" style={buttonStyle} onClick={() => void toggleCamera()}>{cameraOn ? tr("CallOverlay202") : tr("CallOverlay203")}</button>
-          <button type="button" style={{ ...buttonStyle, background: "#a52828" }} onClick={() => cleanup(true)}>{tr("CallOverlay210")}</button>
+          <button type="button" style={{ ...buttonStyle, background: "#a52828" }} onClick={() => cleanup(true, "ended")}>{tr("CallOverlay210")}</button>
         </div>}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginTop: 16 }}>
+        {participants.length > 0 && <div style={{gridColumn: '1 / -1'}}><VolumeMenu panel={setPanel} /></div>}
         {participants.map((participant) => {
           const stream = remoteStreams[participant.peer_id];
           return <article key={participant.peer_id} style={{ position: "relative", minHeight: 140, overflow: "hidden", borderRadius: 16, background: "#070d18", display: "grid", placeItems: "center" }}>
             {participant.camera_on && stream?.getVideoTracks().length ? <video autoPlay muted playsInline ref={(element) => { if (element && element.srcObject !== stream) element.srcObject = stream; }} style={{ width: "100%", height: "100%", maxHeight: 260, objectFit: "cover" }} /> : <span>{participant.display_name}</span>}
-            {stream && <audio autoPlay playsInline ref={(element) => { if (element && element.srcObject !== stream) element.srcObject = stream; }} />}
+            <RemoteAudio panel={panel} name={participant.display_name} user={participant.user_id} stream={stream} />
             <span style={{ position: "absolute", left: 8, bottom: 8, background: "#111c", borderRadius: 99, padding: "5px 9px" }}>{participant.display_name}{participant.user_id.startsWith("guest:") ? tr("GuestCall569") : ""}</span>
           </article>;
         })}

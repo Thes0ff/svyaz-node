@@ -15,13 +15,23 @@ const require = createRequire(join(client, "package.json"));
 
 test("GuestCall renders a self-contained guest join screen", async () => {
   const source = readFileSync(join(client, "src/components/GuestCall.tsx"), "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  });
-  const loaded = new Module(join(client, "src/components/GuestCall.test.cjs"));
-  loaded.filename = join(client, "src/components/GuestCall.test.cjs");
-  loaded.paths = Module._nodeModulePaths(client);
-  loaded._compile(outputText.replace('require("../groupCall")', 'require("../groupCall.ts")'), loaded.filename);
+  function component(name) {
+    const path = join(client, `src/components/${name}.tsx`);
+    const { outputText } = ts.transpileModule(readFileSync(path, 'utf8'), {
+      compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    });
+    const loaded = new Module(path);
+    loaded.filename = path;
+    loaded.paths = Module._nodeModulePaths(client);
+    const original = loaded.require.bind(loaded);
+    loaded.require = id => {
+      if (id === './PeerAudio' || id === './Icon') return component(id.slice(2)).exports;
+      return original(id.startsWith('../') && !id.endsWith('.ts') ? `${id}.ts` : id);
+    };
+    loaded._compile(outputText, path);
+    return loaded;
+  }
+  const loaded = component('GuestCall');
   const React = require("react");
   const { renderToStaticMarkup } = require("react-dom/server");
   const render = () => renderToStaticMarkup(React.createElement(loaded.exports.default, {

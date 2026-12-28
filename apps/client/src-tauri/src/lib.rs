@@ -3856,6 +3856,23 @@ async fn native_call_add_ice(
 }
 
 #[tauri::command]
+async fn native_call_set_volume(
+    state: tauri::State<'_, AppState>,
+    session_id: u64,
+    peer: Option<u64>,
+    percent: u8,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        if NATIVE_CALL_SESSION_ID.load(std::sync::atomic::Ordering::Relaxed) == session_id {
+            engine.native_call_set_volume(peer, percent);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
 async fn native_call_set_muted(
     state: tauri::State<'_, AppState>,
     muted: bool,
@@ -5517,6 +5534,7 @@ pub fn run() {
             native_call_apply_sdp,
             native_call_add_ice,
             native_call_set_muted,
+            native_call_set_volume,
             native_call_stop,
             list_chats,
             open_chat,

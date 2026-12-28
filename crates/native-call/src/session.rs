@@ -200,6 +200,7 @@ impl VideoSender {
 }
 
 enum Command {
+    Volume(Option<u64>, u8),
     RemoteSdp { kind: SdpKind, sdp: String },
     RemoteIce(String),
     Stop,
@@ -261,6 +262,7 @@ impl NativeCallSession {
             playback,
             on_event,
             mixer: Mixer::new(),
+            volumes: HashMap::new(),
             packets: packet_rx,
             video: video_rx,
             commands: None,
@@ -324,6 +326,11 @@ impl NativeCallSession {
     /// while muted, so nothing but comfort noise ever leaves the socket.
     pub fn set_muted(&self, muted: bool) {
         self.audio.set_call_muted(muted);
+    }
+
+    /// None selects the single remote speaker in a direct call.
+    pub fn set_volume(&self, peer: Option<u64>, percent: u8) {
+        let _ = self.send(Command::Volume(peer, percent.min(200)));
     }
 
     /// Handle for the (stage 2) video pipeline.
@@ -391,6 +398,7 @@ struct Worker {
     playback: Arc<Mutex<PlaybackBuffer>>,
     on_event: EventSink,
     mixer: Mixer,
+    volumes: HashMap<Option<u64>, u8>,
     packets: Receiver<Vec<u8>>,
     video: Receiver<VideoPacket>,
     commands: Option<Receiver<Command>>,
@@ -565,6 +573,16 @@ impl Worker {
                         Err(err) => self.emit(NativeCallEvent::Error(err.to_string())),
                     }
                 }
+                Command::Volume(peer, percent) => {
+                    if percent == 100 {
+                        self.volumes.remove(&peer);
+                    } else {
+                        self.volumes.insert(peer, percent);
+                    }
+                    for (&mid, &track) in &self.mid_tracks {
+                        self.mixer.set_volume(track, self.volume_for(mid));
+                    }
+                }
                 Command::Stop => return false,
             }
         }
@@ -696,7 +714,11 @@ impl Worker {
                     }
                 };
                 let seq = data.seq_range.start().as_u16();
+                let new_track = !self.mixer.has_track(track);
                 let _ = self.mixer.push_packet(track, seq, &data.data);
+                if new_track {
+                    self.mixer.set_volume(track, self.volume_for(data.mid));
+                }
             }
             _ => {}
         }
@@ -770,6 +792,21 @@ impl Worker {
                 packet.payload,
             );
         }
+    }
+
+    fn volume_for(&self, mid: Mid) -> u8 {
+        let peer = if self.mode == CallMode::SfuParticipant {
+            self.rtc.media(mid).and_then(|media| {
+                media
+                    .stream_id()
+                    .strip_prefix("svyaz-")?
+                    .parse::<u64>()
+                    .ok()
+            })
+        } else {
+            None
+        };
+        self.volumes.get(&peer).copied().unwrap_or(100)
     }
 
     fn mix_playback(&mut self) {

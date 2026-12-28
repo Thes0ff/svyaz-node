@@ -1,4 +1,5 @@
 import { t as tr } from "../i18n.ts";
+import { playCallSignal, unlockCallSounds } from "../audio";
 // Owns one group-call SFU session for the local user.
 //
 // Unlike a 1-on-1 call the browser never offers: the SFU always sends the
@@ -51,6 +52,7 @@ import type {
   GroupCallParticipant,
   IceConfigResponse,
 } from "../types";
+import { createCallEndDeduper, createCallSessionId } from "../callEnd";
 
 async function callChannel(chatId: string): Promise<Channel> {
   if (!isTauri()) return invoke<Channel>('group_call_channel', { chatId });
@@ -85,6 +87,7 @@ export interface GroupCallController {
   error: string | null;
   /** Which media plane carries this call (stage 3Б-2б). */
   transport: CallTransport;
+  nativeSessionId: number | null;
   /** Owner node hosting the SFU of a federated group call (stage 3B). */
   ownerNodeName: string | null;
   /** Device id of this client, used to find our own SFU peer row. */
@@ -134,15 +137,7 @@ function unlockAudioPlayback(): void {
   if (audioUnlocked || typeof window === "undefined") return;
   audioUnlocked = true;
   try {
-    const legacy = window as unknown as { webkitAudioContext?: typeof AudioContext };
-    const Ctor = window.AudioContext ?? legacy.webkitAudioContext;
-    if (Ctor) {
-      const context = new Ctor();
-      void context
-        .resume()
-        .then(() => context.close())
-        .catch(() => undefined);
-    }
+    unlockCallSounds();
   } catch {
     /* no WebAudio: the silent element below still helps */
   }
@@ -188,7 +183,9 @@ function parseManualIce(raw: string | null): RTCIceServer[] {
   }
 }
 
-export function useGroupCall(meId: string | null): GroupCallController {
+export function useGroupCall(meId: string | null, notifySound = true): GroupCallController {
+  const soundEnabled = useRef(notifySound);
+  soundEnabled.current = notifySound;
   const [state, setState] = useState<GroupCallState>("idle");
   const [chatId, setChatId] = useState<string | null>(null);
   const [participants, setParticipants] = useState<GroupCallParticipant[]>([]);
@@ -201,6 +198,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
   const [minimized, setMinimized] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [transport, setTransport] = useState<CallTransport>("webrtc");
+  const [nativeSessionId, setNativeSessionId] = useState<number | null>(null);
   const [ownDeviceId, setOwnDeviceId] = useState<string | null>(null);
   const [ownerNodeName, setOwnerNodeName] = useState<string | null>(null);
   const [activeCalls, setActiveCalls] = useState<Record<string, GroupCallParticipant[]>>({});
@@ -277,8 +275,12 @@ export function useGroupCall(meId: string | null): GroupCallController {
   };
 
   const generation = useRef(0);
+  // Unlike joinedRef, this survives a native → WebRTC handoff in the same room.
+  const soundSession = useRef<string | null>(null);
+  const endedSessionsRef = useRef(createCallEndDeduper());
   const teardown = useCallback(() => {
     generation.current++;
+    soundSession.current = null;
     secure.current?.close();
     secure.current = null;
     setSecurity(tr("useGroupCall1560"));
@@ -328,8 +330,11 @@ export function useGroupCall(meId: string | null): GroupCallController {
   }, []);
 
   const finish = useCallback(
-    (notifyServer: boolean) => {
+    (notifyServer: boolean, signal: "ended" | "dropped" = "ended") => {
       const current = chatRef.current;
+      const sessionId = soundSession.current;
+      if (sessionId && !endedSessionsRef.current.claim(sessionId)) return;
+      if (sessionId && soundEnabled.current) playCallSignal(signal);
       if (notifyServer && current) {
         void invoke("group_call_leave", { chatId: current }).catch(() => undefined);
       }
@@ -366,7 +371,6 @@ export function useGroupCall(meId: string | null): GroupCallController {
     async (chat: string, sdp: string) => {
       const pc = pcRef.current;
       if (!pc || chatRef.current !== chat) return;
-      clearOfferTimer();
       await sdpQueueRef.current.run(async () => {
         if (pcRef.current !== pc) return;
         const protection = secure.current;
@@ -489,12 +493,18 @@ export function useGroupCall(meId: string | null): GroupCallController {
         setStreams(streamsRef.current);
       };
       pc.onconnectionstatechange = () => {
+        if (pcRef.current !== pc) return;
         if (pc.connectionState === "connected") {
           clearOfferTimer();
           setState("active");
-        } else if (pc.connectionState === "failed") {
+        } else if (pc.connectionState === 'disconnected') {
+          clearOfferTimer();
+          offerTimerRef.current = window.setTimeout(() => {
+            if (pcRef.current === pc && pc.connectionState === 'disconnected') finish(true, 'dropped');
+          }, 15_000);
+        } else if (pc.connectionState === "failed" || pc.connectionState === 'closed') {
           setError(tr("useGroupCall1561"));
-          finish(true);
+          finish(true, "dropped");
         }
       };
 
@@ -502,12 +512,13 @@ export function useGroupCall(meId: string | null): GroupCallController {
       await invoke("group_call_join", { chatId: target, challenge: secure.current?.challenge });
       if (attempt !== generation.current) return;
       joinedRef.current = true;
+      soundSession.current = createCallSessionId(target, attempt);
       void invoke("set_call_active", { active: true }).catch(() => undefined);
       clearOfferTimer();
       offerTimerRef.current = window.setTimeout(() => {
-        if (stateRef.current !== "active") {
+        if (pcRef.current === pc && pc.connectionState !== 'connected') {
           setError(tr("useGroupCall1562"));
-          finish(true);
+          finish(true, "dropped");
         }
       }, 15_000);
     },
@@ -537,11 +548,10 @@ export function useGroupCall(meId: string | null): GroupCallController {
           nativeConnectedRef.current = true;
           clearNativeIceTimer();
           if (stateRef.current !== "active") setState("active");
-        } else if (
-          event.state === "failed" ||
-          ((event.state === "disconnected" || event.state === "closed") &&
-            !nativeConnectedRef.current)
-        ) {
+        } else if (event.state === 'disconnected' && nativeConnectedRef.current) {
+          clearNativeIceTimer();
+          nativeIceTimerRef.current = window.setTimeout(() => fallbackRef.current(tr('useCall1552')), 7000);
+        } else if (event.state === 'failed' || event.state === 'closed' || event.state === 'disconnected') {
           fallbackRef.current(tr("useCall1552"));
         }
         break;
@@ -580,7 +590,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       try {
         await joinWebRtc(target, groupIceRef.current, true);
       } catch {
-        if (attempt === generation.current) finish(true);
+        if (attempt === generation.current) finish(true, 'dropped');
       }
     },
     [finish, joinWebRtc],
@@ -631,6 +641,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
         return;
       }
       nativeRef.current = handle;
+      setNativeSessionId(handle.sessionId);
       nativeIceTimerRef.current = window.setTimeout(() => {
         if (!nativeConnectedRef.current) {
           void fallbackFromNative(tr("useCall1555"));
@@ -640,6 +651,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       await invoke("group_call_join", { chatId: target });
       if (attempt !== generation.current) return;
       joinedRef.current = true;
+      soundSession.current = createCallSessionId(target, attempt);
 
       // The SFU offer can arrive while `group_call_join` is still in flight.
       const offer = pendingNativeOfferRef.current;
@@ -660,7 +672,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
       offerTimerRef.current = window.setTimeout(() => {
         if (stateRef.current !== "active") {
           setError(tr("useGroupCall1562"));
-          finish(true);
+          finish(true, "dropped");
         }
       }, 15_000);
     },
@@ -696,7 +708,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           if (attempt !== generation.current) return;
           const fail = () => {
             if (attempt !== generation.current) return;
-            finish(true);
+            finish(true, "dropped");
             setError(paused);
           };
           const frames = new FrameSession(fail, () => secure.current?.rekey());
@@ -933,6 +945,10 @@ export function useGroupCall(meId: string | null): GroupCallController {
     const unlisten = listen<EngineEvent>("engine-event", (event) => {
       const e = event.payload;
       switch (e.type) {
+        case 'connection':
+          // The SFU membership belongs to this WebSocket session.
+          if (!e.data.online && chatRef.current) finish(false, 'dropped');
+          break;
         case "group_call_participants": {
           const target = e.data.chat_id;
           const list = e.data.participants;
@@ -987,8 +1003,10 @@ export function useGroupCall(meId: string | null): GroupCallController {
             }
             return;
           }
+          const attempt = generation.current;
           void handleOffer(e.data.chat_id, e.data.sdp).catch(() => {
-            if (secure.current) { finish(true); setError(paused); return; }
+            if (attempt !== generation.current) return;
+            if (secure.current) { finish(true, "dropped"); setError(paused); return; }
             setError(tr("useGroupCall1568"));
           });
           break;
@@ -1016,7 +1034,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           registryRef.current.clear(target);
           publishActiveCalls();
           if (chatRef.current === target) {
-            finish(false);
+            finish(false, "ended");
             setError(tr("useGroupCall1569"));
           }
           break;
@@ -1028,7 +1046,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
           if (stateRef.current === "idle") break;
           const message = e.data.message || tr("useGroupCall1570");
           setError(secure.current || message.includes('<') ? unsupported : message);
-          finish(false);
+          finish(false, "dropped");
           break;
         }
         default:
@@ -1059,6 +1077,7 @@ export function useGroupCall(meId: string | null): GroupCallController {
     minimized,
     error,
     transport,
+    nativeSessionId,
     ownDeviceId,
     ownerNodeName,
     activeCalls,

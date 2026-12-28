@@ -131,6 +131,41 @@ export function playNotificationChime(): void {
   window.setTimeout(() => gain.disconnect(), 600);
 }
 
+export type CallSignalKind = "ended" | "dropped";
+
+/** Resume on the initiating click, while WebKit still grants user activation. */
+export function unlockCallSounds(): void {
+  if (typeof window !== 'undefined') void ensureAudioContext()?.resume().catch(() => undefined);
+}
+
+/** Short, distinct call lifecycle cues, generated locally without media assets. */
+export function playCallSignal(kind: CallSignalKind): void {
+  try { scheduleCallSignal(kind); } catch { /* Playback must never block teardown. */ }
+}
+
+function scheduleCallSignal(kind: CallSignalKind): void {
+  const ctx = ensureAudioContext();
+  if (!ctx) return;
+  void ctx.resume().catch(() => undefined);
+  const now = ctx.currentTime;
+  const notes = kind === "ended" ? [990, 660] : [880, 440];
+  for (const [index, frequency] of notes.entries()) {
+    const start = now + index * 0.14;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, start);
+    gain.gain.exponentialRampToValueAtTime(0.075, start + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.12);
+    gain.connect(ctx.destination);
+    const oscillator = ctx.createOscillator();
+    oscillator.onended = () => gain.disconnect();
+    oscillator.type = "sine";
+    oscillator.frequency.setValueAtTime(frequency, start);
+    oscillator.connect(gain);
+    oscillator.start(start);
+    oscillator.stop(start + 0.12);
+  }
+}
+
 // --- incoming-call ringtone -------------------------------------------------
 
 interface Ringtone {

@@ -30,6 +30,17 @@ export function bridgePath(pathname: string): string {
 
 export const pageBridge = typeof location === "undefined" ? "" : bridgePath(location.pathname);
 export const PINNED_NODE_KEY = "svyaz-node-pinned" + pageBridge;
+/** Local history is separate from the single TOFU pin and never stores setup tokens. */
+export const NODE_HISTORY_KEY = `${PINNED_NODE_KEY}-history`;
+export const NODE_HISTORY_MIGRATED_KEY = `${NODE_HISTORY_KEY}-pin-migrated`;
+export const NODE_HISTORY_LIMIT = 12;
+
+export interface NodeHistoryEntry {
+  url: string;
+  nodeName: string;
+  fingerprint: string;
+  lastUsedAt: number;
+}
 
 export function socketUrl(base: string): string {
   const address = parseNodeAddress(base);
@@ -690,6 +701,100 @@ export function parseNodeAddress(raw: string): string | null {
   const path = url.pathname.replace(/\/+$/, "");
   if (path.startsWith("/bridge/") && bridgePath(path) !== path) return null;
   return `${url.origin}${path === "/" ? "" : path}`;
+}
+
+function historyOrigin(raw: string): string | null {
+  // Only accept resolved HTTP(S) addresses, never bare invite codes or setup links.
+  if (!/^https?:\/\//i.test(raw)) return null;
+  const parsed = parseNodeAddress(raw.split(/[?#]/, 1)[0]);
+  return parsed ? new URL(parsed).origin : null;
+}
+
+function validHistoryEntry(raw: unknown): NodeHistoryEntry | null {
+  if (!isRecord(raw) || typeof raw.url !== "string") return null;
+  const url = historyOrigin(raw.url);
+  if (!url || typeof raw.nodeName !== "string" ||
+      typeof raw.fingerprint !== "string" || typeof raw.lastUsedAt !== "number" ||
+      !Number.isFinite(raw.lastUsedAt)) return null;
+  if (isLoopbackNodeUrl(url)) return null;
+  return {
+    url,
+    nodeName: raw.nodeName.slice(0, 256),
+    fingerprint: raw.fingerprint.slice(0, 64),
+    lastUsedAt: raw.lastUsedAt,
+  };
+}
+
+export function isLoopbackNodeUrl(raw: string): boolean {
+  const parsed = parseNodeAddress(raw);
+  if (!parsed) return false;
+  const host = new URL(parsed).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "::1" || /^127\./.test(host);
+}
+
+export function loadNodeHistory(storage: PinStorage | null): NodeHistoryEntry[] {
+  if (!storage) return [];
+  try {
+    const raw: unknown = JSON.parse(storage.getItem(NODE_HISTORY_KEY) ?? "[]");
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const entries: NodeHistoryEntry[] = [];
+    for (const candidate of raw) {
+      const entry = validHistoryEntry(candidate);
+      if (!entry || seen.has(entry.url)) continue;
+      seen.add(entry.url);
+      entries.push(entry);
+      if (entries.length >= NODE_HISTORY_LIMIT) break;
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+function writeNodeHistory(storage: PinStorage | null, entries: NodeHistoryEntry[]): NodeHistoryEntry[] {
+  const bounded = entries.slice(0, NODE_HISTORY_LIMIT);
+  try {
+    storage?.setItem(NODE_HISTORY_KEY, JSON.stringify(bounded));
+  } catch { /* private mode / quota: node selection must still work */ }
+  return bounded;
+}
+
+export function addNodeHistoryEntry(
+  storage: PinStorage | null,
+  candidate: Pick<NodeHistoryEntry, 'url' | 'nodeName' | 'fingerprint'>,
+  now = Date.now(),
+): NodeHistoryEntry[] {
+  const entry = validHistoryEntry({ ...candidate, lastUsedAt: now });
+  if (!entry) return loadNodeHistory(storage);
+  return writeNodeHistory(storage, [entry, ...loadNodeHistory(storage).filter(item => item.url !== entry.url)]);
+}
+
+export function removeNodeHistoryEntry(storage: PinStorage | null, url: string): NodeHistoryEntry[] {
+  const normalized = historyOrigin(url);
+  if (!normalized) return loadNodeHistory(storage);
+  return writeNodeHistory(storage, loadNodeHistory(storage).filter(item => item.url !== normalized));
+}
+
+export function clearNodeHistory(storage: PinStorage | null): void {
+  try { storage?.removeItem(NODE_HISTORY_KEY); } catch { /* private mode: no-op */ }
+}
+
+/** Import the single legacy TOFU pin once; loopback belongs to «Мой сервер». */
+export function migratePinnedNodeToHistory(
+  storage: PinStorage | null,
+  pinned: PinnedNode | null,
+  now = Date.now(),
+): NodeHistoryEntry[] {
+  if (!storage) return [];
+  try {
+    if (storage.getItem(NODE_HISTORY_MIGRATED_KEY) === "1") return loadNodeHistory(storage);
+  } catch { return loadNodeHistory(storage); }
+  const entries = pinned
+    ? addNodeHistoryEntry(storage, pinned, now)
+    : loadNodeHistory(storage);
+  try { storage.setItem(NODE_HISTORY_MIGRATED_KEY, "1"); } catch { /* retry next launch */ }
+  return entries;
 }
 
 /**

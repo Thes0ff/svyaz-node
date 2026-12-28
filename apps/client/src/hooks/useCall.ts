@@ -12,7 +12,7 @@ import { t as tr } from "../i18n.ts";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, isTauri, listen } from "../bridge";
-import { startRingtone, stopRingtone } from "../audio";
+import { playCallSignal, startRingtone, stopRingtone, unlockCallSounds } from "../audio";
 import {
   nativeCallEnabled,
   selectCallTransport,
@@ -39,6 +39,7 @@ import {
 } from "../services/webrtcCall";
 import type { CallDto, CallKind, CallSignal, EngineEvent, IceConfigResponse, UserDto } from "../types";
 import { mergeIceServers, normalizeIceServers } from "../groupCall";
+import { createCallEndDeduper } from "../callEnd";
 
 export type CallRole = "none" | "incoming" | "active";
 
@@ -50,6 +51,7 @@ export interface CallController {
   error: string | null;
   /** Media plane of the active call (stage 3Б-2б). */
   transport: CallTransport;
+  nativeSessionId: number | null;
   start: (chatId: string, kind: CallKind, inviteeIds: string[]) => Promise<void>;
   accept: () => Promise<void>;
   decline: () => Promise<void>;
@@ -105,6 +107,7 @@ export function useCall(
   const [videoDeviceId, setVideoDeviceIdState] = useState<string | null>(null);
   const [speakerDeviceId, setSpeakerDeviceIdState] = useState<string | null>(null);
   const [transport, setTransport] = useState<CallTransport>("webrtc");
+  const [nativeSessionId, setNativeSessionId] = useState<number | null>(null);
   const [nativeMicOn, setNativeMicOn] = useState(true);
   const [nativeEpoch, setNativeEpoch] = useState(0);
 
@@ -132,6 +135,7 @@ export function useCall(
   const nativeFallbackRef = useRef(false);
   const nativeConnectedRef = useRef(false);
   const nativeIceTimerRef = useRef<number | null>(null);
+  const webRtcIceTimerRef = useRef<number | null>(null);
   const nativeMicOnRef = useRef(true);
   const nativeEnabledRef = useRef(false);
   const nativeReadyRef = useRef(false);
@@ -150,6 +154,8 @@ export function useCall(
   // “call”, so it must stay silent.
   const startedCallIdRef = useRef<string | null>(null);
   const pendingStartRef = useRef(false);
+  // HTTP, account WS and native actions may report the same terminal state.
+  const endedCallsRef = useRef(createCallEndDeduper());
 
   callRef.current = call;
   meRef.current = me?.id ?? null;
@@ -197,6 +203,10 @@ export function useCall(
       window.clearTimeout(nativeIceTimerRef.current);
       nativeIceTimerRef.current = null;
     }
+    if (webRtcIceTimerRef.current !== null) {
+      window.clearTimeout(webRtcIceTimerRef.current);
+      webRtcIceTimerRef.current = null;
+    }
     const native = nativeRef.current;
     nativeRef.current = null;
     if (native) void native.stop();
@@ -218,7 +228,18 @@ export function useCall(
   const handleEnded = useCallback(
     (callId: string, reason?: string) => {
       const current = callRef.current;
-      if (current && current.call_id !== callId) return;
+      if (!current || current.call_id !== callId) return;
+      if (!endedCallsRef.current.claim(callId)) return;
+      if (notifyRef.current) {
+        const intentionalEnd =
+          reason === undefined ||
+          reason === "ended" ||
+          reason === "declined" ||
+          reason === "left" ||
+          reason === "initiator_left" ||
+          reason === "ended_by_admin";
+        playCallSignal(intentionalEnd ? "ended" : "dropped");
+      }
       // Everyone except the admin gets an explicit notice when the admin ends
       // the whole room; the admin pressed the button themselves.
       if (reason === "ended_by_admin" && current) {
@@ -231,6 +252,7 @@ export function useCall(
       if (current) endedRef.current?.(current, startedCallIdRef.current === callId);
       if (startedCallIdRef.current === callId) startedCallIdRef.current = null;
       pendingStartRef.current = false;
+      callRef.current = null;
       setCall(null);
       teardown();
     },
@@ -311,7 +333,7 @@ export function useCall(
     let disposed = false;
     void invoke<CallDto | null>("get_active_call")
       .then((current) => {
-        if (!disposed && current) setCall(current);
+        if (!disposed && current && !endedCallsRef.current.has(current.call_id)) setCall(current);
       })
       .catch(() => undefined);
     return () => {
@@ -382,12 +404,12 @@ export function useCall(
             nativeConnectedRef.current = true;
             clearNativeIceTimer();
             setTransport("native");
-          } else if (event.state === "failed") {
-            nativeFallbackFnRef.current(callId, tr("useCall1552"));
-          } else if (
-            (event.state === "disconnected" || event.state === "closed") &&
-            !nativeConnectedRef.current
-          ) {
+          } else if (event.state === "disconnected" && nativeConnectedRef.current) {
+            clearNativeIceTimer();
+            nativeIceTimerRef.current = window.setTimeout(() => {
+              if (nativeCallIdRef.current === callId) nativeFallbackFnRef.current(callId, tr("useCall1552"));
+            }, 7000);
+          } else if (event.state === "failed" || event.state === "closed" || event.state === "disconnected") {
             nativeFallbackFnRef.current(callId, tr("useCall1552"));
           }
           break;
@@ -458,6 +480,7 @@ export function useCall(
           return;
         }
         nativeRef.current = handle;
+        setNativeSessionId(handle.sessionId);
         nativeIceTimerRef.current = window.setTimeout(() => {
           if (!nativeConnectedRef.current && nativeCallIdRef.current === callId) {
             nativeFallbackFnRef.current(callId, tr("useCall1555"));
@@ -484,8 +507,12 @@ export function useCall(
     const unlisten = listen<EngineEvent>("engine-event", (event) => {
       const e = event.payload;
       switch (e.type) {
+        case "connection":
+          if (!e.data.online && callRef.current) handleEnded(callRef.current.call_id, 'ws_disconnect');
+          break;
         case "call_incoming":
         case "call_updated": {
+          if (endedCallsRef.current.has(e.data.call.call_id)) return;
           const mine = e.data.call.participants.find((p) => p.user_id === meRef.current);
           if (!mine) return;
           // The first update after *this* window pressed “call” binds the
@@ -502,6 +529,7 @@ export function useCall(
             handleEnded(e.data.call.call_id);
             return;
           }
+          callRef.current = e.data.call;
           setCall(e.data.call);
           const incoming =
             e.type === "call_incoming" &&
@@ -651,6 +679,8 @@ export function useCall(
     if (wantNative) {
       const peerId = joinedOthers[0]!.user_id;
       if (rtcRef.current) {
+        if (webRtcIceTimerRef.current !== null) window.clearTimeout(webRtcIceTimerRef.current);
+        webRtcIceTimerRef.current = null;
         rtcRef.current.stop();
         rtcRef.current = null;
         pendingSignals.current = [];
@@ -704,7 +734,23 @@ export function useCall(
               signal,
             }).catch(() => undefined);
           },
-          onChange: (next) => setSnapshot(next),
+          onChange: (next) => {
+            setSnapshot(next);
+            if (!next.peers.length || next.peers.some((peer) => peer.connection === "connected")) {
+              if (webRtcIceTimerRef.current !== null) {
+                window.clearTimeout(webRtcIceTimerRef.current);
+                webRtcIceTimerRef.current = null;
+              }
+            } else if (webRtcIceTimerRef.current === null) {
+              webRtcIceTimerRef.current = window.setTimeout(() => {
+                webRtcIceTimerRef.current = null;
+                if (rtcRef.current !== rtc || callRef.current?.call_id !== c.call_id) return;
+                setError(tr("useCall1552"));
+                handleEnded(c.call_id, 'ice_timeout');
+                void invoke('leave_call', { callId: c.call_id }).catch(() => undefined);
+              }, 15_000);
+            }
+          },
           onError: (message) => setError(message),
           onMediaState: (flags) => {
             void invoke("set_call_media_state", {
@@ -770,6 +816,7 @@ export function useCall(
     async (chatId: string, kind: CallKind, inviteeIds: string[]) => {
       setError(null);
       const capture = prepareCapture(chatId, kind);
+      if (notifyRef.current) unlockCallSounds();
       try {
         if (!iceFresh()) await loadIceServers();
         nativeFallbackRef.current = false;
@@ -794,6 +841,7 @@ export function useCall(
     stopRingtone();
     cancelCallNotification(c.call_id);
     const capture = prepareCapture(c.chat_id, c.kind);
+    if (notifyRef.current) unlockCallSounds();
     try {
       if (!iceFresh()) await loadIceServers();
       nativeFallbackRef.current = false;
@@ -988,6 +1036,7 @@ export function useCall(
     minimized,
     error,
     transport,
+    nativeSessionId,
     start,
     accept,
     decline,

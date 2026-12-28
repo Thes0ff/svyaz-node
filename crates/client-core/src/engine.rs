@@ -1047,6 +1047,17 @@ impl Engine {
             .map_err(|error| EngineError::Other(error.to_string()))
     }
 
+    pub fn native_call_set_volume(&self, peer: Option<u64>, percent: u8) {
+        if let Some(session) = self
+            .native_call
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            session.set_volume(peer, percent);
+        }
+    }
+
     /// Mute or unmute the outgoing microphone of the native session.
     pub fn native_call_set_muted(&self, muted: bool) {
         if let Some(session) = self

@@ -15,6 +15,7 @@ import {
   VideoOffIcon,
 } from "./icons";
 import Icon from "./Icon";
+import { RemoteAudio, VolumeMenu } from './PeerAudio';
 
 function formatDuration(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000));
@@ -54,31 +55,6 @@ function StreamVideo({
   );
 }
 
-/** Remote audio always plays through an element that can target a speaker. */
-function StreamAudio({
-  stream,
-  sinkId,
-}: {
-  stream: MediaStream | null;
-  sinkId?: string | null;
-}) {
-  const ref = useRef<HTMLAudioElement | null>(null);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    if (el.srcObject !== stream) el.srcObject = stream;
-    if (stream) void el.play().catch(() => undefined);
-  }, [stream]);
-  useEffect(() => {
-    const el = ref.current as
-      | (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> })
-      | null;
-    if (!el?.setSinkId) return;
-    void el.setSinkId(sinkId ?? "").catch(() => undefined);
-  }, [sinkId]);
-  return <audio ref={ref} autoPlay />;
-}
-
 function peerStatus(participant: CallParticipant, peer: CallPeerView | undefined): string {
   switch (participant.state) {
     case "ringing":
@@ -100,6 +76,8 @@ function peerStatus(participant: CallParticipant, peer: CallPeerView | undefined
 }
 
 export default function CallOverlay({
+  serverUrl,
+  nativeSessionId,
   call,
   meId,
   title,
@@ -125,6 +103,8 @@ export default function CallOverlay({
   onRestartIce,
 }: {
   call: CallDto;
+  serverUrl?: string;
+  nativeSessionId?: number | null;
   meId: string;
   title: string;
   isGroup: boolean;
@@ -229,8 +209,16 @@ export default function CallOverlay({
     }
   }
 
+  const [panel, setPanel] = useState<HTMLDivElement | null>(null);
+  const audioSinks = <div className="call-audio-sink">
+    {remotes.filter(p => p.state === 'joined').map(p => <RemoteAudio key={`${serverUrl}:${p.user_id}`} panel={panel}
+      name={p.username} user={p.user_id} serverUrl={serverUrl} sinkId={speakerDeviceId}
+      native={transport === 'native'} sessionId={nativeSessionId}
+      stream={peerMap.get(p.user_id)?.stream} />)}
+  </div>;
   if (minimized) {
     return (
+      <>{audioSinks}
       <button className="call-strip" onClick={onExpand} title={tr("CallOverlay174")}>
         <span className="call-strip-pulse" />
         <span className="call-strip-title">{title}</span>
@@ -254,6 +242,7 @@ export default function CallOverlay({
           <PhoneHangupIcon size={20} />
         </span>
       </button>
+      </>
     );
   }
 
@@ -367,14 +356,6 @@ export default function CallOverlay({
     );
   }
 
-  const remoteAudios = remotes.map((participant) => (
-    <StreamAudio
-      key={`audio-${participant.user_id}`}
-      stream={peerMap.get(participant.user_id)?.stream ?? null}
-      sinkId={speakerDeviceId}
-    />
-  ));
-
   const compactTiles = spotlightId
     ? [
         ...remotes
@@ -385,6 +366,7 @@ export default function CallOverlay({
     : [];
 
   return (
+    <>{audioSinks}
     <div className="call-overlay">
       <header className="call-top">
         <div className="call-top-info">
@@ -417,6 +399,7 @@ export default function CallOverlay({
             ) : null}
           </div>
         </div>
+        {remotes.some(p => p.state === 'joined') && <VolumeMenu panel={setPanel} />}
         <button
           className="icon call-min"
           onClick={onMinimize}
@@ -593,7 +576,7 @@ export default function CallOverlay({
         )}
       </footer>
 
-      <div className="call-audio-sink">{transport === "native" ? null : remoteAudios}</div>
     </div>
+    </>
   );
 }

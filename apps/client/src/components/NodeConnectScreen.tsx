@@ -20,11 +20,16 @@ import {
   capabilityLabel,
   capabilityNames,
   checkPinnedNode,
+  clearNodeHistory,
   fetchNodeInfo,
+  loadNodeHistory,
+  localStoragePinStorage,
   localHttpRetry,
+  removeNodeHistoryEntry,
   parseNodeAddress,
   parseSetupLink,
   type NodeInfo,
+  type NodeHistoryEntry,
   type PinnedNode,
   type PinRelation,
   type SetupLink,
@@ -35,6 +40,7 @@ interface VerifiedNode {
   info: NodeInfo;
   setup: SetupLink | null;
   relation: PinRelation;
+  previousFingerprint?: string;
 }
 
 function errorText(error: unknown): string {
@@ -75,6 +81,9 @@ export default function NodeConnectScreen({
   const [error, setError] = useState<string | null>(initialError ?? null);
   const [result, setResult] = useState<VerifiedNode | null>(null);
   const [trustNew, setTrustNew] = useState(false);
+  const [history, setHistory] = useState<NodeHistoryEntry[]>(() =>
+    loadNodeHistory(localStoragePinStorage()),
+  );
   // In the PWA, a node on another origin cannot be reached over CORS: the
   // correct move is to load that node's own web app (with the setup link, if
   // any). Native/Tauri builds switch the engine address in place.
@@ -99,7 +108,7 @@ export default function NodeConnectScreen({
     };
   }, []);
 
-  async function check(raw?: string) {
+  async function check(raw?: string, previousFingerprint?: string) {
     setRetry(null);
     setBrowserOpenUrl(null);
     const text = (raw ?? input).trim();
@@ -134,7 +143,10 @@ export default function NodeConnectScreen({
         const profile = await invoke<ProfileInfo>("engine_info").catch(() => null);
         currentOrigin = parseNodeAddress(profile?.server_url ?? "");
       }
-      const relation = checkPinnedNode(pinned, info, url);
+      const pin = checkPinnedNode(pinned, info, url);
+      // History can flag a mismatch (including a bridge origin serving a
+      // different node), but can never confer trust or override a changed pin.
+      const relation = previousFingerprint && previousFingerprint !== info.fingerprint ? 'changed' : pin;
       if (initialLink?.fromSsh && setup && isTauri() && info.setup_required &&
           relation !== "changed" && raw === buildSetupLink(initialLink)) {
         await onConnected({ url, info, setup });
@@ -145,6 +157,7 @@ export default function NodeConnectScreen({
         info,
         setup,
         relation,
+        previousFingerprint: pin === 'changed' ? pinned?.fingerprint : previousFingerprint,
       });
       if (currentOrigin && url !== currentOrigin) {
         setBrowserOpenUrl(url);
@@ -334,6 +347,36 @@ export default function NodeConnectScreen({
                 />
               </label>
 
+              {history.length > 0 && (
+                <section className="node-history" aria-label={tr("nodeHistoryTitle")}>
+                  <div className="node-history-head">
+                    <h2>{tr("nodeHistoryTitle")}</h2>
+                    <button type="button" className="ghost small-btn" disabled={busy} onClick={() => {
+                      clearNodeHistory(localStoragePinStorage());
+                      setHistory([]);
+                    }}>{tr("nodeHistoryClear")}</button>
+                  </div>
+                  <ul>
+                    {history.map((item) => (
+                      <li key={item.url}>
+                        <button type="button" className="node-history-select" disabled={busy} onClick={() => {
+                          setInput(item.url);
+                          pendingSetup.current = null;
+                          void check(item.url, item.fingerprint);
+                        }}>
+                          <strong>{item.nodeName}</strong>
+                          <span>{item.url}</span>
+                          <small>{tr("nodeHistoryFingerprint", { v0: item.fingerprint })}</small>
+                        </button>
+                        <button type="button" className="ghost small-btn node-history-remove" aria-label={tr("nodeHistoryRemove", { v0: item.nodeName })} disabled={busy} onClick={() => {
+                          setHistory(removeNodeHistoryEntry(localStoragePinStorage(), item.url));
+                        }}>×</button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+
               <div className="node-connect-actions">
                 <button type="submit" className="primary" disabled={busy}>
                   {busy ? tr("NodeConnectScreen826") : tr("NodeConnectScreen827")}
@@ -443,7 +486,7 @@ export default function NodeConnectScreen({
                 <strong>{tr("NodeConnectScreen839")}</strong>
                 <p>
                   {tr("NodeConnectScreen840")} <span className="node-fingerprint">
-                    {pinned?.fingerprint ?? "—"}
+                    {result.previousFingerprint ?? "—"}
                   </span>
                   <br />
                   {tr("NodeConnectScreen841")} <span className="node-fingerprint">

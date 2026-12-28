@@ -31,6 +31,7 @@ pub enum MixerError {
 /// One decoded track: decoder state, receive buffer and the last frame used to
 /// fade out when a packet is lost.
 struct TrackState {
+    gain: f32,
     decoder: OpusDecoder,
     jitter: JitterBuffer,
     /// Reused decode target.
@@ -42,6 +43,7 @@ struct TrackState {
 impl TrackState {
     fn new(decoder: OpusDecoder) -> Self {
         Self {
+            gain: 1.0,
             decoder,
             jitter: JitterBuffer::new(),
             pcm: Vec::with_capacity(CALL_FRAME_SAMPLES),
@@ -83,6 +85,12 @@ impl Mixer {
         Ok(())
     }
 
+    pub fn set_volume(&mut self, track_id: TrackKey, percent: u8) {
+        if let Some(state) = self.tracks.get_mut(&track_id) {
+            state.gain = f32::from(percent.min(200)) / 100.0;
+        }
+    }
+
     /// Forget a participant (left, muted by the SFU, or the call ended).
     pub fn remove_track(&mut self, track_id: TrackKey) -> bool {
         self.tracks.remove(&track_id).is_some()
@@ -110,17 +118,17 @@ impl Mixer {
                     match state.decoder.decode_into(&packet, &mut state.pcm) {
                         Ok(decoded) if decoded > 0 => {
                             for (slot, sample) in out.iter_mut().zip(state.pcm.iter()) {
-                                *slot += *sample;
+                                *slot += *sample * state.gain;
                             }
                             state.last.clear();
                             state.last.extend_from_slice(&state.pcm);
                         }
                         // A corrupt packet is handled exactly like a loss so a
                         // broken sender cannot produce a full-volume click.
-                        _ => fade_track(&mut state.last, out),
+                        _ => fade_track(&mut state.last, out, state.gain),
                     }
                 }
-                JitterPop::Lost => fade_track(&mut state.last, out),
+                JitterPop::Lost => fade_track(&mut state.last, out, state.gain),
                 JitterPop::Starved => {}
             }
         }
@@ -131,11 +139,11 @@ impl Mixer {
 }
 
 /// Add the decaying tail of `last` to `out`, then forget it.
-fn fade_track(last: &mut Vec<f32>, out: &mut [f32; CALL_FRAME_SAMPLES]) {
+fn fade_track(last: &mut Vec<f32>, out: &mut [f32; CALL_FRAME_SAMPLES], gain: f32) {
     let mut fade = [0.0f32; CALL_FRAME_SAMPLES];
     fade_to_silence(last, &mut fade);
     for (slot, sample) in out.iter_mut().zip(fade.iter()) {
-        *slot += *sample;
+        *slot += *sample * gain;
     }
     last.clear();
 }

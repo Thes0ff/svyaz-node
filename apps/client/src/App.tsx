@@ -117,11 +117,13 @@ import type {
 } from "./types";
 import {
   claimProblem,
+  addNodeHistoryEntry,
   fetchNodeInfo,
   inviteNodeAddress,
   savePinnedNode,
   loadPinnedNode,
   localStoragePinStorage,
+  migratePinnedNodeToHistory,
   parseSetupLink,
   pinnedFromInfo,
   type NodeInfo,
@@ -270,9 +272,12 @@ export default function App() {
   const [twoFactorCode, setTwoFactorCode] = useState("");
   const [forgotOpen, setForgotOpen] = useState(false);
   const [serverInfo, setServerInfo] = useState<ServerInfoResponse | null>(null);
-  const [pinnedNode, setPinnedNode] = useState<PinnedNode | null>(() =>
-    loadPinnedNode(localStoragePinStorage()),
-  );
+  const [pinnedNode, setPinnedNode] = useState<PinnedNode | null>(() => {
+    const storage = localStoragePinStorage();
+    const saved = loadPinnedNode(storage);
+    migratePinnedNodeToHistory(storage, saved);
+    return saved;
+  });
   const legalAccepted = acceptedAll(pinnedNode?.legal, checks);
   useEffect(() => setChecks({}), [authMode, pinnedNode?.url, pinnedNode?.legal?.version]);
   const [nodeConnectOpen, setNodeConnectOpen] = useState(false);
@@ -349,7 +354,7 @@ export default function App() {
   );
 
   // Group calls are a separate SFU session; the header and the banner drive it.
-  const groupCallCtl = useGroupCall(me?.id ?? null);
+  const groupCallCtl = useGroupCall(me?.id ?? null, notifySound);
   const groupCallRef = useRef(groupCallCtl);
   groupCallRef.current = groupCallCtl;
 
@@ -1348,6 +1353,7 @@ export default function App() {
             setInfo(resolved);
             verified = pinnedFromInfo(base, fresh, savedNode?.pinnedAt);
             savePinnedNode(localStoragePinStorage(), verified);
+            addNodeHistoryEntry(localStoragePinStorage(), verified);
             setPinnedNode(verified);
           } catch (error) {
             setNodeConnectSeed(isTauri() ? base : engineInfo.server_url);
@@ -1945,6 +1951,7 @@ export default function App() {
     setInfo(resolved);
     const pin = pinnedFromInfo(url, node);
     savePinnedNode(localStoragePinStorage(), pin);
+    addNodeHistoryEntry(localStoragePinStorage(), pin);
     setPinnedNode(pin);
     const fresh = await invoke<ServerInfoResponse>("server_info").catch(() => null);
     setServerInfo(
@@ -3869,6 +3876,8 @@ export default function App() {
           snapshot={callCtl.snapshot}
           minimized={callCtl.minimized}
           transport={callCtl.transport}
+          serverUrl={info?.server_url ?? pinnedNode?.url}
+          nativeSessionId={callCtl.nativeSessionId}
           onExpand={callCtl.expand}
           onMinimize={callCtl.minimize}
           onHangup={() => void callCtl.hangup()}
@@ -3907,6 +3916,7 @@ export default function App() {
           minimized={groupCallCtl.minimized}
           joining={groupCallCtl.state === "joining"}
           transport={groupCallCtl.transport}
+          nativeSessionId={groupCallCtl.nativeSessionId}
           ownDeviceId={groupCallCtl.ownDeviceId}
           ownerNodeName={groupCallCtl.ownerNodeName}
           onToggleMic={groupCallCtl.toggleMic}

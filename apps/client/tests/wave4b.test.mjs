@@ -1,4 +1,5 @@
 import * as i18n from "../src/i18n.ts";
+import * as callEnd from "../src/callEnd.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -35,7 +36,7 @@ test("wave4b_last_put_web", async () => {
 function hooks() {
   const refs = [], effects = [];
   return {
-    refs, effects,
+    refs, effects, ...callEnd, playCallSignal() {}, unlockCallSounds() {},
     useRef(current) { const ref = { current }; refs.push(ref); return ref; },
     useState: value => [value, () => {}], useCallback: fn => fn,
     useEffect: (fn, deps) => effects.push({ fn, deps }),
@@ -58,6 +59,72 @@ test("wave4b_call_cleanup", () => {
   assert.equal(stops, 1);
   assert.equal(rtc.current, null);
   assert.equal(call.current, null);
+});
+
+test('terminal call events play once per current id and respect notification settings', async () => {
+  for (const enabled of [true, false]) {
+    const mock = hooks();
+    const sounds = [];
+    let receive;
+    mock.listen = async (_, callback) => { receive = payload => callback({payload}); return () => {}; };
+    mock.playCallSignal = kind => sounds.push(kind);
+    const { useCall } = load('hooks/useCall', mock);
+    const ctl = useCall({ id: 'alice' }, enabled);
+    const cleanup = mock.effects.find(({fn}) => fn.toString().includes('call_ended')).fn();
+    const end = (id, reason) => receive({type:'call_ended', data:{call_id:id, reason}});
+    end('idle', 'timeout');
+    assert.deepEqual(sounds, []);
+    const [call] = mock.refs;
+    call.current = {call_id:'1', participants:[]};
+    const leaving = ctl.hangup();
+    end('1', 'left');
+    end('1', 'timeout');
+    await leaving;
+    call.current = {call_id:'2', participants:[]};
+    end('1', 'left');
+    end('2', 'timeout');
+    end('2', 'left');
+    call.current = {call_id:'3', participants:[]};
+    receive({type:'connection', data:{online:false}});
+    receive({type:'connection', data:{online:false}});
+    end('3', 'ended');
+    assert.deepEqual(sounds, enabled ? ['ended','dropped','dropped'] : []);
+    cleanup();
+  }
+});
+
+test('SFU rejoin starts a fresh sound session; ICE, WS and leave cannot double-play', async () => {
+  const sounds = [];
+  let pc, receive, timeout;
+  class Stream { getTracks() { return []; } getAudioTracks() { return []; } }
+  const mock = {
+    ...hooks(), createSdpQueue: () => ({}), createGroupCallRegistry: () => new Map(),
+    captureMedia: async () => new Stream(), isTauri: () => false, selectCallTransport: () => 'webrtc',
+    invoke: async () => ({}), mergeIceServers: () => [], resolveIceServers: () => [], normalizeIceServers: () => [],
+    listen: async (_, callback) => { receive = payload => callback({payload}); return () => {}; },
+    playCallSignal: kind => sounds.push(kind),
+  };
+  const { useGroupCall } = load('hooks/useGroupCall', mock, {
+    MediaStream: Stream, RTCPeerConnection: class { constructor() { pc = this; } close() {} },
+    window: { confirm: () => true, setTimeout(fn) { timeout = fn; return 1; }, clearTimeout() {} },
+  });
+  const group = useGroupCall('alice');
+  const cleanup = mock.effects.find(({fn}) => fn.toString().includes('group_call_ended')).fn();
+  await group.join('room');
+  pc.connectionState = 'failed';
+  pc.onconnectionstatechange();
+  receive({type:'connection', data:{online:false}});
+  await group.leave();
+  assert.deepEqual(sounds, ['dropped']);
+  await group.join('room');
+  const late = timeout;
+  receive({type:'group_call_ended', data:{chat_id:'room'}});
+  await group.join('room');
+  late();
+  timeout();
+  await group.leave();
+  assert.deepEqual(sounds, ['dropped', 'ended', 'dropped']);
+  cleanup();
 });
 
 test("wave4b_late_microphone", async () => {

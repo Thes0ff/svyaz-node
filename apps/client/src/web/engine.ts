@@ -748,6 +748,8 @@ export class WebEngine {
       onClose: async () => {
         const checkId = ++this.compatibilityCheckId;
         this.wsOnline = false;
+        // The relay releases the call on disconnect, as in the native engine.
+        this.currentCall = null;
         this.emit({ type: "connection", data: { online: false } });
         const issue = await probeCompatibility(this.api.base, APP_VERSION, PROTOCOL_VERSION);
         if (checkId !== this.compatibilityCheckId) return;

@@ -9,7 +9,8 @@ import { t as tr } from "../i18n.ts";
 // Video elements are always muted here — sound comes from the <audio> sink, so
 // the grid never gets louder when a second tile is added.
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { RemoteAudio, VolumeMenu } from './PeerAudio';
 import {
   groupCallCollapsedText,
   participantsWord,
@@ -25,6 +26,7 @@ export interface GroupCallOverlayProps {
   security: string;
   roomId: string | null;
   serverUrl?: string;
+  nativeSessionId?: number | null;
   title: string;
   meId: string;
   participants: GroupCallParticipant[];
@@ -68,19 +70,6 @@ function TileVideo({ stream, mirrored }: { stream: MediaStream | null; mirrored?
   );
 }
 
-/** Remote voice. One element per participant, so nobody is heard twice. */
-function RemoteAudio({ stream }: { stream: MediaStream | null }) {
-  const ref = useRef<HTMLAudioElement | null>(null);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    if (el.srcObject !== stream) el.srcObject = stream;
-    if (stream) void el.play().catch(() => undefined);
-  }, [stream]);
-  if (!stream) return null;
-  return <audio ref={ref} autoPlay playsInline {...{ "webkit-playsinline": "true" }} />;
-}
-
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return "?";
@@ -97,6 +86,7 @@ export default function GroupCallOverlay({
   security,
   roomId,
   serverUrl,
+  nativeSessionId,
   title,
   meId,
   participants,
@@ -130,12 +120,14 @@ export default function GroupCallOverlay({
   // Sound sinks live outside the grid so collapsing the call does not stop the
   // audio (Safari drops a detached/stage-hidden <audio> otherwise). The native
   // plane plays through Rust; adding sinks there would double the voice.
-  const audioSinks =
-    transport === "native" ? null : (
+  const [panel, setPanel] = useState<HTMLDivElement | null>(null);
+  const audioSinks = (
       <div className="group-call-audio-sinks" aria-hidden="true">
         {remote.map((participant) => (
           <RemoteAudio
-            key={participant.peer_id}
+            key={`${serverUrl}:${participant.peer_id}:${participant.user_id}`}
+            panel={panel} serverUrl={serverUrl} user={participant.user_id} name={participant.display_name}
+            peer={participant.peer_id} native={transport === 'native'} sessionId={nativeSessionId}
             stream={streams[participant.peer_id] ?? null}
           />
         ))}
@@ -209,6 +201,7 @@ export default function GroupCallOverlay({
           >
             {transport === "native" ? tr("CallOverlay185") : "WebRTC"}
           </span>
+          {remote.length > 0 && <VolumeMenu panel={setPanel} />}
         </header>
 
         {roomId && !joining && security === guestWarning && <GuestInvites key={roomId} roomId={roomId} serverUrl={serverUrl} />}

@@ -145,6 +145,11 @@ fn e2e_direct_loopback() {
     );
     assert!(b.peak_incoming_rms() > 0.001, "callee audio is silent");
 
+    b.set_volume(None, 0);
+    assert!(wait_until(|| b.incoming_rms() == 0.0, TIMEOUT));
+    b.set_volume(None, 100);
+    assert!(wait_until(|| b.incoming_rms() > 0.001, TIMEOUT));
+
     // Muting the caller must silence the callee's playback.
     a.set_muted(true);
     assert!(
@@ -281,6 +286,13 @@ fn e2e_sfu_audio() {
         peers[1].session.peak_incoming_rms()
     );
     assert!(peers[1].session.peak_incoming_rms() > 0.001);
+
+    // The first join on this fresh SFU is peer 1 (msid svyaz-1).
+    let listener = &peers[1].session;
+    listener.set_volume(Some(1), 0);
+    assert!(wait_until(|| listener.incoming_rms() == 0.0, TIMEOUT));
+    listener.set_volume(Some(1), 200);
+    assert!(wait_until(|| listener.incoming_rms() > 0.001, TIMEOUT));
 
     // Keep pumping while A streams: the SFU must never echo it back.
     let settle = Instant::now() + Duration::from_secs(2);
