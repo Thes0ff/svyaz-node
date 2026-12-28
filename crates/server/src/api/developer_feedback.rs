@@ -7,7 +7,7 @@ use messeger_shared::{
     DEVELOPER_FEEDBACK_MAX_BODY,
 };
 
-pub(super) fn origin(raw: &str) -> Option<String> {
+pub(crate) fn origin(raw: &str) -> Option<String> {
     // reqwest re-exports url::Url. Reject CSP delimiters even in URL-valid hosts.
     let url = reqwest::Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https")

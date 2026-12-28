@@ -764,6 +764,15 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>> {
 }
 
 fn build_state_inner(config: &ServerConfig, fixture: bool) -> Result<Arc<AppState>> {
+    if config
+        .developer_feedback_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty() && api::developer_feedback_origin(url).is_none())
+    {
+        tracing::warn!(
+            "Invalid DEVELOPER_FEEDBACK_URL; no additional CSP connect-src origin added"
+        );
+    }
     if config.developer_feedback_receiver_enabled
         && config.developer_feedback_allowed_key_ids.is_empty()
     {

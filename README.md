@@ -36,7 +36,7 @@ Svyaz is a lightweight self-hosted messenger with end-to-end encrypted messaging
 
 Set `official_news_enabled=false` to disable signed news downloads from GitHub. See [network connections](docs/network-audit.md), the [pre-release report](LEGAL-RELEASE-REPORT.md) and the [v1.0.0 upgrade guide](docs/releases/v1.0.0.en.md).
 
-The optional [encrypted developer mailbox](SECURITY.md#developer-mailbox) is disabled by default. This stage provides the server API and encryption library. The existing feedback form still sends reports to the local node operator.
+The optional [encrypted developer mailbox](SECURITY.md#developer-mailbox) is disabled by default. Authorized readers can open **Settings → About and support → Developer inbox** on Desktop and select a local key file to decrypt reports from the active node. The existing feedback form still sends reports to the local node operator.
 
 ## Quick start: run your own server
 

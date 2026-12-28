@@ -1,6 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { settingsResults } from "../src/settingsNavigation.ts";
+import { readFileSync } from "node:fs";
+import { nextStatus, readerDesktop } from "../src/developerInbox.ts";
+
+test("developer inbox requires a desktop reader, independently of admin role", () => {
+  for (const [native, os, reader, visible] of [
+    [false, "windows", true, false], [true, "android", true, false],
+    [true, "", true, false], [true, "linux", false, false], [true, "macos", true, true],
+  ]) {
+    const show = readerDesktop(native, os) && reader;
+    const results = settingsResults("входящие разработчика", true, !reader, false, native, os === "android", show);
+    assert.equal(results.some(r => r.page === "developerInbox"), visible);
+  }
+  assert.equal(nextStatus("new"), "resolved");
+  assert.equal(nextStatus("resolved"), "new");
+  for (const file of ["components/DeveloperInbox.tsx", "developerInbox.ts"]) {
+    const source = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB|diag\.|console\.|set_setting|private_key_b64/);
+  }
+});
 
 test("category and search visibility follow role and platform", () => {
   assert.equal(settingsResults("", true, true).length, 10);

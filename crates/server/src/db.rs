@@ -2643,7 +2643,8 @@ impl Db {
         &self,
         envelope: &DeveloperFeedbackEnvelope,
     ) -> DbResult<Option<String>> {
-        const HARD_CAP: i64 = 10_000;
+        const HARD_CAP: i64 = 2_000;
+        const MAX_BYTES: i64 = 256 * 1024 * 1024;
 
         let now = now_ms();
         let serialized = serde_json::to_string(envelope)
@@ -2651,10 +2652,13 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         purge_mailbox(&tx, now)?;
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM developer_feedback", [], |row| {
-            row.get(0)
-        })?;
-        if count >= HARD_CAP {
+        // All validated envelope fields are ASCII, so SQLite LENGTH counts bytes here.
+        let (count, bytes): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(envelope_json)), 0) FROM developer_feedback",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if count >= HARD_CAP || bytes + serialized.len() as i64 > MAX_BYTES {
             tx.commit()?;
             return Ok(None);
         }

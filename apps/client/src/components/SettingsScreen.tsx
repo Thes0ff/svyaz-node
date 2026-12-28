@@ -27,6 +27,8 @@ import StorageSettings from "./StorageSettings";
 import TransportSettingsCard, { HomeNodeSettings } from "./TransportSettings";
 import AudioSettingsCard from "./AudioSettingsCard";
 import { AdminFeedback, DiagnosticsPanel, FeedbackCard } from "./SupportSettings";
+import DeveloperInbox from "./DeveloperInbox";
+import { readerDesktop } from "../developerInbox";
 import { BoostyPerksCard } from "./SupportProject";
 import PerkSettings from "./PerkSettings";
 import PerkBadge from "./PerkBadge";
@@ -506,9 +508,11 @@ function DirectoryPrivacyCard() {
 function SettingsLinks({
   category,
   open,
+  reader = false,
 }: {
   category: Destination["category"];
   open: (page: string) => void;
+  reader?: boolean;
 }) {
   const [statuses, setStatuses] = useState<Record<string, string>>({});
   useEffect(() => {
@@ -544,6 +548,7 @@ function SettingsLinks({
       {parameters.map(
         ({ category: group, page, title, icon, native }) =>
           group === category &&
+          (page !== "developerInbox" || reader) &&
           (!native || isTauri()) &&
           page && (
             <button key={page} className="settings-link" onClick={() => open(page)}>
@@ -2183,7 +2188,18 @@ export default function SettingsScreen({
   const [route, setRoute] = useState<Destination | null>(showUpdates ? { category: "about" } : null);
   const desktop = canRunLocalServer();
   const admin = Boolean(me?.is_server_admin);
-  const results = settingsResults(query, desktop, admin, isWindowsDesktop(platform), isTauri(), platform === "android");
+  const scope = me && readerDesktop(isTauri(), platform) ? JSON.stringify([me.id, node?.url, node?.fingerprint]) : null;
+  const [readerScope, setReaderScope] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    setReaderScope(null);
+    if (scope) void invoke<boolean>("developer_feedback_access").then((allowed) => {
+      if (active && allowed) setReaderScope(scope);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [scope]);
+  const reader = Boolean(scope && scope === readerScope);
+  const results = settingsResults(query, desktop, admin, isWindowsDesktop(platform), isTauri(), platform === "android", reader);
   const allowed = route?.category !== "admin" || admin;
   const category = (allowed && route?.category) || (wide ? "profile" : null);
   const page = allowed ? route?.page : undefined;
@@ -2901,13 +2917,14 @@ export default function SettingsScreen({
               {category === "about" && !page && (
                 <>
                   <UpdateSettings />
-                  <SettingsLinks category={category} open={openPage} />
+                  <SettingsLinks category={category} open={openPage} reader={reader} />
                   <BoostyPerksCard />
                 </>
               )}
               {page === "perks" && me && <PerkSettings key={me.id} me={me} onUpdate={onPerkUpdate} />}
               {page === "feedback" && <FeedbackCard />}
               {page === "logs" && <DiagnosticsPanel />}
+              {page === "developerInbox" && reader && <DeveloperInbox key={scope} />}
             </div>
           </div>
         )}

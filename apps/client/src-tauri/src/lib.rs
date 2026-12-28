@@ -34,6 +34,8 @@ mod android_files;
 mod android_native;
 pub mod autostart;
 mod ble;
+#[cfg(desktop)]
+mod developer_feedback;
 #[cfg(windows)]
 mod instance;
 mod language;
@@ -1205,6 +1207,8 @@ fn take_pending_deep_link(state: tauri::State<'_, DeepLinkState>) -> Option<Stri
 
 #[tauri::command]
 async fn logout(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    #[cfg(desktop)]
+    state.engine.developer_inbox.clear();
     state
         .ratchet
         .lock()
@@ -5592,6 +5596,20 @@ pub fn run() {
             submit_feedback,
             admin_feedback,
             admin_set_feedback_status,
+            #[cfg(desktop)]
+            developer_feedback::developer_feedback_access,
+            #[cfg(desktop)]
+            developer_feedback::developer_feedback_load_key_file,
+            #[cfg(desktop)]
+            developer_feedback::developer_feedback_clear_key,
+            #[cfg(desktop)]
+            developer_feedback::developer_feedback_key_status,
+            #[cfg(desktop)]
+            developer_feedback::developer_feedback_list,
+            #[cfg(desktop)]
+            developer_feedback::developer_feedback_set_status,
+            #[cfg(desktop)]
+            developer_feedback::developer_feedback_delete,
             list_sessions,
             revoke_session,
             change_password,

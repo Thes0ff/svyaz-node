@@ -186,6 +186,7 @@ function makeparameters(): Result[] { return [
   { category: "admin", page: "audit", title: tr("settingsNavigation1817"), icon: "clock" },
   { category: "about", title: tr("settingsNavigation1818"), icon: "refresh", keywords: tr("settingsNavigation1819") },
   { category: "about", page: "logs", title: tr("SupportSettings1435"), icon: "file", keywords: tr("settingsNavigation1820") },
+  { category: "about", page: "developerInbox", title: tr("inboxTitle"), icon: "comment", native: true },
   {
     category: "about",
     page: "feedback",
@@ -206,7 +207,7 @@ subscribeLanguage(() => { parameters = makeparameters(); });
 
 const normalize = (text: string) => text.trim().toLowerCase().replace(/ё/g, letter => letter.normalize('NFD')[0]);
 
-export function settingsResults(query: string, desktop: boolean, admin: boolean, windows = false, native = desktop, android = false): Result[] {
+export function settingsResults(query: string, desktop: boolean, admin: boolean, windows = false, native = desktop, android = false, reader = false): Result[] {
   const visible = (category: Category) => (category !== "home" || desktop) && (category !== "admin" || admin);
   const sections = (Object.keys(categories) as Category[]).filter(visible).map((category) => {
     const [title, icon] = categories[category];
@@ -220,6 +221,7 @@ export function settingsResults(query: string, desktop: boolean, admin: boolean,
     ...parameters.filter(
       (item) =>
         visible(item.category) &&
+        (item.page !== "developerInbox" || (reader && !android)) &&
         (!item.windows || windows) &&
         (!item.native || native) &&
         (!item.android || android) &&

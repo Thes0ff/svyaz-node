@@ -77,6 +77,7 @@ use tracing::info;
 
 pub(crate) mod call_keys;
 mod developer_feedback;
+pub(crate) use developer_feedback::origin as developer_feedback_origin;
 mod e2ee;
 pub(crate) mod guests;
 mod lan;
@@ -9747,11 +9748,26 @@ async fn group_call_info(
     }))
 }
 
+#[derive(serde::Serialize)]
+struct CurrentUser {
+    #[serde(flatten)]
+    user: UserDto,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    can_read_developer_feedback: bool,
+}
+
 async fn me(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Result<Json<UserDto>, ApiError> {
-    Ok(Json(require_user(&state, &headers)?))
+) -> Result<Json<CurrentUser>, ApiError> {
+    let user = require_user(&state, &headers)?;
+    Ok(Json(CurrentUser {
+        can_read_developer_feedback: state
+            .config
+            .developer_feedback_reader_user_ids
+            .contains(&user.id),
+        user,
+    }))
 }
 
 #[derive(Deserialize)]

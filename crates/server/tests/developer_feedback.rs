@@ -304,6 +304,25 @@ async fn admin_reader_endpoints_require_exact_allowlisted_user_and_support_crud(
         .expect("start test server");
     let base = format!("http://{addr}");
 
+    for (token, allowed) in [
+        (&reader_token, true),
+        (&admin_token, false),
+        (&outsider_token, false),
+    ] {
+        let profile = client
+            .get(format!("{base}/api/me"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            profile.get("can_read_developer_feedback"),
+            allowed.then_some(&Value::Bool(true))
+        );
+    }
     for method in ["GET", "PATCH", "DELETE"] {
         let request = match method {
             "GET" => client.get(format!("{base}/api/admin/developer-feedback")),
@@ -500,7 +519,7 @@ async fn expired_rows_are_purged_and_hard_inbox_cap_rejects_more_rows() {
         .expect("count after purge");
     assert_eq!(count, 0);
 
-    conn.execute_batch("BEGIN; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 10000) INSERT INTO developer_feedback(id,key_id,envelope_json,created_at) SELECT 'cap-'||i,'old','{}',9999999999999 FROM n; COMMIT;")
+    conn.execute_batch("BEGIN; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000) INSERT INTO developer_feedback(id,key_id,envelope_json,created_at) SELECT 'cap-'||i,'old','{}',9999999999999 FROM n; COMMIT;")
         .expect("fill hard-cap fixture");
     assert_eq!(
         submit(&client, &base, None, &sealed(&public, "over capacity"))

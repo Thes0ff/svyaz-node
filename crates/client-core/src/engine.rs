@@ -4,6 +4,8 @@
 //! and listens to `EngineEvent`s.
 
 pub mod ble;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+pub mod developer_feedback;
 mod home;
 mod pairing;
 pub mod ratchet;
@@ -643,6 +645,8 @@ pub struct Engine {
     node_key: RwLock<Option<String>>,
     transition: Mutex<()>,
     generation: AtomicU64,
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    pub developer_inbox: developer_feedback::Inbox,
     ble: Mutex<Option<ble::BleMeshEngine>>,
     identity: RwLock<Arc<crate::crypto::IdentityKeys>>,
     /// Stage 4A: permanent portable Ed25519 identity root key. Independent of
@@ -828,6 +832,8 @@ impl Engine {
             node_key: RwLock::new(None),
             transition: Mutex::new(()),
             generation: AtomicU64::new(0),
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+            developer_inbox: Default::default(),
             ble: Mutex::new(None),
             identity: RwLock::new(identity),
             identity_root: RwLock::new(identity_root),
@@ -1912,6 +1918,8 @@ impl Engine {
         *self.node_key.write().unwrap_or_else(|p| p.into_inner()) = Some(saved.key);
         *self.token.write().unwrap_or_else(|p| p.into_inner()) = Some(saved.token);
         *self.me.write().unwrap_or_else(|p| p.into_inner()) = Some(user.clone());
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+        self.developer_inbox.clear();
         Ok(self.generation.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
@@ -2427,6 +2435,8 @@ impl Engine {
     }
 
     fn reset_session(&self) -> Result<(), EngineError> {
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+        self.developer_inbox.clear();
         if self.current_user().is_some() {
             self.db().invalidate_ratchet()?;
             for key in ["identity_secret", "identity_public", "device_id"] {
