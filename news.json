@@ -116,9 +116,18 @@
       "revision": 1,
       "server_version": "1.2.3",
       "title": "Связь / Svyaz 1.2.3 — Прогресс загрузки медиа / Media download progress"
+    },
+    {
+      "body": "RU: Поиск пользователей, отображаемых имён и каталога на сервере теперь не зависит от регистра для латиницы и кириллицы/Unicode (функция SQLite search_lower), а символы %, _ и \\ ищутся буквально вместо шаблонов LIKE. При создании личного чата, приглашении в группу, добавлении участника и федеративном поиске user@node (с подписанным параметром ?lookup=1) регистр ввода больше не мешает найти адресата; если существуют аккаунты, отличающиеся только регистром, приоритет у точного совпадения, а неоднозначный ввод возвращает 404 при точном поиске (в списке показываются оба). Вход, восстановление и протокольная адресация остаются регистрозависимыми. В клиенте унифицирована обработка пробелов, регистра и ведущего @ в поиске чатов, исправлено объединение удалённых результатов в UserPicker и приглашение удалённых пользователей из окна информации о чате. Миграций БД и несовместимых изменений JSON нет — для полного эффекта обновите и сервер (включая удалённые узлы для федерации), и клиенты.\n\nEN: Server-side search for users, display names and the directory is now case-insensitive for Latin and Cyrillic/Unicode (via the SQLite search_lower function), and %, _ and \\ are matched literally instead of acting as LIKE wildcards. Creating direct chats, inviting to groups, adding members and federated user@node lookup (via the signed ?lookup=1 parameter) no longer fail on mismatched letter case; if accounts differ only by case, an exact match takes priority and ambiguous input returns 404 for exact lookup while showing both in search lists. Sign-in, recovery and protocol addressing remain case-sensitive. The client unifies trimming, case-folding and leading @ handling in chat search, fixes merging of remote directory entries in UserPicker and fixes inviting remote users from the chat info modal. There are no DB migrations or breaking JSON changes — update both the server (including remote peers for federation) and clients for the full fix.",
+      "id": "release-v1.2.4",
+      "kind": "release",
+      "published_at": 1798483813352,
+      "revision": 1,
+      "server_version": "1.2.4",
+      "title": "Связь / Svyaz 1.2.4 — Регистронезависимый поиск / Case-insensitive search"
     }
   ],
   "schema": 1,
-  "signature": "+LLSLLpceLo7zumBQr/uKLtRHsE7wXw/2/zPgCm2mLJFgEPcQop9tPIwPJuvzyFow5pAp0Zueqh3QQ3at/DVCw==",
+  "signature": "tW8mBQr0PeDUQVCv3BCjIip2LQjEFzihHhzUtavw00ULNQuuOTqlNMi1bVWIo2Fy/3XJzS7ncd9mQOKjMdUPBw==",
   "supporters": []
 }
