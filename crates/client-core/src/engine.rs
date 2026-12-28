@@ -6,6 +6,8 @@
 pub mod ble;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
 pub mod developer_feedback;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod feedback_sender;
 mod home;
 mod pairing;
 pub mod ratchet;

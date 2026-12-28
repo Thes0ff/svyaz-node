@@ -653,6 +653,10 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       );
     case "admin_users":
       return engine.adminUsers() satisfies Promise<AdminUserDto[]>;
+    case "developer_feedback_config_status":
+      return engine.developerFeedbackStatus();
+    case "submit_developer_feedback":
+      return engine.submitDeveloperFeedback(args.payload as FeedbackRequest);
     case "submit_feedback":
       return engine.submitFeedback(args.request as FeedbackRequest);
     case "admin_feedback":

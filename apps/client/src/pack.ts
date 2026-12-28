@@ -16,6 +16,7 @@ export interface PublicPolicies {
   registration_mode: "open" | "invite_only" | "closed";
   guest_calls_enabled: boolean;
   official_news_enabled: boolean;
+  developer_feedback_enabled: boolean;
   max_upload_mb: number;
   federation_policy: "open" | "allowlist" | "blocklist" | "disabled";
 }
@@ -90,7 +91,8 @@ export let PACK_PRESETS = makePACK_PRESETS();
 subscribeLanguage(() => { PACK_PRESETS = makePACK_PRESETS(); });
 
 const DEFAULT_POLICIES: Policies = {
-  registration_mode: "invite_only", guest_calls_enabled: true, official_news_enabled: true, max_upload_mb: 25,
+  registration_mode: "invite_only", guest_calls_enabled: true, official_news_enabled: true,
+  developer_feedback_enabled: true, max_upload_mb: 25,
   media_retention_days: 90, max_users: 20, federation_policy: "disabled",
 };
 
@@ -124,6 +126,7 @@ export function normalizePack(value: unknown): Pack {
     policies: {
       registration_mode: registration,
       official_news_enabled: p.official_news_enabled !== false,
+      developer_feedback_enabled: p.developer_feedback_enabled !== false,
       guest_calls_enabled: p.guest_calls_enabled === undefined ? DEFAULT_POLICIES.guest_calls_enabled : p.guest_calls_enabled === true,
       max_upload_mb: typeof p.max_upload_mb === "number" && Number.isFinite(p.max_upload_mb) ? Math.max(1, Math.min(MAX_UPLOAD_MIB, p.max_upload_mb)) : DEFAULT_POLICIES.max_upload_mb,
       federation_policy: federation,
@@ -138,7 +141,7 @@ export function normalizePack(value: unknown): Pack {
 
 export function applyPackPreset(id: string): Policies {
   const preset = PACK_PRESETS.find((item) => item.id === id) ?? PACK_PRESETS[0];
-  return { ...preset.policies } as Policies;
+  return { ...preset.policies, developer_feedback_enabled: true };
 }
 
 /** Whether the preset makes new accounts tick the legal acceptance box. */

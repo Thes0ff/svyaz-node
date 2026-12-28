@@ -1470,6 +1470,7 @@ function AdminNodePack({
                     policies: {
                       ...applyPackPreset(preset.id),
                       official_news_enabled: current.policies.official_news_enabled,
+                      developer_feedback_enabled: current.policies.developer_feedback_enabled,
                     },
                     legal: {
                       ...(current.legal ?? DEFAULT_LEGAL),
@@ -1701,6 +1702,20 @@ function AdminNodePack({
                     }}
                   />
                   {tr("SettingsScreen1196")}
+                </label>
+                <label className="node-trust">
+                  <input
+                    type="checkbox"
+                    checked={pack.policies.developer_feedback_enabled}
+                    onChange={(event) => {
+                      const { checked } = event.target;
+                      setPack((current) => ({
+                        ...current,
+                        policies: { ...current.policies, developer_feedback_enabled: checked },
+                      }));
+                    }}
+                  />
+                  {tr("feedback.adminEnabled")}
                 </label>
                 <label className="field compact">
                   <span className="muted small">{tr("SettingsScreen1197")}</span>

@@ -30,7 +30,7 @@ interface StorageLike {
 
 /** Field names that are secret wherever they appear inside a key. */
 const SECRET_KEY_PARTS =
-  /(token|password|passwd|secret|passphrase|recovery[_-]?key|private[_-]?key|authorization|backup[_-]?code|totp|otp)/i;
+  /(token|password|passwd|secret|passphrase|recovery|private|authorization|backup[_-]?code|totp|otp|cookie)/i;
 /** Short names that are secret only as the whole key (`code` of a 2FA form, message `body`). */
 const SECRET_KEY_EXACT = new Set(["auth", "key", "pin", "body", "text", "content", "invite_code", "recovery_code"]);
 
@@ -54,11 +54,17 @@ export function sanitizeUrl(raw: string): string {
 export function sanitizeText(raw: string): string {
   let text = String(raw ?? "");
   text = text.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer ***");
+  // Old entries contain inline JSON. Drop the remainder for compound or
+  // truncated secret values: a partial parse could expose their contents.
+  for (const match of text.matchAll(/("?)([\w.-]+)\1\s*[:=]\s*(?=[{\[]|"(?!\*\*\*"))/g)) {
+    if (isSecretKey(match[2])) {
+      text = `${text.slice(0, match.index)}${match[2]}=***`;
+      break;
+    }
+  }
+  text = text.replace(/("?)([\w.-]+)\1\s*[:=]\s*("\*\*\*"|[^\s,;&}"{\[]+)/g,
+    (match, q: string, name: string) => isSecretKey(name) ? `${q}${name}${q}=***` : match);
   text = text.replace(/(https?|wss?):\/\/[^\s"'<>]+/gi, (url) => sanitizeUrl(url));
-  text = text.replace(
-    /("?)([A-Za-z_]*(?:token|password|secret|passphrase|recovery_key|identity_secret|private_key|authorization)[A-Za-z_]*)\1\s*[:=]\s*("[^"]*"|[^\s,;&}]+)/gi,
-    (_m, q: string, name: string) => `${q}${name}${q}=***`,
-  );
   // Recovery keys / backup codes: groups of 4 base32 chars joined by dashes.
   text = text.replace(/\b[A-Z0-9]{4}(?:-[A-Z0-9]{4}){1,}\b/g, "****-****");
   // Long base64 / hex blobs (keys, envelopes, tokens).
@@ -72,14 +78,26 @@ export function sanitizeText(raw: string): string {
 
 /** Remove sensitive fields from a structured detail object before logging. */
 export function sanitizeDetail(detail: Record<string, unknown>): string {
+  const seen = new WeakSet<object>();
+  let remaining = 128;
+  function clean(value: unknown, depth: number): unknown {
+    if (--remaining < 0 || depth > 6) return "…";
+    if (!value || typeof value !== "object") return sanitizeText(String(value));
+    if (seen.has(value)) return "…";
+    seen.add(value);
+    if (Array.isArray(value)) return value.slice(0, remaining).map(item => clean(item, depth + 1));
+    return Object.fromEntries(Object.entries(value).slice(0, remaining).map(([key, item]) =>
+      [key, isSecretKey(key) ? "***" : clean(item, depth + 1)]));
+  }
   const parts: string[] = [];
   for (const [key, value] of Object.entries(detail)) {
+    if (remaining <= 0) break;
     if (value === undefined || value === null) continue;
     if (isSecretKey(key)) {
       parts.push(`${key}=***`);
       continue;
     }
-    const text = typeof value === "object" ? JSON.stringify(value) : String(value);
+    const text = typeof value === "object" ? JSON.stringify(clean(value, 0)) : String(value);
     parts.push(`${key}=${text}`);
   }
   return sanitizeText(parts.join(" "));
@@ -104,7 +122,10 @@ export class DiagLog {
       const raw = this.storage.getItem(STORAGE_KEY);
       if (!raw) return;
       const parsed = JSON.parse(raw) as DiagEntry[];
-      if (Array.isArray(parsed)) this.entries = parsed.slice(-this.capacity);
+      if (Array.isArray(parsed)) this.entries = parsed.slice(-this.capacity)
+        .filter(e => e && Number.isFinite(e.t) && Math.abs(e.t) <= 8.64e15 &&
+          ["info", "warn", "error"].includes(e.level) && typeof e.cat === "string" && typeof e.msg === "string")
+        .map(({ t, level, cat, msg }) => ({ t, level, cat: sanitizeText(cat).slice(0, 24), msg: sanitizeText(msg) }));
     } catch {
       this.entries = [];
     }
@@ -171,13 +192,20 @@ export class DiagLog {
   }
 
   /** Plain-text export with an environment header. */
-  format(header: Record<string, string | number | boolean>): string {
+  format(header: Record<string, string | number | boolean>, maxBytes = Infinity): string {
     const lines = Object.entries(header).map(([key, value]) => `# ${key}: ${sanitizeText(String(value))}`);
-    for (const entry of this.entries) {
+    const encoder = new TextEncoder();
+    let remaining = maxBytes - encoder.encode(lines.join("\n")).length;
+    if (remaining < 0) throw new RangeError("feedback_too_large");
+    const records: string[] = [];
+    for (const entry of this.entries.slice().reverse()) {
       const when = new Date(entry.t).toISOString();
-      lines.push(`${when} ${entry.level.toUpperCase().padEnd(5)} [${entry.cat}] ${entry.msg}`);
+      const line = `${when} ${entry.level.toUpperCase().padEnd(5)} [${sanitizeText(entry.cat)}] ${sanitizeText(entry.msg)}`;
+      if (Number.isFinite(maxBytes)) remaining -= encoder.encode(line).length + 1;
+      if (remaining < 0) break;
+      records.push(line);
     }
-    return lines.join("\n");
+    return lines.concat(records.reverse()).join("\n");
   }
 }
 

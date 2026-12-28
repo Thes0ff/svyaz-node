@@ -15,6 +15,8 @@ pub struct Policies {
     pub guest_calls_enabled: bool,
     #[serde(default = "news_default")]
     pub official_news_enabled: bool,
+    #[serde(default = "news_default")]
+    pub developer_feedback_enabled: bool,
     pub max_upload_mb: u32,
     pub max_users: Option<u32>,
     pub media_retention_days: Option<u32>,
@@ -422,6 +424,7 @@ pub(crate) fn current(conn: &Connection, config: &ServerConfig) -> DbResult<Poli
         .into(),
         guest_calls_enabled: true,
         official_news_enabled: true,
+        developer_feedback_enabled: true,
         max_upload_mb: (MAX_MEDIA_BYTES >> 20) as u32,
         max_users: None,
         media_retention_days: None,

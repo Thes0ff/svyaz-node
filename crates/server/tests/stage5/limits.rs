@@ -104,6 +104,63 @@ async fn storage_limits_round_trip_and_reject_invalid_fields() {
 }
 
 #[tokio::test]
+async fn admin_can_toggle_developer_feedback_and_public_node_info_exposes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, task, _) = spawn_test_server_with_state(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let client = Client::new();
+    let base = format!("http://{addr}");
+    let token = admin(&client, &base).await;
+
+    let initial: Value = client
+        .get(format!("{base}/api/node/info"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["policies"]["developer_feedback_enabled"], true);
+
+    set_policies(
+        &client,
+        &base,
+        &token,
+        json!({"developer_feedback_enabled":false}),
+    )
+    .await;
+
+    let saved: Value = client
+        .get(format!("{base}/api/admin/policies"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["developer_feedback_enabled"], false);
+
+    let public: Value = client
+        .get(format!("{base}/api/node/info"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(public["policies"]["developer_feedback_enabled"], false);
+    task.abort();
+}
+
+#[tokio::test]
 async fn closed_registration_and_atomic_user_cap_are_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let (addr, task, state) = spawn_test_server_with_state(default_test_config(dir.path()))

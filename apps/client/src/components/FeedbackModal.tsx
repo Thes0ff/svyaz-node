@@ -2,7 +2,8 @@ import { t as tr, subscribeLanguage } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import { invoke } from "../bridge";
 import { platformLabel } from "../diagnostics";
-import { appVersion, exportDiagLog } from "../logExport";
+import { appVersion, exportDiagLogBounded } from "../logExport";
+import { feedbackRoute, type FeedbackStatus } from "../developerFeedbackConfig";
 import type { FeedbackKind, FeedbackRequest } from "../types";
 import Icon from "./Icon";
 
@@ -16,13 +17,26 @@ subscribeLanguage(() => { KINDS = makeKINDS(); });
 
 const MAX_TEXT = 4000;
 
+function developerError(err: unknown) {
+  switch (err instanceof Error ? err.message : String(err)) {
+    case "feedback_rate_limited": return tr("feedback.rate");
+    case "feedback_too_large": return tr("feedback.size");
+    case "feedback_unavailable": return tr("feedback.unavailable");
+    case "feedback_disabled": return tr("feedback.disabled");
+    default: return tr("feedback.network");
+  }
+}
+
 /** «Жалобы и предложения»: available in Settings and on the login screen. */
 export default function FeedbackModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [kind, setKind] = useState<FeedbackKind>("bug");
   const [text, setText] = useState("");
   const [contact, setContact] = useState("");
-  const [attachLogs, setAttachLogs] = useState(true);
-  const [logsTouched, setLogsTouched] = useState(false);
+  const [attachLogs, setAttachLogs] = useState(false);
+  const [logs, setLogs] = useState<string | null>(null);
+  const [status, setStatus] = useState<FeedbackStatus | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
@@ -32,12 +46,34 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
     setKind("bug");
     setText("");
     setContact("");
-    setAttachLogs(true);
-    setLogsTouched(false);
+    setAttachLogs(false);
+    setLogs(null);
     setBusy(false);
     setError(null);
     setSent(false);
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setStatus(null);
+    setFailed(false);
+    invoke<FeedbackStatus>("developer_feedback_config_status").then(
+      value => { if (active) setStatus(value); },
+      () => { if (active) setFailed(true); },
+    );
+    return () => { active = false; };
+  }, [open, retry]);
+
+  useEffect(() => {
+    if (!open || !attachLogs) return;
+    let active = true;
+    exportDiagLogBounded().then(
+      snapshot => { if (active) setLogs(snapshot); },
+      () => { if (active) setError(tr("feedback.logsError")); },
+    );
+    return () => { active = false; };
+  }, [open, attachLogs]);
 
   useEffect(() => {
     if (!open) return;
@@ -49,15 +85,20 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
   }, [open, onClose, busy]);
 
   if (!open) return null;
+  const route = feedbackRoute(kind, status);
+  const blocked = route !== "node" && route !== "developer";
+  const disabled = busy || blocked || (attachLogs && logs === null);
 
   function chooseKind(next: FeedbackKind) {
     setKind(next);
-    // Logs are on by default for bugs; the user's explicit choice wins.
-    if (!logsTouched) setAttachLogs(next === "bug");
+    setError(null);
+    setAttachLogs(false);
+    setLogs(null);
   }
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (disabled) return;
     const body = text.trim();
     if (!body) {
       setError(tr("FeedbackModal470"));
@@ -70,14 +111,16 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
         kind,
         text: body,
         contact: contact.trim() || null,
-        logs: attachLogs ? await exportDiagLog() : null,
+        logs: attachLogs ? logs : null,
         platform: platformLabel(),
         app_version: await appVersion(),
       };
-      await invoke("submit_feedback", { request });
+      if (route === "node") await invoke("submit_feedback", { request });
+      else await invoke("submit_developer_feedback", { payload: request });
       setSent(true);
     } catch (err) {
-      setError(String(err));
+      setError(route === "node" ? String(err) : developerError(err));
+      if (route === "developer") setRetry(n => n + 1);
     } finally {
       setBusy(false);
     }
@@ -103,7 +146,7 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
 
         {sent ? (
           <>
-            <p>{tr("FeedbackModal472")}</p>
+            <p>{kind === "complaint" ? tr("FeedbackModal472") : tr("feedback.sent")}</p>
             <button type="button" className="primary" onClick={onClose}>
               {tr("FeedbackModal473")}
             </button>
@@ -116,6 +159,7 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
                   key={item.value}
                   type="button"
                   role="radio"
+                  disabled={busy}
                   aria-checked={kind === item.value}
                   className={kind === item.value ? "primary" : ""}
                   onClick={() => chooseKind(item.value)}
@@ -124,10 +168,21 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
                 </button>
               ))}
             </div>
+            <p className="small" role="status">
+              {route === "node" && tr("feedback.node")}
+              {route === "developer" && tr("feedback.developer")}
+              {route === "disabled" && tr("feedback.disabled")}
+              {route === "unconfigured" && tr("feedback.unconfigured")}
+              {route === "pending" && (failed ? tr("feedback.policyError") : tr("PinLockOverlay909"))}
+            </p>
+            {route === "pending" && failed && (
+              <button type="button" onClick={() => setRetry(n => n + 1)}>{tr("MessageBubble796")}</button>
+            )}
             <label className="field">
               <span className="muted small">{tr("ChatInfoModal285")}</span>
               <textarea
                 className="feedback-text"
+                disabled={busy}
                 value={text}
                 maxLength={MAX_TEXT}
                 rows={5}
@@ -140,21 +195,28 @@ export default function FeedbackModal({ open, onClose }: { open: boolean; onClos
             </label>
             <label className="field">
               <span className="muted small">{tr("FeedbackModal477")}</span>
-              <input value={contact} maxLength={200} onChange={(event) => setContact(event.target.value)} />
+              <input disabled={busy} value={contact} maxLength={200} onChange={(event) => setContact(event.target.value)} />
             </label>
             <label className="check-row">
               <input
                 type="checkbox"
+                disabled={busy || blocked}
                 checked={attachLogs}
                 onChange={(event) => {
-                  setLogsTouched(true);
+                  setLogs(null);
                   setAttachLogs(event.target.checked);
                 }}
               />
               <span>{tr("FeedbackModal478")}</span>
             </label>
+            {attachLogs && logs && (
+              <details>
+                <summary>{tr("feedback.preview")}</summary>
+                <pre style={{ maxHeight: "25vh", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{logs}</pre>
+              </details>
+            )}
             {error && <p className="error small">{error}</p>}
-            <button type="submit" className="primary" disabled={busy}>
+            <button type="submit" className="primary" disabled={disabled}>
               {busy ? tr("FeedbackModal479") : tr("ChannelComments242")}
             </button>
           </form>

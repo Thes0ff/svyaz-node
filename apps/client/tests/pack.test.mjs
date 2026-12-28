@@ -44,11 +44,13 @@ test("policy summary explains the effective registration and federation policy",
 });
 
 test("normalizes every full policy field and preserves unlimited values", () => {
+  assert.equal(normalizePack({ policies: { developer_feedback_enabled: false } }).policies.developer_feedback_enabled, false);
   const pack = normalizePack({ policies: {
     registration_mode: "closed", guest_calls_enabled: false, max_upload_mb: 99999,
     federation_policy: "blocklist", media_retention_days: null, max_users: null,
   } });
   assert.deepEqual(pack.policies, {
+    developer_feedback_enabled: true,
     registration_mode: "closed", guest_calls_enabled: false, official_news_enabled: true, max_upload_mb: 32768,
     federation_policy: "blocklist", media_retention_days: null, max_users: null,
   });

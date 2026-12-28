@@ -1435,6 +1435,29 @@ async fn admin_users(state: tauri::State<'_, AppState>) -> Result<Vec<AdminUserD
 }
 
 #[tauri::command]
+async fn developer_feedback_config_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<messeger_client_core::engine::feedback_sender::FeedbackStatus, String> {
+    state
+        .engine
+        .developer_feedback_config_status()
+        .await
+        .map_err(String::from)
+}
+
+#[tauri::command]
+async fn submit_developer_feedback(
+    state: tauri::State<'_, AppState>,
+    payload: messeger_shared::DeveloperFeedbackPayload,
+) -> Result<(), String> {
+    state
+        .engine
+        .submit_developer_feedback(payload)
+        .await
+        .map_err(String::from)
+}
+
+#[tauri::command]
 async fn submit_feedback(
     state: tauri::State<'_, AppState>,
     request: FeedbackRequest,
@@ -5594,6 +5617,8 @@ pub fn run() {
             admin_users,
             probe_migration_node,
             submit_feedback,
+            developer_feedback_config_status,
+            submit_developer_feedback,
             admin_feedback,
             admin_set_feedback_status,
             #[cfg(desktop)]

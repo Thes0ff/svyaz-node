@@ -1197,6 +1197,7 @@ async fn node_info(
         "registration_mode": policy.registration_mode,
         "guest_calls_enabled": policy.guest_calls_enabled,
         "official_news_enabled": policy.official_news_enabled,
+        "developer_feedback_enabled": policy.developer_feedback_enabled,
         "max_upload_mb": policy.max_upload_mb,
         "federation_policy": policy.federation_policy,
     });

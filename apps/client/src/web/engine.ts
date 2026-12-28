@@ -1,4 +1,5 @@
 import { t as tr } from "../i18n.ts";
+import { developerPolicyEnabled, developerRecipient, postDeveloperEnvelope, type FeedbackStatus } from "../developerFeedbackConfig";
 // Browser implementation of the messenger engine.
 //
 // This mirrors `crates/client-core/src/engine.rs`: the same HTTP endpoints, the
@@ -4404,6 +4405,21 @@ export class WebEngine {
 
   async adminUsers(): Promise<AdminUserDto[]> {
     return this.api.get<AdminUserDto[]>("/api/admin/users");
+  }
+
+  async developerFeedbackStatus(): Promise<FeedbackStatus> {
+    if (!developerRecipient) return { configured: false, enabled: false };
+    const info = await this.api.json<{ policies?: { developer_feedback_enabled?: boolean } }>(
+      "/api/node/info", { cache: "no-store" },
+    );
+    return { configured: true, enabled: developerPolicyEnabled(info.policies) };
+  }
+
+  async submitDeveloperFeedback(payload: FeedbackRequest): Promise<void> {
+    if (!developerRecipient || !(await this.developerFeedbackStatus()).enabled) throw new Error("feedback_disabled");
+    const { publicKey, kid } = developerRecipient;
+    const envelope = await crypto.sealDeveloperFeedback(publicKey, kid, JSON.stringify(payload));
+    await postDeveloperEnvelope(developerRecipient, envelope);
   }
 
   /** Works signed out too: the API only adds a bearer token when one exists. */

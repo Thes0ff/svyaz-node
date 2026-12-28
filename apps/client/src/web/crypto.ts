@@ -39,6 +39,7 @@ import init, {
   verify_migration_cert_json,
   sanitize_avatar,
   sanitize_image,
+  seal_developer_feedback,
   seal_history_for_device,
   sha256_hex,
   unwrap_identity_with_recovery_json,
@@ -71,6 +72,11 @@ export function initCrypto(): Promise<void> {
     ready = init({ module_or_path: url }).then(() => undefined);
   }
   return ready;
+}
+
+export async function sealDeveloperFeedback(publicKey: string, kid: string, payload: string): Promise<string> {
+  await initCrypto();
+  return seal_developer_feedback(publicKey, kid, payload);
 }
 
 export async function generateIdentity(): Promise<{ secret_b64: string; public_b64: string }> {

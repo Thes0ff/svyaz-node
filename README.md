@@ -36,7 +36,9 @@ Svyaz is a lightweight self-hosted messenger with end-to-end encrypted messaging
 
 Set `official_news_enabled=false` to disable signed news downloads from GitHub. See [network connections](docs/network-audit.md), the [pre-release report](LEGAL-RELEASE-REPORT.md) and the [v1.0.0 upgrade guide](docs/releases/v1.0.0.en.md).
 
-The optional [encrypted developer mailbox](SECURITY.md#developer-mailbox) is disabled by default. Authorized readers can open **Settings → About and support → Developer inbox** on Desktop and select a local key file to decrypt reports from the active node. The existing feedback form still sends reports to the local node operator.
+**Feedback:** Complaints go to the current node administrator. Bug reports and suggestions go only to the [encrypted developer mailbox](SECURITY.md#developer-mailbox), including from the sign-in screen. Logs are optional and can be previewed. If delivery fails, the client never forwards the report to the node operator. Administrators can disable external submissions with `developer_feedback_enabled=false` (default: `true`).
+
+External delivery requires a build configured with `SVYAZ_DEV_FEEDBACK_URL`, `SVYAZ_DEV_FEEDBACK_KEY_ID` and `SVYAZ_DEV_FEEDBACK_PUBLIC_KEY_B64` (Web/PWA: use the `VITE_DEVELOPER_FEEDBACK_` prefix instead). Setting the corresponding `ENABLED` variable to `false` disables it. Unconfigured builds allow complaints only. Authorized readers can open **Settings → About and support → Developer inbox** on Desktop and select a local key file to decrypt reports from the active node.
 
 ## Quick start: run your own server
 

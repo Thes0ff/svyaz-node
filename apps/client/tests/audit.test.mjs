@@ -93,6 +93,79 @@ test("WS retries a mismatch after 60s and ignores a probe overtaken by wake", as
 
 // ---------------------------------------------------------------- diagnostics
 
+test("nested and persisted diagnostic details are scrubbed", () => {
+  const obj = { items: [{ body: "leak", recovery: ["leak"], private: "leak", status: 201 }] };
+  obj.self = obj;
+  const detail = sanitizeDetail(obj);
+  assert.match(detail, /201/);
+  assert.doesNotMatch(detail, /leak/);
+  const storage = { getItem: () => JSON.stringify([{ t: 1, level: "warn", cat: "token=leak",
+    msg: 'old data={"child":[{"text":"some \\"leak\\" here","content":"leak"}]} password=leak' }]) };
+  const log = new DiagLog(storage);
+  assert.match(log.format({}), /old data/);
+  assert.doesNotMatch(JSON.stringify(log.list()) + log.format({}), /leak/);
+});
+
+test("bounded developer export retains header and complete recent UTF-8 lines", async () => {
+  const { exportDiagLogBounded } = await import("../src/logExport.ts");
+  const { diag } = await import("../src/diagnostics.ts");
+  for (let i = 0; i < 400; i++) diag.info("ws", `${"ёж🦔".repeat(80)} end ${i}`);
+  const text = await exportDiagLogBounded();
+  diag.clear();
+  assert.ok(Buffer.byteLength(text) <= 65536);
+  assert.match(text, /^# app: .*\n# version: .*\n# platform: .*\n# online: .*\n# exported_at: .*\n\d{4}-/);
+  assert.doesNotMatch(text, /user_agent|�|end 0\n/);
+  assert.match(text, /end 399$/);
+});
+
+test("feedback routing, build config and isolated delivery", async (t) => {
+  const { feedbackRoute, validateDeveloperConfig, postDeveloperEnvelope, developerPolicyEnabled } = await import("../src/developerFeedbackConfig.ts");
+  assert.equal(developerPolicyEnabled({}), true);
+  assert.equal(developerPolicyEnabled({ developer_feedback_enabled: false }), false);
+  assert.throws(() => developerPolicyEnabled(null));
+  const key = btoa("x".repeat(32));
+  const url = "https://receiver.example";
+  const config = validateDeveloperConfig(url, "key-1", key);
+  assert.ok(config);
+  assert.ok(validateDeveloperConfig("http://[::1]:8080", "test", key));
+  for (const args of [[], [url, "bad id", key], [url, "ok", key, "false"], [url,"ok",btoa("\0".repeat(32))],
+    [url,"ok",btoa("x")], ["http://receiver.example","ok",key], ["https://user@receiver.example","ok",key]]) {
+    assert.equal(validateDeveloperConfig(...args), null);
+  }
+  assert.equal(feedbackRoute("complaint", null), "node");
+  for (const kind of ["bug", "suggestion"]) {
+    assert.equal(feedbackRoute(kind, { configured: true, enabled: true }), "developer");
+    assert.equal(feedbackRoute(kind, { configured: true, enabled: false }), "disabled");
+    assert.equal(feedbackRoute(kind, { configured: false, enabled: false }), "unconfigured");
+  }
+  const calls = [];
+  let status = 201;
+  t.mock.method(globalThis, "fetch", async (...args) => {
+    calls.push(args);
+    if (!status) throw new TypeError("blocked");
+    return { status };
+  });
+  const any = AbortSignal.any;
+  try {
+    AbortSignal.any = undefined;
+    await postDeveloperEnvelope(config, "sealed");
+    for (const [code, error] of [[429,"rate_limited"],[413,"too_large"],[503,"unavailable"],[404,"unavailable"],[302,"network"],[0,"network"]]) {
+      status = code;
+      await assert.rejects(postDeveloperEnvelope(config, "sealed"), new RegExp(`feedback_${error}`));
+    }
+  } finally { AbortSignal.any = any; }
+  assert.equal(calls.length, 7);
+  for (const [path, init] of calls) {
+    assert.equal(path, `${url}/api/developer-feedback`);
+    assert.deepEqual(init.headers, { "Content-Type": "application/json" });
+    assert.equal(init.method, "POST");
+    assert.equal(init.body, "sealed");
+    assert.equal(init.credentials, "omit");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.referrerPolicy, "no-referrer");
+  }
+});
+
 test("sanitizeUrl drops query strings and invite codes", () => {
   assert.equal(sanitizeUrl("wss://chat.example/ws?token=abc.def"), "wss://chat.example/ws");
   assert.equal(sanitizeUrl("https://chat.example/invite/ABCD1234#x"), "https://chat.example/invite/…");

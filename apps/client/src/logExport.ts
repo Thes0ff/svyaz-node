@@ -1,13 +1,13 @@
 // Text export of the diagnostic log, shared by «Диагностика и логи» and the
 // feedback form. The engine version comes from the native/web command.
-import { invoke } from "./bridge";
-import { diag, diagHeader } from "./diagnostics";
+import { diag, diagHeader } from "./diagnostics.ts";
 
 let cachedVersion: string | null = null;
 
 export async function appVersion(): Promise<string> {
   if (cachedVersion) return cachedVersion;
   try {
+    const { invoke } = await import("./bridge");
     cachedVersion = await invoke<string>("app_version");
   } catch {
     cachedVersion = "unknown";
@@ -18,6 +18,11 @@ export async function appVersion(): Promise<string> {
 export async function exportDiagLog(): Promise<string> {
   diag.flush();
   return diag.format(diagHeader(await appVersion()));
+}
+
+export async function exportDiagLogBounded(maxBytes = 65_536): Promise<string> {
+  const { user_agent: _omit, ...header } = diagHeader(await appVersion());
+  return diag.format(header, Math.min(maxBytes, 65_536));
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {
