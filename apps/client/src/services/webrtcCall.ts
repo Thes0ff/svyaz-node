@@ -157,6 +157,14 @@ function screenConstraints(): MediaStreamConstraints {
   };
 }
 
+// Old clients can accept an m=video for screen sharing but hide cameras in
+// audio calls. Advertise UI support separately, using an optional SDP attribute.
+const CAMERA_CAPABILITY = "a=x-svyaz-camera:1";
+
+function advertiseCamera(sdp: string, enabled: boolean): string {
+  return enabled && /^m=video /m.test(sdp) ? sdp.replace(/^m=/m, `${CAMERA_CAPABILITY}\r\nm=`) : sdp;
+}
+
 export class WebRtcCall {
   readonly callId: string;
   readonly kind: CallKind;
@@ -174,6 +182,7 @@ export class WebRtcCall {
   private readonly offered = new Set<string>();
   private readonly negotiating = new Set<string>();
   private readonly peerMedia = new Map<string, PeerMedia>();
+  private readonly cameraPeers = new WeakSet<RTCPeerConnection>();
 
   private audioEnabled = true;
   private videoEnabled = true;
@@ -294,17 +303,24 @@ export class WebRtcCall {
           return;
         }
         await pc.setRemoteDescription({ type: "offer", sdp: signal.data.sdp });
+        const upgrade = this.kind === "audio" && signal.data.sdp.split(/\r?\n/).includes(CAMERA_CAPABILITY);
+        // Use the transceiver associated by setRemoteDescription. Pre-creating
+        // one on the answering side can leave it on a second, unused m-line.
+        const slot = pc.getTransceivers().find(t => t.receiver.track.kind === "video");
+        if (upgrade && slot) slot.direction = "sendrecv";
         await this.flushCandidates(fromUserId, pc);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
+        if (upgrade) this.cameraPeers.add(pc);
         this.emit();
         this.handlers.onSignal(fromUserId, {
           type: "answer",
-          data: { sdp: answer.sdp ?? "" },
+          data: { sdp: advertiseCamera(answer.sdp ?? "", upgrade) },
         });
       } else if (signal.type === "answer") {
         if (pc.signalingState === "have-local-offer") {
           await pc.setRemoteDescription({ type: "answer", sdp: signal.data.sdp });
+          if (signal.data.sdp.split(/\r?\n/).includes(CAMERA_CAPABILITY)) this.cameraPeers.add(pc);
           await this.flushCandidates(fromUserId, pc);
           this.emit();
         }
@@ -341,16 +357,29 @@ export class WebRtcCall {
     this.emit();
   }
 
-  setVideoEnabled(enabled: boolean): void {
-    if (this.screenTrack) return;
-    if (enabled && !this.localStream?.getVideoTracks().some(t => t.readyState === "live")) {
-      void this.setVideoDevice(this.videoDeviceId, true);
-      return;
+  async setVideoEnabled(enabled: boolean): Promise<void> {
+    if (this.stopped || this.screenTrack || this.screenStarting || this.switchingCamera) return;
+    if (enabled === this.videoEnabled) return;
+    if (enabled) return this.setVideoDevice(this.videoDeviceId, true);
+
+    this.switchingCamera = true;
+    try {
+      for (const track of this.localStream?.getVideoTracks() ?? []) {
+        track.stop();
+        this.localStream?.removeTrack(track);
+      }
+      this.videoEnabled = false;
+      this.publishCamera();
+      await Promise.all([...this.pcs.values()].map(pc => this.videoSender(pc)?.replaceTrack(null)));
+    } catch {
+      if (!this.stopped) this.handlers.onError(tr("callCameraFailed"));
+    } finally {
+      this.switchingCamera = false;
     }
-    this.videoEnabled = enabled;
-    for (const track of this.localStream?.getVideoTracks() ?? []) {
-      track.enabled = enabled;
-    }
+  }
+
+  private publishCamera(): void {
+    this.broadcastPeerMediaState();
     this.emitMediaState();
     this.emit();
   }
@@ -396,31 +425,40 @@ export class WebRtcCall {
   /** Switch camera device by id (desktop device picker). */
   async setVideoDevice(deviceId?: string, enable = false): Promise<void> {
     this.videoDeviceId = deviceId;
-    if (this.screenTrack || this.switchingCamera) return;
+    if (this.stopped || this.screenTrack || this.screenStarting || this.switchingCamera) return;
+    if (!enable && !this.videoEnabled) return;
+    if (this.kind === "audio" && !this.canSendCamera()) {
+      this.handlers.onError(tr("callCameraUnsupported"));
+      return;
+    }
     this.switchingCamera = true;
+    let track: MediaStreamTrack | undefined;
     try {
-      const stream = await captureMedia({
+      const stream = await this.getUserMediaWithTimeout(captureMedia({
         audio: false,
         video: deviceId
           ? { ...videoConstraints(this.facingMode), deviceId: { exact: deviceId } }
           : videoConstraints(this.facingMode),
-      });
-      const track = stream.getVideoTracks()[0];
-      if (!track) return;
-      if (this.stopped || this.screenTrack) { track.stop(); return; }
+      }));
+      track = stream.getVideoTracks()[0];
+      if (!track) throw new Error();
+      if (this.stopped || this.screenTrack || (this.kind === "audio" && !this.canSendCamera())) {
+        track.stop();
+        return;
+      }
       this.localStream ??= new MediaStream();
       const old = this.localStream.getVideoTracks()[0];
-      if (enable) this.videoEnabled = true;
-      track.enabled = this.videoEnabled;
+      await this.setOutgoingVideoTrack(track, this.localStream, true);
+      if (this.stopped) { track.stop(); return; }
       if (old) this.localStream.removeTrack(old);
       this.localStream.addTrack(track);
       old?.stop();
+      this.videoEnabled = true;
       this.cameraAvailable = true;
-      await this.setOutgoingVideoTrack(track, this.localStream);
-      this.emitMediaState();
-      this.emit();
-    } catch (err) {
-      if (!isAccessError(err)) this.handlers.onError(tr("webrtcCall1752", { v0: String(err) }));
+      this.publishCamera();
+    } catch {
+      track?.stop();
+      if (!this.stopped) this.handlers.onError(tr("callCameraFailed"));
     } finally {
       this.switchingCamera = false;
     }
@@ -493,7 +531,11 @@ export class WebRtcCall {
       if (result.track) this.localStream?.addTrack(result.track);
       this.facingMode = result.facing;
       if (result.ok) this.videoDeviceId = undefined;
-      if (!result.track) this.cameraAvailable = false;
+      if (!result.track) {
+        this.cameraAvailable = false;
+        this.videoEnabled = false;
+        this.publishCamera();
+      }
       diag.info("webrtc", "camera switch", { ok: result.ok, facing: result.facing });
       if (!result.ok && result.error) this.handlers.onError(result.error);
       this.emit();
@@ -504,7 +546,7 @@ export class WebRtcCall {
 
   /** Start sharing the screen (Windows picker or Android MediaProjection bridge). */
   async startScreenShare(): Promise<void> {
-    if (this.screenTrack || this.screenStarting || this.stopped) return;
+    if (this.screenTrack || this.screenStarting || this.switchingCamera || this.stopped) return;
     this.screenStarting = true;
     let stream: MediaStream | null = null;
     let stopNative: (() => void) | null = null;
@@ -752,6 +794,12 @@ export class WebRtcCall {
     });
   }
 
+  private canSendCamera(): boolean {
+    return this.pcs.size > 0 && [...this.pcs.values()].every(pc =>
+      this.cameraPeers.has(pc) && pc.getTransceivers().some(t =>
+        t.receiver.track.kind === "video" && t.currentDirection === "sendrecv"));
+  }
+
   private videoSender(pc: RTCPeerConnection): RTCRtpSender | null {
     for (const transceiver of pc.getTransceivers()) {
       if (
@@ -831,12 +879,16 @@ export class WebRtcCall {
     this.offered.add(peerId);
     this.negotiating.add(peerId);
     try {
+      if (this.kind === "audio" && !this.videoSender(pc)) {
+        // A sender with no track negotiates both directions without capture.
+        pc.addTransceiver("video", { direction: "sendrecv" });
+      }
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       this.emit();
       this.handlers.onSignal(peerId, {
         type: "offer",
-        data: { sdp: offer.sdp ?? "" },
+        data: { sdp: advertiseCamera(offer.sdp ?? "", this.kind === "audio") },
       });
     } catch (err) {
       this.handlers.onError(`WebRTC offer: ${String(err)}`);
@@ -853,6 +905,7 @@ export class WebRtcCall {
   private async setOutgoingVideoTrack(
     track: MediaStreamTrack | null,
     stream: MediaStream | null,
+    camera = false,
   ): Promise<void> {
     for (const [peerId, pc] of this.pcs) {
       try {
@@ -875,18 +928,18 @@ export class WebRtcCall {
             renegotiate = true;
           }
           await transceiver.sender.replaceTrack(track);
-          if (!transceiver.sender.track) renegotiate = true;
         } else {
           if (transceiver.sender.track) {
             await transceiver.sender.replaceTrack(null);
           }
-          if (transceiver.direction === "sendrecv") {
+          if (transceiver.direction === "sendrecv" && !this.cameraPeers.has(pc)) {
             transceiver.direction = "recvonly";
             renegotiate = true;
           }
         }
         if (renegotiate) await this.negotiate(peerId);
       } catch (err) {
+        if (camera) throw err;
         this.handlers.onError(tr("webrtcCall1758", { v0: String(err) }));
       }
     }
@@ -928,7 +981,7 @@ export class WebRtcCall {
         hasVideo: Boolean(stream && stream.getVideoTracks().length > 0),
         stream,
         audioEnabled: media?.audio ?? true,
-        videoEnabled: media?.video ?? true,
+        videoEnabled: media?.video ?? this.kind === "video",
       };
     });
     this.handlers.onChange({

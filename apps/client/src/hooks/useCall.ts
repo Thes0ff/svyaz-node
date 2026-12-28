@@ -935,13 +935,14 @@ export function useCall(
   }, [snapshot, transport]);
 
   const toggleCamera = useCallback(() => {
+    setError(null);
     if (transport === "native") {
-      setError(tr("GroupCallOverlay519"));
+      setError(tr("callCameraNative"));
       return;
     }
     const rtc = rtcRef.current;
     if (!rtc || !snapshot) return;
-    rtc.setVideoEnabled(!snapshot.videoEnabled);
+    void rtc.setVideoEnabled(!snapshot.videoEnabled);
   }, [snapshot, transport]);
 
   const switchCamera = useCallback(async () => {

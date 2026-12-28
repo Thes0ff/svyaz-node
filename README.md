@@ -13,6 +13,7 @@ Svyaz is a lightweight self-hosted messenger with end-to-end encrypted messaging
 - **Encrypted messaging:** `X25519 + HKDF-SHA256 + XChaCha20-Poly1305`, with `Ed25519` signatures for offline capsules. The node stores encrypted messages and attachments as ciphertext. In the default `server` recovery mode, the node can decrypt a stored backup of the device secret and access data protected by that key. `strict` disables uploading this backup. In both modes the node sees identifiers, timestamps and ciphertext sizes.
 - **Direct chats, groups and channels:** replies, edits, reactions, deletion for everyone, local full-text search with morphological analysis, voice messages, video notes and file attachments.
 - **One-to-one calls, SFU group calls and guest links:** built-in STUN/TURN and a `str0m` SFU. Guests can join from a browser without registering.
+  In a one-to-one audio call, each person can turn their own camera on and off if both clients support this feature and use WebRTC. The experimental native audio engine supports voice only.
 - **Federation:** direct messages, groups and calls across servers with trust on first use (TOFU) and access policies (`disabled` / `allowlist` / `blocklist` / `open`).
 - **Home nodes behind CGNAT:** start a node on your PC from the desktop app. A bridge (`/bridge/<node_id>/`) can provide internet access without a public IP on the PC or port forwarding.
 - **LAN fallback:** discover a trusted home node via mDNS, exchange encrypted text messages when the primary node is unavailable and sync when it comes back online.

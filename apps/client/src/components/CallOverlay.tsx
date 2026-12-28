@@ -254,7 +254,7 @@ export default function CallOverlay({
       participant.state === "joined" &&
       Boolean(peer?.hasVideo) &&
       Boolean(peer?.stream) &&
-      (sharing || (call.kind === "video" && peer?.videoEnabled !== false));
+      (sharing || (call.kind === "audio" ? participant.camera_on : peer?.videoEnabled !== false));
     const micOff = participant.state === "joined" && peer ? !peer.audioEnabled : false;
     const speaking = snapshot?.activeSpeakerId === participant.user_id;
     return (
@@ -290,7 +290,7 @@ export default function CallOverlay({
   function renderSelf(compact: boolean) {
     const showVideo = screenSharing
       ? Boolean(localScreenStream)
-      : call.kind === "video" && videoEnabled && localHasVideo;
+      : videoEnabled && localHasVideo;
     const stream = screenSharing ? (localScreenStream ?? localStream) : localStream;
     return (
       <div
@@ -505,22 +505,17 @@ export default function CallOverlay({
         >
           {audioEnabled ? <MicIcon size={24} /> : <MicOffIcon size={24} />}
         </button>
-        {call.kind === "video" && (
-          <button
-            className={`call-ctrl ${videoEnabled && cameraAvailable ? "" : "off"}`}
-            onClick={onToggleCamera}
-            disabled={!snapshot || screenSharing}
-            title={videoEnabled ? tr("CallOverlay202") : tr("CallOverlay203")}
-            aria-label={videoEnabled ? tr("CallOverlay202") : tr("CallOverlay203")}
-          >
-            {videoEnabled && cameraAvailable ? (
-              <VideoIcon size={24} />
-            ) : (
-              <VideoOffIcon size={24} />
-            )}
-          </button>
-        )}
-        {call.kind === "video" && cameraAvailable && !screenSharing && (
+        <button
+          className={`call-ctrl ${videoEnabled && cameraAvailable ? "" : "off"}`}
+          onClick={onToggleCamera}
+          disabled={(!snapshot && transport !== "native") || screenSharing}
+          title={videoEnabled ? tr("CallOverlay202") : tr("CallOverlay203")}
+          aria-label={videoEnabled ? tr("CallOverlay202") : tr("CallOverlay203")}
+          aria-pressed={videoEnabled}
+        >
+          {videoEnabled && cameraAvailable ? <VideoIcon size={24} /> : <VideoOffIcon size={24} />}
+        </button>
+        {videoEnabled && cameraAvailable && !screenSharing && (
           <button
             className="call-ctrl"
             onClick={onSwitchCamera}
