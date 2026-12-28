@@ -7,6 +7,7 @@ import { russianSource } from './localizedSource.mjs';
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 
 import {
   LEGAL_MAX_BODY,
@@ -17,6 +18,39 @@ import {
 
 const root = new URL("../src/", import.meta.url);
 const source = (path) => russianSource(readFileSync(new URL(path, root), "utf8"));
+
+test("license navigation leaves the offline shell intact", async () => {
+  const origin = "https://example.test";
+  const writes = [];
+  let onFetch;
+  runInNewContext(readFileSync(new URL("../public/sw.js", import.meta.url), "utf8"), {
+    URL,
+    self: {
+      location: { origin },
+      addEventListener(type, handler) {
+        if (type === "fetch") onFetch = handler;
+      },
+    },
+    fetch: async (request) => new Response(request.url),
+    caches: { open: async () => ({
+      async put(key, response) { writes.push([key, await response.text()]); },
+    }) },
+  });
+  function navigate(path) {
+    let response;
+    onFetch({
+      request: { url: origin + path, method: "GET", mode: "navigate" },
+      respondWith(value) { response = value; },
+    });
+    return response;
+  }
+  await navigate("/");
+  assert.deepEqual(writes, [["/", origin + "/"]]);
+  const license = await navigate("/licenses/LICENSES/Apache-2.0.txt");
+  assert.deepEqual(writes, [["/", origin + "/"]]);
+  assert.equal(license, undefined);
+  assert.equal(await navigate("/licenses/NOTICE.txt?v=1"), undefined);
+});
 
 test("markdown keeps raw HTML as text, never as markup", () => {
   const blocks = parseLegalMarkdown("<script>alert(1)</script>");
