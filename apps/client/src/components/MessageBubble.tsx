@@ -503,6 +503,23 @@ function MediaContent({
       <FileCard m={m} view={fileTransfer} onAction={onFileAction} />
     );
   }
+  if (fileTransfer && m.media_state !== "expired" && m.media_state !== "local") {
+    const { error, progress, status, total, received, percent } = fileTransfer;
+    return (
+      <div className="media-deferred" role="status">
+        {error ? <>
+          <span>{error}</span>
+          <button type="button" className="ghost small-btn" onClick={() => onDownloadDeferred(m)}>
+            <Icon name="download" size={14} /> {tr("MessageBubble796")}
+          </button>
+        </> : <>
+          <span>{status}</span>
+          {progress && <span className="small">{total ? progress : formatBytes(received)}</span>}
+          <progress aria-label={status} max={100} value={progress && total ? percent : undefined} />
+        </>}
+      </div>
+    );
+  }
   // Stage 2D: a thumbnail survives LRU eviction, a cleared cache and even the
   // original's removal on the node, so the bubble shows the picture (with an
   // honest status line) instead of a bare placeholder.

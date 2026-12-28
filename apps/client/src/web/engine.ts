@@ -131,6 +131,8 @@ export const CACHE_LIMIT_STEPS = [
 ];
 export const AUTO_DOWNLOAD_STEPS = [0, 2 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024, 25 * 1024 * 1024];
 
+type MediaProgress = (stage: "downloading" | "decrypting", received: number, total: number) => void;
+
 interface MessagePayload {
   body?: string;
   media_key_b64?: string;
@@ -1622,6 +1624,7 @@ export class WebEngine {
     dto: MessageDto,
     payload: MessagePayload | null,
     base: StoredMessage,
+    progress?: MediaProgress,
   ): Promise<StoredMessage | null> {
     if (!dto.media || dto.media.media_id !== base.media_id || base.deleted) return null;
     if (!payload && (dto.e2e || base.encrypted || base.e2e_json)) return null;
@@ -1633,7 +1636,7 @@ export class WebEngine {
     const controller = new AbortController();
     this.store.downloadAborts.set(dto.id, controller);
     try {
-      return await this.receiveMedia(base, media, payload, controller.signal);
+      return await this.receiveMedia(base, media, payload, controller.signal, progress);
     } finally {
       this.store.downloadAborts.delete(dto.id);
     }
@@ -1642,8 +1645,9 @@ export class WebEngine {
   private async receiveMedia(
     base: StoredMessage, media: NonNullable<MessageDto["media"]>,
     payload: MessagePayload | null, signal: AbortSignal,
+    progress?: MediaProgress,
   ): Promise<StoredMessage | null> {
-    const fetched = await this.fetchMediaWithResume(media.media_id, signal);
+    const fetched = await this.fetchMediaWithResume(media.media_id, signal, progress);
     if (signal.aborted) return null;
     if (fetched.kind === "expired") {
       const expired = await this.store.finishDownload(base, { media_state: "expired" }, undefined, signal);
@@ -1685,7 +1689,8 @@ export class WebEngine {
       decrypt_error: null,
     }, { message_id: base.id, media_id: media.media_id, mime, size, blob }, signal);
     if (!updated) return null;
-    await this.api.post(`/api/media/${encodeURIComponent(media.media_id)}/delivered`).catch(() => undefined);
+    const ack = this.api.post(`/api/media/${encodeURIComponent(media.media_id)}/delivered`).catch(() => undefined);
+    if (!progress) await ack; // playback can start as soon as IndexedDB commits
     if (signal.aborted) return null;
     this.emit({ type: "media_stored", data: { message_id: base.id } });
     this.emitStorage();
@@ -1699,15 +1704,18 @@ export class WebEngine {
   private async fetchMediaWithResume(
     mediaId: string,
     signal?: AbortSignal,
+    progress?: MediaProgress,
   ): Promise<{ kind: "ok"; bytes: Uint8Array } | { kind: "expired" } | { kind: "failed" }> {
     const path = `/api/media/${encodeURIComponent(mediaId)}`;
     let parts: Uint8Array[] = [];
     let received = 0;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       let response: Response;
+      const idle = new AbortController();
       try {
         if (signal?.aborted) return { kind: "failed" };
-        response = await this.api.bytes(path, received > 0 ? { Range: `bytes=${received}-` } : undefined, signal);
+        response = await this.api.bytes(path, received > 0 ? { Range: `bytes=${received}-` } : undefined,
+          signal ? AbortSignal.any([signal, idle.signal]) : idle.signal);
       } catch {
         if (received > 0) continue;
         return { kind: "failed" };
@@ -1723,25 +1731,46 @@ export class WebEngine {
         received = 0;
       }
       if (!response.ok && response.status !== 206) return { kind: "failed" };
+      // Fetch exposes decoded bytes, so an encoded body's wire length is unusable.
+      const length = response.headers.has("Content-Encoding") ? 0 : Number(response.headers.get("Content-Length"));
+      const rangeSize = Number(response.headers.get("Content-Range")?.split("/")[1]);
+      const total = Number.isSafeInteger(rangeSize) && rangeSize > 0 ? rangeSize
+        : Number.isSafeInteger(length) && length > 0 ? received + length : 0;
+      let last = -Infinity;
+      let timer = setTimeout(() => idle.abort(), 60_000);
+      const append = (value: Uint8Array) => {
+        clearTimeout(timer);
+        timer = setTimeout(() => idle.abort(), 60_000);
+        parts.push(value);
+        received += value.length;
+        const now = Date.now();
+        if (now - last >= 100 || received === total) {
+          progress?.("downloading", received, total);
+          last = now;
+        }
+      };
       try {
         const reader = response.body?.getReader();
         if (reader) {
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            if (value && value.length > 0) {
-              parts.push(value);
-              received += value.length;
-            }
+            if (value?.length) append(value);
           }
         } else {
-          const all = new Uint8Array(await response.arrayBuffer());
-          parts.push(all);
-          received += all.length;
+          append(new Uint8Array(await response.arrayBuffer()));
         }
       } catch {
         if (attempt === 2) return { kind: "failed" };
         continue;
+      } finally {
+        clearTimeout(timer);
+      }
+      if (total && received < total) continue;
+      if (progress) {
+        progress("decrypting", received, received);
+        // Give React a paint before synchronous assembly and WASM decryption.
+        await new Promise(resolve => setTimeout(resolve, 32));
       }
       const bytes = new Uint8Array(received);
       let offset = 0;
@@ -3145,9 +3174,15 @@ export class WebEngine {
     if (!view) throw new Error(tr("engine1917"));
     const payload = await this.openMediaPayload(view);
     const dto = this.dtoFromView(view, null);
-    const stored = await this.downloadMedia(dto, payload, view);
-    if (stored) this.emitMessage(stored);
-    return this.mediaPayload(messageId);
+    const stored = await this.downloadMedia(dto, payload, view, (stage, received, total) =>
+      this.emitFileProgress(messageId, view.chat_id, stage, received, total || view.media_size || 0));
+    if (!stored || (stored.media_state !== "local" && stored.media_state !== "expired")) {
+      throw new Error(tr("mediaLoadFailed"));
+    }
+    this.emitMessage(stored);
+    // The media queue reads the blob once; don't encode it again for this command.
+    return { status: stored.media_state, mime: stored.media_mime ?? "",
+      size_bytes: stored.media_size ?? 0, data_b64: null };
   }
 
   private dtoFromView(view: StoredMessage, envelope: E2eEnvelope | null): MessageDto {

@@ -7,6 +7,13 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
+import * as i18n from "../src/i18n.ts";
+import * as format from "../src/format.ts";
 
 import {
   detectFilePlatform,
@@ -20,6 +27,36 @@ import {
 } from "../src/fileTransferState.ts";
 
 const SIZE = 274 * 1024 * 1024;
+
+test("remounted video card renders the current transfer and then the inline player", () => {
+  const require = createRequire(import.meta.url);
+  const source = readFileSync(new URL("../src/components/MessageBubble.tsx", import.meta.url), "utf8");
+  const js = ts.transpile(source + "\nexport { MediaContent };", {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
+  }, "MessageBubble.tsx");
+  const exports = {};
+  new Function("exports", "require", js)(exports, id => {
+    if (id.startsWith("react")) return require(id);
+    if (id === "../i18n.ts") return i18n;
+    if (id === "../format") return format;
+    return { default: () => null };
+  });
+  const render = (state, media) => renderToStaticMarkup(createElement(exports.MediaContent, {
+    m: { id: "v", media_kind: "video", media_state: media ? "local" : "deferred" },
+    media, fileTransfer: state && inlineTransfer(state),
+  }));
+  assert.match(render(), /Загрузить/);
+  const partial = { stage: "downloading", received: 1024, total: 4096 };
+  assert.match(render(partial), /<progress[^>]*value="25"/);
+  assert.doesNotMatch(render(partial), /<button/);
+  const unknown = render({ ...partial, total: 0 });
+  assert.match(unknown, /<progress/);
+  assert.match(unknown, /1,0 КБ/);
+  assert.doesNotMatch(unknown, /value=|0%|NaN|Infinity/);
+  assert.match(render({ stage: "decrypting" }), /Расшифровка/);
+  assert.match(render({ stage: "failed" }), /Не удалось.*Повторить/);
+  assert.match(render(null, { status: "local", url: "blob:clip" }), /<video[^>]*src="blob:clip"/);
+});
 
 test("inline video: immediate progress, remount, one request, decrypt and play", async () => {
   const active = new Set();

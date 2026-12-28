@@ -1,4 +1,5 @@
 import { locale } from "./i18n.ts";
+import type { FileDownloadState } from "./types";
 import { t as tr } from "./i18n.ts";
 // Attachment transfer states — one honest machine for every platform.
 //
@@ -218,6 +219,40 @@ function uploadView(input: FileTransferInput): FileTransferView | null {
   }
   // `done` / `cancelled`: the upload row disappears and the normal card returns.
   return null;
+}
+
+/** Keep the lock and progress in App across feed changes. A resolved IPC call
+ * can still return a missing/deferred payload on older engines. */
+export async function runDeferredDownload(
+  active: Set<string>, id: string, size: number,
+  request: () => Promise<{ status: string }>,
+  publish: (state: FileDownloadState | null) => void,
+): Promise<"local" | "expired" | undefined> {
+  if (active.has(id)) return;
+  active.add(id);
+  const initial = { received: 0, total: finite(size) };
+  publish({ ...initial, stage: "downloading" });
+  try {
+    const { status } = await request();
+    if (!active.has(id)) return; // signed out
+    if (status === "local" || status === "expired") {
+      publish(null);
+      return status;
+    }
+  } catch {
+    // Transport and decryption errors share the same localized retry action.
+    if (!active.has(id)) return;
+  } finally {
+    active.delete(id);
+  }
+  publish({ ...initial, stage: "failed" });
+}
+
+export function inlineTransfer(download: FileDownloadInput): FileTransferView | null {
+  const view = downloadView({ download });
+  if (!view) return null;
+  if (download.stage === "failed") return { ...view, error: tr("mediaLoadFailed") };
+  return { ...view, primary: null, progress: download.stage === "decrypting" ? null : view.progress };
 }
 
 function downloadView(input: FileTransferInput): FileTransferView | null {

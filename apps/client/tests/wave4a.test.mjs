@@ -10,6 +10,7 @@ function load(name) {
   const js = ts.transpile(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 });
   const exports = {};
   const mocks = { pageBridge: "", ApiFailure: Error, resolveMediaMime: () => "image/png",
+    decryptMedia: async bytes => bytes, sha256: async () => "digest",
     mergePeerPresenceState: () => ({}), diag: { warn() {} } };
   new Function("exports", "require", js)(exports, id => id.endsWith("/i18n.ts") ? i18n : mocks);
   return exports;
@@ -94,6 +95,57 @@ test("wave4a_atomic_clear", async () => {
     assert.equal(store.chat("c").pinned_message_id, null);
     assert.deepEqual(writes.map(([name]) => name).sort(), ["chats", "media", "messages", "previews", "uploads"]);
   }
+});
+
+test("PWA deferred video reports resumed bytes and decrypts before becoming local", async () => {
+  const { engine, store } = fixture();
+  store.messages.set("m", { ...row, media_state: "deferred", media_kind: "video" });
+  store.hasMedia = async () => false;
+  engine.openMediaPayload = async () => ({ media_key_b64: "k", media_nonce_b64: "n" });
+  engine.emitMessage = () => {};
+  const events = [];
+  delete engine.emitFileProgress;
+  engine.emit = event => { if (event.type === "file_download_progress") events.push(event.data); };
+  engine.api.bytes = async (_, headers) => {
+    if (headers) {
+      assert.equal(headers.Range, "bytes=2-");
+      return new Response(new Uint8Array([3, 4]), { status: 206, headers: { "Content-Length": "2" } });
+    }
+    let first = true;
+    return new Response(new ReadableStream({ pull(c) {
+      if (first) c.enqueue(new Uint8Array([1, 2]));
+      else c.error(Error("offline"));
+      first = false;
+    } }));
+  };
+  const result = await engine.downloadDeferredMedia("m");
+  assert.equal(result.status, "local");
+  assert.equal(result.size_bytes, 4);
+  assert.ok(events.some(e => e.received === 2 && e.total === 0));
+  assert.ok(events.some(e => e.stage === "downloading" && e.received === 4 && e.total === 4));
+  assert.equal(events.at(-1).stage, "decrypting");
+});
+
+test("PWA deferred network failure rejects and releases the download lock", async () => {
+  const { engine, store } = fixture();
+  store.hasMedia = async () => false;
+  engine.api.bytes = async () => { throw Error("offline"); };
+  await assert.rejects(engine.downloadDeferredMedia("m"), /загрузить/);
+  assert.equal(store.downloadAborts.size, 0);
+});
+
+test("PWA does not assemble a short range as a complete video", async () => {
+  const { engine } = fixture();
+  const offsets = [];
+  engine.api.bytes = async (_, headers) => {
+    offsets.push(headers?.Range);
+    return headers ? new Response(new Uint8Array([3, 4]), {
+      status: 206, headers: { "Content-Range": "bytes 2-3/4" },
+    }) : new Response(new Uint8Array([1, 2]), { headers: { "Content-Length": "4" } });
+  };
+  const result = await engine.fetchMediaWithResume("video");
+  assert.deepEqual(offsets, [undefined, "bytes=2-"]);
+  assert.deepEqual(result.bytes, new Uint8Array([1, 2, 3, 4]));
 });
 
 test("wave4a_late_download", async () => {

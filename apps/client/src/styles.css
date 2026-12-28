@@ -3506,6 +3506,12 @@ button.link:hover:not(:disabled) {
   color: var(--muted, #9aa4b2);
 }
 
+.media-deferred progress {
+  flex: 1 0 100%;
+  height: 8px;
+  accent-color: var(--accent);
+}
+
 .media-shield {
   position: absolute;
   top: 6px;

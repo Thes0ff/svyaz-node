@@ -63,6 +63,8 @@ import {
 } from "./chatSwitch";
 import {
   detectFilePlatform,
+  inlineTransfer,
+  runDeferredDownload,
   platformSecondAction,
   resolveFileTransfer,
   type FileAction,
@@ -609,7 +611,13 @@ export default function App() {
     const seen = new Set<string>();
     const feed = commentsTarget ? [...messages, ...comments] : messages;
     for (const message of feed) {
-      if (message.kind !== "media" || message.media_kind !== "file") continue;
+      if (message.kind !== "media") continue;
+      if (message.media_kind !== "file") {
+        const download = fileDownloads[message.id];
+        const view = download && inlineTransfer(download);
+        if (view) views[message.id] = view;
+        continue;
+      }
       if (seen.has(message.id)) continue;
       seen.add(message.id);
       const view = resolveFileTransfer(
@@ -1189,6 +1197,9 @@ export default function App() {
         }
         case "file_download_progress": {
           const { message_id, stage, received, total, saved_name, error } = event.data;
+          // A queued IPC tick can arrive after the command already finished.
+          if ((stage === "downloading" || stage === "decrypting") &&
+              !downloadingRef.current.has(message_id)) break;
           if (stage === "ready") {
             setFileDownloads((current) => {
               if (!(message_id in current)) return current;
@@ -1236,7 +1247,7 @@ export default function App() {
           break;
         }
         case "media_stored": {
-          reloadActiveChatSoon();
+          if (!downloadingRef.current.has(event.data.message_id)) reloadActiveChatSoon();
           break;
         }
       }
@@ -2651,15 +2662,24 @@ export default function App() {
   }
 
   async function downloadDeferred(message: MessageView) {
-    try {
-      await invoke("download_deferred_media", { messageId: message.id });
-      const list = await invoke<MessageView[]>("open_chat", { chatId: message.chat_id });
-      setMessages(list);
-      void loadMediaFor(list);
-      await refreshStorage();
-    } catch (err) {
-      setError(errorMessage(err));
-    }
+    const id = message.id;
+    const status = await runDeferredDownload(
+      downloadingRef.current, id, message.media_size ?? 0,
+      () => invoke("download_deferred_media", { messageId: id }),
+      state => setFileDownloads(current => {
+        const next = { ...current };
+        if (state) next[id] = state;
+        else delete next[id];
+        return next;
+      }),
+    );
+    if (!status || message.chat_id !== activeRef.current) return;
+    // Keep the current history slice, including edits made during the transfer.
+    const update = (list: MessageView[]) => list.map(item =>
+      item.id === id ? { ...item, media_state: status } : item);
+    setMessages(update);
+    setComments(update);
+    if (status === "local") loadMediaFor([{ ...message, media_state: status }]);
   }
 
   /** Stream one attachment to disk. Repeated taps are ignored, not queued. */
