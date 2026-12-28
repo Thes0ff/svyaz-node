@@ -3891,7 +3891,7 @@ impl Db {
             let last_sender_id = last.as_ref().map(|(_, _, _, sender)| sender.clone());
             let last_message = last.map(|(k, body, e2e, _)| {
                 if e2e.is_some() {
-                    // Server cannot read E2E text; show a neutral marker.
+                    // E2E rows have no plaintext body; show a neutral marker.
                     if k == "media" {
                         "🔒 медиа".to_string()
                     } else {

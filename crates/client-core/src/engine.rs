@@ -411,7 +411,7 @@ pub enum EngineEvent {
         downloaded: u64,
         total: u64,
     },
-    /// The active front door changed (anti-DPI QUIC ⇄ HTTPS, or lost).
+    /// The active transport changed (QUIC ⇄ HTTPS, or lost).
     TransportChanged {
         active_transport: ActiveTransport,
         mode: TransportMode,
@@ -894,7 +894,7 @@ impl Engine {
         transport.settings()
     }
 
-    /// Switch between `auto`, anti-DPI-only and HTTPS-only. Persisted locally.
+    /// Switch between `auto`, QUIC-only and HTTPS-only. Persisted locally.
     pub async fn set_transport_mode(
         &self,
         mode: TransportMode,
@@ -5488,8 +5488,8 @@ impl Engine {
             None => None,
         };
 
-        // A deferred file has no name in the local row: the server is blind, so
-        // the original name only exists inside the decrypted payload. Use it
+        // A deferred file has no name in the local row. Read the original
+        // name from the decrypted payload. Use it
         // (and the payload's MIME) before the target path is chosen, otherwise
         // every manual download would be saved as «файл.bin».
         if let Some(payload) = payload.as_ref() {
@@ -8675,7 +8675,7 @@ async fn ingest_message(
         if msg.e2e.is_some() && payload.is_none() {
             return Ok(());
         }
-        // The relay is blind, so the real name and MIME only exist inside the
+        // The original file name and MIME type come from the encrypted
         // payload we just decrypted. Persist them now: the card can show the
         // file name before the blob is fetched, and a later manual download no
         // longer has to guess.

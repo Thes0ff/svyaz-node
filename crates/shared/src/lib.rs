@@ -1,4 +1,4 @@
-//! Shared protocol for the Messeger zero-server media messenger.
+//! Shared messaging and media protocol for Svyaz.
 //!
 //! Both the relay server and the desktop/mobile client compile this crate, so the
 //! wire format cannot drift between them.
@@ -157,7 +157,7 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Calls (signalling only — the server never sees or stores media)
+// Call signalling (media transport is handled separately)
 // ---------------------------------------------------------------------------
 
 /// Audio or video call.
@@ -758,8 +758,8 @@ pub struct ChatDto {
     pub last_read_seq: i64,
     /// Requesting user's own “Очистить историю” boundary: every message with
     /// `seq <= cleared_before_seq` was cleared on one of this account's
-    /// devices and must stay hidden everywhere. Only the integer crosses the
-    /// wire, so the relay remains blind to message contents.
+    /// devices and must stay hidden everywhere. Only the sequence number
+    /// is needed to synchronize this boundary.
     #[serde(default)]
     pub cleared_before_seq: i64,
     /// Highest `seq` read by any *other* member — drives `✓✓` for own messages.
@@ -1130,8 +1130,7 @@ pub struct MessageDto {
     pub sender_id: String,
     pub seq: i64,
     pub kind: MessageKind,
-    /// Plaintext body. Always `None` for E2E messages — the server never sees
-    /// the text, it only stores the opaque [`E2eEnvelope`].
+    /// Plaintext body. E2E messages store an [`E2eEnvelope`] and set this to `None`.
     #[serde(default)]
     pub body: Option<String>,
     pub created_at: i64,

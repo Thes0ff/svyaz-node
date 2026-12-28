@@ -1,4 +1,4 @@
-//! Anti-DPI UDP transport on the relay side.
+//! Relay-side UDP transport for adaptive QUIC.
 //!
 //! The HTTP router is served **twice**: over TCP (plain HTTPS/WSS, the
 //! fallback) and, when [`ServerConfig::dpi_udp_listen`] is set, over QUIC

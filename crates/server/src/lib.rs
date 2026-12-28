@@ -106,7 +106,7 @@ pub struct ServerConfig {
     /// Built PWA directory (`MESSEGER_WEB_DIR`). `None` = the relay does not
     /// serve a web client at all.
     pub web_dir: Option<PathBuf>,
-    /// Anti-DPI QUIC listener (`DPI_UDP_LISTEN`, e.g. `0.0.0.0:8443`). `None`
+    /// Adaptive QUIC listener (`DPI_UDP_LISTEN`, e.g. `0.0.0.0:8443`). `None`
     /// leaves the adaptive UDP transport completely off.
     pub dpi_udp_listen: Option<String>,
     /// Static transport PSK (`DPI_TRANSPORT_KEY`, 64 hex chars). When unset a
@@ -688,7 +688,7 @@ pub struct AppState {
     /// Receiver of call lifecycle notes, taken once by callpush::spawn.
     pub call_notes_rx:
         std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<call::CallNote>>>,
-    /// Anti-DPI QUIC endpoint settings; `None` when the transport is off.
+    /// Adaptive QUIC endpoint settings; `None` when the transport is off.
     pub dpi: Option<Arc<dpi::DpiServer>>,
     /// Embedded STUN/TURN relay + WebRTC SFU; `None` when both are off or could
     /// not bind a listener.

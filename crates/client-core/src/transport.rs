@@ -4,7 +4,7 @@
 //!
 //! * **HTTPS/WSS 443** — ordinary `reqwest` + `tokio-tungstenite`. Always
 //!   available, and the only one a browser/PWA can use.
-//! * **Obfuscated QUIC (anti-DPI)** — `hyper` HTTP/1.1 and `tokio-tungstenite`
+//! * **Adaptive QUIC** — `hyper` HTTP/1.1 and `tokio-tungstenite`
 //!   tunnelled through a QUIC connection whose datagrams are AEAD-wrapped into
 //!   random-looking UDP packets (see `messeger-transport`). Unusable by an
 //!   active prober without the transport PSK.
@@ -49,10 +49,10 @@ const FAILURE_BACKOFF: Duration = Duration::from_secs(45);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportMode {
-    /// Anti-DPI first, HTTPS/WSS 443 as the fallback.
+    /// QUIC first, HTTPS/WSS 443 as the fallback.
     #[default]
     Auto,
-    /// Anti-DPI only: never fall back, report an error instead.
+    /// QUIC only: report an error if the connection fails.
     DpiQuic,
     /// HTTPS/WSS 443 only.
     Https,

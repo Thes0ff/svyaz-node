@@ -32,7 +32,6 @@ version = "1.2.1"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
-authors = ["Messeger Team"]
 
 [workspace.dependencies]
 messeger-shared = { path = "crates/shared" }
@@ -71,11 +70,9 @@ tower-http = { version = "0.6", features = ["cors", "trace", "timeout"] }
 mime_guess = "2"
 tempfile = "3"
 bytes = "1"
-http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-serde_urlencoded = "0.7"
 # Adaptive QUIC with encrypted UDP framing. `ring` only: no aws-lc-rs/CMake on
 # Windows, Android NDK or the VPS musl build.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }

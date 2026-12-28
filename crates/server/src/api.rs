@@ -1081,7 +1081,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }))
 }
 
-/// Public anti-DPI transport description. Old clients ignore the extra route;
+/// Public adaptive QUIC configuration. Old clients ignore the extra route;
 /// when the listener is off it is just `{"enabled": false}`.
 async fn transport_info(State(state): State<Arc<AppState>>) -> Json<TransportInfo> {
     Json(
@@ -5676,7 +5676,7 @@ async fn federation_blob(
 }
 
 /// `POST /api/federation/v1/blobs/:media_id/ack` — the peer stored the blob,
-/// so this node's Zero-Server Media relay may unlink it.
+/// so record delivery. The node's retention policy controls removal.
 async fn federation_blob_ack(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -13222,8 +13222,7 @@ async fn ensure_remote_blob_cached(
     let media = media_id.to_string();
     blocking(move || relay.cache_remote_blob(&media, &file, &recipients)).await?;
     state.db.set_media_blake3(media_id, &actual)?;
-    // Tell the owning node that this copy is stored, so its relay can release
-    // the blob once every recipient confirmed (Zero-Server Media).
+    // Let the owning node record delivery after local storage succeeds.
     let owner = state.clone();
     let owner_peer = peer.clone();
     let remote_media = row.remote_media_id.clone();

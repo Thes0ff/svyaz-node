@@ -6,7 +6,7 @@
 #     `x86_64-unknown-linux-musl` builds.
 #   * Here `dimpl` uses only `rust-crypto` (AES-GCM/ChaCha20-Poly1305 in pure
 #     RustCrypto), and DTLS self-signed certificates are generated with
-#     `rcgen` backed by `ring` (the same provider the anti-DPI transport uses).
+#     `rcgen` backed by `ring` (the same provider the QUIC transport uses).
 #
 # Everything else is byte-for-byte the published crate. The patch is wired in
 # through `[patch.crates-io]` in the repository root `Cargo.toml`.

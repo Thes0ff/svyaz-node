@@ -2441,8 +2441,7 @@ pub async fn fetch_blob(
     Ok((file, actual, blake3))
 }
 
-/// Tell the owning node that this node stored the blob, so its Zero-Server
-/// Media relay can unlink its copy once every recipient confirmed.
+/// Confirm storage to the owning node. Its retention policy governs the blob.
 pub async fn ack_blob(
     state: &AppState,
     peer: &FederationPeer,
