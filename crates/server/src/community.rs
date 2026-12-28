@@ -227,7 +227,7 @@ fn import(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let body = format!("**{}**\n{}", post.title, post.body);
+        let body = format!("**{}**\n\n{}", post.title, post.body);
         if let Some((revision, message)) = existing {
             if post.revision <= revision {
                 continue;
@@ -416,7 +416,7 @@ mod tests {
         assert!(
             chat.is_official && chat.is_channel && !chat.comments_enabled && !chat.role.is_admin()
         );
-        assert_eq!(chat.last_message.as_deref(), Some("**title**\nbody5"));
+        assert_eq!(chat.last_message.as_deref(), Some("**title**\n\nbody5"));
         let late = db.get_or_create_user("bob").unwrap();
         assert_eq!(db.chats_for_user(&late.id).unwrap()[0].last_read_seq, 3);
     }
@@ -435,7 +435,7 @@ mod tests {
         import(&db, &config, posts(2), vec![]).unwrap();
         assert_eq!(db.count_chat_messages(CHAT).unwrap(), 2);
         let message = db.message_by_id(id).unwrap().unwrap();
-        assert_eq!(message.body.as_deref(), Some("**title**\nnew"));
+        assert_eq!(message.body.as_deref(), Some("**title**\n\nnew"));
         assert_eq!(message.seq, 2);
     }
 
