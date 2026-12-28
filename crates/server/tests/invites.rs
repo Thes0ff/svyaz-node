@@ -23,6 +23,15 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn login(client: &reqwest::Client, base: &str, username: &str) -> LoginResponse {
+    login_with_name(client, base, username, &format!("{username} display")).await
+}
+
+async fn login_with_name(
+    client: &reqwest::Client,
+    base: &str,
+    username: &str,
+    display_name: &str,
+) -> LoginResponse {
     const PASSWORD: &str = "password-123";
     let reg = client
         .post(format!("{base}/api/auth/register"))
@@ -33,7 +42,7 @@ async fn login(client: &reqwest::Client, base: &str, username: &str) -> LoginRes
             identity_bind_signature: None,
             username: username.to_string(),
             password: PASSWORD.to_string(),
-            display_name: Some(format!("{username} display")),
+            display_name: Some(display_name.to_string()),
             public_key: None,
             invite_code: None,
             device_name: Some("test".to_string()),
@@ -203,6 +212,69 @@ async fn user_search_excludes_self_and_blocked_people() {
 
     // Charlie is unaffected.
     assert_eq!(search(charlie.token.clone(), "bob", None).await.len(), 1);
+}
+
+#[tokio::test]
+async fn registration_display_name_is_visible_in_dm_and_user_search() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (addr, _server) = spawn_test_server(default_test_config(dir.path()))
+        .await
+        .expect("spawn");
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let alice = login_with_name(&client, &base, "alice", "  ").await;
+    let bob = login_with_name(&client, &base, "bob", "  Bobby Display  ").await;
+    assert_eq!(alice.user.display_name, "alice");
+    assert_eq!(bob.user.display_name, "Bobby Display");
+
+    let search: Vec<UserSearchResult> = client
+        .get(format!("{base}/api/users/search"))
+        .bearer_auth(&alice.token)
+        .query(&[("q", "Bobby Display")])
+        .send()
+        .await
+        .expect("search request")
+        .json()
+        .await
+        .expect("search json");
+    assert_eq!(search.len(), 1);
+    assert_eq!(search[0].user_id, bob.user.id);
+    assert_eq!(search[0].display_name, "Bobby Display");
+
+    let chat: ChatDto = client
+        .post(format!("{base}/api/chats"))
+        .bearer_auth(&alice.token)
+        .json(&messeger_shared::CreateChatRequest {
+            peer_username: "bob".to_string(),
+            pow: None,
+        })
+        .send()
+        .await
+        .expect("create DM")
+        .json()
+        .await
+        .expect("DM json");
+    assert_eq!(chat.peer_id.as_deref(), Some(bob.user.id.as_str()));
+    assert_eq!(chat.title, "Bobby Display");
+
+    let returning = login(&client, &base, "bob").await;
+    assert_eq!(returning.user.display_name, "Bobby Display");
+    for (token, expected) in [(&alice.token, "Bobby Display"), (&returning.token, "alice")] {
+        let chats: Vec<ChatDto> = client
+            .get(format!("{base}/api/chats"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            chats.iter().find(|c| c.id == chat.id).unwrap().title,
+            expected
+        );
+    }
 }
 
 #[tokio::test]
