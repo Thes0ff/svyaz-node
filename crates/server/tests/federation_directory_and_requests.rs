@@ -590,6 +590,13 @@ async fn directory_gossips_only_signed_public_discoverable_records() {
     assert_eq!(hit.node_id, a.node_id());
     assert_eq!(hit.node_fingerprint, a.fingerprint());
     assert_eq!(hit.canonical_address, format!("alice@{}", a.node_id()));
+    let address = format!("ALIce@{}", a.node_id());
+    assert_eq!(
+        directory_search(&client, &b, &bob.login.token, &address)
+            .await
+            .len(),
+        1
+    );
 
     // A non-discoverable account is never gossiped.
     let carol_hits = directory_search(&client, &b, &bob.login.token, "car").await;
@@ -665,7 +672,7 @@ async fn first_contact_needs_pow_and_stays_one_message_until_accepted() {
     claim_admin(&client, &b).await;
     let alice = register(&client, &a, "alice").await;
     let bob = register(&client, &b, "bob").await;
-    let bob_handle = format!("bob@{}", b.node_id());
+    let bob_handle = format!("BoB@{}", b.node_id());
 
     // A bare chat creation is refused: the client must solve a stamp first.
     let response = client

@@ -246,7 +246,7 @@ async fn registration_display_name_is_visible_in_dm_and_user_search() {
         .post(format!("{base}/api/chats"))
         .bearer_auth(&alice.token)
         .json(&messeger_shared::CreateChatRequest {
-            peer_username: "bob".to_string(),
+            peer_username: "  @BoB  ".to_string(),
             pow: None,
         })
         .send()
@@ -279,6 +279,60 @@ async fn registration_display_name_is_visible_in_dm_and_user_search() {
 }
 
 #[tokio::test]
+async fn case_sensitive_accounts_are_distinct_search_recipients() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, _server) = spawn_test_server(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let me = login(&client, &base, "owner").await;
+    let upper = login_with_name(&client, &base, "Alice", "Александр_%").await;
+    let lower = login(&client, &base, "alice").await;
+    assert_ne!(upper.user.id, lower.user.id);
+    for (q, count) in [
+        ("LiC", 2),
+        ("  алЕКСАНДР ", 1),
+        ("_", 1),
+        ("%", 1),
+        ("\\", 0),
+    ] {
+        let hits: Vec<UserSearchResult> = client
+            .get(format!("{base}/api/users/search"))
+            .bearer_auth(&me.token)
+            .query(&[("q", q)])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), count, "{q}");
+    }
+    for (name, expected) in [
+        ("Alice", Some(&upper.user.id)),
+        ("alice", Some(&lower.user.id)),
+        ("aLiCe", None),
+    ] {
+        let response = client
+            .post(format!("{base}/api/chats"))
+            .bearer_auth(&me.token)
+            .json(&serde_json::json!({"peer_username": name}))
+            .send()
+            .await
+            .unwrap();
+        if let Some(id) = expected {
+            assert_eq!(
+                response.json::<ChatDto>().await.unwrap().peer_id.as_ref(),
+                Some(id)
+            );
+        } else {
+            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        }
+    }
+}
+
+#[tokio::test]
 async fn group_invite_full_cycle() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (addr, _server) = spawn_test_server(default_test_config(dir.path()))
@@ -304,9 +358,9 @@ async fn group_invite_full_cycle() {
         .json(&CreateGroupChatRequest {
             title: "Invite cycle".to_string(),
             description: Some("test group".to_string()),
-            invitee_ids: vec![bob.user.id.clone(), charlie.user.id.clone()],
+            invitee_ids: vec![charlie.user.id.clone()],
             members: Vec::new(),
-            member_usernames: Vec::new(),
+            member_usernames: vec![" BoB ".into()],
             is_channel: false,
             comments_enabled: false,
         })

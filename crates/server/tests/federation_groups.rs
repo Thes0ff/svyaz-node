@@ -422,7 +422,7 @@ async fn wave3a_first_remote() {
     client
         .post(format!("{}/api/chats/{}/members", g.a.base, chat.id))
         .bearer_auth(&g.alice.login.token)
-        .json(&serde_json::json!({"username": format!("bob@{}", g.b.node_id())}))
+        .json(&serde_json::json!({"username": format!("BoB@{}", g.b.node_id())}))
         .send()
         .await
         .unwrap()

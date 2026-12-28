@@ -16,9 +16,23 @@ import {
   canPinChat,
   chatPassesFilter,
   chatRank,
+  matchesChatName,
   showsPinMark,
   sortChats,
 } from "../src/chatSort.ts";
+
+test("shared sidebar and forwarding search matches Unicode, handles and literal punctuation", () => {
+  const dm = chat({ kind: "direct", title: "Александр", peer_username: "3Pex@Node.Domain" });
+  for (const q of [" @3PEX ", "3pex@node.domain", " александр ", "ЛЕКС"]) {
+    assert.ok(matchesChatName(dm, q), q);
+    assert.ok(chatPassesFilter(dm, "direct", q), q);
+  }
+  for (const is_channel of [false, true]) {
+    const group = chat({ title: "Рабочий Чат", is_channel });
+    for (const q of ["рабочий", " РАБОЧИЙ ", "ЧАТ"]) assert.ok(chatPassesFilter(group, "groups", q));
+    for (const q of ["%", "_"]) assert.equal(matchesChatName(group, q), false);
+  }
+});
 
 test("direct chats remain searchable by login after a display name replaces the title", () => {
   const dm = chat({ kind: "direct", title: "Анна Петрова", peer_username: "3pextest" });

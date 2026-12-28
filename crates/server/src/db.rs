@@ -8405,6 +8405,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unicode_directory_search_respects_visibility_and_blocks() -> DbResult<()> {
+        let db = Db::open_in_memory()?;
+        let me = db.get_or_create_user("viewer")?;
+        let peer = db.get_or_create_user("3Pex")?;
+        db.update_user_profile(&peer.id, Some("Александр Рабочий"), None, None)?;
+        assert!(db.search_discoverable_users("3PEX", &me.id, 10)?.is_empty());
+        db.update_user_privacy(&peer.id, Some(true), None)?;
+        for query in ["3pex", " @3PEX ", "рабочий", "РАБОЧИЙ", "александр"] {
+            let hits = db.search_discoverable_users(query, &me.id, 10)?;
+            assert_eq!(hits.len(), 1, "{query}");
+            assert_eq!(hits[0].username, "3Pex");
+        }
+        db.block_user(&peer.id, &me.id)?;
+        assert!(db
+            .search_discoverable_users("рабочий", &me.id, 10)?
+            .is_empty());
+        assert!(db.search_users("3pex", &me.id, 10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn existing_dm_reads_current_display_name_without_rewriting_profile() -> DbResult<()> {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(dir.path().join("names.db"))?;
