@@ -20,6 +20,13 @@ import {
   sortChats,
 } from "../src/chatSort.ts";
 
+test("direct chats remain searchable by login after a display name replaces the title", () => {
+  const dm = chat({ kind: "direct", title: "Анна Петрова", peer_username: "3pextest" });
+  assert.equal(chatPassesFilter(dm, "direct", "анна"), true);
+  assert.equal(chatPassesFilter(dm, "direct", "3Pex"), true);
+  assert.equal(chatPassesFilter({ ...dm, kind: "group" }, "groups", "3Pex"), false);
+});
+
 function chat(overrides) {
   return {
     id: "id",

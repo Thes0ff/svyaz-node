@@ -14,7 +14,23 @@ import {
   chatAvatarKey,
   chatRowEqual,
   hasChatAvatar,
+  profileName,
+  initialsOf,
 } from "../src/chatAvatar.ts";
+
+test("sidebar profile and direct chat initials follow the visible name", () => {
+  const username = "3pextest";
+  const title = profileName({ username, display_name: "  Анна Петрова  " });
+  assert.equal(title, "Анна Петрова");
+  assert.equal(initialsOf(title), "АП");
+  const old = chat({ kind: "direct", title: username });
+  assert.equal(chatRowEqual(old, { ...old, title }), false);
+  for (const display_name of [undefined, null, "", " \t ", username]) {
+    const name = profileName({ username, display_name });
+    assert.equal(name, username);
+    assert.equal(initialsOf(name), "3P");
+  }
+});
 
 function chat(overrides = {}) {
   return {
