@@ -1,5 +1,6 @@
 import * as i18n from "../src/i18n.ts";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
@@ -106,10 +107,10 @@ test("PWA deferred video reports resumed bytes and decrypts before becoming loca
   const events = [];
   delete engine.emitFileProgress;
   engine.emit = event => { if (event.type === "file_download_progress") events.push(event.data); };
-  engine.api.bytes = async (_, headers) => {
+  engine.api.stream = async (_, signal, headers) => {
     if (headers) {
       assert.equal(headers.Range, "bytes=2-");
-      return new Response(new Uint8Array([3, 4]), { status: 206, headers: { "Content-Length": "2" } });
+      return new Response(new Uint8Array([3, 4]), { status: 206, headers: { "Content-Range": "bytes 2-3/4" } });
     }
     let first = true;
     return new Response(new ReadableStream({ pull(c) {
@@ -129,7 +130,7 @@ test("PWA deferred video reports resumed bytes and decrypts before becoming loca
 test("PWA deferred network failure rejects and releases the download lock", async () => {
   const { engine, store } = fixture();
   store.hasMedia = async () => false;
-  engine.api.bytes = async () => { throw Error("offline"); };
+  engine.api.stream = async () => { throw Error("offline"); };
   await assert.rejects(engine.downloadDeferredMedia("m"), /загрузить/);
   assert.equal(store.downloadAborts.size, 0);
 });
@@ -137,7 +138,7 @@ test("PWA deferred network failure rejects and releases the download lock", asyn
 test("PWA does not assemble a short range as a complete video", async () => {
   const { engine } = fixture();
   const offsets = [];
-  engine.api.bytes = async (_, headers) => {
+  engine.api.stream = async (_, signal, headers) => {
     offsets.push(headers?.Range);
     return headers ? new Response(new Uint8Array([3, 4]), {
       status: 206, headers: { "Content-Range": "bytes 2-3/4" },
@@ -146,6 +147,37 @@ test("PWA does not assemble a short range as a complete video", async () => {
   const result = await engine.fetchMediaWithResume("video");
   assert.deepEqual(offsets, [undefined, "bytes=2-"]);
   assert.deepEqual(result.bytes, new Uint8Array([1, 2, 3, 4]));
+});
+
+test("PWA downloads without AbortSignal.any and removes the abort listener", async () => {
+  const { engine } = fixture();
+  const { signal } = new AbortController();
+  const original = AbortSignal.any;
+  try {
+    AbortSignal.any = undefined;
+    engine.api.stream = async () => new Response("ok");
+    const result = await engine.fetchMediaWithResume("video", signal);
+    assert.equal(result.kind, "ok");
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+  } finally {
+    AbortSignal.any = original;
+  }
+});
+
+test("PWA discards a mismatched or missing Content-Range and restarts at zero", async () => {
+  for (const headers of [{ "Content-Range": "bytes 1-2/4" }, {}]) {
+    const { engine } = fixture();
+    const offsets = [];
+    engine.api.stream = async (_, signal, request) => {
+      offsets.push(request?.Range);
+      if (offsets.length === 1) return new Response("ab", { headers: { "Content-Length": "4" } });
+      if (offsets.length === 2) return new Response("bc", { status: 206, headers });
+      return new Response("abcd");
+    };
+    const result = await engine.fetchMediaWithResume("video");
+    assert.deepEqual(offsets, [undefined, "bytes=2-", undefined]);
+    assert.equal(new TextDecoder().decode(result.bytes), "abcd");
+  }
 });
 
 test("wave4a_late_download", async () => {

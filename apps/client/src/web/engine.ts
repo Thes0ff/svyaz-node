@@ -1710,46 +1710,50 @@ export class WebEngine {
     let parts: Uint8Array[] = [];
     let received = 0;
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      let response: Response;
+      if (signal?.aborted) return { kind: "failed" };
       const idle = new AbortController();
-      try {
-        if (signal?.aborted) return { kind: "failed" };
-        response = await this.api.bytes(path, received > 0 ? { Range: `bytes=${received}-` } : undefined,
-          signal ? AbortSignal.any([signal, idle.signal]) : idle.signal);
-      } catch {
-        if (received > 0) continue;
-        return { kind: "failed" };
-      }
-      if (response.status === 404 || response.status === 410) return { kind: "expired" };
-      if (response.status === 416) {
-        parts = [];
-        received = 0;
-        continue;
-      }
-      if (received > 0 && response.status !== 206) {
-        parts = [];
-        received = 0;
-      }
-      if (!response.ok && response.status !== 206) return { kind: "failed" };
-      // Fetch exposes decoded bytes, so an encoded body's wire length is unusable.
-      const length = response.headers.has("Content-Encoding") ? 0 : Number(response.headers.get("Content-Length"));
-      const rangeSize = Number(response.headers.get("Content-Range")?.split("/")[1]);
-      const total = Number.isSafeInteger(rangeSize) && rangeSize > 0 ? rangeSize
-        : Number.isSafeInteger(length) && length > 0 ? received + length : 0;
-      let last = -Infinity;
-      let timer = setTimeout(() => idle.abort(), 60_000);
-      const append = (value: Uint8Array) => {
+      const abort = () => idle.abort();
+      signal?.addEventListener("abort", abort, { once: true });
+      let timer = setTimeout(abort, 60_000);
+      const resetTimeout = () => {
         clearTimeout(timer);
-        timer = setTimeout(() => idle.abort(), 60_000);
-        parts.push(value);
-        received += value.length;
-        const now = Date.now();
-        if (now - last >= 100 || received === total) {
-          progress?.("downloading", received, total);
-          last = now;
-        }
+        timer = setTimeout(abort, 60_000);
       };
+      let response: Response | undefined;
+      let total = 0;
       try {
+        response = await this.api.stream(path, idle.signal, received ? { Range: `bytes=${received}-` } : undefined);
+        if (response.status === 404 || response.status === 410) return { kind: "expired" };
+        const range = response.status === 206
+          ? /^bytes (\d+)-\d+\/(\d+|\*)$/i.exec(response.headers.get("Content-Range") ?? "") : null;
+        if (response.status === 416 || (response.status === 206 && (!range || Number(range[1]) !== received))) {
+          abort();
+          parts = [];
+          received = 0;
+          continue;
+        }
+        if (received > 0 && response.status !== 206) {
+          parts = [];
+          received = 0;
+        }
+        if (!response.ok) return { kind: "failed" };
+        // Fetch exposes decoded bytes, so an encoded body's wire length is unusable.
+        const length = response.headers.has("Content-Encoding") ? 0 : Number(response.headers.get("Content-Length"));
+        const rangeSize = Number(range?.[2]);
+        total = Number.isSafeInteger(rangeSize) && rangeSize > 0 ? rangeSize
+          : Number.isSafeInteger(length) && length > 0 ? received + length : 0;
+        let last = -Infinity;
+        resetTimeout();
+        const append = (value: Uint8Array) => {
+          resetTimeout();
+          parts.push(value);
+          received += value.length;
+          const now = Date.now();
+          if (now - last >= 100 || received === total) {
+            progress?.("downloading", received, total);
+            last = now;
+          }
+        };
         const reader = response.body?.getReader();
         if (reader) {
           for (;;) {
@@ -1761,10 +1765,11 @@ export class WebEngine {
           append(new Uint8Array(await response.arrayBuffer()));
         }
       } catch {
-        if (attempt === 2) return { kind: "failed" };
+        if (signal?.aborted || (!response && !received)) return { kind: "failed" };
         continue;
       } finally {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
       }
       if (total && received < total) continue;
       if (progress) {
