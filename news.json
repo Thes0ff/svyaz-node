@@ -107,9 +107,18 @@
       "revision": 1,
       "server_version": "1.2.2",
       "title": "Связь / Svyaz 1.2.2 — Камера и звук звонков / Call video and audio"
+    },
+    {
+      "body": "RU: При нажатии «Загрузить» на отложенных медиавложениях (включая видео, отправленные как медиа) теперь отображается прогресс: полоса загрузки с процентом и объёмом при известном размере, индикатор со счётчиком байт при неизвестном размере и статус «Расшифровка…». Состояние сохраняется при прокрутке и переключении чатов, повторные нажатия блокируются, при сбое показывается ошибка с кнопкой «Повторить», а завершение загрузки не подменяет текущий открытый чат. На Desktop и Android добавлены таймауты ожидания и убрана повторная передача готового видео в Base64 через IPC; в Web/PWA добавлена проверка Content-Range при докачке, явная ошибка при сбое сети и совместимость загрузки медиа с браузерами без AbortSignal.any. Серверный протокол не менялся — для получения исправления обновите клиенты и веб-версию.\n\nEN: Tapping \"Load\" on deferred media attachments (including videos sent as media) now shows progress: a progress bar with percentage and size when the total is known, an indeterminate indicator with a byte counter when it is unknown, and a \"Decrypting…\" status. Progress persists across scrolling and switching chats, duplicate taps are ignored, failures show an error with a \"Retry\" button, and completing a download no longer replaces the currently open chat. Desktop and Android add idle timeouts and remove duplicate Base64 IPC transfer for finished videos; Web/PWA adds Content-Range validation on resumed downloads, explicit failure reporting on network errors, and media download compatibility for browsers without AbortSignal.any. The server protocol is unchanged — update your clients and web bundle to receive the fix.",
+      "id": "release-v1.2.3",
+      "kind": "release",
+      "published_at": 1798477037109,
+      "revision": 1,
+      "server_version": "1.2.3",
+      "title": "Связь / Svyaz 1.2.3 — Прогресс загрузки медиа / Media download progress"
     }
   ],
   "schema": 1,
-  "signature": "Db8z/tby0T3ZI6ulXf0qiuUr5vNOm9RWZ3YDvHMIVpEfLrWJGu8XU6HUuPgtdFLzIOUddCN5/ec7Uau6XTmWBQ==",
+  "signature": "+LLSLLpceLo7zumBQr/uKLtRHsE7wXw/2/zPgCm2mLJFgEPcQop9tPIwPJuvzyFow5pAp0Zueqh3QQ3at/DVCw==",
   "supporters": []
 }
