@@ -143,9 +143,18 @@
       "revision": 1,
       "server_version": "1.2.6",
       "title": "Связь / Svyaz 1.2.6 — Альбомы для фото и видео / Photo and video albums"
+    },
+    {
+      "body": "RU: В RichText теперь сохраняется точное количество пустых строк (в том числе в цитатах > и блоках кода), переносы CRLF и CR приводятся к LF, а одиночный завершающий \\n не добавляет лишнюю строку. Пробелы в начале строк, повторяющиеся пробелы и табуляция сохраняются благодаря white-space: pre-wrap; при отправке и редактировании trim() по-прежнему срезает пробелы и пустые строки только по краям всего сообщения. Строки текста и цитат выводятся через <div> вместо <p>, чтобы выделение и копирование в Chromium и Edge не добавляли лишних переносов, а из .md-body убран зазор gap: 2px — высота пустой и обычной строк теперь совпадает. На сервере (community.rs) жирный заголовок подписанной официальной новости отделяется от текста пустой строкой (**заголовок**\\n\\nтекст). Старые записи в SQLite при обновлении узла массово не переписываются: новый формат сразу получают новые посты и новые узлы, а уже сохранённый пост обновляется при повышении его revision в news.json (обновляются messages.body и edited_at). Форматирование публикаций администратора в api.rs не менялось. Миграций БД и правок server.env нет — чтобы получить оба исправления, обновите клиенты, веб-бандл и сервер (sudo svyaz-update).\n\nEN: RichText now preserves the exact number of blank lines (including inside > quotes and fenced code blocks), normalizes CRLF and CR to LF, and avoids adding an extra line for a single trailing \\n. Leading spaces, repeated spaces and tabs are preserved with white-space: pre-wrap; when sending or editing, trim() still strips spaces and blank lines only at the start and end of the entire message. Text and quote lines now render as <div> instead of <p> so selecting and copying in Chromium and Edge no longer adds extra line breaks, and removing gap: 2px from .md-body gives blank and regular lines the same height. On the server (community.rs), the bold headline of a signed official news post is now separated from its body by a blank line (**headline**\\n\\nbody). Existing SQLite records are not rewritten in bulk during a node upgrade: new posts and new nodes get the new format immediately, while an already stored post updates when its revision increases in news.json (updating messages.body and edited_at). The separate formatter for administrator posts in api.rs is unchanged. There are no database migrations or server.env changes — update clients, the web bundle and the server (sudo svyaz-update) to get both fixes.",
+      "id": "release-v1.2.7",
+      "kind": "release",
+      "published_at": 1798503225281,
+      "revision": 1,
+      "server_version": "1.2.7",
+      "title": "Связь / Svyaz 1.2.7 — Пустые строки и отступы в сообщениях / Blank lines and indentation"
     }
   ],
   "schema": 1,
-  "signature": "YChBwahotjo8nxhQ2K85iHJHxbDXrvKeNxBXf079OuT+vsfJ9zlqe302KbUtnRHJj0T+W+MHvnslXQd0dhBPDA==",
+  "signature": "YvMQGo8aBgoz1eQtIhfyKwx5H1Lg757xHUpd8eb7LdaPcK4Jv7/YkaW40t0nikgEIn2BTCmLk+R+rBB3Ep7+Bg==",
   "supporters": []
 }
