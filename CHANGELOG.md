@@ -4,6 +4,15 @@
 
 Highlights by tag, newest first. Follow a version for release notes, upgrade instructions and known limits. See [GitHub Releases](https://github.com/Thes0ff/svyaz-node/releases) for downloads.
 
+## 1.3.0 — unreleased draft
+
+Draft notes for the upcoming release; the tag and release notes are not published yet.
+
+- **Federation (Stage A):** signed directory snapshots are bound to the request nonce and reconciled by the node, while merge-only compatibility with older nodes is kept. `POST /api/federation/delivery` reports authenticated delivery states for outgoing messages. On the first policy update, previously approved `allowed` nodes are transferred into `allow` rules once; later policy saves do not restore removed rules. Denied outbox events are paused.
+- **Strict recovery (Stage B):** new accounts, including the first administrator, start in `strict`. Verified multi-device recovery packages use the `v2` format and remain readable in the `v1` format. Rotation is atomic; switching to `strict` clears `identity_backup` and requests SQLite/WAL cleanup. Old backups, filesystem or VM snapshots, active readers and SSD remnants are not guaranteed to be erased. Legacy clients `1.2.7` receive `HTTP 426` for registration, initial setup, recovery management and recovery-by-key operations. E2EE protects message contents, while TLS protects only the transport.
+- **2FA and password reset:** the 2FA challenge is preserved on an identity conflict, and the client shows a warning after a password reset to keep the recovery key and devices.
+- **Rollback warning:** after a node has stored `v2` recovery packages, rolling the server back to a version that does not understand `v2` is dangerous and can invalidate recovery packages under the old procedure.
+
 ## 1.x
 
 - [v1.2.7](./docs/releases/v1.2.7.en.md) — Messages keep blank lines and indentation, and copying text in Chromium and Edge no longer adds line breaks. A blank line separates official news headlines from the post body.

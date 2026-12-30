@@ -42,7 +42,8 @@ export default function UserPicker({
     seqRef.current = seq;
     setHint(null);
     setLoading(true);
-    const handle = window.setTimeout(() => {
+    let handle: number;
+    const refresh = () => {
       // Local accounts and the federated nickname directory are searched in
       // parallel. A node that does not answer the directory (federation off) is
       // not an error: the local list still works.
@@ -65,10 +66,13 @@ export default function UserPicker({
           setHint(String(err));
         })
         .finally(() => {
-          if (seqRef.current === seq) setLoading(false);
+          if (seqRef.current !== seq) return;
+          setLoading(false);
+          if (value.length >= 2) handle = window.setTimeout(refresh, 5000);
         });
-    }, value ? 250 : 0);
-    return () => window.clearTimeout(handle);
+    };
+    handle = window.setTimeout(refresh, value ? 250 : 0);
+    return () => { seqRef.current++; window.clearTimeout(handle); };
   }, [query]);
 
   function toggle(user: UserSearchResult) {

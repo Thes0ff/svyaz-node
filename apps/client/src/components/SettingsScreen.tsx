@@ -1675,6 +1675,7 @@ function AdminNodePack({
                     <option value="blocklist">{tr("SettingsScreen1194")}</option>
                     <option value="open">{tr("SettingsScreen1189")}</option>
                   </select>
+                  <span className="muted small">{tr('federationHelp')}</span>
                 </label>
                 <label className="node-trust">
                   <input

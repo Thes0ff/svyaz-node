@@ -986,13 +986,21 @@ async fn recover_with_admin_code(
 #[tauri::command]
 async fn recover_with_key(
     state: tauri::State<'_, AppState>,
+    saved_key: String,
     username: String,
     recovery_key: String,
     new_password: String,
+    second_factor: String,
 ) -> Result<RecoveryResultUi, String> {
     let engine = state.engine.clone();
     let outcome = engine
-        .recover_with_key(&username, &recovery_key, &new_password)
+        .recover_with_key(
+            &saved_key,
+            &username,
+            &recovery_key,
+            &new_password,
+            &second_factor,
+        )
         .await
         .map_err(err)?;
     Ok(RecoveryResultUi {
@@ -1052,12 +1060,19 @@ async fn regenerate_backup_codes(
 async fn create_recovery_key(
     state: tauri::State<'_, AppState>,
     current_password: String,
+    saved_key: String,
 ) -> Result<String, String> {
     let engine = state.engine.clone();
     engine
-        .create_recovery_key(&current_password)
+        .create_recovery_key(&current_password, &saved_key)
         .await
         .map_err(err)
+}
+
+/// Generate a key for UI confirmation only; this command never sends it.
+#[tauri::command]
+fn generate_recovery_key() -> String {
+    Engine::generate_recovery_key()
 }
 
 #[tauri::command]
@@ -1065,10 +1080,12 @@ async fn set_recovery_mode(
     state: tauri::State<'_, AppState>,
     strict: bool,
     current_password: String,
+    saved_key: Option<String>,
+    consent: bool,
 ) -> Result<SecurityStatus, String> {
     let engine = state.engine.clone();
     engine
-        .set_recovery_mode(strict, &current_password)
+        .set_recovery_mode(strict, &current_password, saved_key.as_deref(), consent)
         .await
         .map_err(err)
 }
@@ -1125,8 +1142,10 @@ async fn restore_identity_from_escrow(state: tauri::State<'_, AppState>) -> Resu
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Flat IPC fields shared with the web dispatcher.
 async fn register(
     state: tauri::State<'_, AppState>,
+    saved_key: String,
     username: String,
     password: String,
     display_name: Option<String>,
@@ -1136,13 +1155,14 @@ async fn register(
 ) -> Result<UserDto, String> {
     let engine = state.engine.clone();
     engine
-        .register_with_legal(
+        .register_with_recovery(
             &username,
             &password,
             display_name.as_deref(),
             invite_code.as_deref(),
             accepted_legal_version,
             checks,
+            &saved_key,
         )
         .await
         .map_err(err)
@@ -1171,6 +1191,7 @@ enum SetupClaimResult {
 #[tauri::command]
 async fn setup_claim(
     state: tauri::State<'_, AppState>,
+    saved_key: String,
     setup_token: String,
     username: String,
     password: String,
@@ -1178,7 +1199,13 @@ async fn setup_claim(
 ) -> Result<SetupClaimResult, String> {
     let engine = state.engine.clone();
     let outcome = engine
-        .setup_claim(&setup_token, &username, &password, display_name.as_deref())
+        .setup_claim_with_recovery(
+            &setup_token,
+            &username,
+            &password,
+            display_name.as_deref(),
+            &saved_key,
+        )
         .await;
     Ok(match outcome {
         Ok(user) => SetupClaimResult::Ok {
@@ -5592,6 +5619,7 @@ pub fn run() {
             totp_disable,
             regenerate_backup_codes,
             create_recovery_key,
+            generate_recovery_key,
             set_recovery_mode,
             delete_recovery_key,
             restore_identity_from_escrow,

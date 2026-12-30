@@ -1,6 +1,7 @@
 import { t as tr, locale, ru, en } from "./i18n.ts";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri, listen } from "./bridge";
+import { saveRecoveryKey } from './components/SaveRecoveryKey';
 import { playNotificationChime } from "./audio";
 import BrandLogo from "./components/BrandLogo";
 import Icon from "./components/Icon";
@@ -195,6 +196,10 @@ function upsert(list: MessageView[], message: MessageView): MessageView[] {
   return next;
 }
 
+function searchDirectory(query: string) {
+  return invoke<DirectorySearchResult[]>('directory_search', { query });
+}
+
 export default function App() {
   useEffect(() => {
     // A missed drop must never navigate the WebView away from the app.
@@ -275,6 +280,8 @@ export default function App() {
   const [twoFactorChallenge, setTwoFactorChallenge] = useState<string | null>(null);
   const [twoFactorCode, setTwoFactorCode] = useState("");
   const [forgotOpen, setForgotOpen] = useState(false);
+  const forgotOpenRef = useRef(false);
+  forgotOpenRef.current = forgotOpen;
   const [serverInfo, setServerInfo] = useState<ServerInfoResponse | null>(null);
   const [pinnedNode, setPinnedNode] = useState<PinnedNode | null>(() => {
     const storage = localStoragePinStorage();
@@ -862,7 +869,9 @@ export default function App() {
     (event: EngineEvent) => {
       switch (event.type) {
         case "auth":
-          setMe(event.data.user);
+          // Password recovery shows its result (including the strict-mode
+          // warning) before the authenticated screens replace the modal.
+          if (!forgotOpenRef.current) setMe(event.data.user);
           void refreshBlocked();
           void refreshInvites();
           break;
@@ -2032,7 +2041,10 @@ export default function App() {
     setSetupBusy(true);
     setSetupError(null);
     try {
+      const savedKey = await saveRecoveryKey('register');
+      if (!savedKey) return;
       const outcome = await invoke<SetupClaimOutcome>("setup_claim", {
+        savedKey,
         setupToken: setupWizard.token,
         username: values.username,
         password: values.password,
@@ -2054,6 +2066,8 @@ export default function App() {
       }
       setSetupWizard(null);
       await finishLogin(outcome.user);
+    } catch (error) {
+      setSetupError(errorMessage(error));
     } finally {
       setSetupBusy(false);
     }
@@ -2102,7 +2116,10 @@ export default function App() {
     setError(null);
     try {
       if (authMode === "register") {
+        const savedKey = await saveRecoveryKey('register');
+        if (!savedKey) return;
         const user = await invoke<UserDto>("register", {
+          savedKey,
           username: name,
           password: loginPassword,
           displayName: displayName.trim() || null,
@@ -2212,6 +2229,7 @@ export default function App() {
 
   function resetSessionUi() {
     connectionRequestIdRef.current += 1;
+    setForgotOpen(false);
     markFeedDetached(false);
     setForwardTarget(null);
     setEditTarget(null);
@@ -3566,9 +3584,7 @@ export default function App() {
           composeSignal={composeSignal}
           onSelect={(chatId) => void openChat(chatId)}
           onCreateChat={doCreateChat}
-          onDirectorySearch={async (query) =>
-            invoke<DirectorySearchResult[]>("directory_search", { query })
-          }
+          onDirectorySearch={searchDirectory}
           onCreateGroup={() => setGroupOpen(true)}
           onCreateSaved={doCreateSaved}
           onAcceptInvite={acceptInvite}

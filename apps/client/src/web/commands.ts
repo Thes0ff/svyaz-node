@@ -193,6 +193,7 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return engine.loginTwoFactor(str(args, "challengeToken"), str(args, "code"));
     case "register":
       return engine.register(
+        str(args, "savedKey"),
         str(args, "username"),
         str(args, "password"),
         optStr(args, "displayName"),
@@ -205,6 +206,7 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
     case "setup_claim": {
       try {
         const user = await engine.setupClaim(
+          str(args, "savedKey"),
           str(args, "setupToken"),
           str(args, "username"),
           str(args, "password"),
@@ -234,9 +236,11 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       ) satisfies Promise<RecoveryResultUi>;
     case "recover_with_key":
       return engine.recoverWithKey(
+        str(args, "savedKey"),
         str(args, "username"),
         str(args, "recoveryKey"),
         str(args, "newPassword"),
+        str(args, "secondFactor"),
       );
     case "restore_identity_from_escrow":
       return engine.restoreIdentityFromEscrow();
@@ -632,12 +636,14 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       return engine.regenerateBackupCodes(
         str(args, "currentPassword"),
       ) satisfies Promise<BackupCodesResponse>;
+    case "generate_recovery_key":
+      return crypto.createRecoveryKey();
     case "create_recovery_key":
-      return engine.createRecoveryKey(str(args, "currentPassword"));
+      return engine.createRecoveryKey(str(args, "currentPassword"), str(args, "savedKey"));
     case "delete_recovery_key":
       return engine.deleteRecoveryKey(str(args, "currentPassword"));
     case "set_recovery_mode":
-      return engine.setRecoveryMode(bool(args, "strict"), str(args, "currentPassword"));
+      return engine.setRecoveryMode(bool(args, "strict"), str(args, "currentPassword"), optStr(args, "savedKey"), args.consent === true);
     case "admin_issue_recovery_code":
       return engine.adminIssueRecoveryCode(str(args, "userId"));
     case "admin_revoke_recovery_codes":
@@ -786,8 +792,8 @@ export async function dispatch(command: string, args: Args = {}): Promise<unknow
       try {
         new Notification(str(args, "title") || tr("App9"), {
           body: str(args, "body"),
-          icon: "/icons/icon-192.png?v=1.2.7",
-          badge: "/icons/icon-192.png?v=1.2.7",
+          icon: "/icons/icon-192.png?v=1.3.0",
+          badge: "/icons/icon-192.png?v=1.3.0",
         });
       } catch {
         /* some browsers require the service worker path */

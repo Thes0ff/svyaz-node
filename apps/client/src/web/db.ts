@@ -180,7 +180,7 @@ export class WebStore {
   }
 
   private scoped(key: string): boolean {
-    return /^(v3:|hidden_chat:|history_cursor:|deleted_cursor:|escrow_|user$|identity_secret$|identity_public$|device_id$)/.test(key);
+    return /^(v3:|hidden_chat:|history_cursor:|deleted_cursor:|escrow_|recovery_history$|user$|identity_secret$|identity_public$|device_id$)/.test(key);
   }
 
   private async loadSettings(db: IDBDatabase): Promise<void> {

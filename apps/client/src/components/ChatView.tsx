@@ -1,4 +1,6 @@
 import { locale, subscribeLanguage } from "../i18n.ts";
+import { useFederationDelivery } from '../useFederationDelivery';
+import type { DeliveryMap } from '../federationDelivery';
 import { t as tr } from "../i18n.ts";
 import { RatchetPanel, SecureComposer, useRatchet } from './RatchetPanel';
 import { ratchetLabels } from '../ratchet';
@@ -133,6 +135,7 @@ interface MessageFeedProps {
   commentsEnabled: boolean;
   meId: string;
   peerReadSeq: number;
+  delivery?: DeliveryMap;
   highlightId: string | null;
   names: Map<string, string>;
   avatars: Map<string, E2eMemberInfo>;
@@ -168,6 +171,7 @@ function MessageFeed({
   commentsEnabled,
   meId,
   peerReadSeq,
+  delivery,
   highlightId,
   names,
   avatars,
@@ -234,6 +238,7 @@ function MessageFeed({
               senderAvatar={avatars.get(message.sender_id)}
               meId={meId}
               peerReadSeq={peerReadSeq}
+              delivery={delivery}
               highlight={highlightId === message.id || !!album?.some(item => item.id === highlightId)}
               replyPreview={replyPreviews.get(message.id) ?? null}
               onOpenPhoto={onOpenPhoto}
@@ -392,6 +397,7 @@ export default function ChatView({
   onDeclineRequest: (block: boolean) => Promise<void>;
 }) {
   const isGroup = chat.kind === "group";
+  const federation = useFederationDelivery(chat.peer_node_id || chat.owner_node_id ? chat.id : undefined, messages);
   const isSaved = chat.kind === "saved";
   const isChannel = chat.is_channel;
   const eligible = !isSaved && !isChannel && !chat.is_official && chat.request_state === "none";
@@ -1219,6 +1225,7 @@ export default function ChatView({
           </div>
         </div>
       </header>
+      {federation?.off && <div className="federation-warning" role="status">{tr('federationPaused')}</div>}
 
       {search.open && (
         <div className="search-panel">
@@ -1340,6 +1347,7 @@ export default function ChatView({
             commentsEnabled={chat.comments_enabled}
             meId={meId}
             peerReadSeq={chat.peer_read_seq}
+            delivery={federation?.states}
             highlightId={highlightId}
             names={names}
             avatars={avatars}

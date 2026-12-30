@@ -1421,6 +1421,11 @@ button.danger:hover:not(:disabled) {
 
 /* -- modal --------------------------------------------------------------- */
 
+.recovery-save::backdrop { background: rgb(0 0 0 / 65%); }
+dialog.recovery-save { margin: auto; color: inherit; max-height: 90dvh; overflow-y: auto; }
+.recovery-save form { display: grid; gap: 12px; }
+.recovery-save code { overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; font-size: 1.1rem; }
+
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -8814,6 +8819,13 @@ button.ghost:hover:not(:disabled) {
 
 .bubble.mine .bubble-foot {
   color: rgba(255, 255, 255, 0.72);
+}
+
+.federation-warning {
+  padding: 8px 12px;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
 }
 
 .bubble-foot .status {

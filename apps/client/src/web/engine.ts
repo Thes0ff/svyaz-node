@@ -89,6 +89,7 @@ import { WebStore, type StoredMessage, type StoredUpload } from "./db";
 import { historyName, readSession } from "./sessionScope";
 import { checkSnapshotRoot, loadPair } from "./identityKeys";
 import * as crypto from "./crypto";
+import { openRecovery, packRecovery, uniqueHistory, type Package } from './recovery';
 import { WsClient, type RawServerEvent } from "./ws";
 import { emitEvent } from "./events";
 import { diag } from "../diagnostics";
@@ -96,7 +97,7 @@ import { sliceAround } from "../messageJump";
 import { probeCompatibility } from "./compatibility";
 
 const PROTOCOL_VERSION = 2;
-const APP_VERSION = "1.2.7";
+const APP_VERSION = "1.3.0";
 
 /** Call-related error codes (stage 3B); the PWA resets its call UI on them. */
 const CALL_ERROR_CODES = new Set([
@@ -536,6 +537,7 @@ export class WebEngine {
   }
 
   async register(
+    savedKey: string,
     username: string,
     password: string,
     displayName: string | null,
@@ -547,7 +549,8 @@ export class WebEngine {
     const identity = this.requireIdentity();
     const trimmed = username.trim();
     const bind = await this.identityBindFields(trimmed);
-    const data = await this.api.post<LoginResponseDto>("/api/auth/register", {
+    const data = await this.api.post<LoginResponseDto>("/api/auth/register-v2", {
+      recovery: await packRecovery(crypto, savedKey, this.recoveryIdentity(), []),
       username: trimmed,
       password,
       display_name: displayName?.trim() || null,
@@ -571,6 +574,7 @@ export class WebEngine {
 
   /** First-run bootstrap: redeem the setup token and start the admin session. */
   async setupClaim(
+    savedKey: string,
     setupToken: string,
     username: string,
     password: string,
@@ -580,7 +584,8 @@ export class WebEngine {
     const identity = this.requireIdentity();
     const trimmed = username.trim();
     const bind = await this.identityBindFields(trimmed);
-    const data = await this.api.post<LoginResponseDto>("/api/setup/claim", {
+    const data = await this.api.post<LoginResponseDto>("/api/setup/claim-v2", {
+      recovery: await packRecovery(crypto, savedKey, this.recoveryIdentity(), []),
       setup_token: setupToken.trim(),
       username: trimmed,
       password,
@@ -621,12 +626,15 @@ export class WebEngine {
     this.deviceId = id;
   }
 
-  private async finishAuth(data: LoginResponseDto, recovered?: crypto.ImportedBackup): Promise<UserDto> {
+  private async finishAuth(data: LoginResponseDto, recovered?: crypto.ImportedBackup, history: crypto.ImportedBackup[] = []): Promise<UserDto> {
     const url = this.api.base, key = this.nodeKey, userId = data.user.id;
     const provisional = this.requireIdentity();
     const imported = this.importedDevice || Boolean(recovered);
     await this.openDevice(userId, recovered);
     this.lifetime.signal.throwIfAborted();
+    if (recovered && history.length) {
+      await this.saveHistoryKeys(uniqueHistory(recovered, [...this.historyKeys(), ...history]));
+    }
     this.api.token = data.token;
     if (this.deviceId !== data.device_id || provisional !== this.identity) {
       await this.rebindCurrentSession(this.deviceId, this.requireIdentity().public_b64);
@@ -1493,10 +1501,18 @@ export class WebEngine {
     } catch (error) {
       const escrowSecret = this.store.getSetting("escrow_identity_secret");
       const escrowDevice = this.store.getSetting("escrow_device_id");
-      if (!isNoKeyError(errorText(error)) || !escrowSecret || !escrowDevice || escrowDevice === this.deviceId) {
-        throw error;
+      if (!isNoKeyError(errorText(error))) throw error;
+      const devices = this.historyKeys();
+      if (escrowSecret && escrowDevice) devices.push({ device_id: escrowDevice, secret_b64: escrowSecret });
+      for (const device of devices) {
+        if (device.device_id === this.deviceId) continue;
+        try {
+          return await crypto.decryptMessage(device.secret_b64, chatId, me.id, device.device_id, envelope) as MessagePayload;
+        } catch (failure) {
+          if (!isNoKeyError(errorText(failure))) throw failure;
+        }
       }
-      return (await crypto.decryptMessage(escrowSecret, chatId, me.id, escrowDevice, envelope)) as MessagePayload;
+      throw error;
     }
   }
 
@@ -3929,36 +3945,65 @@ export class WebEngine {
     });
   }
 
-  async createRecoveryKey(currentPassword: string): Promise<string> {
-    const key = await crypto.createRecoveryKey();
-    const verifier = await crypto.recoveryVerifier(key);
-    const identity = this.requireIdentity();
-    const root = this.requireIdentityRoot();
-    const wrapped = await crypto.wrapIdentityForRecoveryWithRoot(
-      key,
-      this.deviceId,
-      identity.secret_b64,
-      root.secret_b64,
-    );
-    await this.api.put("/api/account/recovery-key", {
-      current_password: currentPassword,
-      auth_verifier: verifier,
-      wrapped_backup: wrapped,
+  private recoveryIdentity(): crypto.ImportedBackup {
+    return { device_id: this.deviceId, secret_b64: this.requireIdentity().secret_b64,
+      identity_root_secret: this.requireIdentityRoot().secret_b64 };
+  }
+
+  private historyKeys(): crypto.ImportedBackup[] {
+    return JSON.parse(this.store.getSetting('recovery_history') ?? '[]');
+  }
+
+  private async saveHistoryKeys(devices: crypto.ImportedBackup[]) {
+    await this.store.setSetting('recovery_history', JSON.stringify(devices));
+  }
+
+  private async changeRecovery(action: 'rotate' | 'strict' | 'server' | 'delete', currentPassword: string, key: string | null) {
+    const token = this.api.token;
+    const state = await this.api.json<{revision: number; backup_mode: string;
+      identity_backup: RecoveryResponseDto['identity_backup']}>('/api/account/recovery-state', { cache: 'no-store' });
+    if (!token || token !== this.api.token) throw new Error(tr('recoveryInvalid'));
+    const current = this.recoveryIdentity();
+    const devices = this.historyKeys();
+    if (state.identity_backup) devices.push({ device_id: state.identity_backup.device_id,
+      secret_b64: state.identity_backup.identity_secret });
+    const history = uniqueHistory(current, devices);
+    let recovery;
+    if (action === 'strict' || action === 'rotate') {
+      if (!key) throw new Error(tr('recoveryInvalid'));
+      const binding = await this.identityStatus();
+      if (binding.identity_pubkey && binding.identity_pubkey !== this.requireIdentityRoot().public_b64) {
+        delete current.identity_root_secret;
+      }
+      recovery = await packRecovery(crypto, key, current, history);
+      if (token !== this.api.token) throw new Error(tr('recoveryInvalid'));
+      // Persist before the request: the response can be lost after the server
+      // removes escrow. This store is scoped to the node and signed-in user.
+      if (history.length) await this.saveHistoryKeys(history);
+    }
+    this.lifetime.signal.throwIfAborted();
+    if (!token || token !== this.api.token || current.device_id !== this.deviceId ||
+        current.secret_b64 !== this.requireIdentity().secret_b64) throw new Error(tr('recoveryInvalid'));
+    const status = await this.api.post<SecurityStatus>('/api/account/recovery-change', {
+      revision: state.revision, current_password: currentPassword, action, consent: true, recovery,
     });
+    if (action === 'strict') await this.forgetEscrow();
+    if (action === 'server') await this.uploadIdentityEscrow();
+    return status;
+  }
+
+  async createRecoveryKey(currentPassword: string, key: string): Promise<string> {
+    await this.changeRecovery('rotate', currentPassword, key);
     return key;
   }
 
   async deleteRecoveryKey(currentPassword: string): Promise<void> {
-    await this.api.delete("/api/account/recovery-key", { current_password: currentPassword });
+    await this.changeRecovery('delete', currentPassword, null);
   }
 
-  async setRecoveryMode(strict: boolean, currentPassword: string): Promise<SecurityStatus> {
-    const status = await this.api.post<SecurityStatus>("/api/account/recovery-mode", {
-      current_password: currentPassword,
-      strict,
-    });
-    if (!strict) await this.uploadIdentityEscrow();
-    return status;
+  async setRecoveryMode(strict: boolean, currentPassword: string, key: string | null, consent: boolean): Promise<SecurityStatus> {
+    if (!consent) throw new Error(tr('SecuritySettings933'));
+    return this.changeRecovery(strict ? 'strict' : 'server', currentPassword, key);
   }
 
   private async installIdentity(
@@ -4042,25 +4087,50 @@ export class WebEngine {
   }
 
   async recoverWithKey(
+    savedKey: string,
     username: string,
     recoveryKey: string,
     newPassword: string,
+    secondFactor: string,
   ): Promise<RecoveryResultUi> {
     await this.init();
     const verifier = await crypto.recoveryVerifier(recoveryKey.trim());
-    const result = await this.api.post<RecoveryResponseDto>("/api/auth/recover/key", {
-      username: username.trim(),
-      recovery_key_verifier: verifier,
-      new_password: newPassword,
-      device_name: this.deviceName,
+    const prepare = (auth: string) => this.api.post<Package & { revision: number }>('/api/auth/recover/prepare', {
+      username: username.trim(), recovery_key_verifier: auth,
     });
-    const backup = result.wrapped_backup
-      ? await crypto.unwrapIdentityWithRecovery(recoveryKey.trim(), result.wrapped_backup)
-      : undefined;
-    const restored = Boolean(backup);
-    const user = await this.finishAuth(result.session, backup);
-    const newKey = await this.createRecoveryKey(newPassword).catch(() => null);
-    return { user, strict: result.strict, restored_identity: restored, new_recovery_key: newKey };
+    const original = await prepare(verifier);
+    const { current, history } = await openRecovery(crypto, recoveryKey.trim(), original);
+    const recovery = await packRecovery(crypto, savedKey, current, history);
+    if (recovery.auth_verifier === verifier) throw new Error(tr('recoveryInvalid'));
+    let result: RecoveryResponseDto;
+    try {
+      result = await this.api.post<RecoveryResponseDto>('/api/auth/recover/exchange', {
+        username: username.trim(), recovery_key_verifier: verifier, revision: original.revision,
+        new_password: newPassword, device_name: this.deviceName, recovery, second_factor: secondFactor,
+      });
+    } catch (error) {
+      if (isApiFailure(error) && error.status >= 400 && error.status < 500) throw error;
+      const check = await prepare(recovery.auth_verifier).catch(() => null);
+      if (check?.wrapped_backup !== recovery.wrapped_backup) throw new Error(tr('recoverySwap'));
+      // The exact replacement is active. Never replay the old verifier or
+      // issue a second replacement. Resume through normal login (including 2FA).
+      try {
+        const session = await this.api.post<LoginResponseDto | { requires_2fa: true }>('/api/auth/login', {
+          username: username.trim(), password: newPassword, device_name: this.deviceName,
+          device_id: current.device_id, public_key: await crypto.derivePublic(current.secret_b64),
+        });
+        if ('requires_2fa' in session) throw new Error(tr('recoveryCommitted'));
+        const user = await this.finishAuth(session, current, history);
+        return { user, strict: (await this.securityStatus()).backup_mode === 'strict',
+          restored_identity: true, new_recovery_key: null };
+      } catch { throw new Error(tr('recoveryCommitted')); }
+    }
+    try {
+      const user = await this.finishAuth(result.session, current, history);
+      return { user, strict: result.strict, restored_identity: true, new_recovery_key: null };
+    } catch {
+      throw new Error(tr('recoveryCommitted'));
+    }
   }
 
   // -- identity backup -----------------------------------------------------

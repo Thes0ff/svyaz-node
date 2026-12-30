@@ -641,7 +641,28 @@ async fn directory_gossips_only_signed_public_discoverable_records() {
         "a record with a mutated field must not verify"
     );
 
+    // The last local opt-out must revoke even when the response also contains
+    // an unrelated gossiped record from the requesting node.
+    set_directory_public(&client, &b, &owner_b, true).await;
+    set_privacy(&client, &b, &bob.login.token, Some(true), None).await;
+    sync_directory(&client, &a, &owner_a).await;
+    set_privacy(&client, &a, &alice.login.token, Some(false), None).await;
+    sync_directory(&client, &b, &owner_b).await;
+    assert!(directory_search(&client, &b, &bob.login.token, "ali")
+        .await
+        .is_empty());
+    set_privacy(&client, &a, &alice.login.token, Some(true), None).await;
+    sync_directory(&client, &b, &owner_b).await;
+    assert_eq!(
+        directory_search(&client, &b, &bob.login.token, "ali")
+            .await
+            .len(),
+        1
+    );
+
     // Turning the switch off stops publishing immediately.
+    set_directory_public(&client, &b, &owner_b, false).await;
+    sync_directory(&client, &a, &owner_a).await;
     set_directory_public(&client, &a, &owner_a, false).await;
     let directory = federation::fetch_directory(&b.state, &peer_a)
         .await
@@ -650,6 +671,12 @@ async fn directory_gossips_only_signed_public_discoverable_records() {
         directory.entries.is_empty(),
         "a private node publishes nothing"
     );
+    sync_directory(&client, &b, &owner_b).await;
+    assert!(directory_search(&client, &b, &bob.login.token, "ali")
+        .await
+        .is_empty());
+    set_directory_public(&client, &a, &owner_a, true).await;
+    sync_directory(&client, &b, &owner_b).await;
 
     // A blocked node disappears from the own-node cache as well.
     b.state

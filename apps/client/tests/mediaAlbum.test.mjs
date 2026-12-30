@@ -2,6 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { albumLayout, groupAlbums, planMedia, validAlbumId } from '../src/mediaAlbum.ts';
+import { deliveryState } from '../src/federationDelivery.ts';
+
+test('federated delivery needs positive acknowledgement for every item', () => {
+  const rows = [{id:'a'}, {id:'b'}];
+  assert.equal(deliveryState(rows, undefined), undefined);
+  assert.equal(deliveryState(rows, {a:'delivered'}), 'unknown');
+  for (const state of ['pending', 'retry', 'dead', 'delivered']) {
+    assert.equal(deliveryState(rows, {a:'delivered', b:state}), state);
+  }
+  assert.equal(deliveryState(rows, {a:'pending', b:'dead'}), 'dead');
+});
 
 const photo = { kind: 'media', media_kind: 'photo', sender_id: 'a', chat_id: 'room',
   album_id: 'album', created_at: new Date(2026, 3, 10, 12).getTime() };

@@ -439,6 +439,34 @@ async fn queued_dm_delivers_after_peer_restart() {
     })
     .await;
     assert!(queued, "the message must wait in the outbox");
+    let sent = messages(&client, &a, &alice.login.token, &chat.id).await;
+    let id = &sent[0].id;
+    let delivery = |token: &str| {
+        client
+            .post(format!("{}/api/federation/delivery", a.base))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"chat_id": chat.id, "message_ids": [id]}))
+    };
+    let status = || async {
+        delivery(&alice.login.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    assert!(matches!(
+        status().await["states"][id].as_str(),
+        Some("pending" | "retry")
+    ));
+    let other = register(&client, &a, "other").await;
+    assert_eq!(
+        delivery(&other.login.token).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
 
     // Restart on the same port and data dir: the identity and the DB persist.
     let b = spawn(dir_b.path(), FederationMode::Allowlist, port_b).await;
@@ -450,6 +478,7 @@ async fn queued_dm_delivers_after_peer_restart() {
     })
     .await;
     assert!(delivered, "the outbox must deliver after the peer returns");
+    assert!(wait_until(5, || async { status().await["states"][id] == "delivered" }).await);
     let list = messages(&client, &b, &bob.login.token, &chat.id).await;
     assert!(list[0].body.is_none());
     assert_eq!(
@@ -479,6 +508,100 @@ async fn federated_blob_is_proxied_verified_and_acknowledged() {
     let alice = register(&client, &a, "alice").await;
     let bob = register(&client, &b, "bob").await;
     exchange_media(client, &a, &b, &alice, &bob).await;
+}
+
+#[tokio::test]
+async fn policy_toggle_preserves_only_approved_peers_and_respects_revocation() {
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let a = spawn(dirs[0].path(), FederationMode::Allowlist, free_port()).await;
+    let b = spawn(dirs[1].path(), FederationMode::Allowlist, free_port()).await;
+    let c = spawn(dirs[2].path(), FederationMode::Allowlist, free_port()).await;
+    let client = reqwest::Client::new();
+    let admin = claim_admin(&client, &a).await;
+    allow_peer(&a.state, &b);
+    allow_peer(&b.state, &a);
+    allow_peer(&a.state, &c);
+    trust_state(&a.state, &c.node_id(), "blocked");
+    let mode = |value: &str| {
+        client
+            .patch(format!("{}/api/admin/policies", a.base))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({"federation_policy":value}))
+    };
+    let peer = |id: &str| a.state.db.federation_peer_by_node_id(id).unwrap().unwrap();
+    let permitted = |id: &str| federation::enforce_outbound_policy(&a.state, &peer(id)).is_ok();
+    mode("disabled")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(!permitted(&b.node_id()));
+    a.state
+        .db
+        .enqueue_federation_event(
+            "queued-off",
+            &b.node_id(),
+            "federation.echo",
+            "{}",
+            now_ms(),
+            now_ms(),
+        )
+        .unwrap();
+    mode("allowlist")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(permitted(&b.node_id()));
+    assert!(!permitted(&c.node_id()));
+    assert!(
+        wait_until(5, || async {
+            b.state
+                .db
+                .federation_event_seen(&a.node_id(), "queued-off")
+                .unwrap()
+        })
+        .await
+    );
+    client
+        .delete(format!("{}/api/admin/federation/rules", a.base))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({"target":b.node_id()}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    for policy in ["disabled", "allowlist"] {
+        mode(policy)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(!permitted(&b.node_id()));
+    }
+
+    // A broad host rule does not override a pinned block. Simulate an old
+    // address on record, then resolve the same identity at its current URL.
+    let mut blocked = peer(&c.node_id());
+    blocked.base_url = format!("http://127.0.0.1:{}", free_port());
+    a.state.db.upsert_federation_peer(&blocked).unwrap();
+    client
+        .post(format!("{}/api/admin/federation/rules", a.base))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({"target":"127.0.0.1", "rule_type":"allow"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let response = resolve_response(&client, &a, &admin, &format!("user@{}", c.base)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(peer(&c.node_id()).trust_state, federation::TRUST_BLOCKED);
+    assert_eq!(peer(&c.node_id()).base_url, blocked.base_url);
 }
 
 #[tokio::test]

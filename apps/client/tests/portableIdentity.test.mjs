@@ -139,7 +139,8 @@ test("PWA engine binds the permanent root and handles ContactMigrated", () => {
   assert.match(engine, /account\/migrate-in/);
   assert.match(engine, /case "contact_migrated"/);
   assert.match(engine, /applyContactMigrated/);
-  assert.match(engine, /wrapIdentityForRecoveryWithRoot/);
+  assert.match(engine, /packRecovery\(crypto,/);
+  assert.match(read('web/recovery.ts'), /wrapIdentityForRecoveryWithRoot/);
   assert.match(engine, /exportBackupWithRoot/);
 });
 

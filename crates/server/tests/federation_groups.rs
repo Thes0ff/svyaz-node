@@ -1086,6 +1086,27 @@ async fn queued_group_fanout_delivers_after_member_restart() {
     })
     .await;
     assert!(queued, "the fanout must wait in the outbox");
+    let id = messages(&client, &a, &alice.login.token, &chat_id).await[0]
+        .id
+        .clone();
+    let delivery = || async {
+        client
+            .post(format!("{}/api/federation/delivery", a.base))
+            .bearer_auth(&alice.login.token)
+            .json(&serde_json::json!({"chat_id": chat_id, "message_ids": [id]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    assert!(matches!(
+        delivery().await["states"][&id].as_str(),
+        Some("pending" | "retry")
+    ));
 
     // Restart on the same port and data dir: the identity and the DB persist.
     let c = spawn(dir_c.path(), FederationMode::Allowlist, port_c).await;
@@ -1099,6 +1120,12 @@ async fn queued_group_fanout_delivers_after_member_restart() {
     })
     .await;
     assert!(delivered, "the outbox must deliver after the restart");
+    assert!(
+        wait_until(5, || async {
+            delivery().await["states"][&id] == "delivered"
+        })
+        .await
+    );
     let list = messages(&client, &c, &carol.login.token, &chat_id).await;
     let received = list.iter().find(|row| row.seq == 1).expect("delivered row");
     assert!(received.body.is_none());

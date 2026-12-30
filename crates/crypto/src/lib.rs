@@ -644,6 +644,14 @@ pub struct ImportedBackup {
     pub identity_root_secret: Option<[u8; 32]>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecoveryV2Metadata {
+    version: u32,
+    device_id: String,
+    #[serde(default)]
+    history: Vec<String>,
+}
+
 fn decode_backup_payload(mut payload: BackupPayload) -> CryptoResult<ImportedBackup> {
     let mut secret = B64
         .decode(payload.identity_secret.trim())
@@ -990,7 +998,42 @@ pub fn unwrap_identity_with_recovery(
     let parsed: Result<BackupPayload, _> = serde_json::from_slice(&plaintext);
     plaintext.zeroize();
     let payload = parsed.map_err(|e| CryptoError::Format(format!("recovery payload: {e}")))?;
+    // Keep v2's encrypted manifest in device_id exactly as the PWA does.
+    // The caller knows the outer package version and validates/parses it.
     decode_backup_payload(payload)
+}
+
+/// Create a v2 recovery envelope. `history` contains legacy v1 wrapped
+/// identities for other devices; those blobs are opaque and remain under the
+/// same recovery key.
+pub fn wrap_identity_for_recovery_v2(
+    recovery_key: &str,
+    device_id: &str,
+    secret_bytes: &[u8; 32],
+    identity_root_secret: Option<&[u8; 32]>,
+    history: &[String],
+) -> CryptoResult<String> {
+    let metadata = recovery_v2_manifest(device_id, history)?;
+    wrap_identity_for_recovery_with_root(
+        recovery_key,
+        &metadata,
+        secret_bytes,
+        identity_root_secret,
+    )
+}
+
+/// Serialize the exact encrypted v2 manifest used by the PWA's
+/// `recovery.ts::packRecovery` implementation.
+pub fn recovery_v2_manifest(device_id: &str, history: &[String]) -> CryptoResult<String> {
+    if device_id.trim().is_empty() || history.len() > 64 {
+        return Err(CryptoError::Format("неверный recovery v2 manifest".into()));
+    }
+    serde_json::to_string(&RecoveryV2Metadata {
+        version: 2,
+        device_id: device_id.to_string(),
+        history: history.to_vec(),
+    })
+    .map_err(|e| CryptoError::Format(format!("recovery metadata: {e}")))
 }
 
 /// Base64 encode a raw X25519 secret (identity escrow transport form).
@@ -1568,5 +1611,29 @@ mod tests {
             .unwrap();
         let decoded: MessagePayload = serde_json::from_slice(&plain).unwrap();
         assert_eq!(decoded.body, "old");
+    }
+
+    #[test]
+    fn recovery_v2_roundtrips_history_and_reads_v1() {
+        let key = generate_recovery_key();
+        let mut secret = [19u8; 32];
+        let history = vec![wrap_identity_for_recovery(&key, "device-b", &[21; 32]).unwrap()];
+        let wrapped = wrap_identity_for_recovery_v2(&key, "device-a", &secret, None, &history)
+            .expect("wrap v2");
+        let restored = unwrap_identity_with_recovery(&key, &wrapped).expect("unwrap v2");
+        let manifest: RecoveryV2Metadata =
+            serde_json::from_str(&restored.device_id).expect("v2 manifest");
+        assert_eq!(manifest.device_id, "device-a");
+        assert_eq!(manifest.history, history);
+        let second = unwrap_identity_with_recovery(&key, &manifest.history[0]).unwrap();
+        assert_eq!(second.device_id, "device-b");
+        assert_eq!(second.secret_bytes, [21; 32]);
+        assert_eq!(restored.secret_bytes, secret);
+        secret.zeroize();
+
+        let legacy =
+            wrap_identity_for_recovery(&key, "device-a", &[19u8; 32]).expect("wrap legacy");
+        let restored = unwrap_identity_with_recovery(&key, &legacy).expect("unwrap legacy");
+        assert_eq!(restored.device_id, "device-a");
     }
 }

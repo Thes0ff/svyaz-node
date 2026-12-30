@@ -1,6 +1,6 @@
 //! Stage 10: password recovery and privacy modes, driven through a real client.
 //!
-//! * Default mode: the server keeps an encrypted copy of the first device's
+//! * Legacy server mode: the server keeps an encrypted copy of the first device's
 //!   identity, so an administrator-issued reset code restores the whole history
 //!   even on a brand-new installation.
 //! * “Maximum privacy” (strict) mode: that copy is deleted. An administrator
@@ -71,7 +71,7 @@ async fn setup() -> (
 }
 
 #[tokio::test]
-async fn admin_reset_in_default_mode_restores_history_on_a_clean_device() {
+async fn admin_reset_in_legacy_server_mode_restores_history_on_a_clean_device() {
     let (_server, _alice_dir, _bob_dir, url, alice, _bob, message_id) = setup().await;
     let original_device = alice.device_id();
     let original_key = alice.identity_public_key();
@@ -119,13 +119,10 @@ async fn strict_mode_admin_reset_needs_the_personal_recovery_key() {
     let (_server, _alice_dir, _bob_dir, url, alice, _bob, message_id) = setup().await;
     let alice_id = alice.current_user().expect("alice user").id;
 
-    let recovery_key = alice
-        .create_recovery_key(PASSWORD)
-        .await
-        .expect("create recovery key");
+    let recovery_key = Engine::generate_recovery_key();
     assert_eq!(recovery_key.split('-').count(), 8);
     let status = alice
-        .set_recovery_mode(true, PASSWORD)
+        .set_recovery_mode(true, PASSWORD, Some(&recovery_key), true)
         .await
         .expect("strict mode");
     assert_eq!(status.backup_mode, RecoveryMode::Strict);
@@ -160,14 +157,20 @@ async fn strict_mode_admin_reset_needs_the_personal_recovery_key() {
     let keyed_dir = tempfile::tempdir().expect("keyed dir");
     let keyed = engine(keyed_dir.path(), "alice_strict_key", url);
     let recovered = keyed
-        .recover_with_key("alice", &recovery_key, "password-third-1")
+        .recover_with_key(
+            &Engine::generate_recovery_key(),
+            "alice",
+            &recovery_key,
+            "password-third-1",
+            "",
+        )
         .await
         .expect("key recovery");
     assert!(recovered.restored_identity);
     assert!(recovered.strict);
     assert!(
-        recovered.new_recovery_key.is_some(),
-        "a spent key is replaced immediately"
+        recovered.new_recovery_key.is_none(),
+        "replacement already saved before exchange"
     );
 
     keyed.sync_all().await.expect("keyed sync");
@@ -180,4 +183,108 @@ async fn strict_mode_admin_reset_needs_the_personal_recovery_key() {
         Some("сообщение до сброса пароля"),
         "the personal recovery key restores the old history"
     );
+}
+
+#[tokio::test]
+async fn strict_setup_and_registration_preserve_device_and_bound_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = default_test_config(dir.path());
+    cfg.test_open_bootstrap = false;
+    let (addr, handle, state) = messeger_server::spawn_test_server_with_state(cfg)
+        .await
+        .unwrap();
+    let url = format!("http://{addr}");
+    for name in ["owner", "member"] {
+        let profile = tempfile::tempdir().unwrap();
+        let first = engine(profile.path(), name, url.clone());
+        let key = Engine::generate_recovery_key();
+        let user = if name == "owner" {
+            let token = state.setup_token.as_deref().unwrap();
+            assert!(first
+                .setup_claim(token, name, PASSWORD, None)
+                .await
+                .is_err());
+            assert!(first
+                .setup_claim_with_recovery(token, name, PASSWORD, None, "")
+                .await
+                .is_err());
+            assert_eq!(state.db.count_users().unwrap(), 0);
+            first
+                .setup_claim_with_recovery(token, name, PASSWORD, None, &key)
+                .await
+                .unwrap()
+        } else {
+            assert!(first.register(name, PASSWORD, None, None).await.is_err());
+            first
+                .register_with_recovery(name, PASSWORD, None, None, None, Default::default(), &key)
+                .await
+                .unwrap()
+        };
+        let row = state.db.security_row(&user.id).unwrap();
+        assert_eq!(row.backup_mode, RecoveryMode::Strict);
+        assert!(row.identity_backup.is_none());
+        let device = first.identity_public_key();
+        let root = first.identity_root_public_key();
+        drop(first);
+        drop(profile);
+        let clean = tempfile::tempdir().unwrap();
+        let next = engine(clean.path(), "new", url.clone());
+        next.recover_with_key(
+            &Engine::generate_recovery_key(),
+            name,
+            &key,
+            NEW_PASSWORD,
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(next.identity_public_key(), device);
+        assert_eq!(next.identity_root_public_key(), root);
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn migrate_on_second_device_then_recover_twice_without_original_devices() {
+    let (_server, alice_dir, _bob_dir, url, alice, _bob, message_id) = setup().await;
+    let original = alice.device_id();
+    drop(alice);
+    drop(alice_dir);
+    let dir = tempfile::tempdir().unwrap();
+    let second = engine(dir.path(), "second", url.clone());
+    second.login("alice", PASSWORD).await.unwrap();
+    assert_ne!(second.device_id(), original);
+    let key = Engine::generate_recovery_key();
+    assert!(second
+        .set_recovery_mode(true, PASSWORD, Some(&key), false)
+        .await
+        .is_err());
+    assert_eq!(
+        second.security_status().await.unwrap().backup_mode,
+        RecoveryMode::Server
+    );
+    second
+        .set_recovery_mode(true, PASSWORD, Some(&key), true)
+        .await
+        .unwrap();
+    assert!(!second.adopt_escrow_for_history().await.unwrap());
+    drop(second);
+    drop(dir);
+    let mut previous = key;
+    for (profile, password) in [("third", NEW_PASSWORD), ("fourth", "another-password")] {
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh = engine(fresh_dir.path(), profile, url.clone());
+        let replacement = Engine::generate_recovery_key();
+        let result = fresh
+            .recover_with_key(&replacement, "alice", &previous, password, "")
+            .await
+            .unwrap();
+        assert!(result.strict && result.restored_identity);
+        fresh.sync_all().await.unwrap();
+        assert_eq!(
+            fresh.message(&message_id).unwrap().unwrap().body.as_deref(),
+            Some("сообщение до сброса пароля")
+        );
+        previous = replacement;
+    }
 }

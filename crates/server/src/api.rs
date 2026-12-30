@@ -2,9 +2,12 @@
 
 use crate::apns::PushKind;
 pub(crate) mod language;
+mod recovery;
 use crate::auth::{client_ip, human_retry, valid_account_username, validate_password, AttemptKind};
 use crate::call::CallError;
-use crate::db::{DbError, DbResult, FederationPeer, MediaUploadRow};
+use crate::db::{
+    DbError, DbResult, FederationPeer, MediaUploadRow, SecondFactorProof, TwoFactorLogin,
+};
 use crate::fed_calls::RemoteDevice;
 use crate::federation::{
     self, CallAnswerPayload, CallEndPayload, CallMediaStatePayload, CallOfferPayload,
@@ -113,6 +116,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(federation_resolve_user),
         )
         .route("/api/federation/directory/search", get(directory_search))
+        .route("/api/federation/delivery", post(federation_delivery))
         .route("/api/federation/directory/status", get(directory_status))
         .route("/api/federation/pow/params", get(pow_params))
         .route(
@@ -152,13 +156,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/storage/stats", get(admin_storage_stats))
         .route("/api/admin/storage/prune", post(admin_storage_prune))
         .route("/api/setup/claim", post(setup_claim))
+        .route("/api/setup/claim-v2", post(setup_claim_v2))
         .route("/api/transport", get(transport_info))
         .route("/api/auth/register", post(register))
+        .route("/api/auth/register-v2", post(register_v2))
         .route("/api/auth/login", post(login))
         .route("/api/auth/login/2fa", post(login_two_factor))
         .route("/api/auth/rebind-device", post(rebind_device))
         .route("/api/auth/recover/admin", post(recover_with_admin_code))
         .route("/api/auth/recover/key", post(recover_with_key))
+        .route("/api/auth/recover/prepare", post(recovery::prepare))
+        .route("/api/auth/recover/exchange", post(recovery::exchange))
+        .route("/api/account/recovery-state", get(recovery::snapshot))
+        .route("/api/account/recovery-change", post(recovery::change))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/sessions", get(list_sessions))
         .route("/api/auth/devices", get(list_my_devices))
@@ -5591,12 +5601,20 @@ async fn resolve_peer(
             if policy.matches_rule(&discovered.node_id, Some(&base_url), "block") {
                 return Err(F::PolicyBlocked(discovered.node_id));
             }
-            Ok(federation::remember_discovered_peer(
+            // An allowlisted alias cannot move an existing pin or turn a
+            // previously blocked identity back into an approved peer.
+            if let Some(pinned) = state.db.federation_peer_by_node_id(&discovered.node_id)? {
+                check_peer_trust(mode, &pinned, &policy)?;
+                return Ok(pinned);
+            }
+            let peer = federation::remember_discovered_peer(
                 &state.db,
                 &discovered,
-                federation::TRUST_ALLOWED,
+                federation::TRUST_TOFU,
                 now_ms(),
-            )?)
+            )?;
+            check_peer_trust(mode, &peer, &policy)?;
+            Ok(peer)
         }
         FederationMode::Allowlist if policy.explicitly_configured => {
             Err(F::PolicyBlocked(base_url))
@@ -5852,14 +5870,15 @@ const REQUEST_ENVELOPE_MAX_BYTES: usize = 16 * 1024;
 
 /// Runtime `directory_public` switch: the value an administrator saved in
 /// `node_settings` wins over the environment seed.
-fn directory_public(state: &AppState) -> bool {
-    match state.db.node_setting("directory_public") {
-        Ok(Some(raw)) => matches!(
+fn directory_public(state: &AppState) -> DbResult<bool> {
+    // A settings read failure must not produce a signed empty directory.
+    Ok(match state.db.node_setting("directory_public")? {
+        Some(raw) => matches!(
             raw.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         ),
-        _ => state.config.directory_public,
-    }
+        None => state.config.directory_public,
+    })
 }
 
 fn request_pending_error() -> ApiError {
@@ -6055,15 +6074,19 @@ async fn federation_directory(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
-) -> Result<Json<messeger_shared::DirectoryResponse>, ApiError> {
+) -> Result<Json<federation::DirectoryWire>, ApiError> {
     let path_and_query = signed_path_and_query(&uri);
     federation::verify_s2s_request(&state, &headers, "GET", &path_and_query, b"")
         .await
         .map_err(federation_api_error)?;
     let now = now_ms();
     let mut entries: Vec<DirectoryEntry> = Vec::new();
-    if directory_public(&state) {
-        for user in state.db.discoverable_users(10_000)? {
+    let mut snapshot_complete = true;
+    if directory_public(&state)? {
+        let mut users = state.db.discoverable_users(10_001)?;
+        snapshot_complete = users.len() <= 10_000;
+        users.truncate(10_000);
+        for user in users {
             entries.push(federation::directory_entry_for(&state, &user, now));
         }
     }
@@ -6090,9 +6113,20 @@ async fn federation_directory(
             migration_cert,
         });
     }
-    Ok(Json(messeger_shared::DirectoryResponse {
+    let nonce = headers
+        .get(federation::HEADER_NONCE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::bad_request("nonce"))?;
+    let snapshot = snapshot_complete.then(|| federation::DirectorySnapshot {
+        updated_at: now,
+        signature: state.node.sign(&federation::directory_snapshot_payload(
+            &entries, now, nonce,
+        )),
+    });
+    Ok(Json(federation::DirectoryWire {
         node_id: state.node.node_id(),
         entries,
+        snapshot,
     }))
 }
 
@@ -6150,36 +6184,38 @@ async fn directory_search(
             avatar_hash: user.avatar_hash,
         });
     }
-    for row in state.db.search_directory(&remote_query, now, limit)? {
-        if out
-            .iter()
-            .any(|entry| entry.canonical_address == row.canonical_address)
-        {
-            continue;
-        }
-        if let Ok(Some(peer)) = state.db.federation_peer_by_node_id(&row.node_id) {
-            if peer.trust_state == federation::TRUST_BLOCKED {
-                continue;
-            }
-        }
-        if let Ok(Some(shadow)) = state.db.remote_user_by_handle(&row.node_id, &row.username) {
-            if state.db.is_blocked(&me.id, &shadow.user_id)?
-                || state.db.is_blocked(&shadow.user_id, &me.id)?
+    if federation::enabled(&state) {
+        for row in state.db.search_directory(&remote_query, now, limit)? {
+            if out
+                .iter()
+                .any(|entry| entry.canonical_address == row.canonical_address)
             {
                 continue;
             }
-        }
-        out.push(DirectorySearchResult {
-            username: row.username,
-            display_name: row.display_name,
-            node_id: row.node_id,
-            node_name: row.node_name,
-            node_fingerprint: row.node_fingerprint,
-            canonical_address: row.canonical_address,
-            avatar_hash: row.avatar_hash,
-        });
-        if out.len() >= limit as usize {
-            break;
+            if let Ok(Some(peer)) = state.db.federation_peer_by_node_id(&row.node_id) {
+                if peer.trust_state == federation::TRUST_BLOCKED {
+                    continue;
+                }
+            }
+            if let Ok(Some(shadow)) = state.db.remote_user_by_handle(&row.node_id, &row.username) {
+                if state.db.is_blocked(&me.id, &shadow.user_id)?
+                    || state.db.is_blocked(&shadow.user_id, &me.id)?
+                {
+                    continue;
+                }
+            }
+            out.push(DirectorySearchResult {
+                username: row.username,
+                display_name: row.display_name,
+                node_id: row.node_id,
+                node_name: row.node_name,
+                node_fingerprint: row.node_fingerprint,
+                canonical_address: row.canonical_address,
+                avatar_hash: row.avatar_hash,
+            });
+            if out.len() >= limit as usize {
+                break;
+            }
         }
     }
     Ok(Json(out))
@@ -6192,14 +6228,15 @@ async fn directory_status(
     headers: HeaderMap,
 ) -> Result<Json<DirectoryStatus>, ApiError> {
     let _me = require_user(&state, &headers)?;
+    let enabled = federation::enabled(&state);
     Ok(Json(DirectoryStatus {
-        enabled: directory_state_enabled(&state),
-        cached_entries: state.db.directory_cache_count(now_ms())?,
+        enabled: enabled && directory_public(&state)?,
+        cached_entries: if enabled {
+            state.db.directory_cache_count(now_ms())?
+        } else {
+            0
+        },
     }))
-}
-
-fn directory_state_enabled(state: &AppState) -> bool {
-    federation::enabled(state) && directory_public(state)
 }
 
 #[derive(Debug, Deserialize)]
@@ -6292,7 +6329,7 @@ async fn admin_node_settings(
     require_server_admin(&me)?;
     let retention = media_retention(&state)?;
     Ok(Json(NodeSettings {
-        directory_public: directory_public(&state),
+        directory_public: directory_public(&state)?,
         media_retention_mode: retention.mode.as_str().to_string(),
         media_max_disk_gb: retention.max_disk_gb,
         media_ttl_days: retention.ttl_days,
@@ -6357,7 +6394,7 @@ async fn update_admin_node_settings(
     }
     let retention = media_retention(&state)?;
     Ok(Json(NodeSettings {
-        directory_public: directory_public(&state),
+        directory_public: directory_public(&state)?,
         media_retention_mode: retention.mode.as_str().to_string(),
         media_max_disk_gb: retention.max_disk_gb,
         media_ttl_days: retention.ttl_days,
@@ -7003,6 +7040,32 @@ fn enqueue_dm_message(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct DeliveryQuery {
+    chat_id: String,
+    message_ids: Vec<String>,
+}
+
+/// Local sender-only view of the message outbox. No payload, peer errors or
+/// administrative details cross the API boundary. No row means unconfirmed.
+async fn federation_delivery(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(query): Json<DeliveryQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    ensure_chat_member(&state, &query.chat_id, &me.id)?;
+    if query.message_ids.len() > 500 {
+        return Err(ApiError::bad_request("message_ids: max 500"));
+    }
+    let states = state
+        .db
+        .federation_delivery_states(&me.id, &query.chat_id, &query.message_ids)?;
+    Ok(Json(
+        serde_json::json!({"off": !federation::enabled(&state), "states": states}),
+    ))
+}
+
 /// `GET /api/admin/federation/status` — policy, own identity and queue depth.
 async fn admin_federation_status(
     State(state): State<Arc<AppState>>,
@@ -7162,6 +7225,37 @@ async fn setup_claim(
     Extension(ClientIp(ip)): Extension<ClientIp>,
     Json(req): Json<SetupClaimRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: для настройки узла требуется защищённый протокол v2",
+        ));
+    }
+    setup_claim_impl(state, ip, req, None).await
+}
+
+#[derive(serde::Deserialize)]
+struct SetupClaimV2Request {
+    #[serde(flatten)]
+    setup: SetupClaimRequest,
+    recovery: recovery::ConfirmedKey,
+}
+
+async fn setup_claim_v2(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(req): Json<SetupClaimV2Request>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    setup_claim_impl(state, ip, req.setup, Some(req.recovery)).await
+}
+
+async fn setup_claim_impl(
+    state: Arc<AppState>,
+    ip: String,
+    req: SetupClaimRequest,
+    recovery: Option<recovery::ConfirmedKey>,
+) -> Result<Json<LoginResponse>, ApiError> {
     let username = valid_account_username(&req.username)
         .ok_or_else(|| ApiError::bad_request("никнейм: 3–32 символа, латиница/цифры/_-."))?;
     validate_password(&req.password)
@@ -7193,6 +7287,9 @@ async fn setup_claim(
         }
         None => {}
     }
+    if state.db.find_user_by_username(&username)?.is_some() {
+        return Err(ApiError::conflict("этот никнейм уже занят"));
+    }
     // Validate the optional portable-identity proof before spending an Argon2
     // hash on a malformed request.
     precheck_identity_bind(
@@ -7202,6 +7299,10 @@ async fn setup_claim(
         req.identity_bind_timestamp,
         req.identity_bind_signature.as_deref(),
     )?;
+    let recovery = match recovery {
+        Some(confirmed) => Some(confirmed.validate(&state).await?),
+        None => None,
+    };
     let password_hash = state
         .argon
         .hash(req.password)
@@ -7209,13 +7310,16 @@ async fn setup_claim(
         .map_err(ApiError::internal)?;
     let user = state
         .db
-        .claim_setup(
+        .claim_setup_with_recovery(
             &token_hash,
             &username,
             req.display_name.as_deref(),
             &password_hash,
             req.public_key.as_deref(),
             now_ms(),
+            recovery
+                .as_ref()
+                .map(|(auth_hash, wrapped)| (auth_hash.as_str(), wrapped.as_str())),
         )
         .map_err(|e| match e {
             DbError::Invalid(ref code) => match code.as_str() {
@@ -7282,10 +7386,41 @@ fn broadcast_device_keys(state: &AppState, user_id: &str) {
 async fn register(
     State(state): State<Arc<AppState>>,
     Extension(ClientIp(ip)): Extension<ClientIp>,
-    Json(Registration {
+    Json(req): Json<Registration>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: для регистрации требуется защищённый протокол v2",
+        ));
+    }
+    register_impl(state, ip, req, None).await
+}
+
+#[derive(serde::Deserialize)]
+struct RegisterV2Request {
+    #[serde(flatten)]
+    registration: Registration,
+    recovery: recovery::ConfirmedKey,
+}
+
+async fn register_v2(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(req): Json<RegisterV2Request>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    register_impl(state, ip, req.registration, Some(req.recovery)).await
+}
+
+async fn register_impl(
+    state: Arc<AppState>,
+    ip: String,
+    Registration {
         account: req,
         checks,
-    }): Json<Registration>,
+    }: Registration,
+    recovery: Option<recovery::ConfirmedKey>,
 ) -> Result<Json<LoginResponse>, ApiError> {
     let policies = crate::policies::load(&state.db, &state.config)?;
     if policies.registration_mode == "closed" {
@@ -7362,6 +7497,26 @@ async fn register(
         .as_deref()
         .map(extract_invite_code)
         .filter(|code| !code.is_empty());
+    if invite_required {
+        let Some(code) = code.as_ref() else {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invite_required",
+                "для регистрации нужен код приглашения",
+            ));
+        };
+        if state.db.invite_problem(code, now_ms())?.is_some() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invite_required",
+                "код приглашения недействителен, истёк или уже использован",
+            ));
+        }
+    }
+    let recovery = match recovery {
+        Some(confirmed) => Some(confirmed.validate(&state).await?),
+        None => None,
+    };
     let mut redeemed_code: Option<String> = None;
     if invite_required {
         let Some(code) = code else {
@@ -7393,7 +7548,7 @@ async fn register(
         .map_err(ApiError::internal)?;
     let user = state
         .db
-        .register_user_limited(
+        .register_user_limited_with_recovery(
             &username,
             req.display_name.as_deref(),
             &password_hash,
@@ -7402,6 +7557,9 @@ async fn register(
             policies.max_users,
             Some(accepted_legal_version),
             state.config.test_open_bootstrap,
+            recovery
+                .as_ref()
+                .map(|(auth_hash, wrapped)| (auth_hash.as_str(), wrapped.as_str())),
         )
         .map_err(|e| match e {
             DbError::Invalid(ref msg) if msg == "setup_required" => {
@@ -7507,6 +7665,15 @@ fn start_session(
             broadcast_device_keys(state, &user.id);
         }
     }
+    enroll_official_channel_admin(state, &user);
+    Ok(LoginResponse {
+        token,
+        user,
+        device_id,
+    })
+}
+
+fn enroll_official_channel_admin(state: &AppState, user: &UserDto) {
     // The node administrator owns the built-in «Объявления узла» channel: it is
     // enrolled and promoted on every entry point (claim, registration, password
     // login, 2FA, recovery), not only on server start.
@@ -7529,11 +7696,6 @@ fn start_session(
             );
         }
     }
-    Ok(LoginResponse {
-        token,
-        user,
-        device_id,
-    })
 }
 
 async fn login(
@@ -7683,52 +7845,8 @@ async fn login_two_factor(
         .user_by_id(&challenge.user_id)?
         .ok_or_else(|| ApiError::unauthorized("Аккаунт не найден"))?;
 
-    match check_second_factor(&state, &login_user.id, &req.code, now) {
-        Ok(()) => {
-            state.attempts.success(&code_key);
-            state.db.delete_challenge(&hash)?;
-            let public_key = req
-                .public_key
-                .as_deref()
-                .or(challenge.public_key.as_deref());
-            let device_name = if req.device_name.as_deref().unwrap_or_default().is_empty() {
-                challenge.device_name.as_str()
-            } else {
-                req.device_name.as_deref().unwrap_or_default()
-            };
-            let device_id = if req.device_id.as_deref().unwrap_or_default().is_empty() {
-                challenge.device_id.as_str()
-            } else {
-                req.device_id.as_deref().unwrap_or_default()
-            };
-            let login = {
-                apply_identity_bind(
-                    &state,
-                    &login_user,
-                    &login_user.username,
-                    req.identity_pubkey.as_deref(),
-                    req.identity_bind_timestamp,
-                    req.identity_bind_signature.as_deref(),
-                )?;
-                start_session(
-                    &state,
-                    login_user,
-                    public_key,
-                    device_name,
-                    device_id,
-                    req.no_device,
-                )?
-            };
-            info!(
-                "[auth] login 2fa ok user={} device={} token={}…",
-                login.user.username,
-                login.device_id,
-                &login.token[..8]
-            );
-            Ok(Json(
-                serde_json::to_value(login).map_err(|e| ApiError::internal(e.to_string()))?,
-            ))
-        }
+    let factor = match verify_second_factor(&state, &login_user.id, &req.code, now) {
+        Ok(factor) => factor,
         Err(reason) => {
             let attempts = state.db.bump_challenge_attempts(&hash)?;
             if attempts >= 5 {
@@ -7738,9 +7856,82 @@ async fn login_two_factor(
             if let Some(retry) = state.attempts.failure(&code_key, now, AttemptKind::Code) {
                 return Err(ApiError::rate_limited(retry));
             }
-            Err(ApiError::unauthorized(reason))
+            return Err(ApiError::unauthorized(reason));
+        }
+    };
+    state.attempts.success(&code_key);
+    precheck_identity_bind(
+        &state,
+        &login_user.username,
+        req.identity_pubkey.as_deref(),
+        req.identity_bind_timestamp,
+        req.identity_bind_signature.as_deref(),
+    )?;
+    let public_key = req
+        .public_key
+        .as_deref()
+        .or(challenge.public_key.as_deref());
+    let device_name = if req.device_name.as_deref().unwrap_or_default().is_empty() {
+        challenge.device_name.as_str()
+    } else {
+        req.device_name.as_deref().unwrap_or_default()
+    };
+    let device_id = if req.device_id.as_deref().unwrap_or_default().is_empty() {
+        challenge.device_id.as_str()
+    } else {
+        req.device_id.as_deref().unwrap_or_default()
+    };
+    let session = state
+        .db
+        .complete_two_factor_login(TwoFactorLogin {
+            token_hash: &hash,
+            user_id: &login_user.id,
+            now,
+            second_factor: factor,
+            identity_pubkey: req.identity_pubkey.as_deref(),
+            public_key,
+            device_name,
+            device_id,
+            no_device: req.no_device,
+        })
+        .map_err(|error| match error {
+            DbError::Invalid(ref msg) if msg == "identity_already_bound" => ApiError::new(
+                StatusCode::CONFLICT,
+                "identity_already_bound",
+                "к аккаунту уже привязан другой ключ личности".to_string(),
+            ),
+            DbError::Invalid(ref msg) if msg == "challenge_consumed" => {
+                ApiError::unauthorized("Сессия входа истекла. Войдите заново")
+            }
+            DbError::Invalid(ref msg) if msg == "second_factor_used" => {
+                ApiError::unauthorized("Этот код уже был использован")
+            }
+            other => ApiError::from(other),
+        })?;
+    let mut user = login_user;
+    if session.public_key_updated {
+        if let Some(key) = public_key.map(str::trim).filter(|key| !key.is_empty()) {
+            user.public_key = Some(key.to_string());
         }
     }
+    if session.new_device {
+        broadcast_device_keys(&state, &user.id);
+    }
+    enroll_official_channel_admin(&state, &user);
+    let login = LoginResponse {
+        token: session.token,
+        user,
+        device_id: session.device_id,
+    };
+    info!(
+        "[auth] login 2fa ok user={} device={} token={}…",
+        login.user.username,
+        login.device_id,
+        &login.token[..8]
+    );
+    Ok(Json(
+        serde_json::to_value(login).map_err(|e| ApiError::internal(e.to_string()))?,
+    ))
 }
 
 /// Password recovery creates a throwaway device identity; once the client has
@@ -7787,13 +7978,14 @@ async fn rebind_device(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// Verify a TOTP code (anti-replay) or consume a backup code.
-fn check_second_factor(
+/// Verify a TOTP or backup code without spending it. The caller commits the
+/// returned proof together with the challenge and the new session.
+fn verify_second_factor(
     state: &AppState,
     user_id: &str,
     code: &str,
     now: i64,
-) -> Result<(), &'static str> {
+) -> Result<SecondFactorProof, &'static str> {
     let security = state
         .db
         .security_row(user_id)
@@ -7807,23 +7999,52 @@ fn check_second_factor(
         let raw = state.secrets.open(sealed).ok_or("Код неверен")?;
         let step = security::verify_totp(&raw, &digits, now).ok_or("Код неверен или истёк")?;
         // Anti-replay: a code may be used only once, even inside its window.
-        if !state
-            .db
-            .consume_totp_step(user_id, step)
-            .map_err(|_| "Ошибка сервера")?
-        {
+        if security.totp_last_step >= step {
             return Err("Этот код уже был использован");
         }
-        return Ok(());
+        return Ok(SecondFactorProof::Totp(step));
     }
     let normalized = security::normalize_backup_code(code);
     if normalized.len() < 6 {
         return Err("Код неверен");
     }
     let hash = security::sha256_hex(&normalized);
-    match state.db.take_backup_code(user_id, &hash, now) {
-        Ok(true) => Ok(()),
-        _ => Err("Резервный код неверен или уже использован"),
+    if state
+        .db
+        .has_unused_backup_code(user_id, &hash)
+        .map_err(|_| "Ошибка сервера")?
+    {
+        Ok(SecondFactorProof::BackupCode(hash))
+    } else {
+        Err("Резервный код неверен или уже использован")
+    }
+}
+
+/// Verify and spend a second factor for flows that do not issue a session here.
+fn check_second_factor(
+    state: &AppState,
+    user_id: &str,
+    code: &str,
+    now: i64,
+) -> Result<(), &'static str> {
+    match verify_second_factor(state, user_id, code, now)? {
+        SecondFactorProof::Totp(step) => {
+            if state
+                .db
+                .consume_totp_step(user_id, step)
+                .map_err(|_| "Ошибка сервера")?
+            {
+                Ok(())
+            } else {
+                Err("Этот код уже был использован")
+            }
+        }
+        SecondFactorProof::BackupCode(hash) => {
+            match state.db.take_backup_code(user_id, &hash, now) {
+                Ok(true) => Ok(()),
+                _ => Err("Резервный код неверен или уже использован"),
+            }
+        }
     }
 }
 
@@ -7837,6 +8058,17 @@ fn close_session(state: &AppState, user_id: &str, session_id: &str, reason: &str
         .ok()
         .flatten()
         .is_some();
+    cleanup_closed_session(state, user_id, session_id, device, reason);
+    revoked
+}
+
+fn cleanup_closed_session(
+    state: &AppState,
+    user_id: &str,
+    session_id: &str,
+    device: Option<String>,
+    reason: &str,
+) {
     state.hub.revoke_session(
         session_id,
         &ServerEvent::SessionRevoked {
@@ -7857,7 +8089,6 @@ fn close_session(state: &AppState, user_id: &str, session_id: &str, reason: &str
             broadcast_device_keys(state, user_id);
         }
     }
-    revoked
 }
 
 async fn logout(
@@ -8367,6 +8598,13 @@ async fn recover_with_key(
     Extension(ClientIp(ip)): Extension<ClientIp>,
     Json(req): Json<RecoverWithKeyRequest>,
 ) -> Result<Json<RecoveryResult>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: старый протокол восстановления отключён",
+        ));
+    }
     const BAD: &str = "Ключ восстановления не подходит";
     let now = now_ms();
     if let Some(retry) = state.rate.hit(&format!("ip:recover-key:{ip}"), now) {
@@ -8681,6 +8919,13 @@ async fn set_recovery_mode(
     headers: HeaderMap,
     Json(req): Json<RecoveryModeRequest>,
 ) -> Result<Json<SecurityStatus>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: изменение режима восстановления требует защищённый протокол v2",
+        ));
+    }
     let me = require_user(&state, &headers)?;
     verify_current_password(&state, &me, req.current_password).await?;
     let mode = if req.strict {
@@ -8711,6 +8956,13 @@ async fn set_recovery_key(
     headers: HeaderMap,
     Json(req): Json<SetRecoveryKeyRequest>,
 ) -> Result<Json<RecoveryKeyInfo>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: ключ восстановления требует защищённый протокол v2",
+        ));
+    }
     let me = require_user(&state, &headers)?;
     verify_current_password(&state, &me, req.current_password).await?;
     let verifier = req.auth_verifier.trim();
@@ -8740,6 +8992,13 @@ async fn delete_recovery_key(
     headers: HeaderMap,
     Json(req): Json<PasswordConfirmRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: ключ восстановления требует защищённый протокол v2",
+        ));
+    }
     let me = require_user(&state, &headers)?;
     verify_current_password(&state, &me, req.current_password).await?;
     // Deleting the last recovery material while “maximum privacy” is on would

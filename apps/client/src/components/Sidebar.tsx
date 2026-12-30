@@ -1,4 +1,5 @@
 import { t as tr } from "../i18n.ts";
+import { stage5 } from '../stage5';
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   chatPassesFilter,
@@ -297,6 +298,7 @@ export default function Sidebar({
   const [pendingInvite, setPendingInvite] = useState<string | null>(null);
   const [directoryHits, setDirectoryHits] = useState<DirectorySearchResult[]>([]);
   const [directorySearching, setDirectorySearching] = useState(false);
+  const [federationOff, setFederationOff] = useState(false);
   const [requestsOpen, setRequestsOpen] = useState(true);
   const [supportOpen, setSupportOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
@@ -367,18 +369,25 @@ export default function Sidebar({
     }
     let cancelled = false;
     setDirectorySearching(true);
-    const timer = window.setTimeout(() => {
-      void onDirectorySearch(value)
-        .then((rows) => {
-          if (!cancelled) setDirectoryHits(rows);
+    let timer: number;
+    const refresh = () => {
+      void Promise.all([onDirectorySearch(value),
+        stage5<{federation_mode: string}>('GET', '/api/node/info').catch(() => null)])
+        .then(([rows, info]) => {
+          if (cancelled) return;
+          if (info) setFederationOff(info.federation_mode === 'off');
+          setDirectoryHits(rows);
         })
         .catch(() => {
           if (!cancelled) setDirectoryHits([]);
         })
         .finally(() => {
-          if (!cancelled) setDirectorySearching(false);
+          if (cancelled) return;
+          setDirectorySearching(false);
+          timer = window.setTimeout(refresh, 5000);
         });
-    }, 250);
+    };
+    timer = window.setTimeout(refresh, 250);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -761,7 +770,8 @@ export default function Sidebar({
 
       {needle.length >= 2 && (
         <div className="sidebar-results">
-          {directoryHits.length > 0 && (
+          {federationOff && <div className="federation-warning" role="status">{tr('federationOff')}</div>}
+          {!federationOff && directoryHits.length > 0 && (
             <div className="sidebar-directory">
               <div className="sidebar-results-head">
                 <span>{tr("Sidebar1343")}</span>

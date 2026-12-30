@@ -30,6 +30,7 @@ pub enum DbError {
 }
 
 pub type DbResult<T> = Result<T, DbError>;
+pub(crate) mod recovery;
 
 pub(crate) fn check_message_encryption(
     is_official: bool,
@@ -249,6 +250,8 @@ pub struct EvictionCandidate {
 /// Account security state (2FA + recovery).
 #[derive(Debug, Clone, Default)]
 pub struct SecurityRow {
+    pub recovery_version: i64,
+    pub recovery_revision: i64,
     /// AEAD-sealed TOTP secret (`None` = never enrolled).
     pub totp_secret: Option<String>,
     pub pending_totp_secret: Option<String>,
@@ -273,6 +276,34 @@ pub struct ChallengeRow {
     pub public_key: Option<String>,
     pub attempts: i64,
     pub expires_at: i64,
+}
+
+/// A verified second factor that still has to be spent atomically with the
+/// challenge and the new session.
+#[derive(Debug, Clone)]
+pub enum SecondFactorProof {
+    Totp(i64),
+    BackupCode(String),
+}
+
+pub struct TwoFactorLogin<'a> {
+    pub token_hash: &'a str,
+    pub user_id: &'a str,
+    pub now: i64,
+    pub second_factor: SecondFactorProof,
+    pub identity_pubkey: Option<&'a str>,
+    pub public_key: Option<&'a str>,
+    pub device_name: &'a str,
+    pub device_id: &'a str,
+    pub no_device: bool,
+}
+
+pub struct TwoFactorSession {
+    pub token: String,
+    pub session_id: String,
+    pub device_id: String,
+    pub new_device: bool,
+    pub public_key_updated: bool,
 }
 
 /// `(id, chat_id, inviter_id, invitee_id, status)` for one `group_invites` row.
@@ -338,6 +369,7 @@ impl Db {
     }
 
     fn migrate(&self) -> DbResult<()> {
+        self.conn().pragma_update(None, "secure_delete", "ON")?;
         let mut conn = self.conn();
         // SQLite's built-in lower() only handles ASCII. Keep filtering before
         // LIMIT, without materializing the whole directory in Rust.
@@ -741,6 +773,19 @@ impl Db {
         )?;
         ensure_column(&conn, "user_security", "pending_totp_secret", "TEXT")?;
         ensure_column(&conn, "user_security", "recovery_session_id", "TEXT")?;
+        ensure_column(
+            &conn,
+            "user_security",
+            "recovery_version",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
+        ensure_column(
+            &conn,
+            "user_security",
+            "recovery_revision",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        conn.execute_batch(recovery::MIGRATION)?;
         // Release 0.1.3: «Жалобы и предложения». `user_id` is NULL for anonymous
         // reports from the login screen; the index follows the table.
         conn.execute_batch(
@@ -841,6 +886,12 @@ impl Db {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS federation_peers (\n                 node_id       TEXT PRIMARY KEY,\n                 public_key    TEXT NOT NULL UNIQUE,\n                 fingerprint   TEXT NOT NULL,\n                 base_url      TEXT NOT NULL,\n                 node_name     TEXT NOT NULL,\n                 trust_state   TEXT NOT NULL DEFAULT 'tofu',\n                 created_at    INTEGER NOT NULL,\n                 updated_at    INTEGER NOT NULL,\n                 last_seen_at  INTEGER,\n                 last_error    TEXT\n             );\n             -- One address, one identity: a domain may never point at two keys.\n             CREATE UNIQUE INDEX IF NOT EXISTS idx_federation_peers_base_url\n                 ON federation_peers(base_url);\n             CREATE TABLE IF NOT EXISTS federation_inbox (\n                 id             INTEGER PRIMARY KEY AUTOINCREMENT,\n                 sender_node_id TEXT NOT NULL,\n                 event_id       TEXT NOT NULL,\n                 event_type     TEXT NOT NULL,\n                 created_at     INTEGER NOT NULL,\n                 payload_json   TEXT NOT NULL,\n                 received_at    INTEGER NOT NULL,\n                 UNIQUE(sender_node_id, event_id)\n             );\n             CREATE TABLE IF NOT EXISTS federation_outbox (\n                 event_id       TEXT NOT NULL,\n                 target_node_id TEXT NOT NULL,\n                 event_type     TEXT NOT NULL,\n                 payload_json   TEXT NOT NULL,\n                 status         TEXT NOT NULL DEFAULT 'pending',\n                 attempts       INTEGER NOT NULL DEFAULT 0,\n                 next_retry_at  INTEGER NOT NULL,\n                 last_error     TEXT,\n                 created_at     INTEGER NOT NULL,\n                 delivered_at   INTEGER,\n                 PRIMARY KEY (event_id, target_node_id)\n             );\n             CREATE INDEX IF NOT EXISTS idx_federation_outbox_due\n                 ON federation_outbox(status, next_retry_at);",
         )?;
+        // Index existing queued messages too, without rewriting signed payloads.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_outbox_message
+             ON federation_outbox(json_extract(payload_json, '$.message_id'))
+             WHERE event_type IN ('dm.message','group.submit','group.fanout') AND json_valid(payload_json)",
+        )?;
         // Stage 2B: federated direct messages. A remote contact is a shadow
         // `users` row (canonical username `<username>@<node_id>`, no password,
         // never able to log in) so chats, members, devices and messages keep
@@ -930,6 +981,12 @@ impl Db {
         )?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS node_settings (\n                 key        TEXT PRIMARY KEY,\n                 value      TEXT NOT NULL,\n                 updated_at INTEGER NOT NULL\n             );\n             CREATE TABLE IF NOT EXISTS federation_directory_cache (\n                 node_id           TEXT NOT NULL,\n                 username          TEXT NOT NULL,\n                 display_name      TEXT NOT NULL DEFAULT '',\n                 avatar_hash       TEXT,\n                 node_name         TEXT NOT NULL DEFAULT '',\n                 node_public_key   TEXT NOT NULL,\n                 node_fingerprint  TEXT NOT NULL DEFAULT '',\n                 endpoints         TEXT NOT NULL DEFAULT '',\n                 canonical_address TEXT NOT NULL DEFAULT '',\n                 updated_at        INTEGER NOT NULL,\n                 expires_at        INTEGER NOT NULL,\n                 signature         TEXT NOT NULL,\n                 PRIMARY KEY (node_id, username)\n             );\n             CREATE INDEX IF NOT EXISTS idx_directory_expires\n                 ON federation_directory_cache(expires_at);\n             CREATE INDEX IF NOT EXISTS idx_directory_username\n                 ON federation_directory_cache(username);\n             -- One first-contact proof of work is accepted exactly once.\n             CREATE TABLE IF NOT EXISTS federation_pow_used (\n                 sender    TEXT NOT NULL,\n                 recipient TEXT NOT NULL,\n                 nonce     TEXT NOT NULL,\n                 used_at   INTEGER NOT NULL,\n                 PRIMARY KEY (sender, recipient, nonce)\n             );",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS federation_directory_snapshots (
+                 node_id TEXT PRIMARY KEY,
+                 updated_at INTEGER NOT NULL
+             );",
         )?;
         // Stage 3A: federated groups owned by one node. `owner_node_id` is NULL
         // for every local chat, so the migration changes nothing until a group
@@ -1238,6 +1295,34 @@ impl Db {
         registration_version: Option<u32>,
         allow_local_bootstrap: bool,
     ) -> DbResult<UserDto> {
+        self.register_user_limited_with_recovery(
+            username,
+            display_name,
+            password_hash,
+            public_key,
+            invited_by_code,
+            max_users,
+            registration_version,
+            allow_local_bootstrap,
+            None,
+        )
+    }
+
+    /// Create an account and its v2 strict recovery record in the same SQLite
+    /// transaction. The supplied values are already validated/hashed by API.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_user_limited_with_recovery(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        password_hash: &str,
+        public_key: Option<&str>,
+        invited_by_code: Option<&str>,
+        max_users: Option<u32>,
+        registration_version: Option<u32>,
+        allow_local_bootstrap: bool,
+        recovery: Option<(&str, &str)>,
+    ) -> DbResult<UserDto> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         let taken: Option<String> = tx
@@ -1317,6 +1402,15 @@ impl Db {
         )?;
         if legal_accepted_at.is_some() {
             Self::record_checks(&tx, &user.id, &legal, now)?;
+        }
+        if let Some((auth_hash, wrapped)) = recovery {
+            tx.execute(
+                "INSERT INTO user_security
+                    (user_id, backup_mode, recovery_auth_hash, recovery_wrapped,
+                     recovery_version, recovery_revision, recovery_created_at, updated_at)
+                 VALUES (?1, 'strict', ?2, ?3, 2, 1, ?4, ?4)",
+                params![user.id, auth_hash, wrapped, now],
+            )?;
         }
         tx.commit()?;
         Ok(user)
@@ -2146,6 +2240,30 @@ impl Db {
         public_key: Option<&str>,
         now: i64,
     ) -> DbResult<UserDto> {
+        self.claim_setup_with_recovery(
+            token_hash,
+            username,
+            display_name,
+            password_hash,
+            public_key,
+            now,
+            None,
+        )
+    }
+
+    /// Claim bootstrap and persist the required v2 recovery material atomically
+    /// with administrator creation and one-time-token consumption.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_setup_with_recovery(
+        &self,
+        token_hash: &str,
+        username: &str,
+        display_name: Option<&str>,
+        password_hash: &str,
+        public_key: Option<&str>,
+        now: i64,
+        recovery: Option<(&str, &str)>,
+    ) -> DbResult<UserDto> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         let admins: i64 = tx.query_row(
@@ -2211,6 +2329,15 @@ impl Db {
                 password_hash,
             ],
         )?;
+        if let Some((auth_hash, wrapped)) = recovery {
+            tx.execute(
+                "INSERT INTO user_security
+                    (user_id, backup_mode, recovery_auth_hash, recovery_wrapped,
+                     recovery_version, recovery_revision, recovery_created_at, updated_at)
+                 VALUES (?1, 'strict', ?2, ?3, 2, 1, ?4, ?4)",
+                params![user.id, auth_hash, wrapped, now],
+            )?;
+        }
         tx.execute(
             "UPDATE setup_tokens SET used_at = ?2 WHERE token_hash = ?1",
             params![token_hash, now],
@@ -2777,7 +2904,7 @@ impl Db {
                         recovery_created_at,
                         (SELECT COUNT(*) FROM totp_backup_codes c
                           WHERE c.user_id = s.user_id AND c.used_at IS NULL),
-                        pending_totp_secret, recovery_session_id
+                        pending_totp_secret, recovery_session_id, recovery_version, recovery_revision
                  FROM user_security s WHERE s.user_id = ?1",
                 params![user_id],
                 |r| {
@@ -2798,6 +2925,8 @@ impl Db {
                         backup_codes_left: r.get(8)?,
                         pending_totp_secret: r.get(9)?,
                         recovery_session_id: r.get(10)?,
+                        recovery_version: r.get(11)?,
+                        recovery_revision: r.get(12)?,
                     })
                 },
             )
@@ -2887,6 +3016,17 @@ impl Db {
             )?;
         }
         Ok(())
+    }
+
+    /// Check a backup code without spending it (the atomic login does the spend).
+    pub fn has_unused_backup_code(&self, user_id: &str, hash: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM totp_backup_codes
+                           WHERE user_id = ?1 AND code_hash = ?2 AND used_at IS NULL)",
+            params![user_id, hash],
+            |r| r.get(0),
+        )?)
     }
 
     /// Consume one backup code. Returns `false` when it is unknown or used.
@@ -3017,7 +3157,7 @@ impl Db {
         conn.execute(
             "UPDATE user_security SET recovery_auth_hash = NULL, recovery_wrapped = NULL,
                     recovery_created_at = NULL, recovery_session_id = NULL, updated_at = ?2
-             WHERE user_id = ?1 AND (?3 IS NULL OR recovery_session_id = ?3)",
+             WHERE user_id = ?1 AND ((?3 IS NULL AND backup_mode='server') OR recovery_session_id = ?3)",
             params![user_id, now_ms(), session_id],
         )?;
         Ok(())
@@ -3097,6 +3237,194 @@ impl Db {
             params![token_hash],
         )?;
         Ok(())
+    }
+
+    /// Spend the challenge and second factor, apply the identity binding and
+    /// create the session in one SQLite transaction. Validation happens before
+    /// any mutation, so `identity_already_bound` leaves the challenge, TOTP step
+    /// and backup code untouched. Concurrent replays lose on the conditional
+    /// DELETE/UPDATE and roll back.
+    pub fn complete_two_factor_login(&self, req: TwoFactorLogin<'_>) -> DbResult<TwoFactorSession> {
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let device_id = match req.device_id.trim() {
+            "" => uuid::Uuid::new_v4().to_string(),
+            value => value.to_string(),
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 1. Re-validate the one-time challenge under the write lock.
+        let challenge_user: Option<String> = tx
+            .query_row(
+                "SELECT user_id FROM auth_challenges WHERE token_hash = ?1 AND expires_at > ?2",
+                params![req.token_hash, req.now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if challenge_user.as_deref() != Some(req.user_id) {
+            return Err(DbError::Invalid("challenge_consumed".into()));
+        }
+
+        // 2. Re-check that the verified factor is still unused.
+        let factor_ready: bool = match &req.second_factor {
+            SecondFactorProof::Totp(step) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM user_security
+                                WHERE user_id = ?1 AND totp_enabled = 1 AND totp_last_step < ?2)",
+                params![req.user_id, step],
+                |r| r.get(0),
+            )?,
+            SecondFactorProof::BackupCode(hash) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM totp_backup_codes
+                                WHERE user_id = ?1 AND code_hash = ?2 AND used_at IS NULL)",
+                params![req.user_id, hash],
+                |r| r.get(0),
+            )?,
+        };
+        if !factor_ready {
+            return Err(DbError::Invalid("second_factor_used".into()));
+        }
+
+        // 3. Validate the portable identity binding before spending anything.
+        let identity_pubkey = req
+            .identity_pubkey
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(pubkey) = identity_pubkey {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT identity_pubkey FROM users WHERE id = ?1",
+                    params![req.user_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if existing
+                .as_deref()
+                .is_some_and(|current| !current.is_empty() && current != pubkey)
+            {
+                return Err(DbError::Invalid("identity_already_bound".into()));
+            }
+        }
+
+        // 4. Spend the challenge and the second factor.
+        let challenge_deleted = tx.execute(
+            "DELETE FROM auth_challenges WHERE token_hash = ?1 AND expires_at > ?2",
+            params![req.token_hash, req.now],
+        )?;
+        if challenge_deleted != 1 {
+            return Err(DbError::Invalid("challenge_consumed".into()));
+        }
+        let factor_spent = match &req.second_factor {
+            SecondFactorProof::Totp(step) => tx.execute(
+                "UPDATE user_security SET totp_last_step = ?2, updated_at = ?3
+                 WHERE user_id = ?1 AND totp_enabled = 1 AND totp_last_step < ?2",
+                params![req.user_id, step, req.now],
+            )?,
+            SecondFactorProof::BackupCode(hash) => tx.execute(
+                "UPDATE totp_backup_codes SET used_at = ?3
+                 WHERE user_id = ?1 AND code_hash = ?2 AND used_at IS NULL",
+                params![req.user_id, hash, req.now],
+            )?,
+        };
+        if factor_spent != 1 {
+            return Err(DbError::Invalid("second_factor_used".into()));
+        }
+
+        // 5. Bind the portable identity and publish the missing device key.
+        if let Some(pubkey) = identity_pubkey {
+            let bound = tx.execute(
+                "UPDATE users SET identity_pubkey = ?2
+                 WHERE id = ?1 AND (identity_pubkey IS NULL OR identity_pubkey = '' OR identity_pubkey = ?2)",
+                params![req.user_id, pubkey],
+            )?;
+            if bound != 1 {
+                return Err(DbError::Invalid("identity_already_bound".into()));
+            }
+        }
+        let current_public: Option<String> = tx
+            .query_row(
+                "SELECT public_key FROM users WHERE id = ?1",
+                params![req.user_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let supplied_public = req
+            .public_key
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let public_key_updated = current_public.is_none() && supplied_public.is_some();
+        if public_key_updated {
+            tx.execute(
+                "UPDATE users SET public_key = ?2 WHERE id = ?1",
+                params![req.user_id, supplied_public],
+            )?;
+        }
+
+        // 6. Create the session and its device row.
+        tx.execute(
+            "INSERT INTO sessions
+                (token, id, user_id, created_at, device_name, device_id, last_used_at, expires_at,
+                 token_hash_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?4, ?7, 1)",
+            params![
+                session_token_hash(&token),
+                session_id,
+                req.user_id,
+                req.now,
+                req.device_name.trim(),
+                device_id,
+                req.now + SESSION_TTL_MS
+            ],
+        )?;
+        tx.execute(
+            "UPDATE users SET last_seen_at = ?1 WHERE id = ?2",
+            params![req.now, req.user_id],
+        )?;
+        let mut new_device = false;
+        if !req.no_device {
+            let existed: bool = tx
+                .query_row(
+                    "SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_id = ?2",
+                    params![device_id, req.user_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            tx.execute(
+                "INSERT INTO user_devices
+                    (device_id, user_id, session_id, device_name, public_key, created_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    session_id = excluded.session_id,
+                    device_name = excluded.device_name,
+                    public_key = COALESCE(excluded.public_key, user_devices.public_key),
+                    last_seen_at = excluded.last_seen_at",
+                params![
+                    device_id,
+                    req.user_id,
+                    session_id,
+                    req.device_name.trim(),
+                    supplied_public,
+                    req.now
+                ],
+            )?;
+            new_device = !existed;
+        }
+        tx.commit()?;
+        Ok(TwoFactorSession {
+            token,
+            session_id,
+            device_id,
+            new_device,
+            public_key_updated,
+        })
     }
 
     /// Administrator-issued one-time reset code (only one active per account).
@@ -7825,6 +8153,29 @@ impl Db {
         Ok(rows)
     }
 
+    pub fn federation_delivery_states(
+        &self,
+        sender: &str,
+        chat: &str,
+        ids: &[String],
+    ) -> DbResult<std::collections::BTreeMap<String, String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, CASE
+                WHEN MAX(o.status = 'dead') THEN 'dead'
+                WHEN MAX(o.status = 'pending' AND o.attempts > 0 AND o.last_error IS NOT 'policy_paused') THEN 'retry'
+                WHEN MIN(o.status = 'delivered') THEN 'delivered'
+                ELSE 'pending' END
+             FROM messages m JOIN federation_outbox o ON json_extract(o.payload_json, '$.message_id') = m.id
+             WHERE o.event_type IN ('dm.message','group.submit','group.fanout') AND json_valid(o.payload_json)
+               AND m.sender_id = ?1 AND m.chat_id = ?2 AND m.deleted = 0
+               AND m.id IN (SELECT value FROM json_each(?3)) GROUP BY m.id",
+        )?;
+        let ids = serde_json::to_string(ids).map_err(|e| DbError::Invalid(e.to_string()))?;
+        let rows = stmt.query_map(params![sender, chat, ids], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn federation_outbox_stats(&self) -> DbResult<FederationOutboxStats> {
         let conn = self.conn();
         let mut stats = FederationOutboxStats::default();
@@ -7949,6 +8300,18 @@ impl Db {
     /// Store one verified directory record (newest `updated_at` wins).
     pub fn upsert_directory_entry(&self, row: &DirectoryRow) -> DbResult<()> {
         let conn = self.conn();
+        // A legacy response or third-party gossip must not resurrect a record
+        // removed by a newer authenticated snapshot, including after restart.
+        let revoked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM federation_directory_snapshots WHERE node_id=?1 AND updated_at>=?2)",
+            params![row.node_id, row.updated_at], |r| r.get(0))?;
+        if revoked {
+            return Ok(());
+        }
+        Self::write_directory_entry(&conn, row)
+    }
+
+    fn write_directory_entry(conn: &Connection, row: &DirectoryRow) -> DbResult<()> {
         conn.execute(
             "INSERT INTO federation_directory_cache
                 (node_id, username, display_name, avatar_hash, node_name, node_public_key,
@@ -7987,6 +8350,41 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    /// Atomically apply a complete authenticated snapshot; stale snapshots are ignored.
+    pub fn replace_directory_snapshot(
+        &self,
+        snapshot_node: &str,
+        updated_at: i64,
+        rows: &[DirectoryRow],
+    ) -> DbResult<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let latest: Option<i64> = tx
+            .query_row(
+                "SELECT updated_at FROM federation_directory_snapshots WHERE node_id=?1",
+                [snapshot_node],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if latest.is_some_and(|latest| updated_at <= latest) {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM federation_directory_cache WHERE node_id=?1 AND updated_at<=?2",
+            params![snapshot_node, updated_at],
+        )?;
+        for row in rows.iter().filter(|row| row.node_id == snapshot_node) {
+            Self::write_directory_entry(&tx, row)?;
+        }
+        tx.execute(
+            "INSERT INTO federation_directory_snapshots(node_id,updated_at) VALUES (?1,?2)
+                    ON CONFLICT(node_id) DO UPDATE SET updated_at=excluded.updated_at",
+            params![snapshot_node, updated_at],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Drop expired records and keep the table under its hard cap (oldest
@@ -8561,6 +8959,46 @@ pub(crate) fn test_envelope(chat: &str, sender: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_directory_snapshot_empty_revokes_and_stale_snapshot_is_ignored() -> DbResult<()> {
+        let db = Db::open_in_memory()?;
+        let row = DirectoryRow {
+            node_id: "peer".into(),
+            username: "hidden".into(),
+            display_name: String::new(),
+            avatar_hash: None,
+            node_name: String::new(),
+            node_public_key: "key".into(),
+            node_fingerprint: String::new(),
+            endpoints: vec![],
+            canonical_address: "hidden@home".into(),
+            updated_at: 10,
+            expires_at: 100,
+            signature: "sig".into(),
+            identity_pubkey: None,
+            migration_cert: None,
+        };
+        let other = DirectoryRow {
+            node_id: "other-node".into(),
+            username: "keep".into(),
+            canonical_address: "keep@other-node".into(),
+            ..row.clone()
+        };
+        db.upsert_directory_entry(&other)?;
+        assert!(db.replace_directory_snapshot("peer", 20, std::slice::from_ref(&row))?);
+        assert_eq!(db.directory_cache_count(0)?, 2);
+        assert!(!db.replace_directory_snapshot("peer", 19, &[])?);
+        assert_eq!(db.directory_cache_count(0)?, 2);
+        assert!(db.replace_directory_snapshot("peer", 21, &[])?);
+        db.upsert_directory_entry(&row)?;
+        assert_eq!(db.directory_cache_count(0)?, 1);
+        assert!(db
+            .search_directory("keep", 0, 10)?
+            .iter()
+            .any(|entry| entry.node_id == "other-node"));
+        Ok(())
+    }
 
     #[test]
     fn unicode_directory_search_respects_visibility_and_blocks() -> DbResult<()> {
