@@ -33,7 +33,7 @@ export function registerServiceWorker(): void {
     navigator.serviceWorker
       .register("/sw.js", { scope: "/" })
       .then((registration) => {
-        const syncLanguage = () => registration.active?.postMessage({type: 'language', locale: locale()});
+        const syncLanguage = () => registration?.active?.postMessage({type: 'language', locale: locale()});
         subscribeLanguage(syncLanguage);
         void navigator.serviceWorker.ready.then(syncLanguage);
         navigator.serviceWorker.addEventListener('controllerchange', syncLanguage);

@@ -280,6 +280,8 @@ export default function App() {
   const [twoFactorChallenge, setTwoFactorChallenge] = useState<string | null>(null);
   const [twoFactorCode, setTwoFactorCode] = useState("");
   const [forgotOpen, setForgotOpen] = useState(false);
+  const forgotOpenRef = useRef(false);
+  forgotOpenRef.current = forgotOpen;
   const [serverInfo, setServerInfo] = useState<ServerInfoResponse | null>(null);
   const [pinnedNode, setPinnedNode] = useState<PinnedNode | null>(() => {
     const storage = localStoragePinStorage();
@@ -867,7 +869,9 @@ export default function App() {
     (event: EngineEvent) => {
       switch (event.type) {
         case "auth":
-          setMe(event.data.user);
+          // Password recovery shows its result (including the strict-mode
+          // warning) before the authenticated screens replace the modal.
+          if (!forgotOpenRef.current) setMe(event.data.user);
           void refreshBlocked();
           void refreshInvites();
           break;
@@ -2225,6 +2229,7 @@ export default function App() {
 
   function resetSessionUi() {
     connectionRequestIdRef.current += 1;
+    setForgotOpen(false);
     markFeedDetached(false);
     setForwardTarget(null);
     setEditTarget(null);

@@ -6,6 +6,7 @@
 //! to `http://<ip>:<port>` and trusts the Ed25519 signature, so these tests pin
 //! the exact signature contract, not just the JSON shape.
 
+use base64::Engine as _;
 use messeger_server::api::default_test_config;
 use messeger_server::node::{render_qr_terminal, verify_signature, NodeIdentity, NODE_KEY_FILE};
 use messeger_server::{setup, spawn_test_server_with_state, ServerConfig};
@@ -194,13 +195,37 @@ async fn ordinary_registration_cannot_claim_a_fresh_node() {
         ..Default::default()
     };
     let (base, _handle, state) = spawn_server_with_state(cfg).await;
-    let response = reqwest::Client::new()
+    let client = reqwest::Client::new();
+    let response = client
         .post(format!("{base}/api/auth/register"))
         .json(&serde_json::json!({"username":"visitor","password":PASSWORD}))
         .send()
         .await
         .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UPGRADE_REQUIRED);
+    let response = client
+        .post(format!("{base}/api/auth/register-v2"))
+        .json(&serde_json::json!({
+            "username": "visitor-v2",
+            "password": PASSWORD,
+            "recovery": {
+                "version": 2,
+                "auth_verifier": base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+                "wrapped_backup": base64::engine::general_purpose::STANDARD.encode([9u8; 64]),
+                "confirmed": true,
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(state.db.find_user_by_username("visitor").unwrap().is_none());
+    assert!(state
+        .db
+        .find_user_by_username("visitor-v2")
+        .unwrap()
+        .is_none());
+    assert_eq!(state.db.count_users().unwrap(), 0);
     assert!(!state.db.has_server_admin().unwrap());
     assert_eq!(setup::SETUP_TOKEN_TTL_MS, 3_600_000);
 }

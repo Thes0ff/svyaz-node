@@ -5,7 +5,9 @@ pub(crate) mod language;
 mod recovery;
 use crate::auth::{client_ip, human_retry, valid_account_username, validate_password, AttemptKind};
 use crate::call::CallError;
-use crate::db::{DbError, DbResult, FederationPeer, MediaUploadRow};
+use crate::db::{
+    DbError, DbResult, FederationPeer, MediaUploadRow, SecondFactorProof, TwoFactorLogin,
+};
 use crate::fed_calls::RemoteDevice;
 use crate::federation::{
     self, CallAnswerPayload, CallEndPayload, CallMediaStatePayload, CallOfferPayload,
@@ -7663,6 +7665,15 @@ fn start_session(
             broadcast_device_keys(state, &user.id);
         }
     }
+    enroll_official_channel_admin(state, &user);
+    Ok(LoginResponse {
+        token,
+        user,
+        device_id,
+    })
+}
+
+fn enroll_official_channel_admin(state: &AppState, user: &UserDto) {
     // The node administrator owns the built-in «Объявления узла» channel: it is
     // enrolled and promoted on every entry point (claim, registration, password
     // login, 2FA, recovery), not only on server start.
@@ -7685,11 +7696,6 @@ fn start_session(
             );
         }
     }
-    Ok(LoginResponse {
-        token,
-        user,
-        device_id,
-    })
 }
 
 async fn login(
@@ -7839,52 +7845,8 @@ async fn login_two_factor(
         .user_by_id(&challenge.user_id)?
         .ok_or_else(|| ApiError::unauthorized("Аккаунт не найден"))?;
 
-    match check_second_factor(&state, &login_user.id, &req.code, now) {
-        Ok(()) => {
-            state.attempts.success(&code_key);
-            state.db.delete_challenge(&hash)?;
-            let public_key = req
-                .public_key
-                .as_deref()
-                .or(challenge.public_key.as_deref());
-            let device_name = if req.device_name.as_deref().unwrap_or_default().is_empty() {
-                challenge.device_name.as_str()
-            } else {
-                req.device_name.as_deref().unwrap_or_default()
-            };
-            let device_id = if req.device_id.as_deref().unwrap_or_default().is_empty() {
-                challenge.device_id.as_str()
-            } else {
-                req.device_id.as_deref().unwrap_or_default()
-            };
-            let login = {
-                apply_identity_bind(
-                    &state,
-                    &login_user,
-                    &login_user.username,
-                    req.identity_pubkey.as_deref(),
-                    req.identity_bind_timestamp,
-                    req.identity_bind_signature.as_deref(),
-                )?;
-                start_session(
-                    &state,
-                    login_user,
-                    public_key,
-                    device_name,
-                    device_id,
-                    req.no_device,
-                )?
-            };
-            info!(
-                "[auth] login 2fa ok user={} device={} token={}…",
-                login.user.username,
-                login.device_id,
-                &login.token[..8]
-            );
-            Ok(Json(
-                serde_json::to_value(login).map_err(|e| ApiError::internal(e.to_string()))?,
-            ))
-        }
+    let factor = match verify_second_factor(&state, &login_user.id, &req.code, now) {
+        Ok(factor) => factor,
         Err(reason) => {
             let attempts = state.db.bump_challenge_attempts(&hash)?;
             if attempts >= 5 {
@@ -7894,9 +7856,82 @@ async fn login_two_factor(
             if let Some(retry) = state.attempts.failure(&code_key, now, AttemptKind::Code) {
                 return Err(ApiError::rate_limited(retry));
             }
-            Err(ApiError::unauthorized(reason))
+            return Err(ApiError::unauthorized(reason));
+        }
+    };
+    state.attempts.success(&code_key);
+    precheck_identity_bind(
+        &state,
+        &login_user.username,
+        req.identity_pubkey.as_deref(),
+        req.identity_bind_timestamp,
+        req.identity_bind_signature.as_deref(),
+    )?;
+    let public_key = req
+        .public_key
+        .as_deref()
+        .or(challenge.public_key.as_deref());
+    let device_name = if req.device_name.as_deref().unwrap_or_default().is_empty() {
+        challenge.device_name.as_str()
+    } else {
+        req.device_name.as_deref().unwrap_or_default()
+    };
+    let device_id = if req.device_id.as_deref().unwrap_or_default().is_empty() {
+        challenge.device_id.as_str()
+    } else {
+        req.device_id.as_deref().unwrap_or_default()
+    };
+    let session = state
+        .db
+        .complete_two_factor_login(TwoFactorLogin {
+            token_hash: &hash,
+            user_id: &login_user.id,
+            now,
+            second_factor: factor,
+            identity_pubkey: req.identity_pubkey.as_deref(),
+            public_key,
+            device_name,
+            device_id,
+            no_device: req.no_device,
+        })
+        .map_err(|error| match error {
+            DbError::Invalid(ref msg) if msg == "identity_already_bound" => ApiError::new(
+                StatusCode::CONFLICT,
+                "identity_already_bound",
+                "к аккаунту уже привязан другой ключ личности".to_string(),
+            ),
+            DbError::Invalid(ref msg) if msg == "challenge_consumed" => {
+                ApiError::unauthorized("Сессия входа истекла. Войдите заново")
+            }
+            DbError::Invalid(ref msg) if msg == "second_factor_used" => {
+                ApiError::unauthorized("Этот код уже был использован")
+            }
+            other => ApiError::from(other),
+        })?;
+    let mut user = login_user;
+    if session.public_key_updated {
+        if let Some(key) = public_key.map(str::trim).filter(|key| !key.is_empty()) {
+            user.public_key = Some(key.to_string());
         }
     }
+    if session.new_device {
+        broadcast_device_keys(&state, &user.id);
+    }
+    enroll_official_channel_admin(&state, &user);
+    let login = LoginResponse {
+        token: session.token,
+        user,
+        device_id: session.device_id,
+    };
+    info!(
+        "[auth] login 2fa ok user={} device={} token={}…",
+        login.user.username,
+        login.device_id,
+        &login.token[..8]
+    );
+    Ok(Json(
+        serde_json::to_value(login).map_err(|e| ApiError::internal(e.to_string()))?,
+    ))
 }
 
 /// Password recovery creates a throwaway device identity; once the client has
@@ -7943,13 +7978,14 @@ async fn rebind_device(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// Verify a TOTP code (anti-replay) or consume a backup code.
-fn check_second_factor(
+/// Verify a TOTP or backup code without spending it. The caller commits the
+/// returned proof together with the challenge and the new session.
+fn verify_second_factor(
     state: &AppState,
     user_id: &str,
     code: &str,
     now: i64,
-) -> Result<(), &'static str> {
+) -> Result<SecondFactorProof, &'static str> {
     let security = state
         .db
         .security_row(user_id)
@@ -7963,23 +7999,52 @@ fn check_second_factor(
         let raw = state.secrets.open(sealed).ok_or("Код неверен")?;
         let step = security::verify_totp(&raw, &digits, now).ok_or("Код неверен или истёк")?;
         // Anti-replay: a code may be used only once, even inside its window.
-        if !state
-            .db
-            .consume_totp_step(user_id, step)
-            .map_err(|_| "Ошибка сервера")?
-        {
+        if security.totp_last_step >= step {
             return Err("Этот код уже был использован");
         }
-        return Ok(());
+        return Ok(SecondFactorProof::Totp(step));
     }
     let normalized = security::normalize_backup_code(code);
     if normalized.len() < 6 {
         return Err("Код неверен");
     }
     let hash = security::sha256_hex(&normalized);
-    match state.db.take_backup_code(user_id, &hash, now) {
-        Ok(true) => Ok(()),
-        _ => Err("Резервный код неверен или уже использован"),
+    if state
+        .db
+        .has_unused_backup_code(user_id, &hash)
+        .map_err(|_| "Ошибка сервера")?
+    {
+        Ok(SecondFactorProof::BackupCode(hash))
+    } else {
+        Err("Резервный код неверен или уже использован")
+    }
+}
+
+/// Verify and spend a second factor for flows that do not issue a session here.
+fn check_second_factor(
+    state: &AppState,
+    user_id: &str,
+    code: &str,
+    now: i64,
+) -> Result<(), &'static str> {
+    match verify_second_factor(state, user_id, code, now)? {
+        SecondFactorProof::Totp(step) => {
+            if state
+                .db
+                .consume_totp_step(user_id, step)
+                .map_err(|_| "Ошибка сервера")?
+            {
+                Ok(())
+            } else {
+                Err("Этот код уже был использован")
+            }
+        }
+        SecondFactorProof::BackupCode(hash) => {
+            match state.db.take_backup_code(user_id, &hash, now) {
+                Ok(true) => Ok(()),
+                _ => Err("Резервный код неверен или уже использован"),
+            }
+        }
     }
 }
 

@@ -278,6 +278,34 @@ pub struct ChallengeRow {
     pub expires_at: i64,
 }
 
+/// A verified second factor that still has to be spent atomically with the
+/// challenge and the new session.
+#[derive(Debug, Clone)]
+pub enum SecondFactorProof {
+    Totp(i64),
+    BackupCode(String),
+}
+
+pub struct TwoFactorLogin<'a> {
+    pub token_hash: &'a str,
+    pub user_id: &'a str,
+    pub now: i64,
+    pub second_factor: SecondFactorProof,
+    pub identity_pubkey: Option<&'a str>,
+    pub public_key: Option<&'a str>,
+    pub device_name: &'a str,
+    pub device_id: &'a str,
+    pub no_device: bool,
+}
+
+pub struct TwoFactorSession {
+    pub token: String,
+    pub session_id: String,
+    pub device_id: String,
+    pub new_device: bool,
+    pub public_key_updated: bool,
+}
+
 /// `(id, chat_id, inviter_id, invitee_id, status)` for one `group_invites` row.
 type GroupInviteRow = (String, String, String, String, GroupInviteStatus);
 
@@ -2990,6 +3018,17 @@ impl Db {
         Ok(())
     }
 
+    /// Check a backup code without spending it (the atomic login does the spend).
+    pub fn has_unused_backup_code(&self, user_id: &str, hash: &str) -> DbResult<bool> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM totp_backup_codes
+                           WHERE user_id = ?1 AND code_hash = ?2 AND used_at IS NULL)",
+            params![user_id, hash],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Consume one backup code. Returns `false` when it is unknown or used.
     pub fn take_backup_code(&self, user_id: &str, hash: &str, now: i64) -> DbResult<bool> {
         let conn = self.conn();
@@ -3198,6 +3237,194 @@ impl Db {
             params![token_hash],
         )?;
         Ok(())
+    }
+
+    /// Spend the challenge and second factor, apply the identity binding and
+    /// create the session in one SQLite transaction. Validation happens before
+    /// any mutation, so `identity_already_bound` leaves the challenge, TOTP step
+    /// and backup code untouched. Concurrent replays lose on the conditional
+    /// DELETE/UPDATE and roll back.
+    pub fn complete_two_factor_login(&self, req: TwoFactorLogin<'_>) -> DbResult<TwoFactorSession> {
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let device_id = match req.device_id.trim() {
+            "" => uuid::Uuid::new_v4().to_string(),
+            value => value.to_string(),
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 1. Re-validate the one-time challenge under the write lock.
+        let challenge_user: Option<String> = tx
+            .query_row(
+                "SELECT user_id FROM auth_challenges WHERE token_hash = ?1 AND expires_at > ?2",
+                params![req.token_hash, req.now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if challenge_user.as_deref() != Some(req.user_id) {
+            return Err(DbError::Invalid("challenge_consumed".into()));
+        }
+
+        // 2. Re-check that the verified factor is still unused.
+        let factor_ready: bool = match &req.second_factor {
+            SecondFactorProof::Totp(step) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM user_security
+                                WHERE user_id = ?1 AND totp_enabled = 1 AND totp_last_step < ?2)",
+                params![req.user_id, step],
+                |r| r.get(0),
+            )?,
+            SecondFactorProof::BackupCode(hash) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM totp_backup_codes
+                                WHERE user_id = ?1 AND code_hash = ?2 AND used_at IS NULL)",
+                params![req.user_id, hash],
+                |r| r.get(0),
+            )?,
+        };
+        if !factor_ready {
+            return Err(DbError::Invalid("second_factor_used".into()));
+        }
+
+        // 3. Validate the portable identity binding before spending anything.
+        let identity_pubkey = req
+            .identity_pubkey
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(pubkey) = identity_pubkey {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT identity_pubkey FROM users WHERE id = ?1",
+                    params![req.user_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if existing
+                .as_deref()
+                .is_some_and(|current| !current.is_empty() && current != pubkey)
+            {
+                return Err(DbError::Invalid("identity_already_bound".into()));
+            }
+        }
+
+        // 4. Spend the challenge and the second factor.
+        let challenge_deleted = tx.execute(
+            "DELETE FROM auth_challenges WHERE token_hash = ?1 AND expires_at > ?2",
+            params![req.token_hash, req.now],
+        )?;
+        if challenge_deleted != 1 {
+            return Err(DbError::Invalid("challenge_consumed".into()));
+        }
+        let factor_spent = match &req.second_factor {
+            SecondFactorProof::Totp(step) => tx.execute(
+                "UPDATE user_security SET totp_last_step = ?2, updated_at = ?3
+                 WHERE user_id = ?1 AND totp_enabled = 1 AND totp_last_step < ?2",
+                params![req.user_id, step, req.now],
+            )?,
+            SecondFactorProof::BackupCode(hash) => tx.execute(
+                "UPDATE totp_backup_codes SET used_at = ?3
+                 WHERE user_id = ?1 AND code_hash = ?2 AND used_at IS NULL",
+                params![req.user_id, hash, req.now],
+            )?,
+        };
+        if factor_spent != 1 {
+            return Err(DbError::Invalid("second_factor_used".into()));
+        }
+
+        // 5. Bind the portable identity and publish the missing device key.
+        if let Some(pubkey) = identity_pubkey {
+            let bound = tx.execute(
+                "UPDATE users SET identity_pubkey = ?2
+                 WHERE id = ?1 AND (identity_pubkey IS NULL OR identity_pubkey = '' OR identity_pubkey = ?2)",
+                params![req.user_id, pubkey],
+            )?;
+            if bound != 1 {
+                return Err(DbError::Invalid("identity_already_bound".into()));
+            }
+        }
+        let current_public: Option<String> = tx
+            .query_row(
+                "SELECT public_key FROM users WHERE id = ?1",
+                params![req.user_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let supplied_public = req
+            .public_key
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let public_key_updated = current_public.is_none() && supplied_public.is_some();
+        if public_key_updated {
+            tx.execute(
+                "UPDATE users SET public_key = ?2 WHERE id = ?1",
+                params![req.user_id, supplied_public],
+            )?;
+        }
+
+        // 6. Create the session and its device row.
+        tx.execute(
+            "INSERT INTO sessions
+                (token, id, user_id, created_at, device_name, device_id, last_used_at, expires_at,
+                 token_hash_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?4, ?7, 1)",
+            params![
+                session_token_hash(&token),
+                session_id,
+                req.user_id,
+                req.now,
+                req.device_name.trim(),
+                device_id,
+                req.now + SESSION_TTL_MS
+            ],
+        )?;
+        tx.execute(
+            "UPDATE users SET last_seen_at = ?1 WHERE id = ?2",
+            params![req.now, req.user_id],
+        )?;
+        let mut new_device = false;
+        if !req.no_device {
+            let existed: bool = tx
+                .query_row(
+                    "SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_id = ?2",
+                    params![device_id, req.user_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            tx.execute(
+                "INSERT INTO user_devices
+                    (device_id, user_id, session_id, device_name, public_key, created_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    session_id = excluded.session_id,
+                    device_name = excluded.device_name,
+                    public_key = COALESCE(excluded.public_key, user_devices.public_key),
+                    last_seen_at = excluded.last_seen_at",
+                params![
+                    device_id,
+                    req.user_id,
+                    session_id,
+                    req.device_name.trim(),
+                    supplied_public,
+                    req.now
+                ],
+            )?;
+            new_device = !existed;
+        }
+        tx.commit()?;
+        Ok(TwoFactorSession {
+            token,
+            session_id,
+            device_id,
+            new_device,
+            public_key_updated,
+        })
     }
 
     /// Administrator-issued one-time reset code (only one active per account).
