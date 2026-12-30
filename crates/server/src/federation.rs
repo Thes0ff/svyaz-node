@@ -97,6 +97,21 @@ impl FederationPolicy {
                     }))
         })
     }
+
+    fn allows_outbound(&self, mode: FederationMode, peer: &FederationPeer) -> bool {
+        if !mode.enabled()
+            || peer.trust_state == TRUST_BLOCKED
+            || self.matches_rule(&peer.node_id, Some(&peer.base_url), "block")
+        {
+            return false;
+        }
+        mode != FederationMode::Allowlist
+            || if self.explicitly_configured {
+                self.matches_rule(&peer.node_id, Some(&peer.base_url), "allow")
+            } else {
+                peer.trust_state == TRUST_ALLOWED
+            }
+    }
 }
 
 pub fn load_policy(state: &AppState) -> Result<FederationPolicy, FederationError> {
@@ -1392,7 +1407,7 @@ pub async fn verify_s2s_request(
         peer = Some(remember_discovered_peer(
             &state.db,
             &discovered,
-            TRUST_ALLOWED,
+            TRUST_TOFU,
             now,
         )?);
     }
@@ -1845,6 +1860,15 @@ pub async fn deliver_outbox_event(
     let url = format!("{}{}", peer.base_url.trim_end_matches('/'), EVENTS_PATH);
     let parsed = Url::parse(&url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
     ensure_public_address(&parsed, state.config.federation_allow_private_net).await?;
+    // PoW and address validation can yield while the admin changes policy.
+    let current = state
+        .db
+        .federation_peer_by_node_id(&row.target_node_id)?
+        .ok_or_else(|| FederationError::PeerNotFound(row.target_node_id.clone()))?;
+    enforce_outbound_policy(state, &current)?;
+    if current.base_url != peer.base_url || current.public_key != peer.public_key {
+        return Err(FederationError::PolicyBlocked(row.target_node_id.clone()));
+    }
     let response = headers
         .apply(state.federation.http.post(url))
         .body(body)
@@ -1858,6 +1882,20 @@ pub async fn deliver_outbox_event(
             response.headers(),
         ));
     }
+    if matches!(
+        row.event_type.as_str(),
+        EVENT_DM_MESSAGE | EVENT_GROUP_SUBMIT | EVENT_GROUP_FANOUT
+    ) {
+        let ack: Value = response
+            .json()
+            .await
+            .map_err(|e| FederationError::Network(e.to_string()))?;
+        if ack["ok"] != true || !matches!(ack["status"].as_str(), Some("accepted" | "duplicate")) {
+            return Err(FederationError::Network(
+                "missing message acknowledgement".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1867,22 +1905,27 @@ pub fn enforce_outbound_policy(
 ) -> Result<(), FederationError> {
     let policy = load_policy(state)?;
     let mode = policy.mode(state.config.federation_mode);
-    if !mode.enabled() {
-        return Err(policy.disabled_error());
-    }
-    if peer.trust_state == TRUST_BLOCKED
-        || policy.matches_rule(&peer.node_id, Some(&peer.base_url), "block")
-    {
-        return Err(FederationError::PolicyBlocked(peer.node_id.clone()));
-    }
-    if mode == FederationMode::Allowlist
-        && ((policy.explicitly_configured
-            && !policy.matches_rule(&peer.node_id, Some(&peer.base_url), "allow"))
-            || (!policy.explicitly_configured && peer.trust_state != TRUST_ALLOWED))
-    {
+    if !policy.allows_outbound(mode, peer) {
+        if !mode.enabled() {
+            return Err(policy.disabled_error());
+        }
         return Err(FederationError::PolicyBlocked(peer.node_id.clone()));
     }
     Ok(())
+}
+
+fn is_policy_pause(error: &FederationError) -> bool {
+    matches!(
+        error,
+        FederationError::Disabled
+            | FederationError::PolicyBlocked(_)
+            | FederationError::PeerNotFound(_)
+            | FederationError::Blocked(_)
+    )
+}
+
+fn outbox_attempt_after_error(error: &FederationError, attempts: i64) -> Option<i64> {
+    (!is_policy_pause(error)).then(|| attempts + 1)
 }
 
 /// Deliver one **call** event directly, bypassing `federation_outbox`.
@@ -2166,6 +2209,15 @@ pub async fn fetch_directory(
     state: &AppState,
     peer: &FederationPeer,
 ) -> Result<DirectoryResponse, FederationError> {
+    fetch_directory_with_snapshot(state, peer)
+        .await
+        .map(|(body, _)| body)
+}
+
+async fn fetch_directory_with_snapshot(
+    state: &AppState,
+    peer: &FederationPeer,
+) -> Result<(DirectoryResponse, Option<DirectorySnapshot>), FederationError> {
     enforce_outbound_policy(state, peer)?;
     let headers = sign_s2s_request(
         &state.node,
@@ -2182,20 +2234,73 @@ pub async fn fetch_directory(
         .send()
         .await
         .map_err(|e| FederationError::Network(e.to_string()))?;
-    if !response.status().is_success() {
+    let response_status = response.status();
+    if response_status != reqwest::StatusCode::OK
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+    {
         return Err(FederationError::BadStatus {
             base_url: peer.base_url.clone(),
-            status: response.status().as_u16(),
+            status: response_status.as_u16(),
         });
     }
-    let body: DirectoryResponse = response
+    let DirectoryWire {
+        node_id,
+        entries,
+        snapshot,
+    } = response
         .json()
         .await
         .map_err(|e| FederationError::Internal(format!("directory: {e}")))?;
+    let body = DirectoryResponse { node_id, entries };
     if body.node_id != peer.node_id {
         return Err(FederationError::NodeIdMismatch);
     }
-    Ok(body)
+    if let Some(proof) = &snapshot {
+        let payload = directory_snapshot_payload(&body.entries, proof.updated_at, &headers.nonce);
+        if proof.updated_at.abs_diff(now_ms()) > NODE_INFO_CLOCK_SKEW_MS as u64
+            || !verify_signature(&peer.public_key, &payload, &proof.signature)
+        {
+            return Err(FederationError::BadSignature);
+        }
+    }
+    // Keep v1 compatible: old peers have no snapshot and are merged, never used
+    // to revoke cached records.
+    Ok((body, snapshot))
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct DirectoryWire {
+    pub node_id: String,
+    // Missing entries must never deserialize as an authoritative empty list.
+    pub entries: Vec<DirectoryEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<DirectorySnapshot>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct DirectorySnapshot {
+    pub updated_at: i64,
+    pub signature: String,
+}
+
+// Every record is independently verified. Bind the complete ordered list of
+// signatures (including zero records) to this signed request's unique nonce.
+pub(crate) fn directory_snapshot_payload(
+    entries: &[DirectoryEntry],
+    updated_at: i64,
+    nonce: &str,
+) -> String {
+    let mut payload = format!(
+        "svyaz-directory-snapshot-v1\n{nonce}\n{updated_at}\n{}",
+        entries.len()
+    );
+    for entry in entries {
+        payload.push('\n');
+        payload.push_str(&entry.signature);
+    }
+    payload
 }
 
 /// Outcome of one gossip pass (admin trigger and tests read it).
@@ -2226,12 +2331,11 @@ pub async fn sync_directory(state: &AppState) -> DirectorySyncReport {
         .filter(|peer| peer.trust_state == TRUST_BLOCKED)
         .map(|peer| peer.node_id.clone())
         .collect();
-    let own_node = state.node.node_id();
     for peer in peers
         .iter()
         .filter(|peer| peer.trust_state != TRUST_BLOCKED)
     {
-        let response = match fetch_directory(state, peer).await {
+        let (response, snapshot) = match fetch_directory_with_snapshot(state, peer).await {
             Ok(response) => response,
             Err(error) => {
                 warn!(
@@ -2242,15 +2346,14 @@ pub async fn sync_directory(state: &AppState) -> DirectorySyncReport {
             }
         };
         report.peers += 1;
+        let mut verified_rows = Vec::new();
+        let mut valid = true;
         for entry in response.entries {
-            if entry.node_id == own_node || blocked.contains(&entry.node_id) {
-                report.rejected += 1;
-                continue;
-            }
             let fingerprint = match verify_directory_entry(&entry, now) {
                 Ok(fingerprint) => fingerprint,
                 Err(error) => {
                     report.rejected += 1;
+                    valid = false;
                     warn!(
                         "[federation] directory record {}/{} rejected: {error}",
                         entry.node_id, entry.username
@@ -2258,6 +2361,10 @@ pub async fn sync_directory(state: &AppState) -> DirectorySyncReport {
                     continue;
                 }
             };
+            if entry.node_id == state.node.node_id() || blocked.contains(&entry.node_id) {
+                report.rejected += 1;
+                continue;
+            }
             let row = DirectoryRow {
                 canonical_address: format!("{}@{}", entry.username, entry.node_id),
                 node_id: entry.node_id,
@@ -2277,7 +2384,32 @@ pub async fn sync_directory(state: &AppState) -> DirectorySyncReport {
                     .as_ref()
                     .and_then(|cert| serde_json::to_string(cert).ok()),
             };
-            match state.db.upsert_directory_entry(&row) {
+            verified_rows.push(row);
+        }
+        if !valid && snapshot.is_some() {
+            continue;
+        }
+        if let Some(proof) = &snapshot {
+            match state.db.replace_directory_snapshot(
+                &peer.node_id,
+                proof.updated_at,
+                &verified_rows,
+            ) {
+                Ok(true) => {
+                    report.entries += verified_rows
+                        .iter()
+                        .filter(|r| r.node_id == peer.node_id)
+                        .count()
+                }
+                Ok(false) => {}
+                Err(error) => warn!("[federation] directory snapshot cache write failed: {error}"),
+            }
+        }
+        for row in &verified_rows {
+            if snapshot.is_some() && row.node_id == peer.node_id {
+                continue;
+            }
+            match state.db.upsert_directory_entry(row) {
                 Ok(()) => report.entries += 1,
                 Err(error) => warn!("[federation] directory cache write failed: {error}"),
             }
@@ -2535,7 +2667,21 @@ pub fn spawn(state: Arc<AppState>) {
                             .touch_federation_peer(&row.target_node_id, at, None);
                     }
                     Err(error) => {
-                        let attempts = row.attempts + 1;
+                        let Some(attempts) = outbox_attempt_after_error(&error, row.attempts)
+                        else {
+                            // Move paused rows past this batch so 20 denied events cannot
+                            // starve other peers. Do not spend the network retry budget.
+                            if let Err(error) = state.db.mark_federation_outbox_failed(
+                                &row.event_id,
+                                &row.target_node_id,
+                                row.attempts,
+                                now_ms() + 5000,
+                                "policy_paused",
+                            ) {
+                                warn!("[federation] could not pause event: {error}");
+                            }
+                            continue;
+                        };
                         let message = error.to_string();
                         let delay = retry_delay(
                             &error,
@@ -2957,6 +3103,96 @@ mod tests {
         assert_eq!(FederationMode::parse("open").unwrap(), FederationMode::Open);
         assert!(FederationMode::parse("sometimes").is_err());
         assert_eq!(FederationMode::default().as_str(), FEDERATION_MODE_OFF);
+    }
+
+    #[test]
+    fn allowlist_keeps_explicit_approvals_without_implicitly_approving_peers() {
+        let policy = FederationPolicy {
+            policy: "allowlist".into(),
+            explicitly_configured: false,
+            rules: Vec::new(),
+        };
+        let approved = FederationPeer {
+            node_id: "approved".into(),
+            public_key: String::new(),
+            fingerprint: String::new(),
+            base_url: "https://approved.example".into(),
+            node_name: String::new(),
+            trust_state: TRUST_ALLOWED.into(),
+            created_at: 0,
+            updated_at: 0,
+            last_seen_at: None,
+            last_error: None,
+        };
+        let unknown = FederationPeer {
+            trust_state: "tofu".into(),
+            ..approved.clone()
+        };
+        let limited = FederationPeer {
+            trust_state: "limited".into(),
+            ..approved.clone()
+        };
+        let blocked = FederationPeer {
+            trust_state: TRUST_BLOCKED.into(),
+            ..approved.clone()
+        };
+
+        assert!(policy.allows_outbound(FederationMode::Allowlist, &approved));
+        assert!(!policy.allows_outbound(FederationMode::Allowlist, &unknown));
+        assert!(!policy.allows_outbound(FederationMode::Allowlist, &limited));
+        assert!(!policy.allows_outbound(FederationMode::Allowlist, &blocked));
+        let revoked = FederationPolicy {
+            explicitly_configured: true,
+            ..policy
+        };
+        assert!(!revoked.allows_outbound(FederationMode::Allowlist, &approved));
+    }
+
+    #[test]
+    fn outbound_policy_block_overrides_approval_and_allow_rule_can_approve() {
+        let peer = FederationPeer {
+            node_id: "peer".into(),
+            public_key: String::new(),
+            fingerprint: String::new(),
+            base_url: "https://peer.example".into(),
+            node_name: String::new(),
+            trust_state: TRUST_ALLOWED.into(),
+            created_at: 0,
+            updated_at: 0,
+            last_seen_at: None,
+            last_error: None,
+        };
+        let mut policy = FederationPolicy {
+            policy: "allowlist".into(),
+            explicitly_configured: true,
+            rules: vec![(peer.node_id.clone(), "block".into())],
+        };
+        assert!(!policy.allows_outbound(FederationMode::Allowlist, &peer));
+        policy.rules = vec![(peer.node_id.clone(), "allow".into())];
+        assert!(policy.allows_outbound(FederationMode::Allowlist, &peer));
+    }
+
+    #[test]
+    fn policy_pauses_outbox_without_changing_attempt_state() {
+        assert!(is_policy_pause(&FederationError::Disabled));
+        assert!(is_policy_pause(&FederationError::PolicyBlocked(
+            "peer".into()
+        )));
+        assert!(!is_policy_pause(&FederationError::Network(
+            "offline".into()
+        )));
+        assert_eq!(
+            outbox_attempt_after_error(&FederationError::Disabled, 4),
+            None
+        );
+        assert_eq!(
+            outbox_attempt_after_error(&FederationError::PolicyBlocked("peer".into()), 4),
+            None
+        );
+        assert_eq!(
+            outbox_attempt_after_error(&FederationError::Network("offline".into()), 4),
+            Some(5)
+        );
     }
 
     #[test]

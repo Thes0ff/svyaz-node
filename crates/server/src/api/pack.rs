@@ -87,6 +87,20 @@ async fn edit_policies(State(s): State<Shared>, h: HeaderMap, Json(data): Json<V
     let actor = admin(&s, &h)?;
     policies::validate_patch(&data).map_err(ApiError::bad_request)?;
     change(&s, &actor, "policies.update", "node", |conn| {
+        // The first settings save replaces legacy trust checks with explicit
+        // rules, even if the administrator is just switching federation off.
+        // Transfer approvals once. Never resurrect a subsequently removed rule.
+        if policies::read::<policies::Policies>(conn, "policies")?.is_none() {
+            conn.execute(
+                "INSERT OR IGNORE INTO federation_rules(target, rule_type, created_at)
+                 SELECT node_id, 'allow', ?1 FROM federation_peers
+                 WHERE trust_state = 'allowed' AND NOT EXISTS (
+                     SELECT 1 FROM federation_rules WHERE target = node_id COLLATE NOCASE
+                 )",
+                [messeger_shared::now_ms()],
+            )
+            .map_err(crate::db::DbError::from)?;
+        }
         let p = merge(policies::current(conn, &s.config)?, data)?;
         policies::save(conn, "policies", &p)?;
         Ok(json!(p))

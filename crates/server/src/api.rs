@@ -113,6 +113,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(federation_resolve_user),
         )
         .route("/api/federation/directory/search", get(directory_search))
+        .route("/api/federation/delivery", post(federation_delivery))
         .route("/api/federation/directory/status", get(directory_status))
         .route("/api/federation/pow/params", get(pow_params))
         .route(
@@ -5591,12 +5592,20 @@ async fn resolve_peer(
             if policy.matches_rule(&discovered.node_id, Some(&base_url), "block") {
                 return Err(F::PolicyBlocked(discovered.node_id));
             }
-            Ok(federation::remember_discovered_peer(
+            // An allowlisted alias cannot move an existing pin or turn a
+            // previously blocked identity back into an approved peer.
+            if let Some(pinned) = state.db.federation_peer_by_node_id(&discovered.node_id)? {
+                check_peer_trust(mode, &pinned, &policy)?;
+                return Ok(pinned);
+            }
+            let peer = federation::remember_discovered_peer(
                 &state.db,
                 &discovered,
-                federation::TRUST_ALLOWED,
+                federation::TRUST_TOFU,
                 now_ms(),
-            )?)
+            )?;
+            check_peer_trust(mode, &peer, &policy)?;
+            Ok(peer)
         }
         FederationMode::Allowlist if policy.explicitly_configured => {
             Err(F::PolicyBlocked(base_url))
@@ -5852,14 +5861,15 @@ const REQUEST_ENVELOPE_MAX_BYTES: usize = 16 * 1024;
 
 /// Runtime `directory_public` switch: the value an administrator saved in
 /// `node_settings` wins over the environment seed.
-fn directory_public(state: &AppState) -> bool {
-    match state.db.node_setting("directory_public") {
-        Ok(Some(raw)) => matches!(
+fn directory_public(state: &AppState) -> DbResult<bool> {
+    // A settings read failure must not produce a signed empty directory.
+    Ok(match state.db.node_setting("directory_public")? {
+        Some(raw) => matches!(
             raw.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         ),
-        _ => state.config.directory_public,
-    }
+        None => state.config.directory_public,
+    })
 }
 
 fn request_pending_error() -> ApiError {
@@ -6055,15 +6065,19 @@ async fn federation_directory(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
-) -> Result<Json<messeger_shared::DirectoryResponse>, ApiError> {
+) -> Result<Json<federation::DirectoryWire>, ApiError> {
     let path_and_query = signed_path_and_query(&uri);
     federation::verify_s2s_request(&state, &headers, "GET", &path_and_query, b"")
         .await
         .map_err(federation_api_error)?;
     let now = now_ms();
     let mut entries: Vec<DirectoryEntry> = Vec::new();
-    if directory_public(&state) {
-        for user in state.db.discoverable_users(10_000)? {
+    let mut snapshot_complete = true;
+    if directory_public(&state)? {
+        let mut users = state.db.discoverable_users(10_001)?;
+        snapshot_complete = users.len() <= 10_000;
+        users.truncate(10_000);
+        for user in users {
             entries.push(federation::directory_entry_for(&state, &user, now));
         }
     }
@@ -6090,9 +6104,20 @@ async fn federation_directory(
             migration_cert,
         });
     }
-    Ok(Json(messeger_shared::DirectoryResponse {
+    let nonce = headers
+        .get(federation::HEADER_NONCE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::bad_request("nonce"))?;
+    let snapshot = snapshot_complete.then(|| federation::DirectorySnapshot {
+        updated_at: now,
+        signature: state.node.sign(&federation::directory_snapshot_payload(
+            &entries, now, nonce,
+        )),
+    });
+    Ok(Json(federation::DirectoryWire {
         node_id: state.node.node_id(),
         entries,
+        snapshot,
     }))
 }
 
@@ -6150,36 +6175,38 @@ async fn directory_search(
             avatar_hash: user.avatar_hash,
         });
     }
-    for row in state.db.search_directory(&remote_query, now, limit)? {
-        if out
-            .iter()
-            .any(|entry| entry.canonical_address == row.canonical_address)
-        {
-            continue;
-        }
-        if let Ok(Some(peer)) = state.db.federation_peer_by_node_id(&row.node_id) {
-            if peer.trust_state == federation::TRUST_BLOCKED {
-                continue;
-            }
-        }
-        if let Ok(Some(shadow)) = state.db.remote_user_by_handle(&row.node_id, &row.username) {
-            if state.db.is_blocked(&me.id, &shadow.user_id)?
-                || state.db.is_blocked(&shadow.user_id, &me.id)?
+    if federation::enabled(&state) {
+        for row in state.db.search_directory(&remote_query, now, limit)? {
+            if out
+                .iter()
+                .any(|entry| entry.canonical_address == row.canonical_address)
             {
                 continue;
             }
-        }
-        out.push(DirectorySearchResult {
-            username: row.username,
-            display_name: row.display_name,
-            node_id: row.node_id,
-            node_name: row.node_name,
-            node_fingerprint: row.node_fingerprint,
-            canonical_address: row.canonical_address,
-            avatar_hash: row.avatar_hash,
-        });
-        if out.len() >= limit as usize {
-            break;
+            if let Ok(Some(peer)) = state.db.federation_peer_by_node_id(&row.node_id) {
+                if peer.trust_state == federation::TRUST_BLOCKED {
+                    continue;
+                }
+            }
+            if let Ok(Some(shadow)) = state.db.remote_user_by_handle(&row.node_id, &row.username) {
+                if state.db.is_blocked(&me.id, &shadow.user_id)?
+                    || state.db.is_blocked(&shadow.user_id, &me.id)?
+                {
+                    continue;
+                }
+            }
+            out.push(DirectorySearchResult {
+                username: row.username,
+                display_name: row.display_name,
+                node_id: row.node_id,
+                node_name: row.node_name,
+                node_fingerprint: row.node_fingerprint,
+                canonical_address: row.canonical_address,
+                avatar_hash: row.avatar_hash,
+            });
+            if out.len() >= limit as usize {
+                break;
+            }
         }
     }
     Ok(Json(out))
@@ -6192,14 +6219,15 @@ async fn directory_status(
     headers: HeaderMap,
 ) -> Result<Json<DirectoryStatus>, ApiError> {
     let _me = require_user(&state, &headers)?;
+    let enabled = federation::enabled(&state);
     Ok(Json(DirectoryStatus {
-        enabled: directory_state_enabled(&state),
-        cached_entries: state.db.directory_cache_count(now_ms())?,
+        enabled: enabled && directory_public(&state)?,
+        cached_entries: if enabled {
+            state.db.directory_cache_count(now_ms())?
+        } else {
+            0
+        },
     }))
-}
-
-fn directory_state_enabled(state: &AppState) -> bool {
-    federation::enabled(state) && directory_public(state)
 }
 
 #[derive(Debug, Deserialize)]
@@ -6292,7 +6320,7 @@ async fn admin_node_settings(
     require_server_admin(&me)?;
     let retention = media_retention(&state)?;
     Ok(Json(NodeSettings {
-        directory_public: directory_public(&state),
+        directory_public: directory_public(&state)?,
         media_retention_mode: retention.mode.as_str().to_string(),
         media_max_disk_gb: retention.max_disk_gb,
         media_ttl_days: retention.ttl_days,
@@ -6357,7 +6385,7 @@ async fn update_admin_node_settings(
     }
     let retention = media_retention(&state)?;
     Ok(Json(NodeSettings {
-        directory_public: directory_public(&state),
+        directory_public: directory_public(&state)?,
         media_retention_mode: retention.mode.as_str().to_string(),
         media_max_disk_gb: retention.max_disk_gb,
         media_ttl_days: retention.ttl_days,
@@ -7001,6 +7029,32 @@ fn enqueue_dm_message(
         now_ms(),
     )?;
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct DeliveryQuery {
+    chat_id: String,
+    message_ids: Vec<String>,
+}
+
+/// Local sender-only view of the message outbox. No payload, peer errors or
+/// administrative details cross the API boundary. No row means unconfirmed.
+async fn federation_delivery(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(query): Json<DeliveryQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = require_user(&state, &headers)?;
+    ensure_chat_member(&state, &query.chat_id, &me.id)?;
+    if query.message_ids.len() > 500 {
+        return Err(ApiError::bad_request("message_ids: max 500"));
+    }
+    let states = state
+        .db
+        .federation_delivery_states(&me.id, &query.chat_id, &query.message_ids)?;
+    Ok(Json(
+        serde_json::json!({"off": !federation::enabled(&state), "states": states}),
+    ))
 }
 
 /// `GET /api/admin/federation/status` — policy, own identity and queue depth.

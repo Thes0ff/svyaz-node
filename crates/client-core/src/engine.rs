@@ -3631,6 +3631,7 @@ impl Engine {
             ("GET" | "PATCH", ["", "api", "admin", "policies" | "branding" | "legal"])
             | ("GET", ["", "api", "admin", "update-check"])
             | ("GET", ["", "api", "node", "info"])
+            | ("POST", ["", "api", "federation", "delivery"])
             | ("GET" | "POST" | "DELETE", ["", "api", "admin", "federation", "rules"])
             | ("GET", ["", "api", "admin", "pack", "export"])
             | (

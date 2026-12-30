@@ -841,6 +841,12 @@ impl Db {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS federation_peers (\n                 node_id       TEXT PRIMARY KEY,\n                 public_key    TEXT NOT NULL UNIQUE,\n                 fingerprint   TEXT NOT NULL,\n                 base_url      TEXT NOT NULL,\n                 node_name     TEXT NOT NULL,\n                 trust_state   TEXT NOT NULL DEFAULT 'tofu',\n                 created_at    INTEGER NOT NULL,\n                 updated_at    INTEGER NOT NULL,\n                 last_seen_at  INTEGER,\n                 last_error    TEXT\n             );\n             -- One address, one identity: a domain may never point at two keys.\n             CREATE UNIQUE INDEX IF NOT EXISTS idx_federation_peers_base_url\n                 ON federation_peers(base_url);\n             CREATE TABLE IF NOT EXISTS federation_inbox (\n                 id             INTEGER PRIMARY KEY AUTOINCREMENT,\n                 sender_node_id TEXT NOT NULL,\n                 event_id       TEXT NOT NULL,\n                 event_type     TEXT NOT NULL,\n                 created_at     INTEGER NOT NULL,\n                 payload_json   TEXT NOT NULL,\n                 received_at    INTEGER NOT NULL,\n                 UNIQUE(sender_node_id, event_id)\n             );\n             CREATE TABLE IF NOT EXISTS federation_outbox (\n                 event_id       TEXT NOT NULL,\n                 target_node_id TEXT NOT NULL,\n                 event_type     TEXT NOT NULL,\n                 payload_json   TEXT NOT NULL,\n                 status         TEXT NOT NULL DEFAULT 'pending',\n                 attempts       INTEGER NOT NULL DEFAULT 0,\n                 next_retry_at  INTEGER NOT NULL,\n                 last_error     TEXT,\n                 created_at     INTEGER NOT NULL,\n                 delivered_at   INTEGER,\n                 PRIMARY KEY (event_id, target_node_id)\n             );\n             CREATE INDEX IF NOT EXISTS idx_federation_outbox_due\n                 ON federation_outbox(status, next_retry_at);",
         )?;
+        // Index existing queued messages too, without rewriting signed payloads.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_outbox_message
+             ON federation_outbox(json_extract(payload_json, '$.message_id'))
+             WHERE event_type IN ('dm.message','group.submit','group.fanout') AND json_valid(payload_json)",
+        )?;
         // Stage 2B: federated direct messages. A remote contact is a shadow
         // `users` row (canonical username `<username>@<node_id>`, no password,
         // never able to log in) so chats, members, devices and messages keep
@@ -930,6 +936,12 @@ impl Db {
         )?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS node_settings (\n                 key        TEXT PRIMARY KEY,\n                 value      TEXT NOT NULL,\n                 updated_at INTEGER NOT NULL\n             );\n             CREATE TABLE IF NOT EXISTS federation_directory_cache (\n                 node_id           TEXT NOT NULL,\n                 username          TEXT NOT NULL,\n                 display_name      TEXT NOT NULL DEFAULT '',\n                 avatar_hash       TEXT,\n                 node_name         TEXT NOT NULL DEFAULT '',\n                 node_public_key   TEXT NOT NULL,\n                 node_fingerprint  TEXT NOT NULL DEFAULT '',\n                 endpoints         TEXT NOT NULL DEFAULT '',\n                 canonical_address TEXT NOT NULL DEFAULT '',\n                 updated_at        INTEGER NOT NULL,\n                 expires_at        INTEGER NOT NULL,\n                 signature         TEXT NOT NULL,\n                 PRIMARY KEY (node_id, username)\n             );\n             CREATE INDEX IF NOT EXISTS idx_directory_expires\n                 ON federation_directory_cache(expires_at);\n             CREATE INDEX IF NOT EXISTS idx_directory_username\n                 ON federation_directory_cache(username);\n             -- One first-contact proof of work is accepted exactly once.\n             CREATE TABLE IF NOT EXISTS federation_pow_used (\n                 sender    TEXT NOT NULL,\n                 recipient TEXT NOT NULL,\n                 nonce     TEXT NOT NULL,\n                 used_at   INTEGER NOT NULL,\n                 PRIMARY KEY (sender, recipient, nonce)\n             );",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS federation_directory_snapshots (
+                 node_id TEXT PRIMARY KEY,
+                 updated_at INTEGER NOT NULL
+             );",
         )?;
         // Stage 3A: federated groups owned by one node. `owner_node_id` is NULL
         // for every local chat, so the migration changes nothing until a group
@@ -7825,6 +7837,29 @@ impl Db {
         Ok(rows)
     }
 
+    pub fn federation_delivery_states(
+        &self,
+        sender: &str,
+        chat: &str,
+        ids: &[String],
+    ) -> DbResult<std::collections::BTreeMap<String, String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, CASE
+                WHEN MAX(o.status = 'dead') THEN 'dead'
+                WHEN MAX(o.status = 'pending' AND o.attempts > 0 AND o.last_error IS NOT 'policy_paused') THEN 'retry'
+                WHEN MIN(o.status = 'delivered') THEN 'delivered'
+                ELSE 'pending' END
+             FROM messages m JOIN federation_outbox o ON json_extract(o.payload_json, '$.message_id') = m.id
+             WHERE o.event_type IN ('dm.message','group.submit','group.fanout') AND json_valid(o.payload_json)
+               AND m.sender_id = ?1 AND m.chat_id = ?2 AND m.deleted = 0
+               AND m.id IN (SELECT value FROM json_each(?3)) GROUP BY m.id",
+        )?;
+        let ids = serde_json::to_string(ids).map_err(|e| DbError::Invalid(e.to_string()))?;
+        let rows = stmt.query_map(params![sender, chat, ids], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn federation_outbox_stats(&self) -> DbResult<FederationOutboxStats> {
         let conn = self.conn();
         let mut stats = FederationOutboxStats::default();
@@ -7949,6 +7984,18 @@ impl Db {
     /// Store one verified directory record (newest `updated_at` wins).
     pub fn upsert_directory_entry(&self, row: &DirectoryRow) -> DbResult<()> {
         let conn = self.conn();
+        // A legacy response or third-party gossip must not resurrect a record
+        // removed by a newer authenticated snapshot, including after restart.
+        let revoked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM federation_directory_snapshots WHERE node_id=?1 AND updated_at>=?2)",
+            params![row.node_id, row.updated_at], |r| r.get(0))?;
+        if revoked {
+            return Ok(());
+        }
+        Self::write_directory_entry(&conn, row)
+    }
+
+    fn write_directory_entry(conn: &Connection, row: &DirectoryRow) -> DbResult<()> {
         conn.execute(
             "INSERT INTO federation_directory_cache
                 (node_id, username, display_name, avatar_hash, node_name, node_public_key,
@@ -7987,6 +8034,41 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    /// Atomically apply a complete authenticated snapshot; stale snapshots are ignored.
+    pub fn replace_directory_snapshot(
+        &self,
+        snapshot_node: &str,
+        updated_at: i64,
+        rows: &[DirectoryRow],
+    ) -> DbResult<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let latest: Option<i64> = tx
+            .query_row(
+                "SELECT updated_at FROM federation_directory_snapshots WHERE node_id=?1",
+                [snapshot_node],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if latest.is_some_and(|latest| updated_at <= latest) {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM federation_directory_cache WHERE node_id=?1 AND updated_at<=?2",
+            params![snapshot_node, updated_at],
+        )?;
+        for row in rows.iter().filter(|row| row.node_id == snapshot_node) {
+            Self::write_directory_entry(&tx, row)?;
+        }
+        tx.execute(
+            "INSERT INTO federation_directory_snapshots(node_id,updated_at) VALUES (?1,?2)
+                    ON CONFLICT(node_id) DO UPDATE SET updated_at=excluded.updated_at",
+            params![snapshot_node, updated_at],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Drop expired records and keep the table under its hard cap (oldest
@@ -8561,6 +8643,46 @@ pub(crate) fn test_envelope(chat: &str, sender: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_directory_snapshot_empty_revokes_and_stale_snapshot_is_ignored() -> DbResult<()> {
+        let db = Db::open_in_memory()?;
+        let row = DirectoryRow {
+            node_id: "peer".into(),
+            username: "hidden".into(),
+            display_name: String::new(),
+            avatar_hash: None,
+            node_name: String::new(),
+            node_public_key: "key".into(),
+            node_fingerprint: String::new(),
+            endpoints: vec![],
+            canonical_address: "hidden@home".into(),
+            updated_at: 10,
+            expires_at: 100,
+            signature: "sig".into(),
+            identity_pubkey: None,
+            migration_cert: None,
+        };
+        let other = DirectoryRow {
+            node_id: "other-node".into(),
+            username: "keep".into(),
+            canonical_address: "keep@other-node".into(),
+            ..row.clone()
+        };
+        db.upsert_directory_entry(&other)?;
+        assert!(db.replace_directory_snapshot("peer", 20, std::slice::from_ref(&row))?);
+        assert_eq!(db.directory_cache_count(0)?, 2);
+        assert!(!db.replace_directory_snapshot("peer", 19, &[])?);
+        assert_eq!(db.directory_cache_count(0)?, 2);
+        assert!(db.replace_directory_snapshot("peer", 21, &[])?);
+        db.upsert_directory_entry(&row)?;
+        assert_eq!(db.directory_cache_count(0)?, 1);
+        assert!(db
+            .search_directory("keep", 0, 10)?
+            .iter()
+            .any(|entry| entry.node_id == "other-node"));
+        Ok(())
+    }
 
     #[test]
     fn unicode_directory_search_respects_visibility_and_blocks() -> DbResult<()> {

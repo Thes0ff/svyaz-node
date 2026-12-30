@@ -17,6 +17,7 @@ import AudioFilePlayer from "./AudioFilePlayer";
 import Icon, { type IconName } from "./Icon";
 import type { LightboxItem } from "./Lightbox";
 import { albumLayout } from "../mediaAlbum";
+import { deliveryState, type DeliveryMap } from '../federationDelivery';
 import "./mediaAlbum.css";
 import RichText from "./RichText";
 import { useMessageMenuGesture } from "./useMessageMenuGesture";
@@ -92,6 +93,7 @@ function MessageBubble({
   senderAvatar,
   meId,
   peerReadSeq,
+  delivery,
   highlight,
   replyPreview,
   onOpenPhoto,
@@ -128,6 +130,7 @@ function MessageBubble({
   senderAvatar?: E2eMemberInfo;
   meId: string;
   peerReadSeq?: number;
+  delivery?: DeliveryMap;
   highlight?: boolean;
   replyPreview?: ReplyPreview | null;
   onOpenPhoto: (item: LightboxItem) => void;
@@ -174,7 +177,13 @@ function MessageBubble({
 
   const status = albumItems?.some(item => item.status === "failed") ? "failed"
     : albumItems?.some(item => item.status === "sending") ? "sending" : m.status;
-  const read = peerReadSeq && (albumItems ?? [m]).every(item => item.seq > 0 && peerReadSeq >= item.seq);
+  const remote = deliveryState(albumItems ?? [m], delivery);
+  const read = (!remote || remote === 'delivered') && peerReadSeq && (albumItems ?? [m]).every(item => item.seq > 0 && peerReadSeq >= item.seq);
+  const label = status === 'failed' || remote === 'dead' ? tr('deliveryFailed')
+    : status === 'sending' || remote === 'pending' ? tr('deliveryPending')
+    : remote === 'retry' ? tr('deliveryRetry')
+    : remote === 'unknown' ? tr('deliveryUnknown')
+    : read ? tr('MessageBubble788') : remote ? tr(isGroup ? 'groupDeliveryConfirmed' : 'deliveryConfirmed') : tr('MessageBubble789');
   const foot = (
     <div className="bubble-foot">
       {channel && (
@@ -191,9 +200,12 @@ function MessageBubble({
       {mine && !channel && m.status !== "ble_pending" && (
         <span
           className={`status ${read ? "read" : ""}`}
-          title={read ? tr("MessageBubble788") : tr("MessageBubble789")}
+          title={label}
+          aria-label={label}
         >
-          {status === "sending" ? (
+          {remote && (remote !== 'delivered' || status === 'sending' || status === 'failed') ? (
+            label
+          ) : status === "sending" ? (
             <Icon name="clock" size={12} />
           ) : status === "failed" ? (
             <Icon name="alert" size={12} />

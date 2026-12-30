@@ -8816,6 +8816,13 @@ button.ghost:hover:not(:disabled) {
   color: rgba(255, 255, 255, 0.72);
 }
 
+.federation-warning {
+  padding: 8px 12px;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
 .bubble-foot .status {
   display: inline-flex;
   align-items: center;

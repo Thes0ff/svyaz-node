@@ -195,6 +195,10 @@ function upsert(list: MessageView[], message: MessageView): MessageView[] {
   return next;
 }
 
+function searchDirectory(query: string) {
+  return invoke<DirectorySearchResult[]>('directory_search', { query });
+}
+
 export default function App() {
   useEffect(() => {
     // A missed drop must never navigate the WebView away from the app.
@@ -3566,9 +3570,7 @@ export default function App() {
           composeSignal={composeSignal}
           onSelect={(chatId) => void openChat(chatId)}
           onCreateChat={doCreateChat}
-          onDirectorySearch={async (query) =>
-            invoke<DirectorySearchResult[]>("directory_search", { query })
-          }
+          onDirectorySearch={searchDirectory}
           onCreateGroup={() => setGroupOpen(true)}
           onCreateSaved={doCreateSaved}
           onAcceptInvite={acceptInvite}
