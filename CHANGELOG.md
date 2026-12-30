@@ -4,17 +4,9 @@
 
 Highlights by tag, newest first. Follow a version for release notes, upgrade instructions and known limits. See [GitHub Releases](https://github.com/Thes0ff/svyaz-node/releases) for downloads.
 
-## 1.3.0 — unreleased draft
-
-Draft notes for the upcoming release; the tag and release notes are not published yet.
-
-- **Federation (Stage A):** signed directory snapshots are bound to the request nonce and reconciled by the node, while merge-only compatibility with older nodes is kept. `POST /api/federation/delivery` reports authenticated delivery states for outgoing messages. On the first policy update, previously approved `allowed` nodes are transferred into `allow` rules once; later policy saves do not restore removed rules. Denied outbox events are paused.
-- **Strict recovery (Stage B):** new accounts, including the first administrator, start in `strict`. Verified multi-device recovery packages use the `v2` format and remain readable in the `v1` format. Rotation is atomic; switching to `strict` clears `identity_backup` and requests SQLite/WAL cleanup. Old backups, filesystem or VM snapshots, active readers and SSD remnants are not guaranteed to be erased. Legacy clients `1.2.7` receive `HTTP 426` for registration, initial setup, recovery management and recovery-by-key operations. E2EE protects message contents, while TLS protects only the transport.
-- **2FA and password reset:** the 2FA challenge is preserved on an identity conflict, and the client shows a warning after a password reset to keep the recovery key and devices.
-- **Rollback warning:** after a node has stored `v2` recovery packages, rolling the server back to a version that does not understand `v2` is dangerous and can invalidate recovery packages under the old procedure.
-
 ## 1.x
 
+- [v1.3.0](./docs/releases/v1.3.0.en.md) — Federation signs directory snapshots and reports honest delivery states; new accounts default to strict recovery with multi-device `v2` packages, while `1.2.7` clients get `HTTP 426` for setup and recovery. Fixed atomic 2FA on identity conflicts and the post-reset recovery warning.
 - [v1.2.7](./docs/releases/v1.2.7.en.md) — Messages keep blank lines and indentation, and copying text in Chromium and Edge no longer adds line breaks. A blank line separates official news headlines from the post body.
 - [v1.2.6](./docs/releases/v1.2.6.en.md) — Send 2–10 photos and videos together as an album in chats and channel comments. Albums share a caption, and you can retry each tile independently or browse loaded items in Lightbox.
 - [v1.2.5](./docs/releases/v1.2.5.en.md) — Bug reports and suggestions go to an encrypted developer mailbox. Complaints stay with the node administrator. Desktop adds a reader inbox, and users can preview filtered logs before attaching them.
