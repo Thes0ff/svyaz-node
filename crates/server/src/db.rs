@@ -30,6 +30,7 @@ pub enum DbError {
 }
 
 pub type DbResult<T> = Result<T, DbError>;
+pub(crate) mod recovery;
 
 pub(crate) fn check_message_encryption(
     is_official: bool,
@@ -249,6 +250,8 @@ pub struct EvictionCandidate {
 /// Account security state (2FA + recovery).
 #[derive(Debug, Clone, Default)]
 pub struct SecurityRow {
+    pub recovery_version: i64,
+    pub recovery_revision: i64,
     /// AEAD-sealed TOTP secret (`None` = never enrolled).
     pub totp_secret: Option<String>,
     pub pending_totp_secret: Option<String>,
@@ -338,6 +341,7 @@ impl Db {
     }
 
     fn migrate(&self) -> DbResult<()> {
+        self.conn().pragma_update(None, "secure_delete", "ON")?;
         let mut conn = self.conn();
         // SQLite's built-in lower() only handles ASCII. Keep filtering before
         // LIMIT, without materializing the whole directory in Rust.
@@ -741,6 +745,19 @@ impl Db {
         )?;
         ensure_column(&conn, "user_security", "pending_totp_secret", "TEXT")?;
         ensure_column(&conn, "user_security", "recovery_session_id", "TEXT")?;
+        ensure_column(
+            &conn,
+            "user_security",
+            "recovery_version",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
+        ensure_column(
+            &conn,
+            "user_security",
+            "recovery_revision",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        conn.execute_batch(recovery::MIGRATION)?;
         // Release 0.1.3: «Жалобы и предложения». `user_id` is NULL for anonymous
         // reports from the login screen; the index follows the table.
         conn.execute_batch(
@@ -1250,6 +1267,34 @@ impl Db {
         registration_version: Option<u32>,
         allow_local_bootstrap: bool,
     ) -> DbResult<UserDto> {
+        self.register_user_limited_with_recovery(
+            username,
+            display_name,
+            password_hash,
+            public_key,
+            invited_by_code,
+            max_users,
+            registration_version,
+            allow_local_bootstrap,
+            None,
+        )
+    }
+
+    /// Create an account and its v2 strict recovery record in the same SQLite
+    /// transaction. The supplied values are already validated/hashed by API.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_user_limited_with_recovery(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        password_hash: &str,
+        public_key: Option<&str>,
+        invited_by_code: Option<&str>,
+        max_users: Option<u32>,
+        registration_version: Option<u32>,
+        allow_local_bootstrap: bool,
+        recovery: Option<(&str, &str)>,
+    ) -> DbResult<UserDto> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         let taken: Option<String> = tx
@@ -1329,6 +1374,15 @@ impl Db {
         )?;
         if legal_accepted_at.is_some() {
             Self::record_checks(&tx, &user.id, &legal, now)?;
+        }
+        if let Some((auth_hash, wrapped)) = recovery {
+            tx.execute(
+                "INSERT INTO user_security
+                    (user_id, backup_mode, recovery_auth_hash, recovery_wrapped,
+                     recovery_version, recovery_revision, recovery_created_at, updated_at)
+                 VALUES (?1, 'strict', ?2, ?3, 2, 1, ?4, ?4)",
+                params![user.id, auth_hash, wrapped, now],
+            )?;
         }
         tx.commit()?;
         Ok(user)
@@ -2158,6 +2212,30 @@ impl Db {
         public_key: Option<&str>,
         now: i64,
     ) -> DbResult<UserDto> {
+        self.claim_setup_with_recovery(
+            token_hash,
+            username,
+            display_name,
+            password_hash,
+            public_key,
+            now,
+            None,
+        )
+    }
+
+    /// Claim bootstrap and persist the required v2 recovery material atomically
+    /// with administrator creation and one-time-token consumption.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_setup_with_recovery(
+        &self,
+        token_hash: &str,
+        username: &str,
+        display_name: Option<&str>,
+        password_hash: &str,
+        public_key: Option<&str>,
+        now: i64,
+        recovery: Option<(&str, &str)>,
+    ) -> DbResult<UserDto> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         let admins: i64 = tx.query_row(
@@ -2223,6 +2301,15 @@ impl Db {
                 password_hash,
             ],
         )?;
+        if let Some((auth_hash, wrapped)) = recovery {
+            tx.execute(
+                "INSERT INTO user_security
+                    (user_id, backup_mode, recovery_auth_hash, recovery_wrapped,
+                     recovery_version, recovery_revision, recovery_created_at, updated_at)
+                 VALUES (?1, 'strict', ?2, ?3, 2, 1, ?4, ?4)",
+                params![user.id, auth_hash, wrapped, now],
+            )?;
+        }
         tx.execute(
             "UPDATE setup_tokens SET used_at = ?2 WHERE token_hash = ?1",
             params![token_hash, now],
@@ -2789,7 +2876,7 @@ impl Db {
                         recovery_created_at,
                         (SELECT COUNT(*) FROM totp_backup_codes c
                           WHERE c.user_id = s.user_id AND c.used_at IS NULL),
-                        pending_totp_secret, recovery_session_id
+                        pending_totp_secret, recovery_session_id, recovery_version, recovery_revision
                  FROM user_security s WHERE s.user_id = ?1",
                 params![user_id],
                 |r| {
@@ -2810,6 +2897,8 @@ impl Db {
                         backup_codes_left: r.get(8)?,
                         pending_totp_secret: r.get(9)?,
                         recovery_session_id: r.get(10)?,
+                        recovery_version: r.get(11)?,
+                        recovery_revision: r.get(12)?,
                     })
                 },
             )
@@ -3029,7 +3118,7 @@ impl Db {
         conn.execute(
             "UPDATE user_security SET recovery_auth_hash = NULL, recovery_wrapped = NULL,
                     recovery_created_at = NULL, recovery_session_id = NULL, updated_at = ?2
-             WHERE user_id = ?1 AND (?3 IS NULL OR recovery_session_id = ?3)",
+             WHERE user_id = ?1 AND ((?3 IS NULL AND backup_mode='server') OR recovery_session_id = ?3)",
             params![user_id, now_ms(), session_id],
         )?;
         Ok(())

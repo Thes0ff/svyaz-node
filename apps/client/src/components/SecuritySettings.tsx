@@ -2,6 +2,7 @@ import { locale } from "../i18n.ts";
 import { t as tr, subscribeLanguage } from "../i18n.ts";
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "../bridge";
+import { saveRecoveryKey } from './SaveRecoveryKey';
 import QRCode from "qrcode";
 import { recoveryWarning } from "../ratchet";
 import type {
@@ -203,7 +204,11 @@ function ModeChangeModal({
     setBusy(true);
     setError(null);
     try {
+      if (!ack) return;
+      const savedKey = toStrict ? await saveRecoveryKey('replace') : null;
+      if (toStrict && !savedKey) return;
       const status = await invoke<SecurityStatus>("set_recovery_mode", {
+        savedKey, consent: ack,
         strict: toStrict,
         currentPassword: password,
       });
@@ -230,7 +235,7 @@ function ModeChangeModal({
           <h3>
             {toStrict
               ? tr("SecuritySettings927")
-              : tr("SecuritySettings928")}
+              : tr("recoveryServer")}
           </h3>
           <button type="button" className="icon" onClick={onClose} disabled={busy}>
             <Icon name="x" size={18} />
@@ -238,18 +243,12 @@ function ModeChangeModal({
         </div>
         {toStrict ? (
           <div className="notice warning">
-            <strong>{tr("SecuritySettings929")}</strong>
-            <span>
-              {tr("SecuritySettings930")}
-            </span>
-            <span>{tr("SecuritySettings931")}</span>
+            <strong>{tr('recoveryScope')}</strong>
+            <span>{tr('recoveryRemains')}</span>
           </div>
         ) : (
-          <p className="muted small">
-            {tr("SecuritySettings932")}
-          </p>
+          <p className="notice warning">{tr('recoveryServerRisk')}</p>
         )}
-        {toStrict && (
           <label className="checkbox-row">
             <input
               type="checkbox"
@@ -258,7 +257,6 @@ function ModeChangeModal({
             />
             <span>{tr("SecuritySettings933")}</span>
           </label>
-        )}
         <label className="field">
           <span className="muted small">{tr("SecuritySettings923")}</span>
           <input
@@ -273,12 +271,12 @@ function ModeChangeModal({
           <button type="button" onClick={onClose} disabled={busy}>
             {tr("ChatInfoModal289")}
           </button>
-          <button type="submit" className="primary" disabled={busy || (toStrict && !ack)}>
+          <button type="submit" className="primary" disabled={busy || !ack}>
             {busy
               ? tr("ChatInfoModal270")
               : toStrict
                 ? tr("SecuritySettings934")
-                : tr("SecuritySettings928")}
+                : tr("recoveryServer")}
           </button>
         </div>
       </form>
@@ -1173,9 +1171,6 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
   const [regenCodes, setRegenCodes] = useState<string[] | null>(null);
 
   const [keyPrompt, setKeyPrompt] = useState(false);
-  const [newKey, setNewKey] = useState<string | null>(null);
-  const [keySaved, setKeySaved] = useState(false);
-  const [keyCopied, setKeyCopied] = useState(false);
 
   const [strictPrompt, setStrictPrompt] = useState<boolean | null>(null);
   const [deleteKeyPrompt, setDeleteKeyPrompt] = useState(false);
@@ -1244,13 +1239,14 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
   }
 
   async function createRecoveryKey(password: string) {
-    const key = await invoke<string>("create_recovery_key", {
+    const savedKey = await saveRecoveryKey('replace');
+    if (!savedKey) return;
+    await invoke<string>("create_recovery_key", {
+      savedKey,
       currentPassword: password,
     });
     setKeyPrompt(false);
-    setNewKey(key);
-    setKeySaved(false);
-    setKeyCopied(false);
+    setNotice(tr('SecuritySettings1043'));
     await load();
   }
 
@@ -1296,6 +1292,8 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
 
       {page === "recovery" && <div className="card">
         <p className="muted small">{recoveryWarning}</p>
+        <p className="muted small">{tr('recoveryLoss')}</p>
+        <p className="muted small">{tr('recoveryRemains')}</p>
         {error && <div className="login-error">{error}</div>}
         <p className="muted small">
           {strict
@@ -1316,7 +1314,7 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
           <button type="button" className="ghost" onClick={() => setKeyPrompt(true)}>
             {hasKey ? tr("SecuritySettings1019") : tr("SecuritySettings1020")}
           </button>
-          {hasKey && (
+          {hasKey && !strict && (
             <button type="button" className="ghost" onClick={() => setDeleteKeyPrompt(true)}>
               {tr("SecuritySettings1021")}
             </button>
@@ -1327,7 +1325,7 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
           <div>
             <div>{tr("SecuritySettings927")}</div>
             <p className="muted small">
-              {tr("SecuritySettings1022")}
+              {strict ? tr('recoveryServerRisk') : tr('recoveryScope')}
             </p>
           </div>
           <button
@@ -1335,20 +1333,15 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
             role="switch"
             aria-checked={strict}
             className={`switch ${strict ? "on" : ""}`}
-            disabled={!strict && !hasKey}
+            disabled={!status}
+            aria-label={tr('SecuritySettings927')}
             onClick={() => {
-              if (!strict && !hasKey) return;
               setStrictPrompt(!strict);
             }}
           >
             <span className="switch-knob" />
           </button>
         </div>
-        {!strict && !hasKey && (
-          <p className="muted small">
-            {tr("SecuritySettings1023")}
-          </p>
-        )}
       </div>}
 
       {page === "identity" && <PortableIdentityCard onChangeNode={onChangeNode} />}
@@ -1469,50 +1462,6 @@ export default function SecuritySettings({ onChangeNode, page }: { onChangeNode:
           onClose={() => setKeyPrompt(false)}
           onConfirm={createRecoveryKey}
         />
-      )}
-
-      {newKey && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={tr("SecuritySettings945")}>
-          <div className="modal">
-            <div className="modal-head">
-              <h3>{tr("SecuritySettings1040")}</h3>
-            </div>
-            <p className="muted small">
-              {tr("SecuritySettings1041")}
-            </p>
-            <div className="totp-secret">
-              <code className="mono">{newKey}</code>
-              <button
-                type="button"
-                className="ghost small-btn"
-                onClick={async () => setKeyCopied(await copyText(newKey))}
-              >
-                {keyCopied ? tr("CreateServerWizard443") : tr("BridgeSettings149")}
-              </button>
-            </div>
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={keySaved}
-                onChange={(event) => setKeySaved(event.target.checked)}
-              />
-              <span>{tr("SecuritySettings1042")}</span>
-            </label>
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="primary"
-                disabled={!keySaved}
-                onClick={() => {
-                  setNewKey(null);
-                  setNotice(tr("SecuritySettings1043"));
-                }}
-              >
-                {tr("FeedbackModal473")}
-              </button>
-            </div>
-          </div>
-        </div>
       )}
 
       {strictPrompt !== null && (

@@ -1719,12 +1719,11 @@ pub struct LoginTwoFactorRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryMode {
-    /// Default: the server holds an encrypted copy of the device identity, so an
-    /// administrator-issued reset restores the history even on a clean device.
+    /// Legacy decoding fallback. The node can open the device secret backup.
     #[default]
     Server,
-    /// “Maximum privacy”: no server-side copy exists. Old history is readable
-    /// only with the personal recovery key or an already signed-in device.
+    /// New accounts start without server-readable escrow. Old messages require
+    /// matching keys from a personal recovery package, device or offline backup.
     Strict,
 }
 

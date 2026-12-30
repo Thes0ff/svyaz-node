@@ -1,6 +1,7 @@
 import { t as tr, locale, ru, en } from "./i18n.ts";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri, listen } from "./bridge";
+import { saveRecoveryKey } from './components/SaveRecoveryKey';
 import { playNotificationChime } from "./audio";
 import BrandLogo from "./components/BrandLogo";
 import Icon from "./components/Icon";
@@ -2036,7 +2037,10 @@ export default function App() {
     setSetupBusy(true);
     setSetupError(null);
     try {
+      const savedKey = await saveRecoveryKey('register');
+      if (!savedKey) return;
       const outcome = await invoke<SetupClaimOutcome>("setup_claim", {
+        savedKey,
         setupToken: setupWizard.token,
         username: values.username,
         password: values.password,
@@ -2058,6 +2062,8 @@ export default function App() {
       }
       setSetupWizard(null);
       await finishLogin(outcome.user);
+    } catch (error) {
+      setSetupError(errorMessage(error));
     } finally {
       setSetupBusy(false);
     }
@@ -2106,7 +2112,10 @@ export default function App() {
     setError(null);
     try {
       if (authMode === "register") {
+        const savedKey = await saveRecoveryKey('register');
+        if (!savedKey) return;
         const user = await invoke<UserDto>("register", {
+          savedKey,
           username: name,
           password: loginPassword,
           displayName: displayName.trim() || null,

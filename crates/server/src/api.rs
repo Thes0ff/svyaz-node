@@ -2,6 +2,7 @@
 
 use crate::apns::PushKind;
 pub(crate) mod language;
+mod recovery;
 use crate::auth::{client_ip, human_retry, valid_account_username, validate_password, AttemptKind};
 use crate::call::CallError;
 use crate::db::{DbError, DbResult, FederationPeer, MediaUploadRow};
@@ -153,13 +154,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/storage/stats", get(admin_storage_stats))
         .route("/api/admin/storage/prune", post(admin_storage_prune))
         .route("/api/setup/claim", post(setup_claim))
+        .route("/api/setup/claim-v2", post(setup_claim_v2))
         .route("/api/transport", get(transport_info))
         .route("/api/auth/register", post(register))
+        .route("/api/auth/register-v2", post(register_v2))
         .route("/api/auth/login", post(login))
         .route("/api/auth/login/2fa", post(login_two_factor))
         .route("/api/auth/rebind-device", post(rebind_device))
         .route("/api/auth/recover/admin", post(recover_with_admin_code))
         .route("/api/auth/recover/key", post(recover_with_key))
+        .route("/api/auth/recover/prepare", post(recovery::prepare))
+        .route("/api/auth/recover/exchange", post(recovery::exchange))
+        .route("/api/account/recovery-state", get(recovery::snapshot))
+        .route("/api/account/recovery-change", post(recovery::change))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/sessions", get(list_sessions))
         .route("/api/auth/devices", get(list_my_devices))
@@ -7216,6 +7223,37 @@ async fn setup_claim(
     Extension(ClientIp(ip)): Extension<ClientIp>,
     Json(req): Json<SetupClaimRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: для настройки узла требуется защищённый протокол v2",
+        ));
+    }
+    setup_claim_impl(state, ip, req, None).await
+}
+
+#[derive(serde::Deserialize)]
+struct SetupClaimV2Request {
+    #[serde(flatten)]
+    setup: SetupClaimRequest,
+    recovery: recovery::ConfirmedKey,
+}
+
+async fn setup_claim_v2(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(req): Json<SetupClaimV2Request>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    setup_claim_impl(state, ip, req.setup, Some(req.recovery)).await
+}
+
+async fn setup_claim_impl(
+    state: Arc<AppState>,
+    ip: String,
+    req: SetupClaimRequest,
+    recovery: Option<recovery::ConfirmedKey>,
+) -> Result<Json<LoginResponse>, ApiError> {
     let username = valid_account_username(&req.username)
         .ok_or_else(|| ApiError::bad_request("никнейм: 3–32 символа, латиница/цифры/_-."))?;
     validate_password(&req.password)
@@ -7247,6 +7285,9 @@ async fn setup_claim(
         }
         None => {}
     }
+    if state.db.find_user_by_username(&username)?.is_some() {
+        return Err(ApiError::conflict("этот никнейм уже занят"));
+    }
     // Validate the optional portable-identity proof before spending an Argon2
     // hash on a malformed request.
     precheck_identity_bind(
@@ -7256,6 +7297,10 @@ async fn setup_claim(
         req.identity_bind_timestamp,
         req.identity_bind_signature.as_deref(),
     )?;
+    let recovery = match recovery {
+        Some(confirmed) => Some(confirmed.validate(&state).await?),
+        None => None,
+    };
     let password_hash = state
         .argon
         .hash(req.password)
@@ -7263,13 +7308,16 @@ async fn setup_claim(
         .map_err(ApiError::internal)?;
     let user = state
         .db
-        .claim_setup(
+        .claim_setup_with_recovery(
             &token_hash,
             &username,
             req.display_name.as_deref(),
             &password_hash,
             req.public_key.as_deref(),
             now_ms(),
+            recovery
+                .as_ref()
+                .map(|(auth_hash, wrapped)| (auth_hash.as_str(), wrapped.as_str())),
         )
         .map_err(|e| match e {
             DbError::Invalid(ref code) => match code.as_str() {
@@ -7336,10 +7384,41 @@ fn broadcast_device_keys(state: &AppState, user_id: &str) {
 async fn register(
     State(state): State<Arc<AppState>>,
     Extension(ClientIp(ip)): Extension<ClientIp>,
-    Json(Registration {
+    Json(req): Json<Registration>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: для регистрации требуется защищённый протокол v2",
+        ));
+    }
+    register_impl(state, ip, req, None).await
+}
+
+#[derive(serde::Deserialize)]
+struct RegisterV2Request {
+    #[serde(flatten)]
+    registration: Registration,
+    recovery: recovery::ConfirmedKey,
+}
+
+async fn register_v2(
+    State(state): State<Arc<AppState>>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(req): Json<RegisterV2Request>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    register_impl(state, ip, req.registration, Some(req.recovery)).await
+}
+
+async fn register_impl(
+    state: Arc<AppState>,
+    ip: String,
+    Registration {
         account: req,
         checks,
-    }): Json<Registration>,
+    }: Registration,
+    recovery: Option<recovery::ConfirmedKey>,
 ) -> Result<Json<LoginResponse>, ApiError> {
     let policies = crate::policies::load(&state.db, &state.config)?;
     if policies.registration_mode == "closed" {
@@ -7416,6 +7495,26 @@ async fn register(
         .as_deref()
         .map(extract_invite_code)
         .filter(|code| !code.is_empty());
+    if invite_required {
+        let Some(code) = code.as_ref() else {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invite_required",
+                "для регистрации нужен код приглашения",
+            ));
+        };
+        if state.db.invite_problem(code, now_ms())?.is_some() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invite_required",
+                "код приглашения недействителен, истёк или уже использован",
+            ));
+        }
+    }
+    let recovery = match recovery {
+        Some(confirmed) => Some(confirmed.validate(&state).await?),
+        None => None,
+    };
     let mut redeemed_code: Option<String> = None;
     if invite_required {
         let Some(code) = code else {
@@ -7447,7 +7546,7 @@ async fn register(
         .map_err(ApiError::internal)?;
     let user = state
         .db
-        .register_user_limited(
+        .register_user_limited_with_recovery(
             &username,
             req.display_name.as_deref(),
             &password_hash,
@@ -7456,6 +7555,9 @@ async fn register(
             policies.max_users,
             Some(accepted_legal_version),
             state.config.test_open_bootstrap,
+            recovery
+                .as_ref()
+                .map(|(auth_hash, wrapped)| (auth_hash.as_str(), wrapped.as_str())),
         )
         .map_err(|e| match e {
             DbError::Invalid(ref msg) if msg == "setup_required" => {
@@ -7891,6 +7993,17 @@ fn close_session(state: &AppState, user_id: &str, session_id: &str, reason: &str
         .ok()
         .flatten()
         .is_some();
+    cleanup_closed_session(state, user_id, session_id, device, reason);
+    revoked
+}
+
+fn cleanup_closed_session(
+    state: &AppState,
+    user_id: &str,
+    session_id: &str,
+    device: Option<String>,
+    reason: &str,
+) {
     state.hub.revoke_session(
         session_id,
         &ServerEvent::SessionRevoked {
@@ -7911,7 +8024,6 @@ fn close_session(state: &AppState, user_id: &str, session_id: &str, reason: &str
             broadcast_device_keys(state, user_id);
         }
     }
-    revoked
 }
 
 async fn logout(
@@ -8421,6 +8533,13 @@ async fn recover_with_key(
     Extension(ClientIp(ip)): Extension<ClientIp>,
     Json(req): Json<RecoverWithKeyRequest>,
 ) -> Result<Json<RecoveryResult>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: старый протокол восстановления отключён",
+        ));
+    }
     const BAD: &str = "Ключ восстановления не подходит";
     let now = now_ms();
     if let Some(retry) = state.rate.hit(&format!("ip:recover-key:{ip}"), now) {
@@ -8735,6 +8854,13 @@ async fn set_recovery_mode(
     headers: HeaderMap,
     Json(req): Json<RecoveryModeRequest>,
 ) -> Result<Json<SecurityStatus>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: изменение режима восстановления требует защищённый протокол v2",
+        ));
+    }
     let me = require_user(&state, &headers)?;
     verify_current_password(&state, &me, req.current_password).await?;
     let mode = if req.strict {
@@ -8765,6 +8891,13 @@ async fn set_recovery_key(
     headers: HeaderMap,
     Json(req): Json<SetRecoveryKeyRequest>,
 ) -> Result<Json<RecoveryKeyInfo>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: ключ восстановления требует защищённый протокол v2",
+        ));
+    }
     let me = require_user(&state, &headers)?;
     verify_current_password(&state, &me, req.current_password).await?;
     let verifier = req.auth_verifier.trim();
@@ -8794,6 +8927,13 @@ async fn delete_recovery_key(
     headers: HeaderMap,
     Json(req): Json<PasswordConfirmRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.config.test_open_bootstrap {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "client_update_required",
+            "Обновите клиент: ключ восстановления требует защищённый протокол v2",
+        ));
+    }
     let me = require_user(&state, &headers)?;
     verify_current_password(&state, &me, req.current_password).await?;
     // Deleting the last recovery material while “maximum privacy” is on would

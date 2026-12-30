@@ -27,15 +27,31 @@ your terms for disclosing the report and whether you would like credit after the
 | Node impersonation during connection | Signed `/api/node/info` (Ed25519), trust-on-first-use (TOFU) pinning of the key and fingerprint, and recomputation of `node_id` |
 | Forged S2S event | `svyaz-s2s-v1` signature, timestamp within ±5 minutes, single-use nonce and checks against `sender_node_id` spoofing |
 | First-contact spam | Proof of work, a Requests folder and a limit of one message until the request is accepted |
-| Device theft | The local database has no password. Keys are wrapped using a master key or recovery code. A PIN locks the interface. |
+| Device theft | Local history may contain device secrets and decrypted messages. Protect the OS account, disk and browser profile. A PIN locks the interface. |
 | Update tampering | The independent client update feed uses an Ed25519 signature on `SHA256SUMS.txt` and SHA-256 hashes of the manifest and downloads. Tauri Updater uses separate artifact signatures. |
 | Session secret exposed through SQLite or a URL | `sessions.token` stores a SHA-256 hash. The client sends the secret in the first `/ws` frame. When upgrading, check old proxy logs and backups: the migration does not scrub them. |
 | Untrusted federation peer | `disabled`/`allowlist`/`blocklist`/`open` policy, a pinned peer key and an SSRF filter |
 
-In `server` recovery mode (the default), the node can decrypt the stored backup
-of the device secret and access data protected by that key. Switching to `strict`
-clears the `identity_backup` field and prevents new uploads of that backup.
-Older database backups may still contain it. In both modes the node can see
+New registrations and administrator setup use `strict`. Existing accounts keep
+their mode. In `server`, the operator can decrypt the device secret backup and
+read data it protects. Switching to `strict` clears `identity_backup` and rejects
+new uploads. SQLite secure deletion and a WAL checkpoint target the live database.
+Readers can delay truncation. This cannot guarantee erasure of earlier backups,
+filesystem or VM snapshots, exported copies or physical remnants on SSDs.
+Switching modes does not revoke a secret someone already copied.
+
+Keep the personal key offline. Its text export is unencrypted. A password or
+administrator code restores account access. Without any surviving devices,
+personal key or other usable backup, old history in strict mode is lost permanently.
+The client encrypts a package containing the current device, the available
+matching identity root and additional history keys, including the original
+escrow device during migration. It reads legacy single-device packages too.
+Messages addressed only to another device, missing roots, expired files and
+E2EE v3 sessions may not be recoverable. Keep original devices and snapshots.
+When replacing a key keep both until success: before commit the previous key works;
+after commit use the saved new one. Upgrade old clients for registration, mode
+changes and personal recovery. TLS protects transport; E2EE protects message content.
+In both modes the node can see
 participant and chat IDs, timestamps and sizes. Official channel posts and
 system events may be in plaintext. Also consider whether you trust the node
 that serves the PWA.
@@ -123,16 +139,32 @@ clients: older builds do not receive patches.
 | Подмена узла при подключении | Подписанный `/api/node/info` (Ed25519), TOFU-пиннинг ключа и отпечатка, пересчёт `node_id` |
 | Подделка S2S-события | Подпись `svyaz-s2s-v1`, timestamp ±5 мин, одноразовый nonce, анти-спуфинг `sender_node_id` |
 | Спам первого контакта | Proof-of-Work, папка «Запросы», лимит одного сообщения до принятия |
-| Кража устройства | Локальная БД без пароля, но ключи завёрнуты мастер-ключом/кодом восстановления; PIN-блокировка интерфейса |
+| Кража устройства | В локальной истории могут быть секреты устройств и расшифрованные сообщения. Защитите учётную запись ОС, диск и профиль браузера. PIN блокирует интерфейс. |
 | Подмена обновления | Для независимой ленты клиента — Ed25519-подпись `SHA256SUMS.txt`, SHA-256 манифеста и загрузок; у Tauri Updater отдельная подпись артефактов |
 | Утечка сессии из SQLite или URL | В `sessions.token` хранится SHA-256; клиент передаёт секрет в первом кадре `/ws`. При обновлении проверьте старые журналы прокси и резервные копии: миграция их не очищает. |
 | Чужой узел в федерации | Политика `disabled`/`allowlist`/`blocklist`/`open`, закреплённый ключ пира, SSRF-фильтр |
 
-В режиме восстановления `server` (по умолчанию) узел может расшифровать
-сохранённую копию секрета устройства и получить доступ к защищённым этим
-ключом данным. При переходе на `strict` узел очищает поле `identity_backup`
-и отклоняет новые загрузки такой копии. Старые резервные копии БД могут её
-содержать. В обоих режимах видны идентификаторы участников и чатов, время
+Новые аккаунты и первый администратор создаются в `strict`. Существующие
+аккаунты сохраняют режим. В `server` оператор может расшифровать копию секрета
+устройства и прочитать защищённые им данные. При переходе на `strict` узел
+очищает `identity_backup` и отклоняет новые загрузки. Очистка SQLite и свёртка
+WAL затрагивают текущую БД. Активные читатели могут задержать усечение WAL.
+Удаление старых резервных копий, снимков ФС или ВМ, экспортов и физических
+остатков на SSD не гарантируется. Если секрет уже скопирован, смена режима
+не отзывает его.
+
+Храните личный ключ отдельно. Текстовый экспорт не зашифрован. Пароль или код
+администратора возвращает доступ к аккаунту. В строгом режиме при утрате всех
+устройств, личного ключа и других пригодных копий история потеряна безвозвратно.
+Клиент шифрует в пакете секрет текущего устройства, доступный соответствующий
+корневой ключ и дополнительные ключи истории, включая исходную серверную копию
+при миграции. Сохранено чтение прежнего одноключевого формата. Сообщения только
+для другого устройства, отсутствующие корневые ключи, файлы с истёкшим сроком
+и сеансы E2EE v3 могут остаться недоступны. Сохраните исходные устройства и снимки.
+До подтверждения замены храните оба ключа: до фиксации работает старый, после —
+сохранённый новый. Для регистрации, смены режима и восстановления личным ключом
+обновите старые клиенты. TLS защищает транспорт, E2EE — содержимое сообщений.
+В обоих режимах видны идентификаторы участников и чатов, время
 и размеры. Публикации официального канала и системные события могут быть
 открытыми. Учитывайте также доверие к узлу, с которого загружается PWA.
 

@@ -1,6 +1,7 @@
 import { t as tr } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import { invoke } from "../bridge";
+import { saveRecoveryKey } from './SaveRecoveryKey';
 import { recoveryWarning } from "../ratchet";
 import type { RecoveryResultUi } from "../types";
 import { useCooldown, waitLabel } from "./LoginScreen";
@@ -43,6 +44,7 @@ export default function ForgotPasswordModal({
   const [username, setUsername] = useState("");
   const [code, setCode] = useState("");
   const [recoveryKey, setRecoveryKey] = useState("");
+  const [secondFactor, setSecondFactor] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
@@ -57,6 +59,7 @@ export default function ForgotPasswordModal({
     setUsername(initialUsername ?? "");
     setCode("");
     setRecoveryKey("");
+    setSecondFactor("");
     setNewPassword("");
     setConfirm("");
     setBusy(false);
@@ -102,6 +105,8 @@ export default function ForgotPasswordModal({
     setBusy(true);
     setError(null);
     try {
+      const savedKey = step === 'admin' ? null : await saveRecoveryKey('exchange');
+      if (step !== 'admin' && !savedKey) return;
       const outcome =
         step === "admin"
           ? await invoke<RecoveryResultUi>("recover_with_admin_code", {
@@ -110,8 +115,10 @@ export default function ForgotPasswordModal({
               newPassword,
             })
           : await invoke<RecoveryResultUi>("recover_with_key", {
+              savedKey,
               username: name,
               recoveryKey: recoveryKey.trim(),
+              secondFactor: secondFactor.trim(),
               newPassword,
             });
       setResult(outcome);
@@ -204,6 +211,8 @@ export default function ForgotPasswordModal({
               <label className="field">
                 <span className="muted small">{tr("ForgotPasswordModal492")}</span>
                 <input
+                  type="password"
+                  autoComplete="off"
                   value={recoveryKey}
                   onChange={(event) => setRecoveryKey(event.target.value)}
                   placeholder="XXXX-XXXX-XXXX-XXXX-…"
@@ -233,6 +242,10 @@ export default function ForgotPasswordModal({
                 autoComplete="new-password"
               />
             </label>
+            {step !== 'admin' && <label className="field">
+              <span className="muted small">{tr('recoveryFactor')}</span>
+              <input autoComplete="one-time-code" value={secondFactor} onChange={event => setSecondFactor(event.target.value)} />
+            </label>}
             {error && <div className="login-error">{error}</div>}
             <div className="modal-actions">
               <button type="button" onClick={() => setStep("choose")} disabled={busy}>

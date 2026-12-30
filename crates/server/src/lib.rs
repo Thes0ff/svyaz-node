@@ -879,6 +879,13 @@ pub fn spawn_gc(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
         loop {
             ticker.tick().await;
             let relay = state.relay.clone();
+            let db = state.db.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || db.checkpoint_recovery()).await,
+                Ok(Ok(true))
+            ) {
+                tracing::warn!("[recovery] WAL cleanup pending; will retry");
+            }
             match tokio::task::spawn_blocking(move || relay.gc()).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => tracing::warn!("[relay] GC failed: {e}"),

@@ -5,14 +5,78 @@
 //! lifecycle: a fresh node publishes `url`/`node_id`/`setup_token`, and claiming
 //! the administrator rewrites the file without the token.
 
+use base64::Engine as _;
 use messeger_server::api::default_test_config;
 use messeger_server::setup::SetupInfo;
 use messeger_server::spawn_test_server_with_state;
-use messeger_shared::{LoginResponse, SetupClaimRequest};
+use messeger_shared::{LoginResponse, RegisterRequest, SetupClaimRequest};
 use std::path::Path;
 use std::time::Duration;
 
 const PASSWORD: &str = "password-123";
+
+fn setup_claim_v2_body(request: SetupClaimRequest) -> serde_json::Value {
+    let mut body = serde_json::to_value(request).expect("serialize setup request");
+    body["recovery"] = serde_json::json!({
+        "version": 2,
+        "auth_verifier": base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        "wrapped_backup": base64::engine::general_purpose::STANDARD.encode([9u8; 64]),
+        "confirmed": true,
+    });
+    body
+}
+
+fn recovery_v2_body(mut body: serde_json::Value) -> serde_json::Value {
+    body["recovery"] = serde_json::json!({
+        "version": 2,
+        "auth_verifier": base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        "wrapped_backup": base64::engine::general_purpose::STANDARD.encode([9u8; 64]),
+        "confirmed": true,
+    });
+    body
+}
+
+#[tokio::test]
+async fn register_v2_creates_strict_recovery_in_the_account_transaction() {
+    let dir = tempfile::tempdir().expect("server dir");
+    let config = default_test_config(dir.path());
+    let (addr, _handle, state) = spawn_test_server_with_state(config)
+        .await
+        .expect("spawn test server");
+    let request = RegisterRequest {
+        username: "new-user".to_string(),
+        password: PASSWORD.to_string(),
+        display_name: None,
+        public_key: None,
+        invite_code: None,
+        device_name: Some("first device".to_string()),
+        device_id: None,
+        identity_pubkey: None,
+        identity_bind_timestamp: None,
+        identity_bind_signature: None,
+        accepted_legal_version: None,
+    };
+    let response: LoginResponse = reqwest::Client::new()
+        .post(format!("http://{addr}/api/auth/register-v2"))
+        .json(&recovery_v2_body(
+            serde_json::to_value(request).expect("serialize registration"),
+        ))
+        .send()
+        .await
+        .expect("register request")
+        .json()
+        .await
+        .expect("register response");
+    let security = state
+        .db
+        .security_row(&response.user.id)
+        .expect("recovery row");
+    assert_eq!(security.backup_mode, messeger_shared::RecoveryMode::Strict);
+    assert_eq!(security.recovery_version, 2);
+    assert_eq!(security.recovery_revision, 1);
+    assert!(security.recovery_auth_hash.is_some());
+    assert!(security.recovery_wrapped.is_some());
+}
 
 async fn wait_for_info(path: &Path, predicate: impl Fn(&SetupInfo) -> bool) -> SetupInfo {
     for _ in 0..100 {
@@ -97,8 +161,8 @@ async fn setup_info_file_is_written_and_cleared_after_claim() {
 
     let client = reqwest::Client::new();
     let claims: LoginResponse = client
-        .post(format!("http://{addr}/api/setup/claim"))
-        .json(&SetupClaimRequest {
+        .post(format!("http://{addr}/api/setup/claim-v2"))
+        .json(&setup_claim_v2_body(SetupClaimRequest {
             setup_token: token.clone(),
             username: "owner".to_string(),
             password: PASSWORD.to_string(),
@@ -109,7 +173,7 @@ async fn setup_info_file_is_written_and_cleared_after_claim() {
             identity_pubkey: None,
             identity_bind_timestamp: None,
             identity_bind_signature: None,
-        })
+        }))
         .send()
         .await
         .expect("claim request")
@@ -117,6 +181,15 @@ async fn setup_info_file_is_written_and_cleared_after_claim() {
         .await
         .expect("claim response");
     assert_eq!(claims.user.username, "owner");
+    let security = state
+        .db
+        .security_row(&claims.user.id)
+        .expect("recovery row");
+    assert_eq!(security.backup_mode, messeger_shared::RecoveryMode::Strict);
+    assert_eq!(security.recovery_version, 2);
+    assert_eq!(security.recovery_revision, 1);
+    assert!(security.recovery_auth_hash.is_some());
+    assert!(security.recovery_wrapped.is_some());
 
     // The node is configured now: the file must no longer leak the token, and
     // the desktop wizard can see that setup is finished.
@@ -127,8 +200,8 @@ async fn setup_info_file_is_written_and_cleared_after_claim() {
 
     // The burned link is rejected, so a stale file cannot create a second admin.
     let status = client
-        .post(format!("http://{addr}/api/setup/claim"))
-        .json(&SetupClaimRequest {
+        .post(format!("http://{addr}/api/setup/claim-v2"))
+        .json(&setup_claim_v2_body(SetupClaimRequest {
             setup_token: token,
             username: "second".to_string(),
             password: PASSWORD.to_string(),
@@ -139,7 +212,7 @@ async fn setup_info_file_is_written_and_cleared_after_claim() {
             identity_pubkey: None,
             identity_bind_timestamp: None,
             identity_bind_signature: None,
-        })
+        }))
         .send()
         .await
         .expect("second claim")
@@ -237,8 +310,8 @@ async fn setup_info_file_omits_the_token_on_an_established_node() {
         .setup_token
         .expect("token");
     reqwest::Client::new()
-        .post(format!("http://{addr}/api/setup/claim"))
-        .json(&SetupClaimRequest {
+        .post(format!("http://{addr}/api/setup/claim-v2"))
+        .json(&setup_claim_v2_body(SetupClaimRequest {
             setup_token: token,
             username: "owner".to_string(),
             password: PASSWORD.to_string(),
@@ -249,7 +322,7 @@ async fn setup_info_file_omits_the_token_on_an_established_node() {
             identity_pubkey: None,
             identity_bind_timestamp: None,
             identity_bind_signature: None,
-        })
+        }))
         .send()
         .await
         .expect("claim");

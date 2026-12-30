@@ -50,10 +50,9 @@ use messeger_shared::{
     MigrateOutRequest, MigrateOutResponse, MigrationCert, MigrationPeerHint, NodeInfoResponse,
     NodeSettings, PasswordConfirmRequest, PowParamsResponse, PowStamp, PresenceStatus,
     PreviewUploadResponse, PrivacySettings, ProbeMigrationNodeRequest, PublishDeviceKeyRequest,
-    PushTokenRequest, ReactionDto, RebindDeviceRequest, RecoverWithAdminCodeRequest,
-    RecoverWithKeyRequest, RecoveryKeyInfo, RecoveryMode, RecoveryModeRequest, RecoveryResult,
-    RegisterRequest, ReleaseInfo, ResolveUserRequest, SecurityStatus, SendReactionRequest,
-    SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo, SetRecoveryKeyRequest,
+    PushTokenRequest, ReactionDto, RebindDeviceRequest, RecoverWithAdminCodeRequest, RecoveryMode,
+    RecoveryResult, RegisterRequest, ReleaseInfo, ResolveUserRequest, SecurityStatus,
+    SendReactionRequest, SendTextRequest, ServerEvent, ServerInfoResponse, SessionInfo,
     SetRoleRequest, SetupClaimRequest, SnapshotChat, SnapshotContact, SnapshotGroup,
     StoragePruneResult, StorageStats as ServerStorageStats, SyncBundleDto, SyncBundleRequest,
     TotpEnableRequest, TotpEnableResponse, TotpSetupResponse, UpdateChannelSettingsRequest,
@@ -728,6 +727,51 @@ struct RecoveredDevice {
     root: Option<crate::crypto::IdentityRootKey>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecoveryWirePackage {
+    version: u32,
+    auth_verifier: String,
+    wrapped_backup: String,
+    confirmed: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RecoveryWireState {
+    revision: u64,
+    backup_mode: String,
+    identity_backup: Option<IdentityBackupDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecoveryPrepareResponse {
+    revision: u64,
+    version: u32,
+    wrapped_backup: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecoveryExchangeResponse {
+    session: LoginResponse,
+    #[serde(default)]
+    strict: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct RecoveryHistoryDevice {
+    device_id: String,
+    identity_secret: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RecoveryChangeRequest<'a> {
+    revision: u64,
+    current_password: &'a str,
+    action: &'a str,
+    consent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<&'a RecoveryWirePackage>,
+}
+
 struct History {
     dir: PathBuf,
     db: Arc<ClientDb>,
@@ -793,6 +837,11 @@ impl History {
 }
 
 impl Engine {
+    /// Generate a recovery key without contacting the node or mutating account state.
+    pub fn generate_recovery_key() -> String {
+        crate::crypto::generate_recovery_key()
+    }
+
     pub fn new(cfg: EngineConfig) -> Result<Self, EngineError> {
         std::fs::create_dir_all(&cfg.profile_dir)?;
         let db = Arc::new(ClientDb::profile(&cfg.db_path())?);
@@ -1930,7 +1979,8 @@ impl Engine {
         data: LoginResponse,
         generation: u64,
     ) -> Result<UserDto, EngineError> {
-        self.finish_auth_with_device(data, generation, None).await
+        self.finish_auth_with_device(data, generation, None, Vec::new())
+            .await
     }
 
     async fn finish_auth_with_device(
@@ -1938,6 +1988,7 @@ impl Engine {
         data: LoginResponse,
         generation: u64,
         recovered: Option<RecoveredDevice>,
+        recovered_history: Vec<RecoveryHistoryDevice>,
     ) -> Result<UserDto, EngineError> {
         let provisional = self.identity_public_key();
         let imported =
@@ -1950,6 +2001,17 @@ impl Engine {
         };
         let generation = self.activate(generation, saved, &data.user, recovered)?;
         let initialized = async {
+            if !recovered_history.is_empty() {
+                let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+                self.check_generation(generation)?;
+                let current_id = self.device_id();
+                let mut merged = self.recovery_history()?;
+                merged.extend(recovered_history);
+                let merged = Self::validate_recovery_history(&current_id, merged)?;
+                let serialized = serde_json::to_string(&merged)
+                    .map_err(|e| EngineError::Other(e.to_string()))?;
+                self.db().set_setting("recovery_history", &serialized)?;
+            }
             if self.device_id() != data.device_id || self.identity_public_key() != provisional {
                 self.rebind_activated_device(generation).await?;
             }
@@ -2008,16 +2070,13 @@ impl Engine {
         self.start_ws();
         self.seed_known_devices().await;
         self.spawn_history_pull();
-        // Normal (default) privacy mode keeps an encrypted device-identity copy
-        // on the server so an administrator reset restores history. Best effort
-        // and a no-op once it exists / in strict mode.
+        // Only server mode permits uploading the first device's identity.
         self.upload_identity_escrow_best_effort().await;
         self.check_generation(generation)?;
         Ok(data.user)
     }
 
-    /// Keep the server-side identity escrow in sync with the default privacy
-    /// mode. Ignored silently in “maximum privacy” mode.
+    /// Upload only after confirming server mode for this session.
     async fn upload_identity_escrow_best_effort(&self) {
         let generation = self.generation.load(Ordering::SeqCst);
         if let Ok(status) = self.security_status().await {
@@ -2315,6 +2374,58 @@ impl Engine {
         self.finish_auth(data, generation).await
     }
 
+    /// Native registration path: the UI has already shown and confirmed
+    /// `saved_key`; only its verifier and authenticated ciphertext are sent.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_with_recovery(
+        &self,
+        username: &str,
+        password: &str,
+        display_name: Option<&str>,
+        invite_code: Option<&str>,
+        accepted_legal_version: Option<u32>,
+        checks: messeger_shared::LegalChecks,
+        saved_key: &str,
+    ) -> Result<UserDto, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let recovery = self.build_recovery_package(saved_key, &[]).await?;
+        let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
+        let registration = messeger_shared::Registration {
+            checks,
+            account: RegisterRequest {
+                accepted_legal_version,
+                identity_pubkey: pubkey,
+                identity_bind_timestamp: timestamp,
+                identity_bind_signature: signature,
+                username: username.to_string(),
+                password: password.to_string(),
+                display_name: display_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                public_key: Some(self.identity().public_b64()),
+                invite_code: invite_code
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                device_name: Some(self.device_name()),
+                device_id: Some(self.device_id()),
+            },
+        };
+        let mut body =
+            serde_json::to_value(registration).map_err(|e| EngineError::Other(e.to_string()))?;
+        body["recovery"] =
+            serde_json::to_value(recovery).map_err(|e| EngineError::Other(e.to_string()))?;
+        let resp = self
+            .http
+            .post(self.url("/api/auth/register-v2"))
+            .json(&body)
+            .send()
+            .await?;
+        let data: LoginResponse = parse_json(resp).await?;
+        self.finish_auth(data, generation).await
+    }
+
     /// Redeem the one-time bootstrap token printed by the node on first start
     /// and become its first administrator. The server answers with the same
     /// `LoginResponse` as a normal login, so the session starts immediately.
@@ -2362,6 +2473,55 @@ impl Engine {
                 crate::i18n::text("ответ сервера", "Server response")
             ))
         })?;
+        self.finish_auth(data, generation).await
+    }
+
+    pub async fn setup_claim_with_recovery(
+        &self,
+        setup_token: &str,
+        username: &str,
+        password: &str,
+        display_name: Option<&str>,
+        saved_key: &str,
+    ) -> Result<UserDto, EngineError> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let username = username.trim();
+        let recovery = self.build_recovery_package(saved_key, &[]).await?;
+        let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
+        let request = SetupClaimRequest {
+            setup_token: setup_token.trim().to_string(),
+            username: username.to_string(),
+            password: password.to_string(),
+            display_name: display_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            public_key: Some(self.identity().public_b64()),
+            device_name: Some(self.device_name()),
+            device_id: Some(self.device_id()),
+            identity_pubkey: pubkey,
+            identity_bind_timestamp: timestamp,
+            identity_bind_signature: signature,
+        };
+        let mut body =
+            serde_json::to_value(request).map_err(|e| EngineError::Other(e.to_string()))?;
+        body["recovery"] =
+            serde_json::to_value(recovery).map_err(|e| EngineError::Other(e.to_string()))?;
+        let resp = self
+            .http
+            .post(self.url("/api/setup/claim-v2"))
+            .json(&body)
+            .send()
+            .await?;
+        let (status, bytes) = read_json_bytes(resp).await?;
+        if !status.is_success() {
+            return Err(EngineError::SetupClaim {
+                status: status.as_u16(),
+                message: api_error_from(bytes, status).to_string(),
+            });
+        }
+        let data: LoginResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| EngineError::Other(format!("setup claim response: {e}")))?;
         self.finish_auth(data, generation).await
     }
 
@@ -2554,67 +2714,260 @@ impl Engine {
         parse_json(resp).await
     }
 
-    /// Generate a personal recovery key, encrypt this device's identity under it
-    /// and register the result. The key itself is returned once to the UI; the
-    /// server only ever sees the derived verifier and the opaque ciphertext.
-    pub async fn create_recovery_key(&self, current_password: &str) -> Result<String, EngineError> {
-        let key = crate::crypto::generate_recovery_key();
-        let verifier = crate::crypto::recovery_auth_verifier(&key)?;
+    fn recovery_history(&self) -> Result<Vec<RecoveryHistoryDevice>, EngineError> {
+        let raw = self.db().get_setting("recovery_history")?;
+        let Some(raw) = raw else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_str(&raw)
+            .map_err(|e| EngineError::Other(format!("invalid local recovery history: {e}")))
+    }
+
+    fn validate_recovery_history(
+        current_id: &str,
+        devices: Vec<RecoveryHistoryDevice>,
+    ) -> Result<Vec<RecoveryHistoryDevice>, EngineError> {
+        let mut result = Vec::new();
+        let mut seen = HashMap::<String, String>::new();
+        for device in devices {
+            if device.device_id.trim().is_empty() || device.device_id.len() > 128 {
+                return Err(EngineError::Other("invalid recovery device id".into()));
+            }
+            if device.device_id == current_id {
+                continue;
+            }
+            let identity = crate::crypto::IdentityKeys::from_secret_b64(&device.identity_secret)
+                .map_err(|e| EngineError::Other(format!("invalid recovery history key: {e}")))?;
+            let canonical_secret = identity.secret_b64();
+            if let Some(previous) = seen.get(&device.device_id) {
+                if previous != &canonical_secret {
+                    return Err(EngineError::Other(
+                        "recovery history contains conflicting keys for one device".into(),
+                    ));
+                }
+                continue;
+            }
+            seen.insert(device.device_id.clone(), canonical_secret.clone());
+            result.push(RecoveryHistoryDevice {
+                device_id: device.device_id,
+                identity_secret: canonical_secret,
+            });
+        }
+        if result.len() > 64 {
+            return Err(EngineError::Other("recovery history limit exceeded".into()));
+        }
+        Ok(result)
+    }
+
+    fn pack_recovery_device(
+        key: &str,
+        device_id: &str,
+        secret: &[u8; 32],
+        root: Option<&[u8; 32]>,
+        history: &[RecoveryHistoryDevice],
+    ) -> Result<RecoveryWirePackage, EngineError> {
+        let history = Self::validate_recovery_history(device_id, history.to_vec())?;
+        let mut wrapped_history = Vec::with_capacity(history.len());
+        for device in &history {
+            let old = crate::crypto::IdentityKeys::from_secret_b64(&device.identity_secret)?;
+            let mut old_secret = old.secret_bytes();
+            let wrapped =
+                crate::crypto::wrap_identity_for_recovery(key, &device.device_id, &old_secret);
+            old_secret.zeroize();
+            wrapped_history.push(wrapped?);
+        }
+        let wrapped_backup = crate::crypto::wrap_identity_for_recovery_v2(
+            key,
+            device_id,
+            secret,
+            root,
+            &wrapped_history,
+        )?;
+        let (check, checked_history) = Self::open_recovery_backup(key, 2, &wrapped_backup)?;
+        let checked_secret = zeroize::Zeroizing::new(check.identity.secret_bytes());
+        let checked_root = check
+            .root
+            .map(|key| zeroize::Zeroizing::new(key.secret_bytes()));
+        if check.id != device_id
+            || &*checked_secret != secret
+            || checked_root.as_deref() != root
+            || checked_history != history
+        {
+            return Err(EngineError::Other(
+                crate::i18n::text(
+                    "Проверка пакета восстановления не прошла",
+                    "Recovery package verification failed",
+                )
+                .into(),
+            ));
+        }
+        Ok(RecoveryWirePackage {
+            version: 2,
+            auth_verifier: crate::crypto::recovery_auth_verifier(key)?,
+            wrapped_backup,
+            confirmed: true,
+        })
+    }
+
+    async fn build_recovery_package(
+        &self,
+        key: &str,
+        additional: &[RecoveryHistoryDevice],
+    ) -> Result<RecoveryWirePackage, EngineError> {
+        if key.trim().is_empty() {
+            return Err(EngineError::Other(
+                "confirmed recovery key is required".into(),
+            ));
+        }
+        let id = self.device_id();
         let identity = self.identity();
-        let root = self.identity_root();
         let mut secret = identity.secret_bytes();
-        let mut root_secret = root.secret_bytes();
-        let wrapped = crate::crypto::wrap_identity_for_recovery_with_root(
-            &key,
-            &self.device_id(),
-            &secret,
-            Some(&root_secret),
-        );
+        let mut root = self.identity_root().secret_bytes();
+        let history = Self::validate_recovery_history(&id, additional.to_vec())?;
+
+        // A root that is not the account's pinned root is local-only and must
+        // never be smuggled into the new recovery package (same rule as PWA).
+        let include_root = if self.current_user().is_some() {
+            match self.identity_status().await {
+                Ok(status) => status
+                    .identity_pubkey
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|bound| !bound.is_empty())
+                    .is_none_or(|bound| bound == self.identity_root().public_b64()),
+                Err(error) => {
+                    secret.zeroize();
+                    root.zeroize();
+                    return Err(error);
+                }
+            }
+        } else {
+            true
+        };
+
+        let root_option = include_root.then_some(&root);
+        let packed = Self::pack_recovery_device(key, &id, &secret, root_option, &history);
         secret.zeroize();
-        root_secret.zeroize();
-        let wrapped = wrapped?;
-        let resp = self
-            .authed(self.http.put(self.url("/api/account/recovery-key")))?
-            .json(&SetRecoveryKeyRequest {
-                current_password: current_password.to_string(),
-                auth_verifier: verifier,
-                wrapped_backup: wrapped,
-            })
-            .send()
+        root.zeroize();
+        packed
+    }
+
+    /// Rotate using only the key already displayed and reconfirmed by the UI.
+    pub async fn create_recovery_key(
+        &self,
+        current_password: &str,
+        saved_key: &str,
+    ) -> Result<String, EngineError> {
+        self.change_recovery("rotate", current_password, Some(saved_key), true)
             .await?;
-        let _: RecoveryKeyInfo = parse_json(resp).await?;
-        Ok(key)
+        Ok(saved_key.to_string())
     }
 
     pub async fn delete_recovery_key(&self, current_password: &str) -> Result<(), EngineError> {
-        let resp = self
-            .authed(self.http.delete(self.url("/api/account/recovery-key")))?
-            .json(&PasswordConfirmRequest {
-                current_password: current_password.to_string(),
-            })
-            .send()
+        self.change_recovery("delete", current_password, None, true)
             .await?;
-        let _: serde_json::Value = parse_json(resp).await?;
         Ok(())
     }
 
-    /// Switch between the default server-side escrow and “maximum privacy”.
-    /// Going back to the default re-uploads the escrow afterwards.
     pub async fn set_recovery_mode(
         &self,
         strict: bool,
         current_password: &str,
+        saved_key: Option<&str>,
+        consent: bool,
     ) -> Result<SecurityStatus, EngineError> {
+        if !consent {
+            return Err(EngineError::Other(
+                "recovery change consent is required".into(),
+            ));
+        }
+        self.change_recovery(
+            if strict { "strict" } else { "server" },
+            current_password,
+            saved_key,
+            consent,
+        )
+        .await
+    }
+
+    async fn change_recovery(
+        &self,
+        action: &str,
+        current_password: &str,
+        saved_key: Option<&str>,
+        consent: bool,
+    ) -> Result<SecurityStatus, EngineError> {
+        if !consent || !matches!(action, "server" | "strict" | "rotate" | "delete") {
+            return Err(EngineError::Other("invalid recovery change".into()));
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
+        let (base, token, scope) = self.session_parts()?;
+        let state: RecoveryWireState = parse_json(
+            self.http
+                .get(format!("{base}/api/account/recovery-state"))
+                .bearer_auth(&token)
+                .send()
+                .await?,
+        )
+        .await?;
+        self.check_generation(generation)?;
+        let mut additional = self.recovery_history()?;
+        if let Some(mut escrow) = state.identity_backup {
+            if escrow.device_id == self.device_id()
+                && escrow.identity_secret != self.identity().secret_b64()
+            {
+                escrow.identity_secret.zeroize();
+                return Err(EngineError::Other("conflicting recovery identity".into()));
+            }
+            if !escrow.device_id.trim().is_empty() && escrow.device_id != self.device_id() {
+                additional.push(RecoveryHistoryDevice {
+                    device_id: escrow.device_id,
+                    identity_secret: escrow.identity_secret.clone(),
+                });
+            }
+            escrow.identity_secret.zeroize();
+        }
+        let recovery = if matches!(action, "server" | "delete") {
+            None
+        } else {
+            let key = saved_key
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| EngineError::Other("confirmed recovery key is required".into()))?;
+            Some(self.build_recovery_package(key, &additional).await?)
+        };
+        self.check_generation(generation)?;
+        if recovery.is_some() && !additional.is_empty() {
+            let validated = Self::validate_recovery_history(&self.device_id(), additional)?;
+            let serialized =
+                serde_json::to_string(&validated).map_err(|e| EngineError::Other(e.to_string()))?;
+            scope
+                .db
+                .set_setting(SETTING_RECOVERY_HISTORY, &serialized)?;
+        }
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return Err(EngineError::Other(
+                "session changed during recovery update".into(),
+            ));
+        }
+        let request = RecoveryChangeRequest {
+            revision: state.revision,
+            current_password,
+            action,
+            consent,
+            recovery: recovery.as_ref(),
+        };
         let resp = self
-            .authed(self.http.post(self.url("/api/account/recovery-mode")))?
-            .json(&RecoveryModeRequest {
-                current_password: current_password.to_string(),
-                strict,
-            })
+            .http
+            .post(format!("{base}/api/account/recovery-change"))
+            .bearer_auth(token)
+            .json(&request)
             .send()
             .await?;
         let status: SecurityStatus = parse_json(resp).await?;
-        if !strict {
+        self.check_generation(generation)?;
+        if action == "strict" {
+            self.forget_escrow();
+        } else if action == "server" {
             self.upload_identity_escrow_best_effort().await;
         }
         Ok(status)
@@ -2770,7 +3123,7 @@ impl Engine {
         };
         let restored = recovered.is_some();
         let user = self
-            .finish_auth_with_device(result.session, generation, recovered)
+            .finish_auth_with_device(result.session, generation, recovered, Vec::new())
             .await?;
         Ok(RecoveryOutcome {
             user,
@@ -2780,59 +3133,229 @@ impl Engine {
         })
     }
 
-    /// “I still have my personal recovery key.” The server verifies the derived
-    /// verifier, returns the wrapped identity and burns the key.
+    fn open_recovery_backup(
+        key: &str,
+        version: u32,
+        wrapped: &str,
+    ) -> Result<(RecoveredDevice, Vec<RecoveryHistoryDevice>), EngineError> {
+        if version != 1 && version != 2 {
+            return Err(EngineError::Other(
+                "unsupported recovery package version".into(),
+            ));
+        }
+        let mut backup = crate::crypto::unwrap_identity_with_recovery(key, wrapped)?;
+        let (device_id, history_blobs) = if version == 1 {
+            (backup.device_id.clone(), Vec::new())
+        } else {
+            let manifest: serde_json::Value = serde_json::from_str(&backup.device_id)
+                .map_err(|e| EngineError::Other(format!("recovery v2 manifest: {e}")))?;
+            let id = manifest
+                .get("device_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| EngineError::Other("invalid recovery v2 device id".into()))?;
+            let blobs = manifest
+                .get("history")
+                .and_then(serde_json::Value::as_array)
+                .filter(|items| items.len() <= 64)
+                .ok_or_else(|| EngineError::Other("invalid recovery v2 history".into()))?
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| EngineError::Other("invalid recovery history item".into()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if manifest.get("version").and_then(serde_json::Value::as_u64) != Some(2) {
+                backup.secret_bytes.zeroize();
+                if let Some(root) = backup.identity_root_secret.as_mut() {
+                    root.zeroize();
+                }
+                return Err(EngineError::Other("invalid recovery v2 version".into()));
+            }
+            (id.to_string(), blobs)
+        };
+        let identity = crate::crypto::IdentityKeys::from_secret_bytes(backup.secret_bytes);
+        backup.secret_bytes.zeroize();
+        let root = backup.identity_root_secret.as_mut().map(|seed| {
+            let key = crate::crypto::IdentityRootKey::from_secret_bytes(*seed);
+            seed.zeroize();
+            key
+        });
+        let current = RecoveredDevice {
+            id: device_id.clone(),
+            identity,
+            root,
+        };
+        let mut history = Vec::with_capacity(history_blobs.len());
+        for blob in history_blobs {
+            let mut item = crate::crypto::unwrap_identity_with_recovery(key, &blob)?;
+            if item.device_id.trim().is_empty() || item.identity_root_secret.is_some() {
+                item.secret_bytes.zeroize();
+                return Err(EngineError::Other(
+                    "invalid v1 recovery history item".into(),
+                ));
+            }
+            history.push(RecoveryHistoryDevice {
+                device_id: item.device_id,
+                identity_secret: crate::crypto::secret_b64(&item.secret_bytes),
+            });
+            item.secret_bytes.zeroize();
+        }
+        let count = history.len();
+        let history = Self::validate_recovery_history(&device_id, history)?;
+        if count != history.len() || device_id.trim().is_empty() || device_id.len() > 128 {
+            return Err(EngineError::Other("invalid recovery device list".into()));
+        }
+        Ok((current, history))
+    }
+
+    /// Two-phase personal-key recovery. The replacement key/package has already
+    /// been confirmed in the UI; the old key is never replayed after exchange.
     pub async fn recover_with_key(
         &self,
+        saved_key: &str,
         username: &str,
         recovery_key: &str,
         new_password: &str,
+        second_factor: &str,
     ) -> Result<RecoveryOutcome, EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let verifier = crate::crypto::recovery_auth_verifier(recovery_key)?;
-        let resp = self
-            .http
-            .post(self.url("/api/auth/recover/key"))
-            .json(&RecoverWithKeyRequest {
-                username: username.to_string(),
-                recovery_key_verifier: verifier,
-                new_password: new_password.to_string(),
-                device_id: None,
-                device_name: Some(self.device_name()),
-                public_key: None,
-            })
-            .send()
-            .await?;
-        let result: RecoveryResult = parse_json(resp).await?;
-        let recovered = if let Some(wrapped) = result.wrapped_backup.as_deref() {
-            let mut backup = crate::crypto::unwrap_identity_with_recovery(recovery_key, wrapped)?;
-            let identity = crate::crypto::IdentityKeys::from_secret_bytes(backup.secret_bytes);
-            backup.secret_bytes.zeroize();
-            let root = backup.identity_root_secret.as_mut().map(|seed| {
-                let key = crate::crypto::IdentityRootKey::from_secret_bytes(*seed);
-                seed.zeroize();
-                key
-            });
-            Some(RecoveredDevice {
-                id: backup.device_id.clone(),
-                identity,
-                root,
-            })
-        } else {
-            None
+        let recovery_key = recovery_key.trim();
+        let old_verifier = crate::crypto::recovery_auth_verifier(recovery_key)?;
+        let new_verifier = crate::crypto::recovery_auth_verifier(saved_key)?;
+        if new_verifier == old_verifier {
+            return Err(EngineError::Other(
+                "replacement recovery key must differ".into(),
+            ));
+        }
+        let base = self.server_url();
+        let prepare = |verifier: &str| {
+            self.http
+                .post(format!("{base}/api/auth/recover/prepare"))
+                .json(&serde_json::json!({
+                    "username": username.trim(),
+                    "recovery_key_verifier": verifier,
+                }))
         };
-        let restored = recovered.is_some();
+        let original: RecoveryPrepareResponse =
+            parse_json(prepare(&old_verifier).send().await?).await?;
+        let (recovered, history) =
+            Self::open_recovery_backup(recovery_key, original.version, &original.wrapped_backup)?;
+        let mut recovered_secret = recovered.identity.secret_bytes();
+        let recovered_root = recovered
+            .root
+            .as_ref()
+            .map(|root| zeroize::Zeroizing::new(root.secret_bytes()));
+        let replacement = Self::pack_recovery_device(
+            saved_key,
+            &recovered.id,
+            &recovered_secret,
+            recovered_root.as_deref(),
+            &history,
+        );
+        recovered_secret.zeroize();
+        let replacement = replacement?;
+        if replacement.auth_verifier != new_verifier {
+            return Err(EngineError::Other(
+                "replacement key verifier mismatch".into(),
+            ));
+        }
+        let request = serde_json::json!({
+            "username": username.trim(),
+            "recovery_key_verifier": old_verifier,
+            "second_factor": second_factor,
+            "new_password": new_password,
+            "device_name": self.device_name(),
+            "revision": original.revision,
+            "recovery": replacement,
+        });
+        self.check_generation(generation)?;
+        let exchange = self
+            .http
+            .post(format!("{base}/api/auth/recover/exchange"))
+            .json(&request)
+            .send()
+            .await;
+        let result = match exchange {
+            Ok(response) if response.status().is_client_error() => {
+                return Err(response_error(response).await)
+            }
+            Ok(response) => parse_json::<RecoveryExchangeResponse>(response).await.ok(),
+            Err(_) => None,
+        };
+        let (session, strict_hint) = match result {
+            Some(result) => (result.session, Some(result.strict)),
+            None => {
+                // The exchange may have committed even if the response was lost.
+                // Probe using the replacement verifier and require byte-identical
+                // ciphertext before completing login. Never rotate again here.
+                let committed = parse_json(prepare(&replacement.auth_verifier).send().await?).await;
+                let committed: RecoveryPrepareResponse = committed.map_err(|_| {
+                    EngineError::Other(
+                        crate::i18n::text("Статус обмена неизвестен. Сохраните оба ключа и проверьте новый. Если обмен не состоялся, действует старый.","Exchange status unknown. Keep both keys and check the new one. The old one works if the exchange did not commit.")
+                            .into(),
+                    )
+                })?;
+                if committed.wrapped_backup != replacement.wrapped_backup {
+                    return Err(EngineError::Other(
+                        "recovery key was changed with a different package; use the new key".into(),
+                    ));
+                }
+                let public_key = recovered.identity.public_b64();
+                let login = self
+                    .http
+                    .post(format!("{base}/api/auth/login"))
+                    .json(&LoginRequest {
+                        username: username.trim().to_string(),
+                        password: new_password.to_string(),
+                        public_key: Some(public_key),
+                        device_name: Some(self.device_name()),
+                        device_id: Some(recovered.id.clone()),
+                        no_device: false,
+                        identity_pubkey: None,
+                        identity_bind_timestamp: None,
+                        identity_bind_signature: None,
+                    })
+                    .send()
+                    .await?;
+                let (status, bytes) = read_json_bytes(login).await?;
+                if !status.is_success() {
+                    return Err(api_error_from(bytes, status));
+                }
+                if serde_json::from_slice::<LoginChallenge>(&bytes)
+                    .is_ok_and(|challenge| challenge.requires_2fa)
+                {
+                    return Err(EngineError::Other(
+                        crate::i18n::text("Ключ заменён. Войдите с новым паролем и пройдите 2FA. Для истории используйте новый ключ.","Key replaced. Sign in with the new password and complete 2FA. Use the new key for history.").into(),
+                    ));
+                }
+                let session: LoginResponse = serde_json::from_slice(&bytes)
+                    .map_err(|e| EngineError::Other(format!("recovery login response: {e}")))?;
+                (session, None)
+            }
+        };
         let user = self
-            .finish_auth_with_device(result.session, generation, recovered)
-            .await?;
-        // The server burns a used recovery key. Mint a replacement right away so
-        // the account is never left without recovery material.
-        let new_recovery_key = self.create_recovery_key(new_password).await.ok();
+            .finish_auth_with_device(session, generation, Some(recovered), history)
+            .await
+            .map_err(|_| {
+                EngineError::Other(
+                    crate::i18n::text(
+                        "Ключ заменён. Используйте новый пароль и сохранённый новый ключ.",
+                        "Key replaced. Use the new password and saved new key.",
+                    )
+                    .into(),
+                )
+            })?;
+        let strict = match strict_hint {
+            Some(strict) => strict,
+            None => self.security_status().await?.backup_mode == RecoveryMode::Strict,
+        };
         Ok(RecoveryOutcome {
             user,
-            strict: result.strict,
-            restored_identity: restored,
-            new_recovery_key,
+            strict,
+            restored_identity: true,
+            new_recovery_key: None,
         })
     }
 
@@ -8447,6 +8970,7 @@ fn message_requires_update(
 /// its own `device_id` and key pair for everything new.
 const SETTING_ESCROW_DEVICE_ID: &str = "escrow_device_id";
 const SETTING_ESCROW_SECRET: &str = "escrow_identity_secret";
+const SETTING_RECOVERY_HISTORY: &str = "recovery_history";
 
 /// Try the escrowed identity. `None` when no usable escrow is stored or it is
 /// this very device (nothing new to try).
@@ -8457,15 +8981,42 @@ fn decrypt_with_escrow(
     me_id: &str,
     device_id: &str,
 ) -> Option<Result<Vec<u8>, CryptoError>> {
-    let escrow_device = db.get_setting(SETTING_ESCROW_DEVICE_ID).ok()??;
-    if escrow_device.trim().is_empty() || escrow_device == device_id {
+    let mut candidates = Vec::<(String, String)>::new();
+    if let (Ok(Some(id)), Ok(Some(secret))) = (
+        db.get_setting(SETTING_ESCROW_DEVICE_ID),
+        db.get_setting(SETTING_ESCROW_SECRET),
+    ) {
+        if !id.trim().is_empty() && id != device_id {
+            candidates.push((id, secret));
+        }
+    }
+    if let Ok(Some(serialized)) = db.get_setting(SETTING_RECOVERY_HISTORY) {
+        if let Ok(history) = serde_json::from_str::<Vec<RecoveryHistoryDevice>>(&serialized) {
+            for item in history {
+                if !item.device_id.trim().is_empty()
+                    && item.device_id != device_id
+                    && !candidates.iter().any(|(id, _)| id == &item.device_id)
+                {
+                    candidates.push((item.device_id, item.identity_secret));
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
         return None;
     }
-    let mut secret = db.get_setting(SETTING_ESCROW_SECRET).ok()??;
-    let escrow = crate::crypto::IdentityKeys::from_secret_b64(&secret);
-    secret.zeroize();
-    let escrow = escrow.ok()?;
-    Some(escrow.decrypt(envelope, chat_id, me_id, &escrow_device))
+    let mut last = CryptoError::NoWrappedKey;
+    for (candidate_id, mut secret) in candidates {
+        let identity = crate::crypto::IdentityKeys::from_secret_b64(&secret);
+        secret.zeroize();
+        let Ok(identity) = identity else { continue };
+        match identity.decrypt(envelope, chat_id, me_id, &candidate_id) {
+            Ok(plaintext) => return Some(Ok(plaintext)),
+            Err(CryptoError::NoWrappedKey) => last = CryptoError::NoWrappedKey,
+            Err(error) => return Some(Err(error)),
+        }
+    }
+    Some(Err(last))
 }
 
 /// Remove one locally stored row because the relay reported a tombstone.
@@ -11517,9 +12068,9 @@ mod tests {
                 .await
                 .unwrap();
             if name == "alice" {
-                engine.create_recovery_key("password-123").await.unwrap();
+                let key = Engine::generate_recovery_key();
                 engine
-                    .set_recovery_mode(true, "password-123")
+                    .set_recovery_mode(true, "password-123", Some(&key), true)
                     .await
                     .unwrap();
             } else {
