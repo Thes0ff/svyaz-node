@@ -6,7 +6,8 @@ mod recovery;
 use crate::auth::{client_ip, human_retry, valid_account_username, validate_password, AttemptKind};
 use crate::call::CallError;
 use crate::db::{
-    DbError, DbResult, FederationPeer, MediaUploadRow, SecondFactorProof, TwoFactorLogin,
+    Db, DbError, DbResult, FederationPeer, MediaUploadRow, SecondFactorProof, SessionDevice,
+    TwoFactorLogin, TwoFactorSession,
 };
 use crate::fed_calls::RemoteDevice;
 use crate::federation::{
@@ -604,6 +605,17 @@ impl IntoResponse for ApiError {
 impl From<DbError> for ApiError {
     fn from(e: DbError) -> Self {
         match e {
+            DbError::Invalid(ref msg) if msg == "device belongs to another user" => {
+                ApiError::conflict("это устройство принадлежит другому аккаунту")
+            }
+            DbError::Invalid(ref msg) if msg == "account_banned" => {
+                ApiError::forbidden("account_banned")
+            }
+            DbError::Invalid(ref msg) if msg == "identity_already_bound" => ApiError::new(
+                StatusCode::CONFLICT,
+                "identity_already_bound",
+                "к аккаунту уже привязан другой ключ личности",
+            ),
             DbError::NotFound(m) => ApiError::not_found(m),
             // A blob that retention policy or a delete-for-everyone removed is
             // not “missing”: the client must tell the user it is really gone.
@@ -2007,17 +2019,7 @@ fn apply_identity_bind(
         return Ok(());
     };
     precheck_identity_bind(state, username, Some(pubkey), timestamp, signature)?;
-    state
-        .db
-        .bind_user_identity(&user.id, pubkey)
-        .map_err(|e| match e {
-            DbError::Invalid(ref code) if code == "identity_already_bound" => ApiError::new(
-                StatusCode::CONFLICT,
-                "identity_already_bound",
-                "к аккаунту уже привязан другой ключ личности".to_string(),
-            ),
-            other => ApiError::from(other),
-        })?;
+    state.db.bind_user_identity(&user.id, pubkey)?;
     Ok(())
 }
 
@@ -7308,20 +7310,35 @@ async fn setup_claim_impl(
         .hash(req.password)
         .await
         .map_err(ApiError::internal)?;
-    let user = state
+    let device = SessionDevice {
+        id: req.device_id.as_deref().unwrap_or_default(),
+        name: req.device_name.as_deref().unwrap_or_default(),
+        public_key: req.public_key.as_deref(),
+        identity_pubkey: req.identity_pubkey.as_deref(),
+        no_device: false,
+    };
+    let (user, created) = state
         .db
-        .claim_setup_with_recovery(
-            &token_hash,
-            &username,
-            req.display_name.as_deref(),
-            &password_hash,
-            req.public_key.as_deref(),
-            now_ms(),
-            recovery
-                .as_ref()
-                .map(|(auth_hash, wrapped)| (auth_hash.as_str(), wrapped.as_str())),
-        )
+        .immediate(|tx| {
+            let user = Db::claim_setup_with_recovery(
+                tx,
+                &token_hash,
+                &username,
+                req.display_name.as_deref(),
+                &password_hash,
+                req.public_key.as_deref(),
+                now_ms(),
+                recovery
+                    .as_ref()
+                    .map(|(auth_hash, wrapped)| (auth_hash.as_str(), wrapped.as_str())),
+            )?;
+            let created = Db::insert_session(tx, &user.id, device)?;
+            Ok((user, created))
+        })
         .map_err(|e| match e {
+            DbError::Invalid(ref code) if code == "device belongs to another user" => {
+                ApiError::from(e)
+            }
             DbError::Invalid(ref code) => match code.as_str() {
                 "already_setup" => ApiError::conflict("узел уже настроен"),
                 "username_taken" => ApiError::conflict("этот никнейм уже занят"),
@@ -7331,25 +7348,9 @@ async fn setup_claim_impl(
                 }
                 _ => ApiError::forbidden("ссылка настройки недействительна"),
             },
-            other => ApiError::internal(other.to_string()),
+            other => ApiError::from(other),
         })?;
-    apply_identity_bind(
-        &state,
-        &user,
-        &username,
-        req.identity_pubkey.as_deref(),
-        req.identity_bind_timestamp,
-        req.identity_bind_signature.as_deref(),
-    )?;
-    let device_name = req.device_name.as_deref().unwrap_or_default();
-    let login = start_session(
-        &state,
-        user,
-        req.public_key.as_deref(),
-        device_name,
-        req.device_id.as_deref().unwrap_or_default(),
-        false,
-    )?;
+    let login = finish_session(&state, user, created, device.public_key);
     info!(
         "[setup] node claimed by user={} device={} token={}…",
         login.user.username,
@@ -7517,51 +7518,49 @@ async fn register_impl(
         Some(confirmed) => Some(confirmed.validate(&state).await?),
         None => None,
     };
-    let mut redeemed_code: Option<String> = None;
-    if invite_required {
-        let Some(code) = code else {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "invite_required",
-                "для регистрации нужен код приглашения",
-            ));
-        };
-        if !state.db.redeem_invite(&code, now_ms())? {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "invite_required",
-                "код приглашения недействителен, истёк или уже использован",
-            ));
-        }
-        redeemed_code = Some(code.to_string());
-    } else if let Some(code) = code {
-        // A voluntarily supplied code still consumes a use.
-        if state.db.redeem_invite(&code, now_ms())? {
-            redeemed_code = Some(code.to_string());
-        }
-    }
-
     let password_hash = state
         .argon
         .hash(req.password)
         .await
         .map_err(ApiError::internal)?;
-    let user = state
+    let device = SessionDevice {
+        id: req.device_id.as_deref().unwrap_or_default(),
+        name: req.device_name.as_deref().unwrap_or_default(),
+        public_key: req.public_key.as_deref(),
+        identity_pubkey: req.identity_pubkey.as_deref(),
+        no_device: false,
+    };
+    let (user, created) = state
         .db
-        .register_user_limited_with_recovery(
-            &username,
-            req.display_name.as_deref(),
-            &password_hash,
-            req.public_key.as_deref(),
-            redeemed_code.as_deref(),
-            policies.max_users,
-            Some(accepted_legal_version),
-            state.config.test_open_bootstrap,
-            recovery
-                .as_ref()
-                .map(|(auth_hash, wrapped)| (auth_hash.as_str(), wrapped.as_str())),
-        )
+        .immediate(|tx| {
+            let redeemed_code = match code.as_deref() {
+                Some(code) if Db::redeem_invite(tx, code, now_ms())? => Some(code),
+                _ if invite_required => return Err(DbError::Invalid("invite_required".into())),
+                _ => None,
+            };
+            let user = Db::register_user_limited_with_recovery(
+                tx,
+                &username,
+                req.display_name.as_deref(),
+                &password_hash,
+                req.public_key.as_deref(),
+                redeemed_code,
+                policies.max_users,
+                Some(accepted_legal_version),
+                state.config.test_open_bootstrap,
+                recovery
+                    .as_ref()
+                    .map(|(auth_hash, wrapped)| (auth_hash.as_str(), wrapped.as_str())),
+            )?;
+            let created = Db::insert_session(tx, &user.id, device)?;
+            Ok((user, created))
+        })
         .map_err(|e| match e {
+            DbError::Invalid(ref msg) if msg == "invite_required" => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invite_required",
+                "код приглашения недействителен, истёк или уже использован",
+            ),
             DbError::Invalid(ref msg) if msg == "setup_required" => {
                 ApiError::forbidden("Для первого администратора нужна ссылка настройки")
             }
@@ -7576,25 +7575,9 @@ async fn register_impl(
                 "max_users_reached",
                 "достигнут лимит пользователей узла",
             ),
-            other => ApiError::internal(other.to_string()),
+            other => ApiError::from(other),
         })?;
-    apply_identity_bind(
-        &state,
-        &user,
-        &username,
-        req.identity_pubkey.as_deref(),
-        req.identity_bind_timestamp,
-        req.identity_bind_signature.as_deref(),
-    )?;
-    let device_name = req.device_name.as_deref().unwrap_or_default();
-    let login = start_session(
-        &state,
-        user,
-        req.public_key.as_deref(),
-        device_name,
-        req.device_id.as_deref().unwrap_or_default(),
-        false,
-    )?;
+    let login = finish_session(&state, user, created, device.public_key);
     // Every fresh account joins the built-in «Объявления узла» feed immediately.
     if state.config.official_channel {
         if let Err(e) = state.db.enroll_in_official_channel(&login.user.id) {
@@ -7632,45 +7615,25 @@ async fn register_impl(
     Ok(Json(login))
 }
 
-/// Create the session, publish the device key and wake peers when a device is
-/// new. Shared by password login, 2FA login and both recovery flows.
-fn start_session(
+/// Notify peers only once the entire login transaction has committed.
+fn finish_session(
     state: &AppState,
     mut user: UserDto,
+    session: TwoFactorSession,
     public_key: Option<&str>,
-    device_name: &str,
-    device_id: &str,
-    no_device: bool,
-) -> Result<LoginResponse, ApiError> {
-    if user.public_key.is_none() {
-        if let Some(key) = public_key.map(str::trim).filter(|k| !k.is_empty()) {
-            state.db.update_public_key(&user.id, key)?;
-            user.public_key = Some(key.to_string());
-        }
+) -> LoginResponse {
+    if session.public_key_updated {
+        user.public_key = public_key.map(|key| key.trim().to_owned());
     }
-    let (token, session_id) = state.db.create_session(&user.id, device_id, device_name)?;
-    let device_id = state
-        .db
-        .session_device(&session_id)?
-        .unwrap_or_else(|| legacy_device_id(&user.id));
-    // A service/CLI login is a session without a chat device: it must not show
-    // up in `user_devices`, because a device row without a published E2E key
-    // would otherwise block every message to users who share a chat with it.
-    if !no_device {
-        let new_device =
-            state
-                .db
-                .upsert_device(&user.id, &device_id, &session_id, device_name, public_key)?;
-        if new_device {
-            broadcast_device_keys(state, &user.id);
-        }
+    if session.new_device {
+        broadcast_device_keys(state, &user.id);
     }
     enroll_official_channel_admin(state, &user);
-    Ok(LoginResponse {
-        token,
+    LoginResponse {
+        token: session.token,
         user,
-        device_id,
-    })
+        device_id: session.device_id,
+    }
 }
 
 fn enroll_official_channel_admin(state: &AppState, user: &UserDto) {
@@ -7780,22 +7743,17 @@ async fn login(
         ));
     }
 
-    apply_identity_bind(
-        &state,
-        &user,
-        &username,
-        req.identity_pubkey.as_deref(),
-        req.identity_bind_timestamp,
-        req.identity_bind_signature.as_deref(),
-    )?;
-    let login = start_session(
-        &state,
-        user,
-        req.public_key.as_deref(),
-        req.device_name.as_deref().unwrap_or_default(),
-        req.device_id.as_deref().unwrap_or_default(),
-        req.no_device,
-    )?;
+    let device = SessionDevice {
+        id: req.device_id.as_deref().unwrap_or_default(),
+        name: req.device_name.as_deref().unwrap_or_default(),
+        public_key: req.public_key.as_deref(),
+        identity_pubkey: req.identity_pubkey.as_deref(),
+        no_device: req.no_device,
+    };
+    let session = state
+        .db
+        .immediate(|tx| Db::insert_session(tx, &user.id, device))?;
+    let login = finish_session(&state, user, session, device.public_key);
     info!(
         "[auth] login user={} device={} token={}…",
         login.user.username,
@@ -7895,11 +7853,6 @@ async fn login_two_factor(
             no_device: req.no_device,
         })
         .map_err(|error| match error {
-            DbError::Invalid(ref msg) if msg == "identity_already_bound" => ApiError::new(
-                StatusCode::CONFLICT,
-                "identity_already_bound",
-                "к аккаунту уже привязан другой ключ личности".to_string(),
-            ),
             DbError::Invalid(ref msg) if msg == "challenge_consumed" => {
                 ApiError::unauthorized("Сессия входа истекла. Войдите заново")
             }
@@ -7908,21 +7861,7 @@ async fn login_two_factor(
             }
             other => ApiError::from(other),
         })?;
-    let mut user = login_user;
-    if session.public_key_updated {
-        if let Some(key) = public_key.map(str::trim).filter(|key| !key.is_empty()) {
-            user.public_key = Some(key.to_string());
-        }
-    }
-    if session.new_device {
-        broadcast_device_keys(&state, &user.id);
-    }
-    enroll_official_channel_admin(&state, &user);
-    let login = LoginResponse {
-        token: session.token,
-        user,
-        device_id: session.device_id,
-    };
+    let login = finish_session(&state, login_user, session, public_key);
     info!(
         "[auth] login 2fa ok user={} device={} token={}…",
         login.user.username,
@@ -7963,13 +7902,7 @@ async fn rebind_device(
     };
     state
         .db
-        .rebind_session_device(&user.id, &session_id, device_id, &device_name, public_key)
-        .map_err(|e| match e {
-            DbError::Invalid(ref msg) if msg == "device belongs to another user" => {
-                ApiError::forbidden("это устройство принадлежит другому аккаунту")
-            }
-            other => ApiError::from(other),
-        })?;
+        .rebind_session_device(&user.id, &session_id, device_id, &device_name, public_key)?;
     broadcast_device_keys(&state, &user.id);
     info!(
         "[auth] session rebound user={} device={}",
@@ -8084,8 +8017,11 @@ fn cleanup_closed_session(
         if let Err(e) = state.relay.revoke_device(&device) {
             tracing::warn!("[relay] revoke cleanup failed device={device}: {e}");
         }
-        let remaining = state.db.sessions_for_device(&device).unwrap_or(0);
-        if remaining == 0 && state.db.remove_device(&device).unwrap_or(false) {
+        if state
+            .db
+            .remove_unused_device(user_id, &device)
+            .unwrap_or(false)
+        {
             broadcast_device_keys(state, user_id);
         }
     }
@@ -8466,16 +8402,16 @@ async fn change_password(
     ))
 }
 
-/// Revoke every session of an account (password reset / recovery).
-fn revoke_all_sessions(state: &AppState, user_id: &str) -> usize {
-    let ids = state.db.other_session_ids(user_id, "").unwrap_or_default();
-    let mut closed = 0;
-    for id in ids {
-        if close_session(state, user_id, &id, "password_reset") {
-            closed += 1;
-        }
+fn finish_reset(
+    state: &AppState,
+    user: UserDto,
+    reset: crate::db::recovery::Reset,
+    public_key: Option<&str>,
+) -> LoginResponse {
+    for (session, device) in reset.closed {
+        cleanup_closed_session(state, &user.id, &session, Some(device), "password_reset");
     }
-    closed
+    finish_session(state, user, reset.session, public_key)
 }
 
 /// Confirm the caller's current password for a sensitive change.
@@ -8538,25 +8474,38 @@ async fn recover_with_admin_code(
         }
         return Err(ApiError::unauthorized(BAD));
     };
+    if state.db.is_admin_banned(&user.id)? {
+        return Err(ApiError::forbidden("account_banned"));
+    }
     let code_hash = security::sha256_hex(&code);
-    if !state.db.take_recovery_code(&user.id, &code_hash, now)? {
+    // Reject invalid codes cheaply. The transaction rechecks expiry, use and ban
+    // after hashing. Admin recovery intentionally does not require a second factor.
+    if !state.db.recovery_code_valid(&user.id, &code_hash, now)? {
         if let Some(retry) = state.attempts.failure(&key, now, AttemptKind::Code) {
             return Err(ApiError::rate_limited(retry));
         }
         return Err(ApiError::unauthorized(BAD));
     }
-    state.attempts.success(&key);
-
     let new_hash = state
         .argon
         .hash(req.new_password)
         .await
         .map_err(ApiError::internal)?;
-    state.db.set_password_hash(&user.id, &new_hash)?;
-    let revoked = revoke_all_sessions(&state, &user.id);
-    state.db.revoke_recovery_codes(&user.id)?;
-
-    let security = state.db.security_row(&user.id)?;
+    let device = SessionDevice {
+        id: req.device_id.as_deref().unwrap_or_default(),
+        name: req.device_name.as_deref().unwrap_or_default(),
+        public_key: req.public_key.as_deref(),
+        ..Default::default()
+    };
+    let Some((reset, security)) = state
+        .db
+        .admin_recovery(&user.id, &code_hash, &new_hash, device)?
+    else {
+        return Err(ApiError::unauthorized(BAD));
+    };
+    state.attempts.success(&key);
+    let revoked = reset.closed.len();
+    let session = finish_reset(&state, user.clone(), reset, device.public_key);
     let strict = security.backup_mode == RecoveryMode::Strict;
     let identity_backup = if strict {
         None
@@ -8568,16 +8517,6 @@ async fn recover_with_admin_code(
             .and_then(|raw| serde_json::from_slice::<IdentityBackupDto>(&raw).ok())
     };
     let server_backup_available = identity_backup.is_some();
-    let session = start_session(
-        &state,
-        user.clone(),
-        None,
-        req.device_name.as_deref().unwrap_or_default(),
-        req.device_id.as_deref().unwrap_or_default(),
-        // The throwaway identity exists only until `/api/auth/rebind-device`
-        // restores the real key; publishing it would briefly block peer sends.
-        true,
-    )?;
     info!(
         "[auth] recovery by admin code user={} revoked_sessions={revoked} strict={strict}",
         user.username
@@ -8669,25 +8608,20 @@ async fn recover_with_key(
             .await
             .map_err(ApiError::internal)?
     };
-    let attempt = state
-        .db
-        .begin_key_recovery(&user.id, &auth_hash, previous, &password_hash)?;
-    state.attempts.success(&key);
-    let revoked = revoke_all_sessions(&state, &user.id);
-
-    let session = start_session(
-        &state,
-        user.clone(),
-        None,
-        req.device_name.as_deref().unwrap_or_default(),
-        req.device_id.as_deref().unwrap_or_default(),
-        // The throwaway identity exists only until `/api/auth/rebind-device`
-        // restores the real key; publishing it would briefly block peer sends.
-        true,
+    let reset = state.db.legacy_recovery(
+        &user.id,
+        &auth_hash,
+        previous,
+        &password_hash,
+        SessionDevice {
+            id: req.device_id.as_deref().unwrap_or_default(),
+            name: req.device_name.as_deref().unwrap_or_default(),
+            ..Default::default()
+        },
     )?;
-    state
-        .db
-        .bind_key_recovery(&user.id, &attempt, &session.token)?;
+    state.attempts.success(&key);
+    let revoked = reset.closed.len();
+    let session = finish_reset(&state, user.clone(), reset, None);
     info!(
         "[auth] recovery by personal key user={} revoked_sessions={revoked}",
         user.username

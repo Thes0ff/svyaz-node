@@ -898,8 +898,8 @@ impl ClientDb {
     // -- settings ---------------------------------------------------------
 
     // Never import profile-level recovery_history: its node and owner are unknown.
-    fn settings_conn(&self, key: &str) -> MutexGuard<'_, Connection> {
-        if matches!(
+    fn account_setting(key: &str) -> bool {
+        matches!(
             key,
             "user_id"
                 | "username"
@@ -910,7 +910,10 @@ impl ClientDb {
                 | "recovery_history"
         ) || key.starts_with("escrow_")
             || key.starts_with("cas_refs:")
-        {
+    }
+
+    fn settings_conn(&self, key: &str) -> MutexGuard<'_, Connection> {
+        if Self::account_setting(key) {
             return self.conn();
         }
         self.profile.as_deref().unwrap_or(self).conn()
@@ -943,16 +946,32 @@ impl ClientDb {
         public: (&str, &str),
         device_id: Option<&str>,
     ) -> ClientDbResult<()> {
-        let mut conn = self.settings_conn(secret.0);
+        let mut entries = vec![(secret.0, Some(secret.1)), (public.0, Some(public.1))];
+        if let Some(id) = device_id {
+            entries.push(("device_id", Some(id)));
+        }
+        self.write_settings(&entries)
+    }
+
+    /// Each batch belongs to a single SQLite file (account or profile).
+    pub(crate) fn write_settings(&self, entries: &[(&str, Option<&str>)]) -> ClientDbResult<()> {
+        let Some((first, _)) = entries.first() else {
+            return Ok(());
+        };
+        let mut conn = self.settings_conn(first);
         let tx = conn.transaction()?;
-        for (key, value) in [secret, public]
-            .into_iter()
-            .chain(device_id.map(|id| ("device_id", id)))
-        {
-            tx.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-                params![key, value],
-            )?;
+        for &(key, value) in entries {
+            if Self::account_setting(first) != Self::account_setting(key) {
+                return Err(ClientDbError::Invalid("mixed settings scopes".into()));
+            }
+            if let Some(value) = value {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings (key,value) VALUES (?1,?2)",
+                    params![key, value],
+                )?;
+            } else {
+                tx.execute("DELETE FROM settings WHERE key=?1", [key])?;
+            }
         }
         tx.commit()?;
         Ok(())

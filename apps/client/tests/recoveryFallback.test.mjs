@@ -1,25 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import ts from "typescript";
-import * as i18n from "../src/i18n.ts";
-import * as wasm from "../src/web/wasm/messeger_crypto.js";
+import { WebEngine, wasm, i18n } from "./webRecoveryHarness.mjs";
 
-const read = path => readFileSync(new URL("../src/web/" + path, import.meta.url));
-await wasm.default({ module_or_path: read("wasm/messeger_crypto_bg.wasm") });
-
-// Exercise the actual engine methods and WASM without starting a browser session.
-function load(file, imports) {
-  const source = read(file).toString().replace("import.meta.url", JSON.stringify(import.meta.url));
-  const js = ts.transpile(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 });
-  const exports = {};
-  Function("exports", "require", js)(exports, id => imports[id] ?? {});
-  return exports;
-}
-const crypto = load("crypto.ts", { "./wasm/messeger_crypto.js": wasm });
-const { WebEngine } = load("engine.ts", {
-  "./crypto": crypto, "./api": { ApiFailure: class extends Error {} }, "../i18n.ts": i18n,
-});
 const current = JSON.parse(wasm.identity_generate());
 const old = JSON.parse(wasm.identity_generate());
 const envelope = wasm.encrypt_message_json("chat", JSON.stringify({

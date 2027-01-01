@@ -298,6 +298,15 @@ pub struct TwoFactorLogin<'a> {
     pub no_device: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SessionDevice<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub public_key: Option<&'a str>,
+    pub identity_pubkey: Option<&'a str>,
+    pub no_device: bool,
+}
+
 pub struct TwoFactorSession {
     pub token: String,
     pub session_id: String,
@@ -1295,24 +1304,27 @@ impl Db {
         registration_version: Option<u32>,
         allow_local_bootstrap: bool,
     ) -> DbResult<UserDto> {
-        self.register_user_limited_with_recovery(
-            username,
-            display_name,
-            password_hash,
-            public_key,
-            invited_by_code,
-            max_users,
-            registration_version,
-            allow_local_bootstrap,
-            None,
-        )
+        self.immediate(|tx| {
+            Self::register_user_limited_with_recovery(
+                tx,
+                username,
+                display_name,
+                password_hash,
+                public_key,
+                invited_by_code,
+                max_users,
+                registration_version,
+                allow_local_bootstrap,
+                None,
+            )
+        })
     }
 
     /// Create an account and its v2 strict recovery record in the same SQLite
     /// transaction. The supplied values are already validated/hashed by API.
     #[allow(clippy::too_many_arguments)]
-    pub fn register_user_limited_with_recovery(
-        &self,
+    pub(crate) fn register_user_limited_with_recovery(
+        tx: &rusqlite::Transaction<'_>,
         username: &str,
         display_name: Option<&str>,
         password_hash: &str,
@@ -1323,8 +1335,6 @@ impl Db {
         allow_local_bootstrap: bool,
         recovery: Option<(&str, &str)>,
     ) -> DbResult<UserDto> {
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
         let taken: Option<String> = tx
             .query_row(
                 "SELECT id FROM users WHERE username = ?1",
@@ -1349,7 +1359,7 @@ impl Db {
         let is_admin = allow_local_bootstrap && count == 0;
         // Recheck after password hashing, inside the account transaction. Bootstrap
         // and internal creation (None) have no registration form.
-        let legal = crate::policies::current_legal(&tx)?.public_view();
+        let legal = crate::policies::current_legal(tx)?.public_view();
         let legal_accepted_version = registration_version.unwrap_or_default();
         if registration_version.is_some()
             && (legal.require_acceptance || legal_accepted_version != 0)
@@ -1401,7 +1411,7 @@ impl Db {
             ],
         )?;
         if legal_accepted_at.is_some() {
-            Self::record_checks(&tx, &user.id, &legal, now)?;
+            Self::record_checks(tx, &user.id, &legal, now)?;
         }
         if let Some((auth_hash, wrapped)) = recovery {
             tx.execute(
@@ -1412,7 +1422,6 @@ impl Db {
                 params![user.id, auth_hash, wrapped, now],
             )?;
         }
-        tx.commit()?;
         Ok(user)
     }
 
@@ -2240,22 +2249,25 @@ impl Db {
         public_key: Option<&str>,
         now: i64,
     ) -> DbResult<UserDto> {
-        self.claim_setup_with_recovery(
-            token_hash,
-            username,
-            display_name,
-            password_hash,
-            public_key,
-            now,
-            None,
-        )
+        self.immediate(|tx| {
+            Self::claim_setup_with_recovery(
+                tx,
+                token_hash,
+                username,
+                display_name,
+                password_hash,
+                public_key,
+                now,
+                None,
+            )
+        })
     }
 
     /// Claim bootstrap and persist the required v2 recovery material atomically
     /// with administrator creation and one-time-token consumption.
     #[allow(clippy::too_many_arguments)]
-    pub fn claim_setup_with_recovery(
-        &self,
+    pub(crate) fn claim_setup_with_recovery(
+        tx: &rusqlite::Transaction<'_>,
         token_hash: &str,
         username: &str,
         display_name: Option<&str>,
@@ -2264,8 +2276,6 @@ impl Db {
         now: i64,
         recovery: Option<(&str, &str)>,
     ) -> DbResult<UserDto> {
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
         let admins: i64 = tx.query_row(
             "SELECT COUNT(*) FROM users WHERE is_server_admin = 1",
             [],
@@ -2274,7 +2284,7 @@ impl Db {
         if admins > 0 {
             return Err(DbError::Invalid("already_setup".into()));
         }
-        let token = Self::lookup_setup(&tx, token_hash)?;
+        let token = Self::lookup_setup(tx, token_hash)?;
         match token {
             None => return Err(DbError::Invalid("setup_token_invalid".into())),
             Some((_, Some(_))) => return Err(DbError::Invalid("setup_token_used".into())),
@@ -2346,7 +2356,6 @@ impl Db {
             "DELETE FROM setup_tokens WHERE used_at IS NULL AND token_hash <> ?1",
             params![token_hash],
         )?;
-        tx.commit()?;
         Ok(user)
     }
 
@@ -2424,18 +2433,86 @@ impl Db {
         device_id: &str,
         device_name: &str,
     ) -> DbResult<(String, String)> {
+        let session = self.immediate(|tx| {
+            Self::insert_session(
+                tx,
+                user_id,
+                SessionDevice {
+                    id: device_id,
+                    name: device_name,
+                    no_device: true,
+                    ..Default::default()
+                },
+            )
+        })?;
+        Ok((session.token, session.session_id))
+    }
+
+    pub(crate) fn immediate<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = f(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn check_device_owner(conn: &Connection, user_id: &str, device_id: &str) -> DbResult<()> {
+        let conflict: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM user_devices WHERE device_id=?1 AND user_id<>?2)
+                OR EXISTS(SELECT 1 FROM sessions WHERE device_id=?1 AND user_id<>?2
+                    AND (expires_at IS NULL OR expires_at>?3))",
+            params![device_id.trim(), user_id, now_ms()],
+            |r| r.get(0),
+        )?;
+        if conflict {
+            return Err(DbError::Invalid("device belongs to another user".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn insert_session(
+        conn: &rusqlite::Transaction<'_>,
+        user_id: &str,
+        device: SessionDevice<'_>,
+    ) -> DbResult<TwoFactorSession> {
         let token = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
         let session_id = uuid::Uuid::new_v4().to_string();
-        let device_id = match device_id.trim() {
+        let device_id = match device.id.trim() {
             "" => uuid::Uuid::new_v4().to_string(),
             value => value.to_string(),
         };
         let now = now_ms();
-        let conn = self.conn();
+        Self::check_device_owner(conn, user_id, &device_id)?;
+        if let Some(key) = device
+            .identity_pubkey
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            if conn.execute(
+                "UPDATE users SET identity_pubkey=?2 WHERE id=?1 AND
+                (identity_pubkey IS NULL OR identity_pubkey='' OR identity_pubkey=?2)",
+                params![user_id, key],
+            )? != 1
+            {
+                return Err(DbError::Invalid("identity_already_bound".into()));
+            }
+        }
+        let public_key = device
+            .public_key
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        let public_key_updated = public_key.is_some()
+            && conn.execute(
+                "UPDATE users SET public_key=?2 WHERE id=?1 AND public_key IS NULL",
+                params![user_id, public_key],
+            )? == 1;
         conn.execute(
             "INSERT INTO sessions
                 (token, id, user_id, created_at, device_name, device_id, last_used_at, expires_at,
@@ -2446,7 +2523,7 @@ impl Db {
                 session_id,
                 user_id,
                 now,
-                device_name.trim(),
+                device.name.trim(),
                 device_id,
                 now + SESSION_TTL_MS
             ],
@@ -2455,7 +2532,23 @@ impl Db {
             "UPDATE users SET last_seen_at = ?1 WHERE id = ?2",
             params![now, user_id],
         )?;
-        Ok((token, session_id))
+        // A service or recovery session must never publish a keyless chat device.
+        let new_device = !device.no_device
+            && Self::upsert_device_tx(
+                conn,
+                user_id,
+                &device_id,
+                &session_id,
+                device.name,
+                public_key,
+            )?;
+        Ok(TwoFactorSession {
+            token,
+            session_id,
+            device_id,
+            new_device,
+            public_key_updated,
+        })
     }
 
     /// Map a secret token to `(user_id, session_id, device_id)` while it is valid.
@@ -2896,7 +2989,10 @@ impl Db {
     }
 
     pub fn security_row(&self, user_id: &str) -> DbResult<SecurityRow> {
-        let conn = self.conn();
+        Self::read_security(&self.conn(), user_id)
+    }
+
+    fn read_security(conn: &Connection, user_id: &str) -> DbResult<SecurityRow> {
         let row = conn
             .query_row(
                 "SELECT totp_secret, totp_enabled, totp_last_step, backup_mode,
@@ -3101,59 +3197,15 @@ impl Db {
         Ok(())
     }
 
-    /// Reserve the verified key and change the password together. A lost response
-    /// can only be retried against the same key, attempt and password hash.
-    pub fn begin_key_recovery(
-        &self,
-        user_id: &str,
-        auth_hash: &str,
-        previous: Option<&str>,
-        password_hash: &str,
-    ) -> DbResult<String> {
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
-        let attempt = uuid::Uuid::new_v4().to_string();
-        let changed = tx.execute(
-            "UPDATE user_security SET recovery_session_id = ?4, updated_at = ?5
-             WHERE user_id = ?1 AND recovery_auth_hash = ?2 AND recovery_session_id IS ?3
-               AND (?3 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?1 AND password_hash = ?6))",
-            params![user_id, auth_hash, previous, attempt, now_ms(), password_hash],
-        )?;
-        if changed == 0 {
-            return Err(DbError::Invalid("recovery changed".into()));
-        }
-        if previous.is_none() {
-            tx.execute(
-                "UPDATE users SET password_hash = ?2 WHERE id = ?1",
-                params![user_id, password_hash],
-            )?;
-        }
-        tx.commit()?;
-        Ok(attempt)
-    }
-
-    pub fn bind_key_recovery(&self, user_id: &str, attempt: &str, token: &str) -> DbResult<()> {
-        let conn = self.conn();
-        let token_hash = session_token_hash(token);
-        let changed = conn.execute(
-            "UPDATE user_security SET recovery_session_id =
-                (SELECT id FROM sessions WHERE user_id = ?1 AND token = ?3)
-             WHERE user_id = ?1 AND recovery_session_id = ?2
-               AND EXISTS (SELECT 1 FROM sessions WHERE user_id = ?1 AND token = ?3)",
-            params![user_id, attempt, token_hash],
-        )?;
-        if changed == 0 {
-            return Err(DbError::Invalid("recovery changed".into()));
-        }
-        Ok(())
-    }
-
     pub fn clear_recovery_key(&self, user_id: &str) -> DbResult<()> {
-        self.clear_recovery_for_session(user_id, None)
+        Self::clear_recovery_for_session(&self.conn(), user_id, None)
     }
 
-    fn clear_recovery_for_session(&self, user_id: &str, session_id: Option<&str>) -> DbResult<()> {
-        let conn = self.conn();
+    fn clear_recovery_for_session(
+        conn: &Connection,
+        user_id: &str,
+        session_id: Option<&str>,
+    ) -> DbResult<()> {
         conn.execute(
             "UPDATE user_security SET recovery_auth_hash = NULL, recovery_wrapped = NULL,
                     recovery_created_at = NULL, recovery_session_id = NULL, updated_at = ?2
@@ -3245,16 +3297,6 @@ impl Db {
     /// and backup code untouched. Concurrent replays lose on the conditional
     /// DELETE/UPDATE and roll back.
     pub fn complete_two_factor_login(&self, req: TwoFactorLogin<'_>) -> DbResult<TwoFactorSession> {
-        let token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let device_id = match req.device_id.trim() {
-            "" => uuid::Uuid::new_v4().to_string(),
-            value => value.to_string(),
-        };
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -3311,6 +3353,7 @@ impl Db {
             }
         }
 
+        Self::check_device_owner(&tx, req.user_id, req.device_id)?;
         // 4. Spend the challenge and the second factor.
         let challenge_deleted = tx.execute(
             "DELETE FROM auth_challenges WHERE token_hash = ?1 AND expires_at > ?2",
@@ -3335,96 +3378,19 @@ impl Db {
             return Err(DbError::Invalid("second_factor_used".into()));
         }
 
-        // 5. Bind the portable identity and publish the missing device key.
-        if let Some(pubkey) = identity_pubkey {
-            let bound = tx.execute(
-                "UPDATE users SET identity_pubkey = ?2
-                 WHERE id = ?1 AND (identity_pubkey IS NULL OR identity_pubkey = '' OR identity_pubkey = ?2)",
-                params![req.user_id, pubkey],
-            )?;
-            if bound != 1 {
-                return Err(DbError::Invalid("identity_already_bound".into()));
-            }
-        }
-        let current_public: Option<String> = tx
-            .query_row(
-                "SELECT public_key FROM users WHERE id = ?1",
-                params![req.user_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        let supplied_public = req
-            .public_key
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let public_key_updated = current_public.is_none() && supplied_public.is_some();
-        if public_key_updated {
-            tx.execute(
-                "UPDATE users SET public_key = ?2 WHERE id = ?1",
-                params![req.user_id, supplied_public],
-            )?;
-        }
-
-        // 6. Create the session and its device row.
-        tx.execute(
-            "INSERT INTO sessions
-                (token, id, user_id, created_at, device_name, device_id, last_used_at, expires_at,
-                 token_hash_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?4, ?7, 1)",
-            params![
-                session_token_hash(&token),
-                session_id,
-                req.user_id,
-                req.now,
-                req.device_name.trim(),
-                device_id,
-                req.now + SESSION_TTL_MS
-            ],
+        let session = Self::insert_session(
+            &tx,
+            req.user_id,
+            SessionDevice {
+                id: req.device_id,
+                name: req.device_name,
+                public_key: req.public_key,
+                identity_pubkey,
+                no_device: req.no_device,
+            },
         )?;
-        tx.execute(
-            "UPDATE users SET last_seen_at = ?1 WHERE id = ?2",
-            params![req.now, req.user_id],
-        )?;
-        let mut new_device = false;
-        if !req.no_device {
-            let existed: bool = tx
-                .query_row(
-                    "SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_id = ?2",
-                    params![device_id, req.user_id],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            tx.execute(
-                "INSERT INTO user_devices
-                    (device_id, user_id, session_id, device_name, public_key, created_at, last_seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
-                 ON CONFLICT(device_id) DO UPDATE SET
-                    user_id = excluded.user_id,
-                    session_id = excluded.session_id,
-                    device_name = excluded.device_name,
-                    public_key = COALESCE(excluded.public_key, user_devices.public_key),
-                    last_seen_at = excluded.last_seen_at",
-                params![
-                    device_id,
-                    req.user_id,
-                    session_id,
-                    req.device_name.trim(),
-                    supplied_public,
-                    req.now
-                ],
-            )?;
-            new_device = !existed;
-        }
         tx.commit()?;
-        Ok(TwoFactorSession {
-            token,
-            session_id,
-            device_id,
-            new_device,
-            public_key_updated,
-        })
+        Ok(session)
     }
 
     /// Administrator-issued one-time reset code (only one active per account).
@@ -3461,49 +3427,22 @@ impl Db {
         Ok(changed)
     }
 
-    /// Consume a reset code atomically.
-    pub fn take_recovery_code(&self, user_id: &str, code_hash: &str, now: i64) -> DbResult<bool> {
-        let conn = self.conn();
-        let changed = conn.execute(
-            "UPDATE account_recovery_codes SET used_at = ?3
-             WHERE code_hash = ?2 AND user_id = ?1 AND used_at IS NULL AND revoked = 0
-               AND expires_at > ?3",
-            params![user_id, code_hash, now],
-        )?;
-        Ok(changed > 0)
+    pub(crate) fn recovery_code_valid(&self, user: &str, hash: &str, now: i64) -> DbResult<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM account_recovery_codes WHERE user_id=?1
+            AND code_hash=?2 AND used_at IS NULL AND revoked=0 AND expires_at>?3)",
+            params![user, hash, now],
+            |r| r.get(0),
+        )?)
     }
 
-    /// Atomically consume one use of an invite code.    ///
-    /// Returns `Ok(false)` for unknown, expired or already-exhausted codes; the
-    /// conditional `UPDATE` guarantees two concurrent registrations can never
-    /// both take the last use.
-    pub fn redeem_invite(&self, code: &str, now: i64) -> DbResult<bool> {
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
-        let row: Option<(i64, i64, Option<i64>, i64)> = tx
-            .query_row(
-                "SELECT max_uses, uses, expires_at, revoked FROM invite_codes WHERE code = ?1",
-                params![code],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let Some((max_uses, uses, expires_at, revoked)) = row else {
-            return Ok(false);
-        };
-        if revoked != 0 || uses >= max_uses || expires_at.map(|ts| ts <= now).unwrap_or(false) {
-            return Ok(false);
-        }
-        let changed = tx.execute(
-            "UPDATE invite_codes SET uses = uses + 1
-             WHERE code = ?1 AND uses < max_uses AND revoked = 0
-               AND (expires_at IS NULL OR expires_at > ?2)",
+    /// Redeem inside the transaction that creates the account and its first session.
+    pub(crate) fn redeem_invite(tx: &Connection, code: &str, now: i64) -> DbResult<bool> {
+        Ok(tx.execute(
+            "UPDATE invite_codes SET uses=uses+1 WHERE code=?1 AND uses<max_uses
+             AND revoked=0 AND (expires_at IS NULL OR expires_at>?2)",
             params![code, now],
-        )?;
-        if changed == 0 {
-            return Ok(false);
-        }
-        tx.commit()?;
-        Ok(true)
+        )? == 1)
     }
 
     // -- blocked users ----------------------------------------------------
@@ -4435,8 +4374,22 @@ impl Db {
         if device_id.is_empty() {
             return Ok(false);
         }
+        self.immediate(|tx| {
+            Self::check_device_owner(tx, user_id, device_id)?;
+            Self::upsert_device_tx(tx, user_id, device_id, session_id, device_name, public_key)
+        })
+    }
+
+    // All callers hold the write transaction that checked device ownership.
+    fn upsert_device_tx(
+        conn: &rusqlite::Transaction<'_>,
+        user_id: &str,
+        device_id: &str,
+        session_id: &str,
+        device_name: &str,
+        public_key: Option<&str>,
+    ) -> DbResult<bool> {
         let now = now_ms();
-        let conn = self.conn();
         let existed: bool = conn
             .query_row(
                 "SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_id = ?2",
@@ -4450,7 +4403,6 @@ impl Db {
                 (device_id, user_id, session_id, device_name, public_key, created_at, last_seen_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
              ON CONFLICT(device_id) DO UPDATE SET
-                user_id = excluded.user_id,
                 session_id = excluded.session_id,
                 device_name = excluded.device_name,
                 public_key = COALESCE(excluded.public_key, user_devices.public_key),
@@ -4482,58 +4434,46 @@ impl Db {
         if device_id.is_empty() {
             return Err(DbError::Invalid("empty device id".into()));
         }
-        let conn = self.conn();
+        let mut guard = self.conn();
+        let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous: Option<String> = conn
             .query_row(
-                "SELECT device_id FROM sessions WHERE id = ?1 AND user_id = ?2",
-                params![session_id, user_id],
+                "SELECT device_id FROM sessions WHERE id = ?1 AND user_id = ?2 AND (expires_at IS NULL OR expires_at > ?3)",
+                params![session_id, user_id, now_ms()],
                 |r| r.get(0),
             )
             .optional()?;
         let Some(previous) = previous else {
             return Err(DbError::NotFound("session not found".into()));
         };
-        // A device id belongs to exactly one account.
-        let owner: Option<String> = conn
-            .query_row(
-                "SELECT user_id FROM user_devices WHERE device_id = ?1",
-                params![device_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(owner) = owner {
-            if owner != user_id {
-                return Err(DbError::Invalid("device belongs to another user".into()));
-            }
-        }
+        Self::check_device_owner(&conn, user_id, device_id)?;
         conn.execute(
             "UPDATE sessions SET device_id = ?2, device_name = ?3 WHERE id = ?1",
             params![session_id, device_id, device_name.trim()],
         )?;
-        drop(conn);
-        if !previous.trim().is_empty() && previous != device_id {
-            // Only drop the throwaway row this very session created.
-            self.remove_device_of_session(&previous, session_id)?;
+        if previous != device_id {
+            conn.execute("DELETE FROM user_devices WHERE device_id=?1 AND session_id=?2 AND user_id=?3
+                AND NOT EXISTS (SELECT 1 FROM sessions WHERE device_id=?1 AND (expires_at IS NULL OR expires_at>?4))",
+                params![previous,session_id,user_id,now_ms()])?;
         }
-        let created = self.upsert_device(
+        let created = Self::upsert_device_tx(
+            &conn,
             user_id,
             device_id,
             session_id,
             device_name,
             Some(public_key),
         )?;
-        // Only the session that imported this backup can acknowledge it.
-        self.clear_recovery_for_session(user_id, Some(session_id))?;
+        Self::clear_recovery_for_session(&conn, user_id, Some(session_id))?;
+        conn.commit()?;
         Ok(created)
     }
 
-    fn remove_device_of_session(&self, device_id: &str, session_id: &str) -> DbResult<()> {
-        let conn = self.conn();
-        conn.execute(
-            "DELETE FROM user_devices WHERE device_id = ?1 AND session_id = ?2",
-            params![device_id, session_id],
-        )?;
-        Ok(())
+    /// Cleanup runs after commit. A newer session may already own this device.
+    pub(crate) fn remove_unused_device(&self, user_id: &str, device_id: &str) -> DbResult<bool> {
+        Ok(self.conn().execute("DELETE FROM user_devices WHERE user_id=?1 AND device_id=?2
+            AND NOT EXISTS(SELECT 1 FROM sessions WHERE device_id=?2 AND (expires_at IS NULL OR expires_at>?3))",
+            params![user_id,device_id,now_ms()])? > 0)
     }
 
     pub fn remove_device(&self, device_id: &str) -> DbResult<bool> {
@@ -4562,7 +4502,9 @@ impl Db {
             return Ok(false);
         }
         let now = now_ms();
-        let conn = self.conn();
+        let mut guard = self.conn();
+        let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::check_device_owner(&conn, user_id, device_id)?;
         let previous: Option<Option<String>> = conn
             .query_row(
                 "SELECT public_key FROM user_devices WHERE device_id = ?1 AND user_id = ?2",
@@ -4576,7 +4518,6 @@ impl Db {
                 (device_id, user_id, session_id, device_name, public_key, created_at, last_seen_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
              ON CONFLICT(device_id) DO UPDATE SET
-                user_id = excluded.user_id,
                 session_id = excluded.session_id,
                 device_name = CASE
                     WHEN excluded.device_name = '' THEN user_devices.device_name
@@ -4593,6 +4534,7 @@ impl Db {
                 now
             ],
         )?;
+        conn.commit()?;
         Ok(changed)
     }
 

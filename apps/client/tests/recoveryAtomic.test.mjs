@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { crypto, WebEngine, WebStore, wasm, i18n, recovery } from "./webRecoveryHarness.mjs";
+
+const current = { ...await crypto.generateIdentity(), device_id: "restored",
+  identity_root_secret: (await crypto.generateIdentityRoot()).secret_b64 };
+const old = { ...await crypto.generateIdentity(), device_id: "old" };
+const original = await crypto.createRecoveryKey(), replacement = await crypto.createRecoveryKey();
+const pkg = await recovery.packRecovery(crypto, original, current, [old]);
+const session = { token: "session", user: { id: "alice", username: "alice" }, device_id: "temporary" };
+
+function fixture({ challenge, failLogin, failRebind, status, primary, unreadable, abortHistory } = {}) {
+  const writes = [], calls = [];
+  const db = name => ({
+    transaction() {
+      const keys = [];
+      const tx = { objectStore: () => ({ put: (_, key) => keys.push(key), delete: key => keys.push(key) }) };
+      queueMicrotask(() => {
+        if (abortHistory && name === "history") return tx.onabort();
+        writes.push([name, keys]);
+        tx.oncomplete();
+      });
+      return tx;
+    }, close() {},
+  });
+  const store = Object.assign(new WebStore(), {
+    profile: db("profile"), openHistory: async () => { store.history = db("history"); },
+  });
+  let active = pkg;
+  const engine = Object.assign(Object.create(WebEngine.prototype), {
+    store, nodeKey: "node", lifetime: new AbortController(), deviceId: "temporary",
+    identity: JSON.parse(wasm.identity_generate()), deviceName: "web",
+    api: {
+      base: "https://node.test",
+      async post(path, body) {
+        calls.push(path);
+        if (path.endsWith("/prepare")) {
+          assert.equal(body.recovery_key_verifier, active.auth_verifier);
+          return { ...active, revision: 1, user_id: "alice" };
+        }
+        if (path.endsWith("/exchange")) {
+          if (status && status < 500) throw Object.assign(new Error("rejected"), { status });
+          active = body.recovery;
+          if (status) throw Object.assign(new Error("gateway failed"), { status });
+          if (unreadable) return {};
+          if (primary) return { session, strict: false };
+          throw new TypeError("lost response");
+        }
+        if (path.endsWith("/login")) {
+          if (failLogin) throw new TypeError("lost login");
+          if (challenge) return { requires_2fa: true, challenge_token: "challenge" };
+          return session;
+        }
+        if (path.endsWith("/2fa")) return session;
+        if (path.endsWith("/rebind-device")) {
+          if (failRebind) throw new Error("conflict");
+          return {};
+        }
+        throw new Error(path);
+      },
+    },
+    securityStatus: async () => { throw new Error("status unavailable"); },
+    identityBindFields: async () => ({}), init: async () => {}, lockRatchet() {},
+    emit() {}, startWs() {}, resyncPush() {}, stopWs() {},
+    ensureIdentityBound: async () => {}, ensureDeviceKeyPublished: async () => calls.push("published"),
+    adoptEscrowForHistory: async () => false, syncAll: async () => calls.push("sync"),
+    redecryptHistory: async () => {}, refreshBlockedUsers: async () => {}, uploadIdentityEscrow: async () => {},
+  });
+  return { engine, store, calls, writes, recover: () => engine.recoverWithKey(replacement, "Alice", original, "new-password", "first-code") };
+}
+
+test("committed 2FA guidance is localized", () => {
+  for (const language of ["en", "ru"]) {
+    i18n.setLanguage(language);
+    assert.match(i18n.t("recoveryCommitted2fa"), language === "ru" ? /новым паролем.*2FA/ : /new password.*2FA/);
+  }
+});
+
+test("lost acknowledgement + ordinary 2FA restores history, root and device", async () => {
+  const { engine, store, calls, writes, recover } = fixture({ challenge: true });
+  await assert.rejects(recover(), /2FA/);
+  const [pending] = [...store.settings.keys()];
+  assert.ok(pending && !pending.includes("alice") && !store.scoped(pending));
+  assert.doesNotMatch(store.getSetting(pending), /new-password|first-code/);
+  assert.equal((await engine.login("alice", "new-password")).status, "two_factor");
+  await engine.loginTwoFactor("challenge", "second-code");
+  assert.equal(store.getSetting(pending), null);
+  assert.equal(engine.deviceId, current.device_id);
+  assert.ok(engine.identityRoot.secret_b64 === current.identity_root_secret);
+  const encrypted = wasm.encrypt_message_json("chat", JSON.stringify({ body: "before", media_key_b64: "key", media_nonce_b64: "nonce" }),
+    JSON.stringify([{ user_id: "alice", device_id: "old", public_key: old.public_b64 }]));
+  assert.equal((await engine.openMediaPayload({ chat_id: "chat", e2e_json: encrypted })).body, "before");
+  assert.ok(writes.some(([name, keys]) => name === "history" &&
+    ["identity_secret", "identity_public", "device_id", "recovery_history"].every(k => keys.includes(k))));
+  assert.deepEqual(calls.slice(-3), ["/api/auth/rebind-device", "published", "sync"]);
+  assert.equal(calls.filter(p => p.endsWith("/exchange")).length, 1);
+});
+
+test("lost login retains pending only for this account and URL", async () => {
+  const { store, recover } = fixture({ failLogin: true });
+  await assert.rejects(recover());
+  const [[key, raw]] = [...store.settings];
+  for (const [url, username] of [["https://other.test", "alice"], ["https://node.test", "bob"], ["https://node.test", "Alice"]]) {
+    const other = fixture();
+    other.store.settings.set(key, raw);
+    other.engine.api.base = url;
+    await other.engine.finishAuth({ ...session, user: { id: username, username } }, undefined, [], true);
+    assert.equal(other.engine.deviceId, "temporary");
+    assert.ok(other.store.getSetting(key));
+  }
+  for (const invalid of [false, true]) {
+    const next = fixture();
+    next.store.settings.set(key, invalid ? "{" : raw);
+    await next.engine.login("ALICE", "new-password");
+    assert.equal(next.engine.deviceId, invalid ? "temporary" : "restored");
+    assert.equal(next.store.getSetting(key), null);
+  }
+});
+
+test("fallback status outage and primary strict hint", async () => {
+  for (const primary of [true, false]) {
+    const { recover } = fixture({ primary });
+    assert.equal((await recover()).strict, !primary);
+  }
+  for (const options of [{ unreadable: true }, { status: 502 }]) {
+    const { engine, recover, calls } = fixture(options);
+    engine.securityStatus = async () => ({ backup_mode: "server" });
+    assert.equal((await recover()).strict, false);
+    assert.equal(calls.filter(p => p.endsWith("/exchange")).length, 1);
+  }
+  for (const status of [400, 401, 409]) {
+    const { recover, calls } = fixture({ status });
+    await assert.rejects(recover(), /rejected/);
+    assert.equal(calls.length, 2);
+  }
+});
+
+test("conflicting history and failed rebind leave old keys intact", async () => {
+  for (const failRebind of [false, true]) {
+    const { engine, store, writes } = fixture({ failRebind });
+    store.settings.set("device_id", "previous");
+    store.closeHistory = () => {}; // Inspect the account cache after rollback.
+    const history = failRebind ? [old] : [old, { ...old, secret_b64: current.secret_b64 }];
+    await assert.rejects(engine.finishAuth(session, current, history));
+    assert.equal(store.getSetting("device_id"), "previous");
+    assert.equal(store.getSetting("identity_root_secret"), null);
+    assert.equal(store.getSetting("recovery_history"), null);
+    assert.equal(engine.deviceId, "temporary");
+    if (!failRebind) assert.equal(writes.length, 0);
+  }
+});
+
+test("aborted history transaction leaves the device, root and session unchanged", async () => {
+  const { engine, store, calls, writes } = fixture({ abortHistory: true });
+  await assert.rejects(engine.finishAuth(session, current, [old]), /aborted/);
+  assert.equal(engine.deviceId, "temporary");
+  assert.equal(store.getSetting("identity_root_secret"), null);
+  assert.equal(store.getSetting("session_v1"), null);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(calls, []);
+});

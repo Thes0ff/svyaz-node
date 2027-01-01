@@ -218,11 +218,33 @@ export class WebStore {
     const entries = deviceId === undefined
       ? [["identity_root_secret", secret], ["identity_root_public", publicKey]]
       : [["identity_secret", secret], ["identity_public", publicKey], ["device_id", deviceId]];
-    const db = deviceId === undefined ? this.profile : this.db;
+    await this.writeSettings(Object.fromEntries(entries));
+  }
+
+  /** Only publish the new values to readers once the whole batch has committed. */
+  async writeSettings(entries: Record<string, string | null>): Promise<void> {
+    const keys = Object.keys(entries);
+    if (!keys.length) return;
+    const scoped = this.scoped(keys[0]);
+    if (keys.some(key => this.scoped(key) !== scoped)) throw new Error(tr("db1896"));
+    const db = scoped ? this.db : this.profile;
     const tx = db.transaction(STORE_KV, "readwrite");
-    for (const [key, value] of entries) tx.objectStore(STORE_KV).put(value, key);
+    const kv = tx.objectStore(STORE_KV);
+    try {
+      for (const [key, value] of Object.entries(entries)) {
+        if (value === null) kv.delete(key);
+        else kv.put(value, key);
+      }
+    } catch (error) {
+      tx.abort();
+      throw error;
+    }
     await transaction(tx);
-    for (const [key, value] of entries) this.settings.set(key, value);
+    if (scoped && this.history !== db) return;
+    for (const [key, value] of Object.entries(entries)) {
+      if (value === null) this.settings.delete(key);
+      else this.settings.set(key, value);
+    }
   }
 
   async setSetting(key: string, value: string | null): Promise<void> {
@@ -961,12 +983,18 @@ export class WebStore {
 
   // -- cleanup ------------------------------------------------------------
 
-  close(): void {
+  closeHistory(): void {
     this.history?.close();
-    this.profile.close();
+    this.history = undefined;
     this.chats.clear();
     this.messages.clear();
     this.blocked.clear();
+    for (const key of this.settings.keys()) if (this.scoped(key)) this.settings.delete(key);
+  }
+
+  close(): void {
+    this.closeHistory();
+    this.profile.close();
     this.settings.clear();
   }
 

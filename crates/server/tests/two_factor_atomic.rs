@@ -239,5 +239,25 @@ async fn identity_conflict_keeps_challenge_totp_and_backup_unspent() {
     let fresh_challenge = start_challenge(&client, &base, &wrong, &node_id, "race-device-2").await;
     let reused = submit(&client, &base, &fresh_challenge, &race_code, None).await;
     assert_eq!(reused.status(), StatusCode::UNAUTHORIZED);
+    let other = state.db.get_or_create_user("other").unwrap();
+    state
+        .db
+        .create_session(&other.id, "occupied", "service")
+        .unwrap();
+    let challenge = start_challenge(&client, &base, &root, &node_id, "occupied").await;
+    let conflict = client.post(format!("{base}/api/auth/login/2fa"))
+        .json(&serde_json::json!({"challenge_token":challenge, "code":backup_codes[2], "device_id":"occupied"}))
+        .send().await.unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        state.db.security_row(&user_id).unwrap().backup_codes_left,
+        6
+    );
+    assert_eq!(
+        submit(&client, &base, &challenge, &backup_codes[2], None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
     handle.abort();
 }

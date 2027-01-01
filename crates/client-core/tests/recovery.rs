@@ -300,3 +300,126 @@ async fn migrate_on_second_device_then_recover_twice_without_original_devices() 
         previous = replacement;
     }
 }
+
+// Force one HTTP/1 request per connection. Drop the exchange response only
+// after the real server has replied, so the replacement is already committed.
+async fn losing_proxy(url: &str, fail_status: bool) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    let target: std::net::SocketAddr = url.trim_start_matches("http://").parse().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut first = String::new();
+                stream.read_line(&mut first).await?;
+                if first.is_empty() {
+                    return Ok::<_, std::io::Error>(());
+                }
+                let mut upstream = TcpStream::connect(target).await?;
+                upstream.write_all(first.as_bytes()).await?;
+                upstream.write_all(b"Connection: close\r\n").await?;
+                let (mut reader, mut writer) = upstream.split();
+                let (mut incoming, mut outgoing) = tokio::io::split(stream);
+                let upload = tokio::io::copy(&mut incoming, &mut writer);
+                let download = async {
+                    if first.contains("/api/auth/recover/exchange") {
+                        reader.read_u8().await?;
+                    } else if fail_status && first.contains("/api/security/status") {
+                        outgoing.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+                    } else {
+                        tokio::io::copy(&mut reader, &mut outgoing).await?;
+                    }
+                    Ok(())
+                };
+                tokio::select! { result = download => result, result = upload => result.map(|_| ()) }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+async fn missing_ack(two_factor: bool, fail_status: bool) {
+    use messeger_client_core::LoginOutcome;
+    use messeger_server::security;
+    let (_server, _alice_dir, _bob_dir, url, _alice, _bob, message_id) = setup().await;
+    let second_dir = tempfile::tempdir().unwrap();
+    let second = engine(second_dir.path(), "second", url.clone());
+    second.login("alice", PASSWORD).await.unwrap();
+    let key = Engine::generate_recovery_key();
+    second
+        .set_recovery_mode(true, PASSWORD, Some(&key), true)
+        .await
+        .unwrap();
+    let mut codes = vec![String::new()];
+    if two_factor {
+        let setup = second.totp_setup(PASSWORD).await.unwrap();
+        let secret = security::base32_decode(&setup.secret_base32).unwrap();
+        codes = second
+            .totp_enable(&security::totp_code(&secret, messeger_shared::now_ms()))
+            .await
+            .unwrap()
+            .backup_codes;
+    }
+    let proxy = losing_proxy(&url, fail_status).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut fresh = engine(dir.path(), "fresh", proxy.clone());
+    let result = fresh
+        .recover_with_key(
+            &Engine::generate_recovery_key(),
+            "alice",
+            &key,
+            NEW_PASSWORD,
+            &codes[0],
+        )
+        .await;
+    if two_factor {
+        assert!(result.err().unwrap().to_string().contains("2FA"));
+        drop(fresh);
+        fresh = engine(dir.path(), "fresh", proxy);
+        let LoginOutcome::TwoFactor { challenge_token } =
+            fresh.login("alice", NEW_PASSWORD).await.unwrap()
+        else {
+            panic!("missing challenge")
+        };
+        fresh
+            .login_two_factor(&challenge_token, &codes[1])
+            .await
+            .unwrap();
+        assert_eq!(fresh.security_status().await.unwrap().backup_codes_left, 6);
+    } else {
+        assert!(result.unwrap().strict);
+    }
+    let profile = rusqlite::Connection::open(dir.path().join("client.db")).unwrap();
+    assert_eq!(
+        profile
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key LIKE 'pending_recovery_v1:%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(fresh.device_id(), second.device_id());
+    assert_eq!(fresh.identity_public_key(), second.identity_public_key());
+    assert_eq!(
+        fresh.message(&message_id).unwrap().unwrap().body.as_deref(),
+        Some("сообщение до сброса пароля")
+    );
+}
+
+#[tokio::test]
+async fn lost_exchange_ack_resumes_login() {
+    missing_ack(false, false).await;
+}
+#[tokio::test]
+async fn lost_exchange_ack_with_failing_status() {
+    missing_ack(false, true).await;
+}
+#[tokio::test]
+async fn lost_exchange_ack_with_two_factor_after_restart() {
+    missing_ack(true, false).await;
+}

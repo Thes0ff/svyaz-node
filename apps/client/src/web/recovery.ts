@@ -62,3 +62,29 @@ export async function packRecovery(crypto: Crypto, key: string, current: Importe
       history.some((d, i) => !same(d, check.history[i]))) invalid();
   return { ...pkg, auth_verifier: await crypto.recoveryVerifier(key), confirmed: true };
 }
+
+// Only the profile DB can be opened before login establishes an account ID.
+export type PendingRecovery = {
+  scope: string;
+  userId?: string;
+  current: ImportedBackup;
+  history: ImportedBackup[];
+};
+
+export async function validateInstall(
+  crypto: Pick<typeof import("./crypto"), "derivePublic" | "deriveIdentityRootPublic">,
+  current: ImportedBackup, history: ImportedBackup[],
+) {
+  if (!Array.isArray(history) || history.length > 64) invalid();
+  for (const item of [current, ...history]) {
+    const id = item?.device_id;
+    if (typeof id !== "string" || !id || id.trim() !== id || new TextEncoder().encode(id).length > 128 ||
+        typeof item.secret_b64 !== "string" || item.secret_b64.length > 64) invalid();
+    await crypto.derivePublic(item.secret_b64);
+  }
+  if (current.identity_root_secret != null) {
+    if (typeof current.identity_root_secret !== "string" || current.identity_root_secret.length > 64) invalid();
+    await crypto.deriveIdentityRootPublic(current.identity_root_secret);
+  }
+  if (uniqueHistory(current, history).length !== history.length) invalid();
+}

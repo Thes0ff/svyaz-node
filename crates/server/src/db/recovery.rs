@@ -29,10 +29,130 @@ pub(crate) enum Action<'a> {
     Exchange {
         previous: &'a str,
         password: &'a str,
+        device: SessionDevice<'a>,
     },
 }
 
+pub(crate) struct Reset {
+    pub closed: Vec<(String, String)>,
+    pub session: TwoFactorSession,
+}
+
+pub(crate) enum Commit {
+    Changed,
+    Reset(Reset),
+}
+
 impl Db {
+    fn replace_sessions(
+        tx: &rusqlite::Transaction<'_>,
+        user: &str,
+        device: SessionDevice<'_>,
+    ) -> DbResult<Reset> {
+        let closed = tx
+            .prepare("SELECT id, device_id FROM sessions WHERE user_id=?1")?
+            .query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        tx.execute("DELETE FROM sessions WHERE user_id=?1", [user])?;
+        let session = Self::insert_session(
+            tx,
+            user,
+            SessionDevice {
+                no_device: true,
+                ..device
+            },
+        )?;
+        Ok(Reset { closed, session })
+    }
+
+    fn reset_password(
+        tx: &rusqlite::Transaction<'_>,
+        user: &str,
+        password: &str,
+        device: SessionDevice<'_>,
+    ) -> DbResult<Reset> {
+        tx.execute(
+            "UPDATE users SET password_hash=?2 WHERE id=?1",
+            params![user, password],
+        )?;
+        tx.execute("DELETE FROM auth_challenges WHERE user_id=?1", [user])?;
+        tx.execute(
+            "UPDATE account_recovery_codes SET revoked=1 WHERE user_id=?1",
+            [user],
+        )?;
+        Self::replace_sessions(tx, user, device)
+    }
+
+    pub(crate) fn admin_recovery(
+        &self,
+        user: &str,
+        hash: &str,
+        password: &str,
+        device: SessionDevice<'_>,
+    ) -> DbResult<Option<(Reset, SecurityRow)>> {
+        self.immediate(|tx| {
+            let banned: Option<bool> = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM admin_user_bans WHERE user_id=?1)
+                FROM users WHERE id=?1",
+                    [user],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match banned {
+                None => return Ok(None),
+                Some(true) => return Err(DbError::Invalid("account_banned".into())),
+                Some(false) => {}
+            }
+            if tx.execute(
+                "UPDATE account_recovery_codes SET used_at=?3 WHERE user_id=?1 AND code_hash=?2
+                AND used_at IS NULL AND revoked=0 AND expires_at>?3",
+                params![user, hash, now_ms()],
+            )? != 1
+            {
+                return Ok(None);
+            }
+            let reset = Self::reset_password(tx, user, password, device)?;
+            Ok(Some((reset, Self::read_security(tx, user)?)))
+        })
+    }
+
+    pub(crate) fn legacy_recovery(
+        &self,
+        user: &str,
+        auth_hash: &str,
+        previous: Option<&str>,
+        password: &str,
+        device: SessionDevice<'_>,
+    ) -> DbResult<Reset> {
+        self.immediate(|tx| {
+            let reset = Self::replace_sessions(tx, user, device)?;
+            if tx.execute(
+                "UPDATE user_security SET recovery_session_id=?4, updated_at=?5
+                WHERE user_id=?1 AND recovery_auth_hash=?2 AND recovery_session_id IS ?3
+                AND (?3 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id=?1 AND password_hash=?6))",
+                params![
+                    user,
+                    auth_hash,
+                    previous,
+                    reset.session.session_id,
+                    now_ms(),
+                    password
+                ],
+            )? != 1
+            {
+                return Err(DbError::Invalid("recovery changed".into()));
+            }
+            if previous.is_none() {
+                tx.execute(
+                    "UPDATE users SET password_hash=?2 WHERE id=?1",
+                    params![user, password],
+                )?;
+            }
+            Ok(reset)
+        })
+    }
+
     pub(crate) fn commit_recovery(
         &self,
         user: &str,
@@ -40,11 +160,10 @@ impl Db {
         session: Option<&str>,
         action: Action<'_>,
         package: Option<(String, String)>,
-    ) -> DbResult<Option<Vec<(String, String)>>> {
+    ) -> DbResult<Option<Commit>> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         Self::ensure_security_row(&tx, user)?;
-        let mut closed = Vec::new();
         if let Some(id) = session {
             if !tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE user_id=?1 AND id=?2 AND (expires_at IS NULL OR expires_at>?3))",
                 params![user, id, now_ms()], |r| r.get::<_,bool>(0))? { return Ok(None); }
@@ -84,24 +203,14 @@ impl Db {
         if changed != 1 {
             return Ok(None);
         }
-        if let Action::Exchange { password, .. } = action {
-            closed = tx
-                .prepare("SELECT id, device_id FROM sessions WHERE user_id=?1")?
-                .query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            tx.execute(
-                "UPDATE users SET password_hash=?2 WHERE id=?1",
-                params![user, password],
-            )?;
-            tx.execute("DELETE FROM sessions WHERE user_id=?1", [user])?;
-            tx.execute("DELETE FROM auth_challenges WHERE user_id=?1", [user])?;
-            tx.execute(
-                "UPDATE account_recovery_codes SET revoked=1 WHERE user_id=?1",
-                [user],
-            )?;
-        }
+        let commit = match action {
+            Action::Exchange {
+                password, device, ..
+            } => Commit::Reset(Self::reset_password(&tx, user, password, device)?),
+            _ => Commit::Changed,
+        };
         tx.commit()?;
-        Ok(Some(closed))
+        Ok(Some(commit))
     }
 
     /// Dedicated non-waiting connection: no request mutex while SQLite copies pages.

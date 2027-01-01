@@ -79,6 +79,24 @@ async fn v1_prepare_exchange_once_and_reconcile_missing_ack() {
             == initial
     );
     request["recovery"]["confirmed"] = json!(true);
+    let other = state.db.get_or_create_user("other").unwrap();
+    state
+        .db
+        .create_session(&other.id, "occupied", "service")
+        .unwrap();
+    let mut conflicting = request.clone();
+    conflicting["device_id"] = json!("occupied");
+    assert_eq!(post(exchange, &conflicting).await.unwrap().status(), 409);
+    assert!(state.db.session_identity(&token).unwrap().is_some());
+    assert_eq!(
+        post(prepare, &proof)
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        initial
+    );
     let (a, b) = tokio::join!(post(exchange, &request), post(exchange, &request));
     let mut codes = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
     codes.sort();

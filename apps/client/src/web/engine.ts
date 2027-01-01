@@ -89,7 +89,7 @@ import { WebStore, type StoredMessage, type StoredUpload } from "./db";
 import { historyName, readSession } from "./sessionScope";
 import { checkSnapshotRoot, loadPair } from "./identityKeys";
 import * as crypto from "./crypto";
-import { openRecovery, packRecovery, uniqueHistory, type Package } from './recovery';
+import { openRecovery, packRecovery, uniqueHistory, validateInstall, type PendingRecovery, type Package } from './recovery';
 import { WsClient, type RawServerEvent } from "./ws";
 import { emitEvent } from "./events";
 import { diag } from "../diagnostics";
@@ -241,6 +241,11 @@ function detectDeviceName(): string {
 
 function asRecord(value: unknown): Record<string, unknown> {
   return (value ?? {}) as Record<string, unknown>;
+}
+
+async function pendingKey(base: string, username: string): Promise<string> {
+  const scope = new TextEncoder().encode(JSON.stringify([base, username.trim().toLowerCase()]));
+  return "pending_recovery_v1:" + await crypto.sha256(scope);
 }
 
 export class WebEngine {
@@ -443,7 +448,7 @@ export class WebEngine {
   /** Stage 4A: best-effort proof of portable root key possession for auth. */
   private async identityBindFields(username: string): Promise<Record<string, unknown>> {
     const root = this.identityRoot;
-    if (!root) return {};
+    if (!root || this.store.getSetting(await pendingKey(this.api.base, username))) return {};
     try {
       const node = await this.api.get<{ node_id?: string }>("/api/node/info");
       const nodeId = String(node.node_id ?? "").trim();
@@ -504,7 +509,7 @@ export class WebEngine {
       return { status: "two_factor", challenge_token: response.challenge_token };
     }
     const data = response as LoginResponseDto;
-    const user = await this.finishAuth(data);
+    const user = await this.finishAuth(data, undefined, [], true);
     return { status: "done", user };
   }
 
@@ -533,7 +538,7 @@ export class WebEngine {
         device_id: this.deviceId,
       });
     }
-    return this.finishAuth(data);
+    return this.finishAuth(data, undefined, [], true);
   }
 
   async register(
@@ -598,15 +603,11 @@ export class WebEngine {
     return this.finishAuth(data);
   }
 
-  private async openDevice(userId: string, recovered?: crypto.ImportedBackup): Promise<void> {
+  private async openDevice(userId: string): Promise<void> {
     const url = this.api.base, key = this.nodeKey;
     const saved = readSession(this.store.getSetting("session_v1"), url, key);
     await this.store.openHistory(historyName(url, key, userId));
     this.lifetime.signal.throwIfAborted();
-    if (recovered) {
-      await this.installIdentity(recovered.device_id, recovered.secret_b64, recovered.identity_root_secret, true);
-      return;
-    }
     let secret = this.store.getSetting("identity_secret");
     let publicKey = this.store.getSetting("identity_public");
     let id = this.store.getSetting("device_id");
@@ -626,41 +627,97 @@ export class WebEngine {
     this.deviceId = id;
   }
 
-  private async finishAuth(data: LoginResponseDto, recovered?: crypto.ImportedBackup, history: crypto.ImportedBackup[] = []): Promise<UserDto> {
+  private async finishAuth(
+    data: LoginResponseDto, recovered?: crypto.ImportedBackup, history: crypto.ImportedBackup[] = [], resume = false,
+  ): Promise<UserDto> {
     const url = this.api.base, key = this.nodeKey, userId = data.user.id;
+    const scope = await pendingKey(url, data.user.username);
+    const raw = resume ? this.store.getSetting(scope) : null;
+    if (raw !== null) {
+      try {
+        if (raw.length > 65536) throw new Error(tr("recoveryInvalid"));
+        const pending: PendingRecovery = JSON.parse(raw);
+        if (pending.scope !== scope || (pending.userId !== undefined && typeof pending.userId !== "string")) {
+          throw new Error(tr("recoveryInvalid"));
+        }
+        if (pending.userId === undefined || pending.userId === userId) {
+          await validateInstall(crypto, pending.current, pending.history);
+          recovered = pending.current;
+          history = pending.history;
+        }
+      } catch {
+        diag.warn("e2e", "discarding invalid pending recovery");
+        await this.store.writeSettings({ [scope]: null });
+      }
+    }
     const provisional = this.requireIdentity();
     const imported = this.importedDevice || Boolean(recovered);
-    await this.openDevice(userId, recovered);
-    this.lifetime.signal.throwIfAborted();
-    if (recovered && history.length) {
-      await this.saveHistoryKeys(uniqueHistory(recovered, [...this.historyKeys(), ...history]));
+    let undo: (() => Promise<void>) | undefined;
+    if (recovered) {
+      await this.store.openHistory(historyName(url, key, userId));
+    } else {
+      await this.openDevice(userId);
     }
-    this.api.token = data.token;
-    if (this.deviceId !== data.device_id || provisional !== this.identity) {
-      await this.rebindCurrentSession(this.deviceId, this.requireIdentity().public_b64);
-      this.lifetime.signal.throwIfAborted();
-    }
-    await this.store.setSetting("session_v1", JSON.stringify({ url, key, userId, token: data.token }));
-    await this.store.setSetting("pending_login_username", null);
-    await this.store.setSetting("user", JSON.stringify(data.user));
-    this.lifetime.signal.throwIfAborted();
-    this.me = data.user;
-    // Stage 4A: lazily bind the portable identity root for older accounts;
-    // an account already bound to another root is left untouched.
-    await this.ensureIdentityBound().catch((error) => {
-      this.emit({ type: "log", data: { message: `identity bind: ${errorText(error)}` } });
-    });
-    this.emit({ type: "auth", data: { user: data.user } });
-    // Repair a lost device-key publication before peers ask for it.
-    await this.ensureDeviceKeyPublished();
-    // Before the first sync, so pre-login history decrypts on the way in.
-    const adopted = await this.adoptEscrowForHistory().catch(() => false);
     try {
-      await this.syncAll();
+      this.lifetime.signal.throwIfAborted();
+      if (recovered) {
+        let merged;
+        try {
+          const local = this.store.getSetting("identity_secret");
+          if (local && this.store.getSetting("device_id") === recovered.device_id && local !== recovered.secret_b64) {
+            throw new Error(tr("recoveryInvalid"));
+          }
+          merged = uniqueHistory(recovered, [...this.historyKeys(), ...history]);
+          await validateInstall(crypto, recovered, merged);
+        } catch (error) {
+          if (raw !== null) {
+            diag.warn("e2e", "discarding conflicting pending recovery");
+            await this.store.writeSettings({ [scope]: null });
+          }
+          throw error;
+        }
+        undo = await this.installIdentity(recovered.device_id, recovered.secret_b64, recovered.identity_root_secret, merged);
+      }
+      this.api.token = data.token;
+      if (this.deviceId !== data.device_id || provisional !== this.identity) {
+        await this.rebindCurrentSession(this.deviceId, this.requireIdentity().public_b64);
+        this.lifetime.signal.throwIfAborted();
+      }
+      await this.store.setSetting("user", JSON.stringify(data.user));
+      this.me = data.user;
+      await this.ensureIdentityBound().catch((error) => {
+        this.emit({ type: "log", data: { message: `identity bind: ${errorText(error)}` } });
+      });
+      await this.ensureDeviceKeyPublished(Boolean(recovered));
+      const adopted = await this.adoptEscrowForHistory().catch(() => false);
+      try {
+        await this.syncAll();
+      } catch (error) {
+        if (recovered) throw error;
+        this.emit({ type: "log", data: { message: `sync: ${errorText(error)}` } });
+      }
+      if (imported || adopted) await this.redecryptHistory();
+      this.lifetime.signal.throwIfAborted();
+      await this.store.writeSettings({
+        session_v1: JSON.stringify({ url, key, userId, token: data.token }),
+        pending_login_username: null,
+        ...(recovered ? { [scope]: null } : {}),
+      });
     } catch (error) {
-      this.emit({ type: "log", data: { message: `sync: ${errorText(error)}` } });
+      this.me = null;
+      this.api.token = null;
+      try {
+        await undo?.();
+        if (raw !== null && recovered && isApiFailure(error) && error.status === 409) {
+          diag.warn("e2e", "discarding conflicting pending recovery");
+          await this.store.writeSettings({ [scope]: null });
+        }
+      } finally {
+        this.store.closeHistory();
+      }
+      throw error;
     }
-    if (imported || adopted) await this.redecryptHistory();
+    this.emit({ type: "auth", data: { user: data.user } });
     await this.refreshBlockedUsers().catch(() => undefined);
     this.startWs();
     await this.uploadIdentityEscrow().catch(() => undefined);
@@ -1544,15 +1601,13 @@ export class WebEngine {
       diag.warn("e2e", "escrow identity rejected (bad key)");
       return false;
     }
-    await this.store.setSetting("escrow_identity_secret", backup.identity_secret);
-    await this.store.setSetting("escrow_device_id", backup.device_id);
+    await this.store.writeSettings({ escrow_identity_secret: backup.identity_secret, escrow_device_id: backup.device_id });
     diag.info("e2e", "escrow identity adopted for old history", { escrow_device: backup.device_id });
     return true;
   }
 
   private async forgetEscrow(): Promise<void> {
-    await this.store.setSetting("escrow_identity_secret", null);
-    await this.store.setSetting("escrow_device_id", null);
+    await this.store.writeSettings({ escrow_identity_secret: null, escrow_device_id: null });
   }
 
   /** Re-read chats that still have undecryptable rows from the first message. */
@@ -4008,29 +4063,58 @@ export class WebEngine {
     deviceId: string,
     secretB64: string,
     rootSecretB64: string | null = null,
-    recovering = false,
-  ): Promise<void> {
-    if (!deviceId.trim()) throw new Error(tr("engine1941"));
+    history?: crypto.ImportedBackup[],
+  ): Promise<() => Promise<void>> {
+    if (!deviceId.trim() || deviceId.trim() !== deviceId || new TextEncoder().encode(deviceId).length > 128) {
+      throw new Error(tr("engine1941"));
+    }
     const publicB64 = await crypto.derivePublic(secretB64);
     const root = rootSecretB64 === null ? null : {
       secret_b64: rootSecretB64, public_b64: await crypto.deriveIdentityRootPublic(rootSecretB64),
     };
     this.lifetime.signal.throwIfAborted();
-    if (this.me) {
-      await this.rebindCurrentSession(deviceId, publicB64);
+    const previous = { identity: this.identity, deviceId: this.deviceId, identityRoot: this.identityRoot,
+      importedDevice: this.importedDevice };
+    const snapshot = (...keys: string[]) => Object.fromEntries(keys.map(key => [key, this.store.getSetting(key)]));
+    const oldDevice = snapshot("identity_secret", "identity_public", "device_id", "recovery_history");
+    const oldRoot = snapshot("identity_root_secret", "identity_root_public");
+    const persist = Boolean(this.me || history);
+    // The portable root is in the profile DB. Compensate that separate write
+    // and the account transaction together if rebind or finalization fails.
+    let rootWritten = false;
+    const undo = async () => {
+      Object.assign(this, previous);
+      await Promise.all([
+        persist && this.store.writeSettings(oldDevice),
+        rootWritten && this.store.writeSettings(oldRoot),
+      ]);
+    };
+    if (persist) await this.store.writeSettings({
+      identity_secret: secretB64, identity_public: publicB64, device_id: deviceId,
+      ...(history ? { recovery_history: JSON.stringify(history) } : {}),
+    });
+    try {
+      if (root) {
+        await this.store.saveKeyPair(root.secret_b64, root.public_b64);
+        rootWritten = true;
+      }
       this.lifetime.signal.throwIfAborted();
-      this.stopWs();
+      if (this.me) {
+        await this.rebindCurrentSession(deviceId, publicB64);
+        this.lifetime.signal.throwIfAborted();
+        this.stopWs();
+      }
+      this.lockRatchet();
+      this.importedDevice = !persist;
+      this.identity = { secret_b64: secretB64, public_b64: publicB64 };
+      this.deviceId = deviceId;
+      if (root) this.identityRoot = root;
+      await this.syncRestoredDevice();
+      return undo;
+    } catch (error) {
+      await undo();
+      throw error;
     }
-    if (this.me || recovering) await this.store.saveKeyPair(secretB64, publicB64, deviceId);
-    else this.importedDevice = true;
-    this.lockRatchet();
-    this.identity = { secret_b64: secretB64, public_b64: publicB64 };
-    this.deviceId = deviceId;
-    if (root) {
-      await this.store.saveKeyPair(root.secret_b64, root.public_b64);
-      this.identityRoot = root;
-    }
-    await this.syncRestoredDevice();
   }
 
   private async syncRestoredDevice(): Promise<void> {
@@ -4093,42 +4177,59 @@ export class WebEngine {
   ): Promise<RecoveryResultUi> {
     await this.init();
     const verifier = await crypto.recoveryVerifier(recoveryKey.trim());
-    const prepare = (auth: string) => this.api.post<Package & { revision: number }>('/api/auth/recover/prepare', {
+    const prepare = (auth: string) => this.api.post<Package & { revision: number; user_id?: string }>('/api/auth/recover/prepare', {
       username: username.trim(), recovery_key_verifier: auth,
     });
     const original = await prepare(verifier);
     const { current, history } = await openRecovery(crypto, recoveryKey.trim(), original);
+    await validateInstall(crypto, current, history);
     const recovery = await packRecovery(crypto, savedKey, current, history);
     if (recovery.auth_verifier === verifier) throw new Error(tr('recoveryInvalid'));
-    let result: RecoveryResponseDto;
+    let session: LoginResponseDto;
+    let strict: boolean | undefined;
     try {
-      result = await this.api.post<RecoveryResponseDto>('/api/auth/recover/exchange', {
+      const result = await this.api.post<RecoveryResponseDto>('/api/auth/recover/exchange', {
         username: username.trim(), recovery_key_verifier: verifier, revision: original.revision,
         new_password: newPassword, device_name: this.deviceName, recovery, second_factor: secondFactor,
       });
+      if (!result?.session?.token || !result.session.user?.id || !result.session.device_id ||
+          typeof result.strict !== "boolean") throw new Error(tr("recoverySwap"));
+      session = result.session;
+      strict = result.strict;
     } catch (error) {
       if (isApiFailure(error) && error.status >= 400 && error.status < 500) throw error;
       const check = await prepare(recovery.auth_verifier).catch(() => null);
       if (check?.wrapped_backup !== recovery.wrapped_backup) throw new Error(tr('recoverySwap'));
-      // The exact replacement is active. Never replay the old verifier or
-      // issue a second replacement. Resume through normal login (including 2FA).
+      // Persist before login: its reply can also be lost or request another factor.
+      const scope = await pendingKey(this.api.base, username);
+      const pending: PendingRecovery = { scope, userId: check.user_id ?? original.user_id, current, history };
+      let login: LoginResponseDto | { requires_2fa: true };
       try {
-        const session = await this.api.post<LoginResponseDto | { requires_2fa: true }>('/api/auth/login', {
+        await this.store.writeSettings({ [scope]: JSON.stringify(pending) });
+        login = await this.api.post<LoginResponseDto | { requires_2fa: true }>('/api/auth/login', {
           username: username.trim(), password: newPassword, device_name: this.deviceName,
-          device_id: current.device_id, public_key: await crypto.derivePublic(current.secret_b64),
+          no_device: true, // Rebind after validating and committing the local keys.
         });
-        if ('requires_2fa' in session) throw new Error(tr('recoveryCommitted'));
-        const user = await this.finishAuth(session, current, history);
-        return { user, strict: (await this.securityStatus()).backup_mode === 'strict',
-          restored_identity: true, new_recovery_key: null };
-      } catch { throw new Error(tr('recoveryCommitted')); }
+      } catch {
+        throw new Error(tr('recoveryCommitted'));
+      }
+      if ('requires_2fa' in login) throw new Error(tr('recoveryCommitted2fa'));
+      if (pending.userId && login.user?.id !== pending.userId) throw new Error(tr('recoveryCommitted'));
+      session = login;
     }
-    try {
-      const user = await this.finishAuth(result.session, current, history);
-      return { user, strict: result.strict, restored_identity: true, new_recovery_key: null };
-    } catch {
+    if (session.user.username?.toLowerCase() !== username.trim().toLowerCase() ||
+        (original.user_id && original.user_id !== session.user.id)) throw new Error(tr("recoveryCommitted"));
+    const user = await this.finishAuth(session, current, history).catch(() => {
       throw new Error(tr('recoveryCommitted'));
+    });
+    if (strict === undefined) {
+      // An unavailable status cannot establish that the node offers escrow.
+      strict = await this.securityStatus().then(status => status.backup_mode === 'strict').catch(() => {
+        diag.warn("e2e", "security status unavailable after recovery");
+        return true;
+      });
     }
+    return { user, strict, restored_identity: true, new_recovery_key: null };
   }
 
   // -- identity backup -----------------------------------------------------

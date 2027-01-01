@@ -178,9 +178,9 @@ pub(super) async fn prepare(
     Extension(ClientIp(ip)): Extension<ClientIp>,
     Json(req): Json<Proof>,
 ) -> Result<Response, ApiError> {
-    let (_, row) = verify(&state, &ip, &req).await?;
+    let (user, row) = verify(&state, &ip, &req).await?;
     Ok(([(header::CACHE_CONTROL,"no-store")],Json(serde_json::json!({
-        "version":row.recovery_version,"revision":row.recovery_revision,"wrapped_backup":row.recovery_wrapped
+        "user_id":user.id,"version":row.recovery_version,"revision":row.recovery_revision,"wrapped_backup":row.recovery_wrapped
     }))).into_response())
 }
 
@@ -191,6 +191,7 @@ pub(super) struct Exchange {
     revision: i64,
     new_password: String,
     device_name: Option<String>,
+    device_id: Option<String>,
     second_factor: Option<String>,
     recovery: ConfirmedKey,
 }
@@ -245,35 +246,29 @@ pub(super) async fn exchange(
     let id = user.id.clone();
     let cleanup = state.clone();
     // Keep socket revocation in the worker even if the HTTP future is dropped.
-    blocking(move || {
-        let Some(closed) = db.commit_recovery(
+    let session = blocking(move || {
+        let Some(crate::db::recovery::Commit::Reset(reset)) = db.commit_recovery(
             &id,
             req.revision,
             None,
             Action::Exchange {
                 previous: &previous,
                 password: &password,
+                device: SessionDevice {
+                    id: req.device_id.as_deref().unwrap_or_default(),
+                    name: req.device_name.as_deref().unwrap_or_default(),
+                    ..Default::default()
+                },
             },
             Some(package),
         )?
         else {
             return Ok(None);
         };
-        for (session, device) in closed {
-            cleanup_closed_session(&cleanup, &id, &session, Some(device), "password_reset");
-        }
-        Ok(Some(()))
+        Ok(Some(finish_reset(&cleanup, user, reset, None)))
     })
     .await?
     .ok_or_else(changed)?;
-    let session = start_session(
-        &state,
-        user,
-        None,
-        req.device_name.as_deref().unwrap_or_default(),
-        "",
-        true,
-    )?;
     Ok(Json(RecoveryResult {
         session,
         wrapped_backup: None,
