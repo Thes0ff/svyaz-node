@@ -12158,17 +12158,41 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(dir.path());
-        let legacy = old_device_history(&crate::crypto::IdentityKeys::generate());
+        let legacy_key = crate::crypto::IdentityKeys::generate();
+        let legacy = old_device_history(&legacy_key);
         ClientDb::profile(&cfg.db_path())
             .unwrap()
             .set_setting(SETTING_RECOVERY_HISTORY, &legacy)
             .unwrap();
         let engine = Engine::new(cfg).unwrap();
         engine.set_server_url(&format!("http://{addr}")).unwrap();
-        engine
+        let user = engine
             .register("bob", "password-123", None, None)
             .await
             .unwrap();
+        assert!(engine
+            .db()
+            .get_setting(SETTING_RECOVERY_HISTORY)
+            .unwrap()
+            .is_none());
+        let envelope = encrypt_message(
+            &MessagePayload::text("legacy profile key"),
+            "chat",
+            &[RecipientKey {
+                user_id: user.id,
+                device_id: "old-device".into(),
+                public_key: legacy_key.public_key(),
+            }],
+        )
+        .unwrap();
+        let decrypted = decrypt_with_escrow(
+            &engine.db(),
+            &envelope,
+            "chat",
+            &engine.current_user().unwrap().id,
+            &engine.device_id(),
+        );
+        assert!(!matches!(decrypted, Some(Ok(_))));
         assert_rotation_without_history(&engine, &state).await;
         engine
             .db()

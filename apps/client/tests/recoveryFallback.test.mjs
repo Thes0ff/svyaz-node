@@ -65,3 +65,32 @@ for (const language of ["en", "ru"]) {
     assert.deepEqual(alerts, ["message"]);
   });
 }
+
+test("PWA integrity failure on the primary device key never tries fallback keys", async () => {
+  i18n.setLanguage("en");
+  const damaged = JSON.parse(wasm.encrypt_message_json("chat", JSON.stringify({ body: "secret" }),
+    JSON.stringify([{ user_id: "alice", device_id: "new", public_key: current.public_b64 }])));
+  damaged.ciphertext = (damaged.ciphertext[0] === "A" ? "B" : "A") + damaged.ciphertext.slice(1);
+  const alerts = [];
+  let saved;
+  let fallbackLookups = 0;
+  const engine = Object.assign(Object.create(WebEngine.prototype), {
+    requireMe: () => ({ id: "alice" }),
+    requireIdentity: () => current,
+    deviceId: "new",
+    historyKeys: () => { fallbackLookups += 1; return [{ device_id: "old", ...old }]; },
+    makeView: (_, options) => options,
+    store: {
+      getSetting: key => key === "escrow_device_id" ? "old" : old.secret_b64,
+      upsertMessage: message => { saved = message; return true; },
+      message: () => saved,
+    },
+    emitIntegrity: id => alerts.push(id),
+  });
+  const failure = await engine
+    .openMediaPayload({ id: "damaged", chat_id: "chat", e2e_json: JSON.stringify(damaged) })
+    .then(() => null, error => error);
+  assert.ok(failure);
+  assert.equal(fallbackLookups, 0);
+  assert.deepEqual(alerts, ["damaged"]);
+});
