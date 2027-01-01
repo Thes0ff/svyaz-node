@@ -304,6 +304,80 @@ async fn admin_reset_counts_code_rejected_after_hashing() {
 }
 
 #[tokio::test]
+async fn audit_legacy_reset_returns_committed_security() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = default_test_config(dir.path());
+    cfg.test_open_bootstrap = true;
+    let (addr, handle, state) = spawn_test_server_with_state(cfg).await.unwrap();
+    let db = &state.db;
+    let id = db.get_or_create_user("alice").unwrap().id;
+    let hash = state.argon.hash("verifier".into()).await.unwrap();
+    db.set_recovery_key(&id, &hash, "first", now_ms()).unwrap();
+    let escrow = json!({"device_id":"old","identity_secret":base64::engine::general_purpose::STANDARD.encode([7;32])});
+    assert!(db
+        .set_identity_backup(&id, &state.secrets.seal(escrow.to_string().as_bytes()))
+        .unwrap());
+    // Change the row after Argon2 but before the recovery transaction commits.
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER switch_mode AFTER UPDATE OF recovery_session_id ON user_security
+         BEGIN UPDATE user_security SET backup_mode='strict', identity_backup=NULL,
+         recovery_wrapped='latest' WHERE user_id=NEW.user_id; END;",
+        )
+        .unwrap();
+    let result: RecoveryResult = reqwest::Client::new()
+        .post(format!("http://{addr}/api/auth/recover/key"))
+        .json(&json!({"username":"alice","new_password":"password-reset","recovery_key_verifier":"verifier"}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert!(result.strict);
+    assert!(!result.server_backup_available);
+    assert!(result.wrapped_backup.as_deref() == Some("latest"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn audit_legacy_reset_rejects_ban_only_after_valid_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = default_test_config(dir.path());
+    cfg.test_open_bootstrap = true;
+    let (addr, handle, state) = spawn_test_server_with_state(cfg).await.unwrap();
+    let db = &state.db;
+    let id = db.get_or_create_user("alice").unwrap().id;
+    db.set_password_hash(&id, "original").unwrap();
+    let hash = state.argon.hash("verifier".into()).await.unwrap();
+    db.set_recovery_key(&id, &hash, "first", now_ms()).unwrap();
+    assert!(db.admin_ban_user(&id, &id, now_ms()).unwrap());
+    let http = reqwest::Client::new();
+    let recover = |verifier: &str| {
+        http.post(format!("http://{addr}/api/auth/recover/key"))
+        .json(&json!({"username":"alice","new_password":"password-reset","recovery_key_verifier":verifier}))
+        .send()
+    };
+    assert_eq!(recover("wrong").await.unwrap().status(), 401);
+    let banned = recover("verifier").await.unwrap();
+    assert_eq!(banned.status(), 403);
+    let error = banned
+        .json::<messeger_shared::ApiErrorBody>()
+        .await
+        .unwrap();
+    assert_eq!(error.code, "forbidden");
+    assert_eq!(error.message, "account_banned");
+    assert!(db.list_sessions(&id, "").unwrap().is_empty());
+    assert!(db.security_row(&id).unwrap().recovery_session_id.is_none());
+    assert!(
+        db.find_account_by_username("alice")
+            .unwrap()
+            .unwrap()
+            .1
+            .as_deref()
+            == Some("original")
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn legacy_reset_conflict_keeps_password_session_and_personal_key() {
     let dir = tempfile::tempdir().unwrap();
     let (addr, handle, state) = spawn_test_server_with_state(default_test_config(dir.path()))

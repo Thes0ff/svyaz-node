@@ -82,6 +82,7 @@ impl Engine {
         let count = pending.history.len();
         let history = Self::validate_recovery_history(
             &pending.device_id,
+            &Zeroizing::new(identity.secret_b64()),
             std::mem::take(&mut pending.history),
         )?;
         if history.len() != count {
@@ -171,14 +172,8 @@ impl RecoveryRollback {
             serde_json::from_str(rollback.history.as_deref().unwrap_or("[]"))
                 .map_err(|_| conflict())?;
         merged.extend(history);
-        if merged
-            .iter()
-            .any(|d| d.device_id == device.id && d.identity_secret != *secret)
-        {
-            return Err(conflict().into());
-        }
-        let merged =
-            Engine::validate_recovery_history(&device.id, merged).map_err(|_| conflict())?;
+        let merged = Engine::validate_recovery_history(&device.id, &secret, merged)
+            .map_err(|_| conflict())?;
         let serialized = Zeroizing::new(serde_json::to_string(&merged).map_err(|_| invalid())?);
         db.write_settings(&[
             ("device_id", Some(&device.id)),

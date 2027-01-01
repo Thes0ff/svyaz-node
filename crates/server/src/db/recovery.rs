@@ -124,21 +124,28 @@ impl Db {
         previous: Option<&str>,
         password: &str,
         device: SessionDevice<'_>,
-    ) -> DbResult<Reset> {
+    ) -> DbResult<(Reset, SecurityRow)> {
         self.immediate(|tx| {
+            // Only disclose a ban for the key just verified by the API.
+            let banned: Option<bool> = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM admin_user_bans WHERE user_id=?1)
+                 FROM user_security WHERE user_id=?1 AND recovery_auth_hash=?2
+                 AND recovery_session_id IS ?3
+                 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id=?1 AND password_hash=?4))",
+                    params![user, auth_hash, previous, password],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match banned {
+                None => return Err(DbError::Invalid("recovery changed".into())),
+                Some(true) => return Err(DbError::Invalid("account_banned".into())),
+                Some(false) => {}
+            }
             let reset = Self::replace_sessions(tx, user, device)?;
             if tx.execute(
-                "UPDATE user_security SET recovery_session_id=?4, updated_at=?5
-                WHERE user_id=?1 AND recovery_auth_hash=?2 AND recovery_session_id IS ?3
-                AND (?3 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id=?1 AND password_hash=?6))",
-                params![
-                    user,
-                    auth_hash,
-                    previous,
-                    reset.session.session_id,
-                    now_ms(),
-                    password
-                ],
+                "UPDATE user_security SET recovery_session_id=?2, updated_at=?3 WHERE user_id=?1",
+                params![user, reset.session.session_id, now_ms()],
             )? != 1
             {
                 return Err(DbError::Invalid("recovery changed".into()));
@@ -149,7 +156,7 @@ impl Db {
                     params![user, password],
                 )?;
             }
-            Ok(reset)
+            Ok((reset, Self::read_security(tx, user)?))
         })
     }
 

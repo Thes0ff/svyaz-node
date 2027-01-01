@@ -7790,6 +7790,9 @@ async fn login_two_factor(
     }
     let hash = security::sha256_hex(req.challenge_token.trim());
     let Some(challenge) = state.db.challenge(&hash, now)? else {
+        if state.db.challenge_revoked_by_ban(&hash, now)? {
+            return Err(ApiError::forbidden("account_banned"));
+        }
         return Err(ApiError::unauthorized(
             "Сессия входа истекла. Войдите заново",
         ));
@@ -8595,7 +8598,7 @@ async fn recover_with_key(
             .await
             .map_err(ApiError::internal)?
     };
-    let reset = state.db.legacy_recovery(
+    let (reset, security) = state.db.legacy_recovery(
         &user.id,
         &auth_hash,
         previous,
@@ -8913,8 +8916,8 @@ async fn delete_recovery_key(
     }
     let me = require_user(&state, &headers)?;
     verify_current_password(&state, &me, req.current_password).await?;
-    // Deleting the last recovery material while “maximum privacy” is on would
-    // make the account permanently unrecoverable, so require the normal mode.
+    // Deleting the last recovery material in strict mode would make the
+    // account permanently unrecoverable, so require server mode.
     if state.db.security_row(&me.id)?.backup_mode == RecoveryMode::Strict {
         return Err(ApiError::bad_request(
             "сначала верните обычный режим восстановления",

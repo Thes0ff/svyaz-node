@@ -736,10 +736,17 @@ struct RecoveredDevice {
     root: Option<crate::crypto::IdentityRootKey>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecoveryIdentity {
+    id: String,
+    secret: Zeroizing<[u8; 32]>,
+    root: crate::crypto::IdentityRootKey,
+}
+
+#[derive(Serialize)]
 struct RecoveryWirePackage {
     version: u32,
-    auth_verifier: String,
+    #[serde(serialize_with = "str::serialize")]
+    auth_verifier: Zeroizing<String>,
     wrapped_backup: String,
     confirmed: bool,
 }
@@ -748,7 +755,7 @@ struct RecoveryWirePackage {
 struct RecoveryWireState {
     revision: u64,
     backup_mode: String,
-    identity_backup: Option<IdentityBackupDto>,
+    identity_backup: Option<RecoveryHistoryDevice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -778,7 +785,7 @@ impl Drop for RecoveryHistoryDevice {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Serialize)]
 struct RecoveryChangeRequest<'a> {
     revision: u64,
     current_password: &'a str,
@@ -1727,6 +1734,7 @@ impl Engine {
         let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
         RecoveryRollback::install(self, &self.db(), &device, Vec::new())?;
         *self.identity.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(device.identity);
+        self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(imported.device_id)
     }
 
@@ -2429,7 +2437,9 @@ impl Engine {
         saved_key: &str,
     ) -> Result<UserDto, EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let recovery = self.build_recovery_package(saved_key, &[]).await?;
+        let recovery = self
+            .build_recovery_package(saved_key, &self.recovery_identity(), &[])
+            .await?;
         let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
         let registration = messeger_shared::Registration {
             checks,
@@ -2527,7 +2537,9 @@ impl Engine {
     ) -> Result<UserDto, EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
         let username = username.trim();
-        let recovery = self.build_recovery_package(saved_key, &[]).await?;
+        let recovery = self
+            .build_recovery_package(saved_key, &self.recovery_identity(), &[])
+            .await?;
         let (pubkey, timestamp, signature) = self.identity_bind_fields(username).await;
         let request = SetupClaimRequest {
             setup_token: setup_token.trim().to_string(),
@@ -2757,17 +2769,17 @@ impl Engine {
         parse_json(resp).await
     }
 
-    fn recovery_history(&self) -> Result<Vec<RecoveryHistoryDevice>, EngineError> {
-        let raw = self.db().get_setting(SETTING_RECOVERY_HISTORY)?;
-        let Some(raw) = raw else {
-            return Ok(Vec::new());
-        };
-        serde_json::from_str(&Zeroizing::new(raw))
-            .map_err(|e| EngineError::Other(format!("invalid local recovery history: {e}")))
+    fn recovery_identity(&self) -> RecoveryIdentity {
+        RecoveryIdentity {
+            id: self.device_id(),
+            secret: Zeroizing::new(self.identity().secret_bytes()),
+            root: self.identity_root(),
+        }
     }
 
     fn validate_recovery_history(
         current_id: &str,
+        current_secret: &str,
         devices: Vec<RecoveryHistoryDevice>,
     ) -> Result<Vec<RecoveryHistoryDevice>, EngineError> {
         let mut result = Vec::<RecoveryHistoryDevice>::new();
@@ -2780,10 +2792,13 @@ impl Engine {
                 return Err(EngineError::Other("invalid recovery device id".into()));
             }
             if device.device_id == current_id {
+                if device.identity_secret != current_secret {
+                    return Err(EngineError::Other("conflicting recovery identity".into()));
+                }
                 continue;
             }
             let identity = crate::crypto::IdentityKeys::from_secret_b64(&device.identity_secret)
-                .map_err(|e| EngineError::Other(format!("invalid recovery history key: {e}")))?;
+                .map_err(|_| EngineError::Other("invalid recovery history key".into()))?;
             device.identity_secret.zeroize();
             device.identity_secret = identity.secret_b64();
             if let Some(previous) = seen.get(&device.device_id) {
@@ -2810,7 +2825,11 @@ impl Engine {
         root: Option<&[u8; 32]>,
         history: &[RecoveryHistoryDevice],
     ) -> Result<RecoveryWirePackage, EngineError> {
-        let history = Self::validate_recovery_history(device_id, history.to_vec())?;
+        let history = Self::validate_recovery_history(
+            device_id,
+            &Zeroizing::new(crate::crypto::secret_b64(secret)),
+            history.to_vec(),
+        )?;
         let mut wrapped_history = Vec::with_capacity(history.len());
         for device in &history {
             let old = crate::crypto::IdentityKeys::from_secret_b64(&device.identity_secret)?;
@@ -2847,7 +2866,7 @@ impl Engine {
         }
         Ok(RecoveryWirePackage {
             version: 2,
-            auth_verifier: crate::crypto::recovery_auth_verifier(key)?,
+            auth_verifier: Zeroizing::new(crate::crypto::recovery_auth_verifier(key)?),
             wrapped_backup,
             confirmed: true,
         })
@@ -2856,6 +2875,7 @@ impl Engine {
     async fn build_recovery_package(
         &self,
         key: &str,
+        device: &RecoveryIdentity,
         additional: &[RecoveryHistoryDevice],
     ) -> Result<RecoveryWirePackage, EngineError> {
         if key.trim().is_empty() {
@@ -2863,10 +2883,6 @@ impl Engine {
                 "confirmed recovery key is required".into(),
             ));
         }
-        let id = self.device_id();
-        let identity = self.identity();
-        let root = self.identity_root();
-        let history = Self::validate_recovery_history(&id, additional.to_vec())?;
 
         // A root that is not the account's pinned root is local-only and must
         // never be smuggled into the new recovery package (same rule as PWA).
@@ -2877,14 +2893,13 @@ impl Engine {
                 .as_deref()
                 .map(str::trim)
                 .filter(|bound| !bound.is_empty())
-                .is_none_or(|bound| bound == root.public_b64())
+                .is_none_or(|bound| bound == device.root.public_b64())
         } else {
             true
         };
 
-        let secret = Zeroizing::new(identity.secret_bytes());
-        let root = include_root.then(|| Zeroizing::new(root.secret_bytes()));
-        Self::pack_recovery_device(key, &id, &secret, root.as_deref(), &history)
+        let root = include_root.then(|| Zeroizing::new(device.root.secret_bytes()));
+        Self::pack_recovery_device(key, &device.id, &device.secret, root.as_deref(), additional)
     }
 
     /// Rotate using only the key already displayed and reconfirmed by the UI.
@@ -2937,6 +2952,30 @@ impl Engine {
         }
         let generation = self.generation.load(Ordering::SeqCst);
         let (base, token, scope) = self.session_parts()?;
+        let (device, original) = {
+            let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+            self.check_generation(generation)?;
+            (
+                self.recovery_identity(),
+                Zeroizing::new(scope.db.get_setting(SETTING_RECOVERY_HISTORY)?),
+            )
+        };
+        let mut additional: Vec<RecoveryHistoryDevice> =
+            serde_json::from_str(original.as_deref().unwrap_or("[]"))
+                .map_err(|_| EngineError::Other("invalid local recovery history".into()))?;
+        let check_snapshot = |expected: Option<&str>| -> Result<(), EngineError> {
+            self.check_generation(generation)?;
+            if self.device_id() != device.id
+                || Zeroizing::new(self.identity().secret_bytes()) != device.secret
+                || Zeroizing::new(self.identity_root().secret_bytes())
+                    != Zeroizing::new(device.root.secret_bytes())
+                || Zeroizing::new(scope.db.get_setting(SETTING_RECOVERY_HISTORY)?).as_deref()
+                    != expected
+            {
+                return Err(EngineError::Other("local recovery state changed".into()));
+            }
+            Ok(())
+        };
         let state: RecoveryWireState = parse_json(
             self.http
                 .get(format!("{base}/api/account/recovery-state"))
@@ -2945,46 +2984,24 @@ impl Engine {
                 .await?,
         )
         .await?;
-        self.check_generation(generation)?;
-        let mut additional = self.recovery_history()?;
-        if let Some(mut escrow) = state.identity_backup {
-            if escrow.device_id == self.device_id()
-                && escrow.identity_secret != self.identity().secret_b64()
-            {
-                escrow.identity_secret.zeroize();
-                return Err(EngineError::Other("conflicting recovery identity".into()));
-            }
-            if !escrow.device_id.trim().is_empty() && escrow.device_id != self.device_id() {
-                additional.push(RecoveryHistoryDevice {
-                    device_id: escrow.device_id,
-                    identity_secret: escrow.identity_secret.clone(),
-                });
-            }
-            escrow.identity_secret.zeroize();
+        {
+            let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+            check_snapshot(original.as_deref())?;
         }
+        additional.extend(state.identity_backup);
+        let history = Self::validate_recovery_history(
+            &device.id,
+            &Zeroizing::new(crate::crypto::secret_b64(&device.secret)),
+            additional,
+        )?;
         let recovery = if matches!(action, "server" | "delete") {
             None
         } else {
             let key = saved_key
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| EngineError::Other("confirmed recovery key is required".into()))?;
-            Some(self.build_recovery_package(key, &additional).await?)
+            Some(self.build_recovery_package(key, &device, &history).await?)
         };
-        self.check_generation(generation)?;
-        if recovery.is_some() && !additional.is_empty() {
-            let validated = Self::validate_recovery_history(&self.device_id(), additional)?;
-            let serialized = Zeroizing::new(
-                serde_json::to_string(&validated).map_err(|e| EngineError::Other(e.to_string()))?,
-            );
-            scope
-                .db
-                .set_setting(SETTING_RECOVERY_HISTORY, &serialized)?;
-        }
-        if self.generation.load(Ordering::SeqCst) != generation {
-            return Err(EngineError::Other(
-                "session changed during recovery update".into(),
-            ));
-        }
         let request = RecoveryChangeRequest {
             revision: state.revision,
             current_password,
@@ -2992,14 +3009,28 @@ impl Engine {
             consent,
             recovery: recovery.as_ref(),
         };
-        let resp = self
-            .http
-            .post(format!("{base}/api/account/recovery-change"))
-            .bearer_auth(token)
-            .json(&request)
-            .send()
-            .await?;
-        let status: SecurityStatus = parse_json(resp).await?;
+        let send = {
+            let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+            check_snapshot(original.as_deref())?;
+            if recovery.is_some() && (original.is_some() || !history.is_empty()) {
+                let serialized = Zeroizing::new(
+                    serde_json::to_string(&history)
+                        .map_err(|e| EngineError::Other(e.to_string()))?,
+                );
+                if original.as_deref() != Some(serialized.as_str()) {
+                    scope
+                        .db
+                        .set_setting(SETTING_RECOVERY_HISTORY, &serialized)?;
+                }
+                check_snapshot(Some(&serialized))?;
+            }
+            self.http
+                .post(format!("{base}/api/account/recovery-change"))
+                .bearer_auth(token)
+                .json(&request)
+                .send()
+        };
+        let status: SecurityStatus = parse_json(send.await?).await?;
         self.check_generation(generation)?;
         if action == "strict" {
             self.forget_escrow();
@@ -3009,7 +3040,7 @@ impl Engine {
         Ok(status)
     }
 
-    /// Fetch the escrowed identity of this account (normal mode) and adopt it.
+    /// Fetch the escrowed identity of this account (`server` mode) and adopt it.
     pub async fn restore_identity_from_escrow(&self) -> Result<bool, EngineError> {
         let generation = self.generation.load(Ordering::SeqCst);
         let (base, token, _) = self.session_parts()?;
@@ -3267,7 +3298,11 @@ impl Engine {
             item.secret_bytes.zeroize();
         }
         let count = history.len();
-        let history = Self::validate_recovery_history(&device_id, history)?;
+        let history = Self::validate_recovery_history(
+            &device_id,
+            &Zeroizing::new(current.identity.secret_b64()),
+            history,
+        )?;
         if count != history.len()
             || device_id.trim().is_empty()
             || device_id.trim() != device_id
@@ -3324,7 +3359,7 @@ impl Engine {
                 &history,
             )?
         };
-        if replacement.auth_verifier != *new_verifier {
+        if replacement.auth_verifier != new_verifier {
             return Err(EngineError::Other(
                 "replacement key verifier mismatch".into(),
             ));
@@ -3995,7 +4030,7 @@ impl Engine {
         .map(|_| ())
     }
 
-    /// Normal privacy mode: remember the account escrow identity so history
+    /// In `server` mode, remember the account escrow identity so history
     /// written before this device existed becomes readable. The device keeps
     /// its own id/key pair; the escrow is only a decryption fallback.
     /// Returns `true` when a new (different) escrow identity was stored.
@@ -9094,15 +9129,14 @@ fn decrypt_with_escrow(
     device_id: &str,
 ) -> Option<Result<Vec<u8>, CryptoError>> {
     let mut candidates = Vec::<RecoveryHistoryDevice>::new();
-    if let (Ok(Some(id)), Ok(Some(secret))) = (
-        db.get_setting(SETTING_ESCROW_DEVICE_ID),
-        db.get_setting(SETTING_ESCROW_SECRET),
-    ) {
+    if let Ok(Some(id)) = db.get_setting(SETTING_ESCROW_DEVICE_ID) {
         if !id.trim().is_empty() && id != device_id {
-            candidates.push(RecoveryHistoryDevice {
-                device_id: id,
-                identity_secret: secret,
-            });
+            if let Ok(Some(secret)) = db.get_setting(SETTING_ESCROW_SECRET) {
+                candidates.push(RecoveryHistoryDevice {
+                    device_id: id,
+                    identity_secret: secret,
+                });
+            }
         }
     }
     if let Ok(Some(serialized)) = db.get_setting(SETTING_RECOVERY_HISTORY) {
@@ -12204,6 +12238,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audit_current_device_conflict_preserves_history_and_rejects_packaging() {
+        let server = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (addr, handle, state) = messeger_server::spawn_test_server_with_state(
+            messeger_server::api::default_test_config(server.path()),
+        )
+        .await
+        .unwrap();
+        let engine = Engine::new(test_config(dir.path())).unwrap();
+        engine.set_server_url(&format!("http://{addr}")).unwrap();
+        let user = engine
+            .register("alice", "password-123", None, None)
+            .await
+            .unwrap();
+        let key = Engine::generate_recovery_key();
+        let id = engine.device_id();
+        let secret = Zeroizing::new(engine.identity().secret_bytes());
+        for bad in [
+            crate::crypto::IdentityKeys::generate().secret_b64(),
+            "broken".into(),
+        ] {
+            let history = [RecoveryHistoryDevice {
+                device_id: id.clone(),
+                identity_secret: bad,
+            }];
+            let raw = Zeroizing::new(serde_json::to_string(&history).unwrap());
+            engine
+                .db()
+                .set_setting(SETTING_RECOVERY_HISTORY, &raw)
+                .unwrap();
+            let packed = Engine::pack_recovery_device(&key, &id, &secret, None, &history);
+            let rotated = engine.create_recovery_key("password-123", &key).await;
+            assert!(packed.is_err() && rotated.is_err());
+            assert!(
+                engine
+                    .db()
+                    .get_setting(SETTING_RECOVERY_HISTORY)
+                    .unwrap()
+                    .as_deref()
+                    == Some(raw.as_str())
+            );
+            assert!(state
+                .db
+                .security_row(&user.id)
+                .unwrap()
+                .recovery_wrapped
+                .is_none());
+        }
+        let duplicate = [RecoveryHistoryDevice {
+            device_id: id.clone(),
+            identity_secret: engine.identity().secret_b64(),
+        }];
+        engine
+            .db()
+            .set_setting(
+                SETTING_RECOVERY_HISTORY,
+                &serde_json::to_string(&duplicate).unwrap(),
+            )
+            .unwrap();
+        assert_rotation_without_history(&engine, &state).await;
+        assert!(
+            engine
+                .db()
+                .get_setting(SETTING_RECOVERY_HISTORY)
+                .unwrap()
+                .as_deref()
+                == Some("[]")
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn audit_rotation_aborts_on_concurrent_history_or_identity_change() {
+        let server = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (addr, handle, state) = messeger_server::spawn_test_server_with_state(
+            messeger_server::api::default_test_config(server.path()),
+        )
+        .await
+        .unwrap();
+        let engine = Engine::new(test_config(dir.path())).unwrap();
+        engine.set_server_url(&format!("http://{addr}")).unwrap();
+        let user = engine
+            .register("alice", "password-123", None, None)
+            .await
+            .unwrap();
+        let backup = crate::crypto::export_backup_with_root(
+            "password-123",
+            "imported",
+            &[7; 32],
+            Some(&[9; 32]),
+        )
+        .unwrap();
+        for change in ["history", "root", "import"] {
+            let key = Engine::generate_recovery_key();
+            let generation = engine.generation.load(Ordering::SeqCst);
+            let rotation = engine.create_recovery_key("password-123", &key);
+            tokio::pin!(rotation);
+            // On the current-thread runtime the first poll sends the GET and
+            // suspends before the local server can answer it.
+            tokio::select! {
+                biased;
+                _ = &mut rotation => panic!("rotation finished before network I/O"),
+                _ = std::future::ready(()) => {}
+            }
+            match change {
+                "history" => engine
+                    .db()
+                    .set_setting(
+                        SETTING_RECOVERY_HISTORY,
+                        &old_device_history(&crate::crypto::IdentityKeys::generate()),
+                    )
+                    .unwrap(),
+                "root" => engine
+                    .install_identity_root(crate::crypto::IdentityRootKey::generate())
+                    .unwrap(),
+                _ => {
+                    engine
+                        .import_identity_backup(&backup, "password-123")
+                        .unwrap();
+                    assert_ne!(generation, engine.generation.load(Ordering::SeqCst));
+                }
+            }
+            let raw = engine.db().get_setting(SETTING_RECOVERY_HISTORY).unwrap();
+            let id = engine.device_id();
+            let public = engine.identity_public_key();
+            let root = engine.identity_root_public_key();
+            assert!(rotation.await.is_err(), "stale rotation after {change}");
+            assert!(engine.db().get_setting(SETTING_RECOVERY_HISTORY).unwrap() == raw);
+            assert_eq!(engine.device_id(), id);
+            assert_eq!(engine.identity_public_key(), public);
+            assert_eq!(engine.identity_root_public_key(), root);
+            assert!(state
+                .db
+                .security_row(&user.id)
+                .unwrap()
+                .recovery_wrapped
+                .is_none());
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn recovery_history_follows_account_and_node_across_logout() {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
@@ -12257,7 +12434,15 @@ mod tests {
                 !matches!(result, Some(Ok(_))),
                 "foreign history decrypted a message"
             );
-            assert!(engine.recovery_history().unwrap().is_empty());
+            assert!(
+                engine
+                    .db()
+                    .get_setting(SETTING_RECOVERY_HISTORY)
+                    .unwrap()
+                    .as_deref()
+                    .unwrap_or("[]")
+                    == "[]"
+            );
             assert_rotation_without_history(&engine, state).await;
             engine
                 .db()

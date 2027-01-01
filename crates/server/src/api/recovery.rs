@@ -48,7 +48,9 @@ pub(super) fn identity_backup(state: &AppState, row: &SecurityRow) -> Option<Ide
     }
     let bytes = Zeroizing::new(state.secrets.open(row.identity_backup.as_deref()?)?);
     let mut data: IdentityBackupDto = serde_json::from_slice(&bytes).ok()?;
-    if data.device_id.trim().is_empty()
+    if data.device_id.is_empty()
+        || data.device_id.trim() != data.device_id
+        || data.device_id.len() > 128
         || !STANDARD
             .decode(&data.identity_secret)
             .is_ok_and(|v| Zeroizing::new(v).len() == 32)

@@ -768,6 +768,11 @@ impl Db {
              );
              CREATE INDEX IF NOT EXISTS idx_auth_challenges_expires
                  ON auth_challenges(expires_at);
+             CREATE TABLE IF NOT EXISTS banned_auth_challenges (
+                 token_hash TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL REFERENCES admin_user_bans(user_id) ON DELETE CASCADE,
+                 expires_at INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS account_recovery_codes (
                  code_hash  TEXT PRIMARY KEY,
                  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1235,7 +1240,10 @@ impl Db {
     }
 
     pub fn is_admin_banned(&self, user_id: &str) -> DbResult<bool> {
-        let conn = self.conn();
+        Self::read_admin_ban(&self.conn(), user_id)
+    }
+
+    fn read_admin_ban(conn: &Connection, user_id: &str) -> DbResult<bool> {
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM admin_user_bans WHERE user_id=?1)",
             [user_id],
@@ -1256,6 +1264,15 @@ impl Db {
         if changed == 0 {
             return Ok(false);
         }
+        // Keep only enough to distinguish a ban from an unknown token until
+        // the original expiry. Unbanning cascades to these hashes.
+        tx.execute(
+            "INSERT OR REPLACE INTO banned_auth_challenges(token_hash,user_id,expires_at)
+             SELECT token_hash,user_id,expires_at FROM auth_challenges
+             WHERE user_id=?1 AND expires_at>?2",
+            params![user_id, now],
+        )?;
+        tx.execute("DELETE FROM auth_challenges WHERE user_id=?1", [user_id])?;
         tx.execute("DELETE FROM sessions WHERE user_id=?1", [user_id])?;
         tx.commit()?;
         Ok(true)
@@ -3232,6 +3249,10 @@ impl Db {
             params![now],
         )?;
         conn.execute(
+            "DELETE FROM banned_auth_challenges WHERE expires_at <= ?1",
+            [now],
+        )?;
+        conn.execute(
             "INSERT INTO auth_challenges
                 (token_hash, user_id, device_name, device_id, public_key, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -3246,6 +3267,14 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn challenge_revoked_by_ban(&self, token_hash: &str, now: i64) -> DbResult<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM banned_auth_challenges WHERE token_hash=?1 AND expires_at>?2)",
+            params![token_hash, now],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn challenge(&self, token_hash: &str, now: i64) -> DbResult<Option<ChallengeRow>> {
@@ -3300,7 +3329,10 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        // 1. Re-validate the one-time challenge under the write lock.
+        // 1. A ban can revoke the challenge after the API read it.
+        if Self::read_admin_ban(&tx, req.user_id)? {
+            return Err(DbError::Invalid("account_banned".into()));
+        }
         let challenge_user: Option<String> = tx
             .query_row(
                 "SELECT user_id FROM auth_challenges WHERE token_hash = ?1 AND expires_at > ?2",

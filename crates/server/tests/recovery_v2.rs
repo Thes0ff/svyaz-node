@@ -104,6 +104,20 @@ async fn escrow_available_only_with_a_valid_server_copy() {
 }
 
 #[tokio::test]
+async fn audit_escrow_rejects_untrimmed_or_oversized_device_ids() {
+    use base64::Engine;
+    let secret = base64::engine::general_purpose::STANDARD.encode([7; 32]);
+    for id in [" old".to_owned(), "я".repeat(65)] {
+        check_escrow(
+            false,
+            Some(json!({"device_id":id,"identity_secret":secret})),
+            false,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn escrow_corruption_is_hidden_but_blocks_migration() {
     check_escrow(
         false,

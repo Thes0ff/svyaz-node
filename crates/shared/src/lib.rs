@@ -1770,7 +1770,7 @@ pub struct PasswordConfirmRequest {
     pub current_password: String,
 }
 
-/// The escrowed device identity returned to the account owner (normal mode).
+/// The escrowed device identity returned to the account owner (`server` mode).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdentityBackupDto {
     pub device_id: String,

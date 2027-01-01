@@ -96,6 +96,79 @@ async fn submit(
 }
 
 #[tokio::test]
+async fn audit_ban_revokes_challenge_and_blocks_in_flight_two_factor_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, handle, state) = spawn_test_server_with_state(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let db = &state.db;
+    let id = db.get_or_create_user("alice").unwrap().id;
+    let admin = db.get_or_create_user("admin").unwrap().id;
+    db.set_password_hash(&id, &state.argon.hash(PASSWORD.into()).await.unwrap())
+        .unwrap();
+    let sealed = state.secrets.seal(&[21; 20]);
+    db.set_totp_secret(&id, &sealed).unwrap();
+    let code = "TEST-ABCD-EFGH";
+    let code_hash = security::sha256_hex(&security::normalize_backup_code(code));
+    assert!(db
+        .enable_totp(&id, &sealed, 0, std::slice::from_ref(&code_hash))
+        .unwrap());
+    let token = start_challenge(
+        &client,
+        &base,
+        &IdentityRootKey::generate(),
+        &state.node.node_id(),
+        "fresh",
+    )
+    .await;
+    let hash = security::sha256_hex(&token);
+    assert!(db.challenge(&hash, now_ms()).unwrap().is_some());
+    assert!(db.admin_ban_user(&id, &admin, now_ms()).unwrap());
+    let revoked = db.challenge(&hash, now_ms()).unwrap().is_none();
+    for challenge in [token.as_str(), "in-flight"] {
+        if challenge == "in-flight" {
+            // Password verification started before the ban and issued a challenge late.
+            db.create_challenge(
+                &security::sha256_hex(challenge),
+                &id,
+                "fresh",
+                "fresh",
+                None,
+                60000,
+            )
+            .unwrap();
+        }
+        let response = submit(&client, &base, challenge, code, None).await;
+        assert_eq!(response.status(), 403);
+        let error = response.json::<ApiErrorBody>().await.unwrap();
+        assert_eq!(error.code, "forbidden");
+        assert_eq!(error.message, "account_banned");
+        assert!(db.list_sessions(&id, "").unwrap().is_empty());
+        assert!(db.has_unused_backup_code(&id, &code_hash).unwrap());
+    }
+    assert!(revoked);
+    let retry = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&serde_json::json!({"username":"alice","password":PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), 403);
+    assert_eq!(
+        submit(&client, &base, "unknown", code, None).await.status(),
+        401
+    );
+    db.admin_unban_user(&id).unwrap();
+    assert_eq!(
+        submit(&client, &base, &token, code, None).await.status(),
+        401
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn identity_conflict_keeps_challenge_totp_and_backup_unspent() {
     let dir = tempfile::tempdir().unwrap();
     let (addr, handle, state) = spawn_test_server_with_state(default_test_config(dir.path()))

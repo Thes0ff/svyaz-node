@@ -1577,7 +1577,7 @@ export class WebEngine {
   }
 
   /**
-   * Normal privacy mode: keep the account escrow identity as a read-only
+   * In `server` mode, keep the account escrow identity as a read-only
    * fallback so a fresh login (new phone, cleared Safari data) can read the
    * history that existed before it. Returns true when a new escrow was stored.
    */
