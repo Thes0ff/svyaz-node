@@ -100,7 +100,7 @@ export async function encryptMessage(
   ) as E2eEnvelope;
 }
 
-/** Return the decrypted payload object, or throw with a readable message. */
+/** Keep the WASM error code separate from the message displayed by the UI. */
 export async function decryptMessage(
   secretB64: string,
   chatId: string,
@@ -109,15 +109,15 @@ export async function decryptMessage(
   envelope: E2eEnvelope,
 ): Promise<Record<string, unknown>> {
   await initCrypto();
-  return JSON.parse(
-    decrypt_message_json(
-      secretB64,
-      chatId,
-      meId,
-      deviceId,
-      JSON.stringify(envelope),
-    ),
-  ) as Record<string, unknown>;
+  try {
+    return JSON.parse(
+      decrypt_message_json(secretB64, chatId, meId, deviceId, JSON.stringify(envelope)),
+    ) as Record<string, unknown>;
+  } catch (error) {
+    const prefix = "no_wrapped_key: ";
+    if (typeof error !== "string" || !error.startsWith(prefix)) throw error;
+    throw Object.assign(new Error(error.slice(prefix.length)), { code: "no_wrapped_key" });
+  }
 }
 
 export async function encryptMedia(bytes: Uint8Array): Promise<EncryptedMedia> {

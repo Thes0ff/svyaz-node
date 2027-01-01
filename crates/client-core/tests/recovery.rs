@@ -285,6 +285,18 @@ async fn migrate_on_second_device_then_recover_twice_without_original_devices() 
             fresh.message(&message_id).unwrap().unwrap().body.as_deref(),
             Some("сообщение до сброса пароля")
         );
+        // The recovered historical key belongs only to this node and user.
+        fresh.logout().unwrap();
+        assert!(fresh
+            .db()
+            .get_setting("recovery_history")
+            .unwrap()
+            .is_none());
+        fresh.login("alice", password).await.unwrap();
+        let raw = fresh.db().get_setting("recovery_history").unwrap().unwrap();
+        let history: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(history.as_array().unwrap().len(), 1);
+        assert!(history[0]["device_id"] == original);
         previous = replacement;
     }
 }

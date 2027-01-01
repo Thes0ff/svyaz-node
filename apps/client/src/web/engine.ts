@@ -225,8 +225,8 @@ function errorText(error: unknown): string {
   return String(error);
 }
 
-function isNoKeyError(message: string): boolean {
-  return message.includes(tr("engine1898"));
+function isNoKeyError(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "no_wrapped_key";
 }
 
 function detectDeviceName(): string {
@@ -1419,7 +1419,7 @@ export class WebEngine {
           body = typeof payload.body === "string" ? payload.body : "";
         } catch (error) {
           decryptError = errorText(error);
-          if (!isNoKeyError(decryptError)) {
+          if (!isNoKeyError(error)) {
             this.emitIntegrity(dto.id, decryptError);
             diag.warn("e2e", "decrypt failed", { message_id: dto.id, chat_id: dto.chat_id, error: decryptError });
           }
@@ -1489,9 +1489,8 @@ export class WebEngine {
   }
 
   /**
-   * Decrypt with this device's identity; when the envelope carries no key for
-   * it (history written before this device existed) fall back to the account
-   * escrow identity, which is the oldest device of the account.
+   * Only a missing device key permits trying recovery history and escrow.
+   * An integrity failure must stop the search.
    */
   private async decryptPayload(chatId: string, envelope: E2eEnvelope): Promise<MessagePayload> {
     const me = this.requireMe();
@@ -1499,9 +1498,9 @@ export class WebEngine {
     try {
       return (await crypto.decryptMessage(identity.secret_b64, chatId, me.id, this.deviceId, envelope)) as MessagePayload;
     } catch (error) {
+      if (!isNoKeyError(error)) throw error;
       const escrowSecret = this.store.getSetting("escrow_identity_secret");
       const escrowDevice = this.store.getSetting("escrow_device_id");
-      if (!isNoKeyError(errorText(error))) throw error;
       const devices = this.historyKeys();
       if (escrowSecret && escrowDevice) devices.push({ device_id: escrowDevice, secret_b64: escrowSecret });
       for (const device of devices) {
@@ -1509,7 +1508,7 @@ export class WebEngine {
         try {
           return await crypto.decryptMessage(device.secret_b64, chatId, me.id, device.device_id, envelope) as MessagePayload;
         } catch (failure) {
-          if (!isNoKeyError(errorText(failure))) throw failure;
+          if (!isNoKeyError(failure)) throw failure;
         }
       }
       throw error;
@@ -1874,8 +1873,7 @@ export class WebEngine {
       }
       return payload;
     } catch (error) {
-      const reason = errorText(error);
-      if (!isNoKeyError(reason)) this.emitIntegrity(view.id, reason);
+      if (!isNoKeyError(error)) this.emitIntegrity(view.id, errorText(error));
       throw error;
     }
   }

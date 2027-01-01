@@ -897,6 +897,7 @@ impl ClientDb {
 
     // -- settings ---------------------------------------------------------
 
+    // Never import profile-level recovery_history: its node and owner are unknown.
     fn settings_conn(&self, key: &str) -> MutexGuard<'_, Connection> {
         if matches!(
             key,
@@ -906,6 +907,7 @@ impl ClientDb {
                 | "identity_secret"
                 | "identity_public"
                 | "device_id"
+                | "recovery_history"
         ) || key.starts_with("escrow_")
             || key.starts_with("cas_refs:")
         {

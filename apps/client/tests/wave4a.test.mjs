@@ -220,18 +220,22 @@ test("wave4a_late_download", async () => {
 });
 
 test("wave4a_envelope_failure", async () => {
-  for (const reason of ["нет ключа", "повреждение"]) {
+  for (const error of [
+    Object.assign(new Error("missing key"), { code: "no_wrapped_key" }),
+    new Error("нет ключа"),
+    new Error("повреждение"),
+  ]) {
     const { engine, store, writes } = fixture();
     store.messages.set("m", { ...row, encrypted: true, e2e_json: "{}" });
-    engine.decryptPayload = async () => { throw new Error(reason); };
+    engine.decryptPayload = async () => { throw error; };
     engine.streamBlob = async () => new Uint8Array([1]);
     store.upsertMessage = async message => store.messages.set(message.id, message);
     engine.downloadedFileOf = () => ({});
-    await assert.rejects(engine.downloadFile("m"), new RegExp(reason));
+    await assert.rejects(engine.downloadFile("m"), new RegExp(error.message));
     const data = { message_id: "m", chat_id: "c", media: { media_id: "b" } };
     await engine.handleMediaAvailable(data);
     await engine.deliverMedia(data);
-    assert.deepEqual(writes, reason === "нет ключа" ? [] : Array(3).fill("integrity"));
+    assert.deepEqual(writes, error.code === "no_wrapped_key" ? [] : Array(3).fill("integrity"));
   }
   const { engine, writes } = fixture();
   engine.streamBlob = async () => new Uint8Array([1]);

@@ -2010,7 +2010,8 @@ impl Engine {
                 let merged = Self::validate_recovery_history(&current_id, merged)?;
                 let serialized = serde_json::to_string(&merged)
                     .map_err(|e| EngineError::Other(e.to_string()))?;
-                self.db().set_setting("recovery_history", &serialized)?;
+                self.db()
+                    .set_setting(SETTING_RECOVERY_HISTORY, &serialized)?;
             }
             if self.device_id() != data.device_id || self.identity_public_key() != provisional {
                 self.rebind_activated_device(generation).await?;
@@ -2715,7 +2716,7 @@ impl Engine {
     }
 
     fn recovery_history(&self) -> Result<Vec<RecoveryHistoryDevice>, EngineError> {
-        let raw = self.db().get_setting("recovery_history")?;
+        let raw = self.db().get_setting(SETTING_RECOVERY_HISTORY)?;
         let Some(raw) = raw else {
             return Ok(Vec::new());
         };
@@ -12050,6 +12051,137 @@ mod tests {
         db.delete_setting("identity_root_secret").unwrap();
         assert!(load_or_create_identity(&db).is_err());
         assert!(load_or_create_identity_root(&db).is_err());
+    }
+
+    fn old_device_history(key: &crate::crypto::IdentityKeys) -> String {
+        serde_json::to_string(&[RecoveryHistoryDevice {
+            device_id: "old-device".into(),
+            identity_secret: key.secret_b64(),
+        }])
+        .unwrap()
+    }
+
+    async fn assert_rotation_without_history(engine: &Engine, state: &messeger_server::AppState) {
+        let key = Engine::generate_recovery_key();
+        engine
+            .create_recovery_key("password-123", &key)
+            .await
+            .unwrap();
+        let row = state
+            .db
+            .security_row(&engine.current_user().unwrap().id)
+            .unwrap();
+        let (_, devices) =
+            Engine::open_recovery_backup(&key, 2, &row.recovery_wrapped.unwrap()).unwrap();
+        assert!(devices.is_empty(), "foreign device was exported");
+    }
+
+    #[tokio::test]
+    async fn recovery_history_follows_account_and_node_across_logout() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(test_config(dir.path())).unwrap();
+        let old = crate::crypto::IdentityKeys::generate();
+        let history = old_device_history(&old);
+        let mut nodes = Vec::new();
+        for server in [&first, &second] {
+            let config = messeger_server::api::default_test_config(server.path());
+            let (addr, _handle, state) = messeger_server::spawn_test_server_with_state(config)
+                .await
+                .unwrap();
+            nodes.push((format!("http://{addr}"), state));
+        }
+        engine.set_server_url(&nodes[0].0).unwrap();
+        engine
+            .register("alice", "password-123", None, None)
+            .await
+            .unwrap();
+        engine
+            .db()
+            .set_setting(SETTING_RECOVERY_HISTORY, &history)
+            .unwrap();
+        engine.logout().unwrap();
+        for ((url, state), name) in [(&nodes[0], "bob"), (&nodes[1], "alice")] {
+            engine.set_server_url(url).unwrap();
+            let user = engine
+                .register(name, "password-123", None, None)
+                .await
+                .unwrap();
+            // Even a v2 envelope addressed to the old device ID must not open.
+            let envelope = encrypt_message(
+                &MessagePayload::text("private"),
+                "chat",
+                &[RecipientKey {
+                    user_id: user.id.clone(),
+                    device_id: "old-device".into(),
+                    public_key: old.public_key(),
+                }],
+            )
+            .unwrap();
+            let result = decrypt_with_escrow(
+                &engine.db(),
+                &envelope,
+                "chat",
+                &user.id,
+                &engine.device_id(),
+            );
+            assert!(
+                !matches!(result, Some(Ok(_))),
+                "foreign history decrypted a message"
+            );
+            assert!(engine.recovery_history().unwrap().is_empty());
+            assert_rotation_without_history(&engine, state).await;
+            engine
+                .db()
+                .delete_setting(SETTING_RECOVERY_HISTORY)
+                .unwrap();
+        }
+        engine.set_server_url(&nodes[0].0).unwrap();
+        engine.login("alice", "password-123").await.unwrap();
+        assert!(
+            engine
+                .db()
+                .get_setting(SETTING_RECOVERY_HISTORY)
+                .unwrap()
+                .as_ref()
+                == Some(&history)
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_history_leaves_legacy_profile_out_of_rotated_package() {
+        let server = tempfile::tempdir().unwrap();
+        let config = messeger_server::api::default_test_config(server.path());
+        let (addr, _handle, state) = messeger_server::spawn_test_server_with_state(config)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(dir.path());
+        let legacy = old_device_history(&crate::crypto::IdentityKeys::generate());
+        ClientDb::profile(&cfg.db_path())
+            .unwrap()
+            .set_setting(SETTING_RECOVERY_HISTORY, &legacy)
+            .unwrap();
+        let engine = Engine::new(cfg).unwrap();
+        engine.set_server_url(&format!("http://{addr}")).unwrap();
+        engine
+            .register("bob", "password-123", None, None)
+            .await
+            .unwrap();
+        assert_rotation_without_history(&engine, &state).await;
+        engine
+            .db()
+            .delete_setting(SETTING_RECOVERY_HISTORY)
+            .unwrap();
+        assert!(
+            engine
+                .profile
+                .get_setting(SETTING_RECOVERY_HISTORY)
+                .unwrap()
+                .as_ref()
+                == Some(&legacy)
+        );
     }
 
     #[tokio::test]

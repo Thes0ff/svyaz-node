@@ -432,8 +432,8 @@ export function decrypt_media_bytes(ciphertext, key_b64, nonce_b64) {
 
 /**
  * Decrypt an envelope addressed to this device. Returns the payload JSON.
- * `CryptoError::NoWrappedKey` is reported verbatim so the UI can treat a
- * pre-existing message as "no key yet" instead of tampering.
+ * Missing device keys throw `no_wrapped_key: <message>`. Keep the original
+ * message for older clients that look for the Russian hint.
  * @param {string} secret_b64
  * @param {string} chat_id
  * @param {string} me_id

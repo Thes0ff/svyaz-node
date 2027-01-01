@@ -167,8 +167,8 @@ pub fn encrypt_message_json(
 }
 
 /// Decrypt an envelope addressed to this device. Returns the payload JSON.
-/// `CryptoError::NoWrappedKey` is reported verbatim so the UI can treat a
-/// pre-existing message as "no key yet" instead of tampering.
+/// Missing device keys throw `no_wrapped_key: <message>`. Keep the original
+/// message for older clients that look for the Russian hint.
 #[wasm_bindgen]
 pub fn decrypt_message_json(
     secret_b64: &str,
@@ -181,7 +181,12 @@ pub fn decrypt_message_json(
     let envelope: E2eEnvelope = serde_json::from_str(envelope_json).map_err(js_err)?;
     let bytes = identity
         .decrypt(&envelope, chat_id, me_id, device_id)
-        .map_err(js_err)?;
+        .map_err(|error| match error {
+            messeger_crypto::CryptoError::NoWrappedKey => {
+                js_err(format!("no_wrapped_key: {error}"))
+            }
+            _ => js_err(error),
+        })?;
     String::from_utf8(bytes).map_err(js_err)
 }
 
