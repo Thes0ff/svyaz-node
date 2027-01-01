@@ -2063,6 +2063,15 @@ impl Engine {
                 return Err(error);
             }
         };
+        {
+            let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+            self.check_generation(generation)?;
+            if let Some(scope) = pending {
+                if self.profile.delete_setting(&scope).is_err() {
+                    warn!("pending recovery cleanup failed");
+                }
+            }
+        }
         self.emit(EngineEvent::Auth {
             user: data.user.clone(),
         });
@@ -2085,13 +2094,7 @@ impl Engine {
         self.spawn_history_pull();
         // Only server mode permits uploading the first device's identity.
         self.upload_identity_escrow_best_effort().await;
-        let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
         self.check_generation(generation)?;
-        if let Some(scope) = pending {
-            if self.profile.delete_setting(&scope).is_err() {
-                warn!("pending recovery cleanup failed");
-            }
-        }
         Ok(data.user)
     }
 
@@ -3357,6 +3360,15 @@ impl Engine {
             Ok(response) => parse_json::<RecoveryExchangeResponse>(response).await.ok(),
             Err(_) => None,
         };
+        let committed_error = || {
+            EngineError::Other(
+                crate::i18n::text(
+                    "Ключ заменён. Используйте новый пароль и сохранённый новый ключ.",
+                    "Key replaced. Use the new password and saved new key.",
+                )
+                .into(),
+            )
+        };
         let (session, strict_hint) = match result {
             Some(result) => (result.session, Some(result.strict)),
             None => {
@@ -3379,6 +3391,12 @@ impl Engine {
                     return Err(EngineError::Other(
                         "recovery key was changed with a different package; use the new key".into(),
                     ));
+                }
+                if matches!(
+                    (&original.user_id, &committed.user_id),
+                    (Some(old), Some(new)) if old != new
+                ) {
+                    return Err(EngineError::NotAuthenticated);
                 }
                 {
                     let _guard = self.transition.lock().unwrap_or_else(|p| p.into_inner());
@@ -3409,10 +3427,13 @@ impl Engine {
                         identity_bind_signature: None,
                     })
                     .send()
-                    .await?;
-                let (status, bytes) = read_json_bytes(login).await?;
+                    .await
+                    .map_err(|_| committed_error())?;
+                let (status, bytes) = read_json_bytes(login)
+                    .await
+                    .map_err(|_| committed_error())?;
                 if !status.is_success() {
-                    return Err(api_error_from(bytes, status));
+                    return Err(committed_error());
                 }
                 if serde_json::from_slice::<LoginChallenge>(&bytes)
                     .is_ok_and(|challenge| challenge.requires_2fa)
@@ -3421,8 +3442,8 @@ impl Engine {
                         crate::i18n::text("Ключ заменён. Войдите с новым паролем и пройдите 2FA. Для истории используйте новый ключ.","Key replaced. Sign in with the new password and complete 2FA. Use the new key for history.").into(),
                     ));
                 }
-                let session: LoginResponse = serde_json::from_slice(&bytes)
-                    .map_err(|e| EngineError::Other(format!("recovery login response: {e}")))?;
+                let session: LoginResponse =
+                    serde_json::from_slice(&bytes).map_err(|_| committed_error())?;
                 if !session.user.username.eq_ignore_ascii_case(username.trim())
                     || committed.user_id.is_some_and(|id| id != session.user.id)
                 {
@@ -3439,15 +3460,7 @@ impl Engine {
         let user = self
             .finish_auth_with_device(session, generation, Some(recovered), history)
             .await
-            .map_err(|_| {
-                EngineError::Other(
-                    crate::i18n::text(
-                        "Ключ заменён. Используйте новый пароль и сохранённый новый ключ.",
-                        "Key replaced. Use the new password and saved new key.",
-                    )
-                    .into(),
-                )
-            })?;
+            .map_err(|_| committed_error())?;
         let strict = match strict_hint {
             Some(strict) => strict,
             None => match self.security_status().await {

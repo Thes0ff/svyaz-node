@@ -9,7 +9,7 @@ const original = await crypto.createRecoveryKey(), replacement = await crypto.cr
 const pkg = await recovery.packRecovery(crypto, original, current, [old]);
 const session = { token: "session", user: { id: "alice", username: "alice" }, device_id: "temporary" };
 
-function fixture({ challenge, failLogin, failRebind, status, primary, unreadable, abortHistory } = {}) {
+function fixture({ challenge, failLogin, failRebind, changedOwner, status, primary, unreadable, abortHistory } = {}) {
   const writes = [], calls = [];
   const db = name => ({
     transaction() {
@@ -36,7 +36,7 @@ function fixture({ challenge, failLogin, failRebind, status, primary, unreadable
         calls.push(path);
         if (path.endsWith("/prepare")) {
           assert.equal(body.recovery_key_verifier, active.auth_verifier);
-          return { ...active, revision: 1, user_id: "alice" };
+          return { ...active, revision: 1, user_id: changedOwner && active !== pkg ? "bob" : "alice" };
         }
         if (path.endsWith("/exchange")) {
           if (status && status < 500) throw Object.assign(new Error("rejected"), { status });
@@ -53,7 +53,7 @@ function fixture({ challenge, failLogin, failRebind, status, primary, unreadable
         }
         if (path.endsWith("/2fa")) return session;
         if (path.endsWith("/rebind-device")) {
-          if (failRebind) throw new Error("conflict");
+          if (failRebind) throw Object.assign(new Error("rebind failed"), { status: 409, code: failRebind });
           return {};
         }
         throw new Error(path);
@@ -158,4 +158,57 @@ test("aborted history transaction leaves the device, root and session unchanged"
   assert.equal(store.getSetting("session_v1"), null);
   assert.deepEqual(writes, []);
   assert.deepEqual(calls, []);
+});
+
+test("a replacement for a different account is never saved or used for login", async () => {
+  const { calls, store, recover, writes } = fixture({ changedOwner: true });
+  await assert.rejects(recover(), { message: i18n.t("recoveryCommitted") });
+  assert.equal(calls.includes("/api/auth/login"), false);
+  assert.equal(store.settings.size, 0);
+  assert.deepEqual(writes, []);
+});
+
+for (const resume of [false, true]) {
+  for (const code of ["conflict", "identity_already_bound"]) {
+    test("pending after rebind error " + code + (resume ? " on resumed login" : " on fallback"), async () => {
+      const { engine, store, recover } = fixture({ failRebind: code, challenge: resume });
+      await assert.rejects(recover());
+      if (resume) {
+        const challenge = await engine.login("alice", "new-password");
+        await assert.rejects(engine.loginTwoFactor(challenge.challenge_token, "second-code"), /rebind failed/);
+      }
+      const pending = [...store.settings.keys()].some(key => key.startsWith("pending_recovery_v1:"));
+      assert.equal(pending, code !== "conflict");
+    });
+  }
+}
+
+test("failed active rebind restores prior keys and signs out the uncertain session", async () => {
+  const { engine, store, calls } = fixture({ failRebind: "conflict" });
+  await store.openHistory();
+  engine.me = session.user;
+  engine.api.token = session.token;
+  const previous = engine.identity;
+  const root = await crypto.generateIdentityRoot();
+  engine.identityRoot = root;
+  await store.saveKeyPair(previous.secret_b64, previous.public_b64, engine.deviceId);
+  await store.saveKeyPair(root.secret_b64, root.public_b64);
+  await store.setSetting("session_v1", JSON.stringify(session));
+  engine.stopWs = () => calls.push("closed");
+  engine.lockRatchet = () => calls.push("locked");
+  const post = engine.api.post;
+  engine.api.post = (...args) => {
+    // A profile refresh can replace the user object without changing the session.
+    engine.me = { ...engine.me };
+    return post(...args);
+  };
+  await assert.rejects(engine.installIdentity(current.device_id, current.secret_b64, current.identity_root_secret), /rebind failed/);
+  assert.equal(engine.deviceId, "temporary");
+  assert.ok(engine.identity === previous && engine.identityRoot === root);
+  assert.ok(store.getSetting("identity_secret") === previous.secret_b64);
+  assert.ok(store.getSetting("identity_root_secret") === root.secret_b64);
+  assert.equal(engine.me, null);
+  assert.equal(engine.api.token, null);
+  assert.equal(store.getSetting("session_v1"), null);
+  assert.ok(calls.includes("closed") && calls.includes("locked"));
 });

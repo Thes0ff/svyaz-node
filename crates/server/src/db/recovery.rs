@@ -254,6 +254,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn admin_recovery_rechecks_ban_under_write_lock() -> DbResult<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("server.db"))?;
+        let user = db.get_or_create_user("alice")?.id;
+        db.set_password_hash(&user, "original")?;
+        db.create_recovery_code(&user, "hash", &user, 60000)?;
+        assert!(db.recovery_code_valid(&user, "hash", now_ms())?);
+        db.admin_ban_user(&user, &user, now_ms())?;
+        // A ban itself revokes sessions. Verify that recovery leaves even a
+        // session created by a concurrent in-flight login untouched.
+        let (token, _) = db.create_session(&user, "old", "old")?;
+        assert!(matches!(
+            db.admin_recovery(&user, "hash", "replacement", SessionDevice::default()),
+            Err(DbError::Invalid(code)) if code == "account_banned"
+        ));
+        assert!(db.recovery_code_valid(&user, "hash", now_ms())?);
+        assert!(db.find_account_by_username("alice")?.unwrap().1.as_deref() == Some("original"));
+        assert!(db.session_identity(&token)?.is_some());
+        assert_eq!(db.list_sessions(&user, "")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn secure_delete_checkpoint_busy_retry_preserves_snapshot() -> DbResult<()> {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(dir.path().join("server.db"))?;

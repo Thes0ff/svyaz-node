@@ -8467,24 +8467,22 @@ async fn recover_with_admin_code(
     if let Some(retry) = state.attempts.blocked(&key, now) {
         return Err(ApiError::rate_limited(retry));
     }
-    let code = security::normalize_recovery_code(&req.code);
-    let Some(user) = state.db.find_user_by_username(&username)? else {
-        if let Some(retry) = state.attempts.failure(&key, now, AttemptKind::Code) {
-            return Err(ApiError::rate_limited(retry));
-        }
-        return Err(ApiError::unauthorized(BAD));
+    let invalid_code = || match state.attempts.failure(&key, now_ms(), AttemptKind::Code) {
+        Some(retry) => ApiError::rate_limited(retry),
+        None => ApiError::unauthorized(BAD),
     };
+    let user = state
+        .db
+        .find_user_by_username(&username)?
+        .ok_or_else(invalid_code)?;
+    let code_hash = security::sha256_hex(&security::normalize_recovery_code(&req.code));
+    // Only a valid code may reveal a ban. Both checks run again under the
+    // write lock after hashing. Admin recovery does not require a second factor.
+    if !state.db.recovery_code_valid(&user.id, &code_hash, now)? {
+        return Err(invalid_code());
+    }
     if state.db.is_admin_banned(&user.id)? {
         return Err(ApiError::forbidden("account_banned"));
-    }
-    let code_hash = security::sha256_hex(&code);
-    // Reject invalid codes cheaply. The transaction rechecks expiry, use and ban
-    // after hashing. Admin recovery intentionally does not require a second factor.
-    if !state.db.recovery_code_valid(&user.id, &code_hash, now)? {
-        if let Some(retry) = state.attempts.failure(&key, now, AttemptKind::Code) {
-            return Err(ApiError::rate_limited(retry));
-        }
-        return Err(ApiError::unauthorized(BAD));
     }
     let new_hash = state
         .argon
@@ -8494,18 +8492,17 @@ async fn recover_with_admin_code(
     let device = SessionDevice {
         id: req.device_id.as_deref().unwrap_or_default(),
         name: req.device_name.as_deref().unwrap_or_default(),
-        public_key: req.public_key.as_deref(),
+        // The temporary session has no chat device. Only rebind publishes a key.
+        public_key: None,
         ..Default::default()
     };
-    let Some((reset, security)) = state
+    let (reset, security) = state
         .db
         .admin_recovery(&user.id, &code_hash, &new_hash, device)?
-    else {
-        return Err(ApiError::unauthorized(BAD));
-    };
+        .ok_or_else(invalid_code)?;
     state.attempts.success(&key);
     let revoked = reset.closed.len();
-    let session = finish_reset(&state, user.clone(), reset, device.public_key);
+    let session = finish_reset(&state, user.clone(), reset, None);
     let strict = security.backup_mode == RecoveryMode::Strict;
     let identity_backup = if strict {
         None

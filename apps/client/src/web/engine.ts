@@ -708,7 +708,7 @@ export class WebEngine {
       this.api.token = null;
       try {
         await undo?.();
-        if (raw !== null && recovered && isApiFailure(error) && error.status === 409) {
+        if (recovered && isApiFailure(error) && error.code === "conflict") {
           diag.warn("e2e", "discarding conflicting pending recovery");
           await this.store.writeSettings({ [scope]: null });
         }
@@ -4078,10 +4078,12 @@ export class WebEngine {
     const snapshot = (...keys: string[]) => Object.fromEntries(keys.map(key => [key, this.store.getSetting(key)]));
     const oldDevice = snapshot("identity_secret", "identity_public", "device_id", "recovery_history");
     const oldRoot = snapshot("identity_root_secret", "identity_root_public");
-    const persist = Boolean(this.me || history);
+    const activeToken = this.me ? this.api.token : null;
+    const persist = Boolean(activeToken || history);
     // The portable root is in the profile DB. Compensate that separate write
     // and the account transaction together if rebind or finalization fails.
     let rootWritten = false;
+    let rebindStarted = false;
     const undo = async () => {
       Object.assign(this, previous);
       await Promise.all([
@@ -4099,7 +4101,8 @@ export class WebEngine {
         rootWritten = true;
       }
       this.lifetime.signal.throwIfAborted();
-      if (this.me) {
+      if (activeToken) {
+        rebindStarted = true;
         await this.rebindCurrentSession(deviceId, publicB64);
         this.lifetime.signal.throwIfAborted();
         this.stopWs();
@@ -4112,7 +4115,18 @@ export class WebEngine {
       await this.syncRestoredDevice();
       return undo;
     } catch (error) {
-      await undo();
+      // The server may have committed the rebind before its reply was lost.
+      // Never resume the old identity on that session.
+      if (rebindStarted && this.api.token === activeToken) {
+        this.stopWs();
+        try {
+          await Promise.all([this.clearSession(), undo()]);
+        } finally {
+          this.emit({ type: "session_revoked", data: { reason: "rebind_failed" } });
+        }
+      } else {
+        await undo();
+      }
       throw error;
     }
   }
@@ -4200,6 +4214,9 @@ export class WebEngine {
       if (isApiFailure(error) && error.status >= 400 && error.status < 500) throw error;
       const check = await prepare(recovery.auth_verifier).catch(() => null);
       if (check?.wrapped_backup !== recovery.wrapped_backup) throw new Error(tr('recoverySwap'));
+      if (original.user_id != null && check.user_id != null && original.user_id !== check.user_id) {
+        throw new Error(tr("recoveryCommitted"));
+      }
       // Persist before login: its reply can also be lost or request another factor.
       const scope = await pendingKey(this.api.base, username);
       const pending: PendingRecovery = { scope, userId: check.user_id ?? original.user_id, current, history };

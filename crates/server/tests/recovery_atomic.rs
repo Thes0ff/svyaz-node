@@ -191,7 +191,11 @@ async fn admin_reset_respects_ban_and_one_time_code_even_with_two_factor() {
             )
             .unwrap());
     };
-    assert_eq!(reset("free").await.unwrap().status(), 403);
+    let banned = reset("free").await.unwrap();
+    assert_eq!(banned.status(), 403);
+    let error = banned.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(error["code"], "forbidden");
+    assert_eq!(error["message"], "account_banned");
     unchanged();
     assert!(db.list_sessions(&alice, "").unwrap().is_empty());
     db.admin_unban_user(&alice).unwrap();
@@ -217,7 +221,13 @@ async fn admin_reset_respects_ban_and_one_time_code_even_with_two_factor() {
     let result: RecoveryResult = success.json().await.unwrap();
     assert!(result.strict && result.identity_backup.is_none());
     assert!(db.security_row(&alice).unwrap().totp_enabled);
-    assert_eq!(result.session.user.public_key.as_deref(), Some("new-key"));
+    assert!(result.session.user.public_key.is_none());
+    assert!(db
+        .find_user_by_username("alice")
+        .unwrap()
+        .unwrap()
+        .public_key
+        .is_none());
     assert!(db.device_row("free").unwrap().is_none());
     assert!(db.session_identity(&old).unwrap().is_none());
     assert!(db.session_identity(&second).unwrap().is_none());
@@ -238,5 +248,101 @@ async fn admin_reset_respects_ban_and_one_time_code_even_with_two_factor() {
         .verify("password-reset".into(), hash)
         .await
         .unwrap());
+    handle.abort();
+}
+
+#[tokio::test]
+async fn admin_reset_hides_ban_until_code_is_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, handle, state) = spawn_test_server_with_state(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let db = &state.db;
+    let user = db.get_or_create_user("alice").unwrap();
+    db.admin_ban_user(&user.id, &user.id, now_ms()).unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/api/auth/recover/admin"))
+        .json(&json!({"username":"alice","code":"invalid","new_password":"password-reset"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn admin_reset_counts_code_rejected_after_hashing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, handle, state) = spawn_test_server_with_state(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let db = &state.db;
+    let user = db.get_or_create_user("alice").unwrap();
+    let code = "ABCD1234ABCD1234";
+    db.create_recovery_code(&user.id, &security::sha256_hex(code), &user.id, 60000)
+        .unwrap();
+    // Simulate a lost race at the conditional UPDATE, after the cheap precheck.
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER missed_code BEFORE UPDATE OF used_at ON account_recovery_codes
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    let http = reqwest::Client::new();
+    for attempt in 1..=5 {
+        let response = http
+            .post(format!("http://{addr}/api/auth/recover/admin"))
+            .json(&json!({"username":"alice","code":code,"new_password":"password-reset"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), if attempt == 5 { 429 } else { 401 });
+    }
+    assert!(state.attempts.blocked("recover:alice", now_ms()).is_some());
+    handle.abort();
+}
+
+#[tokio::test]
+async fn legacy_reset_conflict_keeps_password_session_and_personal_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, handle, state) = spawn_test_server_with_state(default_test_config(dir.path()))
+        .await
+        .unwrap();
+    let db = &state.db;
+    let alice = db.get_or_create_user("alice").unwrap().id;
+    let bob = db.get_or_create_user("bob").unwrap().id;
+    db.set_password_hash(&alice, "original").unwrap();
+    let (old, _) = db.create_session(&alice, "old", "old").unwrap();
+    db.create_session(&bob, "occupied", "other").unwrap();
+    let hash = state.argon.hash("verifier".into()).await.unwrap();
+    db.set_recovery_key(&alice, &hash, "wrapped", now_ms())
+        .unwrap();
+    let client = reqwest::Client::new();
+    let recover = |device: &str| {
+        client
+            .post(format!("http://{addr}/api/auth/recover/key"))
+            .json(&json!({
+                "username": "alice", "new_password": "password-reset",
+                "recovery_key_verifier": "verifier", "device_id": device
+            }))
+            .send()
+    };
+    assert_eq!(recover("occupied").await.unwrap().status(), 409);
+    let security = db.security_row(&alice).unwrap();
+    assert!(security.recovery_auth_hash.as_ref() == Some(&hash));
+    assert!(security.recovery_wrapped.as_deref() == Some("wrapped"));
+    assert!(security.recovery_session_id.is_none());
+    assert!(
+        db.find_account_by_username("alice")
+            .unwrap()
+            .unwrap()
+            .1
+            .as_deref()
+            == Some("original")
+    );
+    assert!(db.session_identity(&old).unwrap().is_some());
+    assert_eq!(db.list_sessions(&alice, "").unwrap().len(), 1);
+    assert_eq!(recover("free").await.unwrap().status(), 200);
     handle.abort();
 }

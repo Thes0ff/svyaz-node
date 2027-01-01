@@ -79,6 +79,15 @@ async fn v1_prepare_exchange_once_and_reconcile_missing_ack() {
             == initial
     );
     request["recovery"]["confirmed"] = json!(true);
+    let mut oversized = request.clone();
+    oversized["device_id"] = json!("я".repeat(65));
+    let invalid = post(exchange, &oversized).await.unwrap();
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(
+        invalid.json::<Value>().await.unwrap()["code"],
+        "bad_request"
+    );
+    assert!(state.db.session_identity(&token).unwrap().is_some());
     let other = state.db.get_or_create_user("other").unwrap();
     state
         .db

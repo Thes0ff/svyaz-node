@@ -203,6 +203,11 @@ pub(super) async fn exchange(
 ) -> Result<Json<RecoveryResult>, ApiError> {
     validate_password(&req.new_password)
         .ok_or_else(|| ApiError::bad_request("пароль должен содержать минимум 8 символов"))?;
+    if req.device_id.as_deref().is_some_and(|id| id.len() > 128) {
+        return Err(ApiError::bad_request(
+            "некорректный идентификатор устройства",
+        ));
+    }
     let (user, row) = verify(&state, &ip, &req.proof).await?;
     if req.revision != row.recovery_revision
         || req.recovery.auth_verifier == req.proof.recovery_key_verifier
