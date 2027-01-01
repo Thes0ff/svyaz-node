@@ -259,7 +259,7 @@ pub struct SecurityRow {
     pub totp_enabled: bool,
     pub totp_last_step: i64,
     pub backup_mode: messeger_shared::RecoveryMode,
-    /// AEAD-sealed `{device_id, identity_secret}` escrow (normal mode only).
+    /// AEAD-sealed `{device_id, identity_secret}` escrow (server mode only).
     pub identity_backup: Option<String>,
     pub recovery_auth_hash: Option<String>,
     pub recovery_wrapped: Option<String>,

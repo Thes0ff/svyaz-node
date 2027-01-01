@@ -9112,9 +9112,9 @@ fn message_requires_update(
             .unwrap_or(false)
 }
 
-/// Local settings holding the account's escrowed identity (normal privacy
-/// mode). It is only a read-side fallback for old history: this device keeps
-/// its own `device_id` and key pair for everything new.
+/// Local settings holding the account's escrowed identity (`server` mode).
+/// It is only a read-side fallback for old history: this device keeps its own
+/// `device_id` and key pair for everything new.
 const SETTING_ESCROW_DEVICE_ID: &str = "escrow_device_id";
 const SETTING_ESCROW_SECRET: &str = "escrow_identity_secret";
 const SETTING_RECOVERY_HISTORY: &str = "recovery_history";

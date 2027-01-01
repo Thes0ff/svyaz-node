@@ -8763,7 +8763,7 @@ async fn put_identity_backup(
     let row = state.db.security_row(&me.id)?;
     if row.backup_mode == RecoveryMode::Strict {
         return Err(ApiError::forbidden(
-            "включён режим максимальной приватности: серверная копия отключена",
+            "включён строгий режим (strict): серверная копия отключена",
         ));
     }
     if row.identity_backup.is_some() {
@@ -8919,9 +8919,7 @@ async fn delete_recovery_key(
     // Deleting the last recovery material in strict mode would make the
     // account permanently unrecoverable, so require server mode.
     if state.db.security_row(&me.id)?.backup_mode == RecoveryMode::Strict {
-        return Err(ApiError::bad_request(
-            "сначала верните обычный режим восстановления",
-        ));
+        return Err(ApiError::bad_request("сначала верните режим server"));
     }
     state.db.clear_recovery_key(&me.id)?;
     info!("[auth] recovery key removed user={}", me.username);

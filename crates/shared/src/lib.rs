@@ -1847,8 +1847,10 @@ pub struct RecoveryResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_backup: Option<IdentityBackupDto>,
     /// True exactly when the account is in server mode and
-    /// `GET /api/account/identity-backup` can return a readable escrow with
-    /// a nonblank device ID and a standard Base64-encoded 32-byte secret.
+    /// `GET /api/account/identity-backup` can return a readable escrow whose
+    /// `device_id` is non-empty, has no leading or trailing whitespace and is
+    /// at most 128 bytes of UTF-8, with a standard Base64-encoded 32-byte
+    /// `identity_secret`.
     #[serde(default)]
     pub server_backup_available: bool,
     /// True in strict mode. History requires matching keys from a device,
