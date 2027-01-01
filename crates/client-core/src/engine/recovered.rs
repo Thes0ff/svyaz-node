@@ -22,9 +22,6 @@ impl Drop for Pending {
     fn drop(&mut self) {
         self.secret.zeroize();
         self.root.zeroize();
-        for item in &mut self.history {
-            item.identity_secret.zeroize();
-        }
     }
 }
 

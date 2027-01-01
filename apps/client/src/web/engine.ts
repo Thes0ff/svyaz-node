@@ -89,7 +89,7 @@ import { WebStore, type StoredMessage, type StoredUpload } from "./db";
 import { historyName, readSession } from "./sessionScope";
 import { checkSnapshotRoot, loadPair } from "./identityKeys";
 import * as crypto from "./crypto";
-import { openRecovery, packRecovery, uniqueHistory, validateInstall, type PendingRecovery, type Package } from './recovery';
+import { openRecovery, packRecovery, uniqueHistory, validateInstall, validHistoryDevice, type PendingRecovery, type Package } from './recovery';
 import { WsClient, type RawServerEvent } from "./ws";
 import { emitEvent } from "./events";
 import { diag } from "../diagnostics";
@@ -1558,10 +1558,14 @@ export class WebEngine {
       if (!isNoKeyError(error)) throw error;
       const escrowSecret = this.store.getSetting("escrow_identity_secret");
       const escrowDevice = this.store.getSetting("escrow_device_id");
-      const devices = this.historyKeys();
+      // Prefer local history over escrow. Only a valid key claims a device ID.
+      const devices = this.historyKeys(true);
       if (escrowSecret && escrowDevice) devices.push({ device_id: escrowDevice, secret_b64: escrowSecret });
+      const seen = new Set([this.deviceId]);
       for (const device of devices) {
-        if (device.device_id === this.deviceId) continue;
+        if (!validHistoryDevice(device) || seen.has(device.device_id)) continue;
+        try { await crypto.derivePublic(device.secret_b64); } catch { continue; }
+        seen.add(device.device_id);
         try {
           return await crypto.decryptMessage(device.secret_b64, chatId, me.id, device.device_id, envelope) as MessagePayload;
         } catch (failure) {
@@ -1588,7 +1592,8 @@ export class WebEngine {
       await this.forgetEscrow();
       return false;
     }
-    if (!backup.device_id || backup.device_id === this.deviceId) return false;
+    if (backup.device_id === this.deviceId ||
+        !validHistoryDevice({ device_id: backup.device_id, secret_b64: backup.identity_secret })) return false;
     if (
       this.store.getSetting("escrow_device_id") === backup.device_id &&
       this.store.getSetting("escrow_identity_secret") === backup.identity_secret
@@ -1601,6 +1606,7 @@ export class WebEngine {
       diag.warn("e2e", "escrow identity rejected (bad key)");
       return false;
     }
+    if (this.lifetime.signal.aborted || this.api.token !== token || backup.device_id === this.deviceId) return false;
     await this.store.writeSettings({ escrow_identity_secret: backup.identity_secret, escrow_device_id: backup.device_id });
     diag.info("e2e", "escrow identity adopted for old history", { escrow_device: backup.device_id });
     return true;
@@ -4003,8 +4009,14 @@ export class WebEngine {
       identity_root_secret: this.requireIdentityRoot().secret_b64 };
   }
 
-  private historyKeys(): crypto.ImportedBackup[] {
-    return JSON.parse(this.store.getSetting('recovery_history') ?? '[]');
+  private historyKeys(bestEffort = false): crypto.ImportedBackup[] {
+    const raw = this.store.getSetting('recovery_history') ?? '[]';
+    try {
+      const history = JSON.parse(raw);
+      if (Array.isArray(history)) return history;
+    } catch { /* Only message decryption can proceed without local history. */ }
+    if (bestEffort) return [];
+    throw new Error(tr('recoveryInvalid'));
   }
 
   private async saveHistoryKeys(devices: crypto.ImportedBackup[]) {
@@ -4013,11 +4025,19 @@ export class WebEngine {
 
   private async changeRecovery(action: 'rotate' | 'strict' | 'server' | 'delete', currentPassword: string, key: string | null) {
     const token = this.api.token;
+    const current = this.recoveryIdentity();
+    const originalHistory = this.store.getSetting('recovery_history');
+    const checkSession = () => {
+      this.lifetime.signal.throwIfAborted();
+      if (!token || token !== this.api.token || current.device_id !== this.deviceId ||
+          current.secret_b64 !== this.requireIdentity().secret_b64) throw new Error(tr('recoveryInvalid'));
+    };
+    const devices = uniqueHistory(current, this.historyKeys());
+    await validateInstall(crypto, current, devices);
+    checkSession();
     const state = await this.api.json<{revision: number; backup_mode: string;
       identity_backup: RecoveryResponseDto['identity_backup']}>('/api/account/recovery-state', { cache: 'no-store' });
-    if (!token || token !== this.api.token) throw new Error(tr('recoveryInvalid'));
-    const current = this.recoveryIdentity();
-    const devices = this.historyKeys();
+    checkSession();
     if (state.identity_backup) devices.push({ device_id: state.identity_backup.device_id,
       secret_b64: state.identity_backup.identity_secret });
     const history = uniqueHistory(current, devices);
@@ -4029,14 +4049,13 @@ export class WebEngine {
         delete current.identity_root_secret;
       }
       recovery = await packRecovery(crypto, key, current, history);
-      if (token !== this.api.token) throw new Error(tr('recoveryInvalid'));
+      checkSession();
+      if (this.store.getSetting('recovery_history') !== originalHistory) throw new Error(tr('recoveryInvalid'));
       // Persist before the request: the response can be lost after the server
       // removes escrow. This store is scoped to the node and signed-in user.
       if (history.length) await this.saveHistoryKeys(history);
     }
-    this.lifetime.signal.throwIfAborted();
-    if (!token || token !== this.api.token || current.device_id !== this.deviceId ||
-        current.secret_b64 !== this.requireIdentity().secret_b64) throw new Error(tr('recoveryInvalid'));
+    checkSession();
     const status = await this.api.post<SecurityStatus>('/api/account/recovery-change', {
       revision: state.revision, current_password: currentPassword, action, consent: true, recovery,
     });
@@ -4196,7 +4215,6 @@ export class WebEngine {
     });
     const original = await prepare(verifier);
     const { current, history } = await openRecovery(crypto, recoveryKey.trim(), original);
-    await validateInstall(crypto, current, history);
     const recovery = await packRecovery(crypto, savedKey, current, history);
     if (recovery.auth_verifier === verifier) throw new Error(tr('recoveryInvalid'));
     let session: LoginResponseDto;
@@ -4211,7 +4229,8 @@ export class WebEngine {
       session = result.session;
       strict = result.strict;
     } catch (error) {
-      if (isApiFailure(error) && error.status >= 400 && error.status < 500) throw error;
+      // A gateway can return 408 even after the node commits the exchange.
+      if (isApiFailure(error) && error.status !== 408 && error.status >= 400 && error.status < 500) throw error;
       const check = await prepare(recovery.auth_verifier).catch(() => null);
       if (check?.wrapped_backup !== recovery.wrapped_backup) throw new Error(tr('recoverySwap'));
       if (original.user_id != null && check.user_id != null && original.user_id !== check.user_id) {

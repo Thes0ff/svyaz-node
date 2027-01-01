@@ -8446,9 +8446,8 @@ async fn verify_current_password(
 
 // -- password recovery ---------------------------------------------------
 
-/// “An administrator gave me a one-time reset code.” In normal mode the escrowed
-/// device identity is still on the server, so the recovered account can read the
-/// whole history even on a clean device.
+/// A one-time admin code resets account access. Include the device identity
+/// only when a valid server backup exists.
 async fn recover_with_admin_code(
     State(state): State<Arc<AppState>>,
     Extension(ClientIp(ip)): Extension<ClientIp>,
@@ -8504,15 +8503,7 @@ async fn recover_with_admin_code(
     let revoked = reset.closed.len();
     let session = finish_reset(&state, user.clone(), reset, None);
     let strict = security.backup_mode == RecoveryMode::Strict;
-    let identity_backup = if strict {
-        None
-    } else {
-        security
-            .identity_backup
-            .as_deref()
-            .and_then(|sealed| state.secrets.open(sealed))
-            .and_then(|raw| serde_json::from_slice::<IdentityBackupDto>(&raw).ok())
-    };
+    let identity_backup = recovery::identity_backup(&state, &security);
     let server_backup_available = identity_backup.is_some();
     info!(
         "[auth] recovery by admin code user={} revoked_sessions={revoked} strict={strict}",
@@ -8527,8 +8518,7 @@ async fn recover_with_admin_code(
     }))
 }
 
-/// “I still have my personal recovery key.” The server verifies the key with an
-/// Argon2 hash and keeps the ciphertext until the recovering session rebinds.
+/// Legacy test-bootstrap flow. Production clients use prepare and exchange.
 async fn recover_with_key(
     State(state): State<Arc<AppState>>,
     Extension(ClientIp(ip)): Extension<ClientIp>,
@@ -8625,9 +8615,9 @@ async fn recover_with_key(
     );
     Ok(Json(RecoveryResult {
         session,
+        server_backup_available: recovery::server_backup_available(&state, &security),
         wrapped_backup: security.recovery_wrapped,
         identity_backup: None,
-        server_backup_available: false,
         strict: security.backup_mode == RecoveryMode::Strict,
     }))
 }
@@ -8749,27 +8739,18 @@ async fn totp_backup_codes(
     }))
 }
 
-/// Normal mode: hand the escrowed device identity back to a freshly recovered
-/// session. Strict mode always answers `null`.
+/// Return the account's usable server backup or `null` for strict mode,
+/// missing escrow or corrupt data.
 async fn get_identity_backup(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Option<IdentityBackupDto>>, ApiError> {
     let me = require_user(&state, &headers)?;
     let row = state.db.security_row(&me.id)?;
-    if row.backup_mode == RecoveryMode::Strict {
-        return Ok(Json(None));
-    }
-    let Some(sealed) = row.identity_backup else {
-        return Ok(Json(None));
-    };
-    let raw = state.secrets.open(&sealed).unwrap_or_default();
-    Ok(Json(serde_json::from_slice(&raw).ok()))
+    Ok(Json(recovery::identity_backup(&state, &row)))
 }
 
-/// Normal mode: the first device of an account registers the escrow. Later
-/// devices never overwrite it — the oldest identity is the one that unlocks the
-/// history that existed before those devices were added.
+/// Server mode keeps the first escrow. Later devices cannot overwrite it.
 async fn put_identity_backup(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

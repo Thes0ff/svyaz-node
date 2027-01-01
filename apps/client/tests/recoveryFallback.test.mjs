@@ -48,6 +48,19 @@ for (const language of ["en", "ru"]) {
   });
 }
 
+test("malformed history cannot hide a valid escrow or a later usable key", async () => {
+  for (const raw of ["{", "null", "{}", JSON.stringify([null, { device_id: "old", secret_b64: "bad" },
+    { ...old, device_id: "old" }])]) {
+    const settings = { recovery_history: raw };
+    if (!raw.startsWith("[")) Object.assign(settings, { escrow_device_id: "old", escrow_identity_secret: old.secret_b64 });
+    const engine = Object.assign(Object.create(WebEngine.prototype), {
+      requireMe: () => ({ id: "alice" }), requireIdentity: () => current, deviceId: "new",
+      store: { getSetting: key => settings[key] ?? null },
+    });
+    assert.equal((await engine.openMediaPayload(view)).body, "history");
+  }
+});
+
 test("PWA integrity failure on the primary device key never tries fallback keys", async () => {
   i18n.setLanguage("en");
   const damaged = JSON.parse(wasm.encrypt_message_json("chat", JSON.stringify({ body: "secret" }),

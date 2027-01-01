@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { crypto, WebEngine, WebStore, wasm, i18n, recovery } from "./webRecoveryHarness.mjs";
+import { ApiFailure, crypto, WebEngine, WebStore, wasm, i18n, recovery } from "./webRecoveryHarness.mjs";
 
 const current = { ...await crypto.generateIdentity(), device_id: "restored",
   identity_root_secret: (await crypto.generateIdentityRoot()).secret_b64 };
@@ -39,9 +39,9 @@ function fixture({ challenge, failLogin, failRebind, changedOwner, status, prima
           return { ...active, revision: 1, user_id: changedOwner && active !== pkg ? "bob" : "alice" };
         }
         if (path.endsWith("/exchange")) {
-          if (status && status < 500) throw Object.assign(new Error("rejected"), { status });
+          if (status && status !== 408 && status < 500) throw new ApiFailure(status, "rejected", "rejected");
           active = body.recovery;
-          if (status) throw Object.assign(new Error("gateway failed"), { status });
+          if (status) throw new ApiFailure(status, "timeout", "gateway failed");
           if (unreadable) return {};
           if (primary) return { session, strict: false };
           throw new TypeError("lost response");
@@ -53,7 +53,7 @@ function fixture({ challenge, failLogin, failRebind, changedOwner, status, prima
         }
         if (path.endsWith("/2fa")) return session;
         if (path.endsWith("/rebind-device")) {
-          if (failRebind) throw Object.assign(new Error("rebind failed"), { status: 409, code: failRebind });
+          if (failRebind) throw new ApiFailure(409, failRebind, "rebind failed");
           return {};
         }
         throw new Error(path);
@@ -117,6 +117,16 @@ test("lost login retains pending only for this account and URL", async () => {
   }
 });
 
+test("408 after commit probes once and restores history without another exchange", async () => {
+  const { engine, calls, recover } = fixture({ status: 408 });
+  await recover();
+  assert.deepEqual(calls.slice(0, 4), ["/api/auth/recover/prepare", "/api/auth/recover/exchange",
+    "/api/auth/recover/prepare", "/api/auth/login"]);
+  assert.equal(calls.filter(p => p.endsWith("/exchange")).length, 1);
+  assert.equal(engine.deviceId, current.device_id);
+  assert.ok(engine.historyKeys().some(item => item.secret_b64 === old.secret_b64));
+});
+
 test("fallback status outage and primary strict hint", async () => {
   for (const primary of [true, false]) {
     const { recover } = fixture({ primary });
@@ -128,11 +138,74 @@ test("fallback status outage and primary strict hint", async () => {
     assert.equal((await recover()).strict, false);
     assert.equal(calls.filter(p => p.endsWith("/exchange")).length, 1);
   }
-  for (const status of [400, 401, 409]) {
+  for (const status of [400, 401, 403, 409, 426, 429]) {
     const { recover, calls } = fixture({ status });
     await assert.rejects(recover(), /rejected/);
     assert.equal(calls.length, 2);
   }
+});
+
+test("changeRecovery rejects damaged history before fetching state or writing", async () => {
+  for (const raw of ["{", "null", "{}", JSON.stringify([{ ...old, secret_b64: "bad" }])]) {
+    const { engine, store, calls, writes } = fixture();
+    engine.api.token = session.token;
+    engine.identityRoot = await crypto.generateIdentityRoot();
+    store.settings.set("recovery_history", raw);
+    engine.api.json = async path => { calls.push(path); return { revision: 1 }; };
+    await assert.rejects(engine.changeRecovery("rotate", "password", replacement), { message: i18n.t("recoveryInvalid") });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(writes, []);
+    assert.ok(store.getSetting("recovery_history") === raw);
+  }
+});
+
+test("changeRecovery never overwrites conflicting current or history keys with escrow", async () => {
+  for (const id of ["temporary", "old"]) {
+    const { engine, store, calls, writes } = fixture();
+    engine.api.token = session.token;
+    engine.identityRoot = await crypto.generateIdentityRoot();
+    const raw = JSON.stringify([old]);
+    store.settings.set("recovery_history", raw);
+    engine.api.json = async () => ({ revision: 1, identity_backup: { device_id: id, identity_secret: current.secret_b64 } });
+    await assert.rejects(engine.changeRecovery("strict", "password", replacement), { message: i18n.t("recoveryInvalid") });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(writes, []);
+    assert.ok(store.getSetting("recovery_history") === raw);
+  }
+});
+
+test("changeRecovery cannot overwrite history changed while checking the account", async () => {
+  const { engine, store, calls, writes } = fixture();
+  await store.openHistory();
+  engine.api.token = session.token;
+  engine.identityRoot = await crypto.generateIdentityRoot();
+  store.settings.set("recovery_history", JSON.stringify([old]));
+  engine.api.json = async () => ({ revision: 1 });
+  engine.identityStatus = async () => {
+    store.settings.set("recovery_history", "{");
+    return {};
+  };
+  await assert.rejects(engine.changeRecovery("rotate", "password", replacement), { message: i18n.t("recoveryInvalid") });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(writes, []);
+  assert.equal(store.getSetting("recovery_history"), "{");
+});
+
+test("escrow adoption skips the current device and stores other devices separately", async () => {
+  const { engine, store, writes } = fixture();
+  await store.openHistory();
+  engine.api.token = session.token;
+  engine.me = session.user;
+  const identity = engine.identity;
+  delete engine.adoptEscrowForHistory;
+  engine.api.get = async () => ({ device_id: engine.deviceId, identity_secret: old.secret_b64 });
+  assert.equal(await engine.adoptEscrowForHistory(), false);
+  assert.deepEqual(writes, []);
+  engine.api.get = async () => ({ device_id: old.device_id, identity_secret: old.secret_b64 });
+  assert.equal(await engine.adoptEscrowForHistory(), true);
+  assert.equal(store.getSetting("escrow_device_id"), old.device_id);
+  assert.equal(store.getSetting("identity_secret"), null);
+  assert.ok(engine.identity === identity);
 });
 
 test("conflicting history and failed rebind leave old keys intact", async () => {

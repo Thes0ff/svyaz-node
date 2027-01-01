@@ -12,6 +12,10 @@ use messeger_server::api::default_test_config;
 use messeger_server::spawn_test_server;
 use messeger_shared::RecoveryMode;
 use std::path::Path;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 const PASSWORD: &str = "password-123";
 const NEW_PASSWORD: &str = "password-reset-1";
@@ -301,22 +305,45 @@ async fn migrate_on_second_device_then_recover_twice_without_original_devices() 
     }
 }
 
-// Force one HTTP/1 request per connection. Drop the exchange response only
-// after the real server has replied, so the replacement is already committed.
-async fn losing_proxy(url: &str, fail_path: Option<&'static str>) -> String {
+#[derive(Default)]
+struct Requests {
+    prepare: AtomicUsize,
+    exchange: AtomicUsize,
+}
+
+// Reject definite client errors before forwarding. Lose or replace the
+// acknowledgement only after the real server has committed the exchange.
+async fn losing_proxy(
+    url: &str,
+    fail_path: Option<&'static str>,
+    status: Option<u16>,
+) -> (String, Arc<Requests>) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
     let target: std::net::SocketAddr = url.trim_start_matches("http://").parse().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let counts = Arc::new(Requests::default());
+    let requests = counts.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let requests = requests.clone();
             tokio::spawn(async move {
                 let mut stream = BufReader::new(stream);
                 let mut first = String::new();
                 stream.read_line(&mut first).await?;
                 if first.is_empty() {
                     return Ok::<_, std::io::Error>(());
+                }
+                let exchange = first.contains("/api/auth/recover/exchange");
+                if first.contains("/api/auth/recover/prepare") {
+                    requests.prepare.fetch_add(1, Ordering::SeqCst);
+                }
+                if exchange {
+                    requests.exchange.fetch_add(1, Ordering::SeqCst);
+                    if let Some(code @ (400 | 409)) = status {
+                        return stream.get_mut().write_all(format!("HTTP/1.1 {code} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                    }
                 }
                 let mut upstream = TcpStream::connect(target).await?;
                 upstream.write_all(first.as_bytes()).await?;
@@ -325,7 +352,12 @@ async fn losing_proxy(url: &str, fail_path: Option<&'static str>) -> String {
                 let (mut incoming, mut outgoing) = tokio::io::split(stream);
                 let upload = tokio::io::copy(&mut incoming, &mut writer);
                 let download = async {
-                    if first.contains("/api/auth/recover/exchange") {
+                    if exchange && status == Some(408) {
+                        let mut response = [0; 13];
+                        reader.read_exact(&mut response).await?;
+                        assert_eq!(&response, b"HTTP/1.1 200 ");
+                        outgoing.write_all(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+                    } else if exchange {
                         reader.read_u8().await?;
                     } else if fail_path.is_some_and(|path| first.contains(path)) {
                         outgoing.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
@@ -338,10 +370,10 @@ async fn losing_proxy(url: &str, fail_path: Option<&'static str>) -> String {
             });
         }
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), counts)
 }
 
-async fn missing_ack(two_factor: bool, fail_path: Option<&'static str>) {
+async fn missing_ack(two_factor: bool, fail_path: Option<&'static str>, status: Option<u16>) {
     use messeger_client_core::LoginOutcome;
     use messeger_server::security;
     let (_server, _alice_dir, _bob_dir, url, _alice, _bob, message_id) = setup().await;
@@ -363,7 +395,7 @@ async fn missing_ack(two_factor: bool, fail_path: Option<&'static str>) {
             .unwrap()
             .backup_codes;
     }
-    let proxy = losing_proxy(&url, fail_path).await;
+    let (proxy, requests) = losing_proxy(&url, fail_path, status).await;
     let dir = tempfile::tempdir().unwrap();
     let mut fresh = engine(dir.path(), "fresh", proxy.clone());
     let result = fresh
@@ -375,6 +407,13 @@ async fn missing_ack(two_factor: bool, fail_path: Option<&'static str>) {
             &codes[0],
         )
         .await;
+    assert_eq!(requests.exchange.load(Ordering::SeqCst), 1);
+    if matches!(status, Some(400 | 409)) {
+        assert!(result.is_err());
+        assert_eq!(requests.prepare.load(Ordering::SeqCst), 1);
+        return;
+    }
+    assert_eq!(requests.prepare.load(Ordering::SeqCst), 2);
     let profile = rusqlite::Connection::open(dir.path().join("client.db")).unwrap();
     let pending_count = || {
         profile
@@ -435,18 +474,28 @@ async fn missing_ack(two_factor: bool, fail_path: Option<&'static str>) {
 
 #[tokio::test]
 async fn lost_exchange_ack_resumes_login() {
-    missing_ack(false, None).await;
+    missing_ack(false, None, None).await;
+}
+#[tokio::test]
+async fn exchange_408_after_commit_restores_history() {
+    missing_ack(false, None, Some(408)).await;
+}
+#[tokio::test]
+async fn exchange_rejection_does_not_probe() {
+    for code in [400, 409] {
+        missing_ack(false, None, Some(code)).await;
+    }
 }
 #[tokio::test]
 async fn lost_exchange_ack_with_failing_status() {
-    missing_ack(false, Some("/api/security/status")).await;
+    missing_ack(false, Some("/api/security/status"), None).await;
 }
 #[tokio::test]
 async fn lost_exchange_ack_with_two_factor_after_restart() {
-    missing_ack(true, None).await;
+    missing_ack(true, None, None).await;
 }
 
 #[tokio::test]
 async fn lost_exchange_ack_and_failed_login_keep_pending_and_explain_commit() {
-    missing_ack(false, Some("/api/auth/login")).await;
+    missing_ack(false, Some("/api/auth/login"), None).await;
 }

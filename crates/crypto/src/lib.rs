@@ -791,7 +791,7 @@ pub fn import_backup(backup: &str, password: &str) -> CryptoResult<ImportedBacku
 }
 
 // ---------------------------------------------------------------------------
-// Personal recovery key (used only in “maximum privacy” mode)
+// Personal recovery key (available in both strict and server modes)
 // ---------------------------------------------------------------------------
 
 /// Distinguishes the HKDF derivations of the recovery-key material.

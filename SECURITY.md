@@ -46,6 +46,10 @@ personal key or other usable backup, old history in strict mode is lost permanen
 The client encrypts a package containing the current device, the available
 matching identity root and additional history keys, including the original
 escrow device during migration. It reads legacy single-device packages too.
+Native clients and the PWA store additional history keys separately for each node and account.
+Older profile-wide history keys remain on disk. Because their owner is unknown,
+the client ignores them when decrypting messages and creating new packages.
+This isolation cannot remove keys already included in earlier packages.
 Messages addressed only to another device, missing roots, expired files and
 E2EE v3 sessions may not be recoverable. Keep original devices and snapshots.
 When replacing a key keep both until success: before commit the previous key works;
@@ -158,7 +162,11 @@ WAL затрагивают текущую БД. Активные читател�
 устройств, личного ключа и других пригодных копий история потеряна безвозвратно.
 Клиент шифрует в пакете секрет текущего устройства, доступный соответствующий
 корневой ключ и дополнительные ключи истории, включая исходную серверную копию
-при миграции. Сохранено чтение прежнего одноключевого формата. Сообщения только
+при миграции. Сохранено чтение прежнего одноключевого формата.
+Нативные клиенты и PWA хранят дополнительные ключи истории отдельно для каждого узла
+и аккаунта. Старые общие ключи профиля остаются на диске. Их владелец неизвестен,
+поэтому клиент не использует их для расшифровки сообщений и создания новых пакетов.
+Эта изоляция не удаляет ключи, уже попавшие в прежние пакеты. Сообщения только
 для другого устройства, отсутствующие корневые ключи, файлы с истёкшим сроком
 и сеансы E2EE v3 могут остаться недоступны. Сохраните исходные устройства и снимки.
 До подтверждения замены храните оба ключа: до фиксации работает старый, после —

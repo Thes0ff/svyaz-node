@@ -8,6 +8,8 @@ import { readFileSync } from "node:fs";
 test("strict recovery: v1 and v2 retain independent device identities and reject damage", async () => {
   wasm.initSync({module: readFileSync(new URL('../src/web/wasm/messeger_crypto_bg.wasm', import.meta.url))});
   const crypto = {
+    derivePublic: wasm.identity_public,
+    deriveIdentityRootPublic: wasm.identity_root_public,
     recoveryVerifier: wasm.recovery_verifier,
     wrapIdentityForRecovery: wasm.wrap_identity_for_recovery_json,
     wrapIdentityForRecoveryWithRoot: wasm.wrap_identity_for_recovery_with_root_json,

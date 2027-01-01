@@ -1774,7 +1774,7 @@ pub struct PasswordConfirmRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdentityBackupDto {
     pub device_id: String,
-    /// Base64 X25519 secret. Escrow exists only in normal (default) mode.
+    /// Base64 X25519 secret. Escrow is available only in server mode.
     pub identity_secret: String,
 }
 
@@ -1806,7 +1806,7 @@ pub struct RecoveryKeyInfo {
     pub created_at: i64,
 }
 
-/// “I lost my password but still have this device identity” path.
+/// Legacy single-step personal-key recovery request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoverWithKeyRequest {
     pub username: String,
@@ -1838,19 +1838,21 @@ pub struct RecoverWithAdminCodeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryResult {
     pub session: LoginResponse,
-    /// Opaque personal-recovery-key ciphertext (client decrypts locally).
+    /// Legacy key recovery returns the ciphertext here. Two-phase recovery
+    /// returns it during prepare, before exchange.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_backup: Option<String>,
-    /// Server-side escrow handed back in normal mode so a clean device can adopt
-    /// the original device identity and read the whole history.
+    /// Only admin-code recovery includes an available server backup inline.
+    /// It can open messages addressed to the backed-up device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_backup: Option<IdentityBackupDto>,
-    /// `true` in normal mode: `GET /api/account/identity-backup` can hand the
-    /// escrowed identity back to this fresh session.
+    /// True exactly when the account is in server mode and
+    /// `GET /api/account/identity-backup` can return a readable escrow with
+    /// a nonblank device ID and a standard Base64-encoded 32-byte secret.
     #[serde(default)]
     pub server_backup_available: bool,
-    /// `true` when the account is in strict mode and old history will only open
-    /// with the recovery key (or an already authorized device).
+    /// True in strict mode. History requires matching keys from a device,
+    /// personal recovery package or other backup.
     #[serde(default)]
     pub strict: bool,
 }

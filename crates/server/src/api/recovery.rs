@@ -3,7 +3,7 @@
 use super::*;
 use crate::db::{recovery::Action, SecurityRow};
 use base64::engine::general_purpose::STANDARD;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Deserialize)]
 pub(super) struct ConfirmedKey {
@@ -41,28 +41,42 @@ fn changed() -> ApiError {
     ApiError::conflict("Параметры восстановления изменились. Повторите операцию")
 }
 
+/// Only a usable server-mode escrow may be returned by GET or admin recovery.
+pub(super) fn identity_backup(state: &AppState, row: &SecurityRow) -> Option<IdentityBackupDto> {
+    if row.backup_mode != RecoveryMode::Server {
+        return None;
+    }
+    let bytes = Zeroizing::new(state.secrets.open(row.identity_backup.as_deref()?)?);
+    let mut data: IdentityBackupDto = serde_json::from_slice(&bytes).ok()?;
+    if data.device_id.trim().is_empty()
+        || !STANDARD
+            .decode(&data.identity_secret)
+            .is_ok_and(|v| Zeroizing::new(v).len() == 32)
+    {
+        data.identity_secret.zeroize();
+        return None;
+    }
+    Some(data)
+}
+
+pub(super) fn server_backup_available(state: &AppState, row: &SecurityRow) -> bool {
+    let Some(mut data) = identity_backup(state, row) else {
+        return false;
+    };
+    data.identity_secret.zeroize();
+    true
+}
+
 pub(super) async fn snapshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let me = require_user(&state, &headers)?;
     let row = state.db.security_row(&me.id)?;
-    let mut backup = None;
-    if let Some(sealed) = row.identity_backup {
-        if row.backup_mode != RecoveryMode::Server {
-            return Err(changed());
-        }
-        // A corrupt escrow must stop migration instead of looking absent.
-        let bytes = Zeroizing::new(state.secrets.open(&sealed).ok_or_else(changed)?);
-        let data: IdentityBackupDto = serde_json::from_slice(&bytes).map_err(|_| changed())?;
-        if data.device_id.trim().is_empty()
-            || !STANDARD
-                .decode(&data.identity_secret)
-                .is_ok_and(|v| Zeroizing::new(v).len() == 32)
-        {
-            return Err(changed());
-        }
-        backup = Some(data);
+    let backup = identity_backup(&state, &row);
+    // Migration must never silently discard a corrupt or unexpected escrow.
+    if row.identity_backup.is_some() && backup.is_none() {
+        return Err(changed());
     }
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
@@ -246,6 +260,7 @@ pub(super) async fn exchange(
         .hash(req.new_password)
         .await
         .map_err(ApiError::internal)?;
+    let server_backup_available = server_backup_available(&state, &row);
     let previous = row.recovery_auth_hash.ok_or_else(changed)?;
     let db = state.db.clone();
     let id = user.id.clone();
@@ -278,7 +293,7 @@ pub(super) async fn exchange(
         session,
         wrapped_backup: None,
         identity_backup: None,
-        server_backup_available: false,
+        server_backup_available,
         strict: row.backup_mode == RecoveryMode::Strict,
     }))
 }
