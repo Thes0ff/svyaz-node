@@ -53,8 +53,14 @@ This isolation cannot remove keys already included in earlier packages.
 Messages addressed only to another device, missing roots, expired files and
 E2EE v3 sessions may not be recoverable. Keep original devices and snapshots.
 When replacing a key keep both until success: before commit the previous key works;
-after commit use the saved new one. Upgrade old clients for registration, mode
-changes and personal recovery. TLS protects transport; E2EE protects message content.
+after commit use the saved new one. Recovery validates the sealed escrow and history
+keys: conflicting device secrets are rejected and temporary recovery material is
+cleared. If an exchange is interrupted, the client repeats `prepare` and verifies
+the stored package before repeating `exchange`. Device ownership is checked
+atomically, and account bans revoke pending 2FA challenges and block recovery by
+administrator code or legacy key after credential verification. Upgrade old
+clients for registration, mode changes and personal recovery. TLS protects
+transport; E2EE protects message content.
 In both modes the node can see
 participant and chat IDs, timestamps and sizes. Official channel posts and
 system events may be in plaintext. Also consider whether you trust the node
@@ -170,8 +176,14 @@ WAL затрагивают текущую БД. Активные читател�
 для другого устройства, отсутствующие корневые ключи, файлы с истёкшим сроком
 и сеансы E2EE v3 могут остаться недоступны. Сохраните исходные устройства и снимки.
 До подтверждения замены храните оба ключа: до фиксации работает старый, после —
-сохранённый новый. Для регистрации, смены режима и восстановления личным ключом
-обновите старые клиенты. TLS защищает транспорт, E2EE — содержимое сообщений.
+сохранённый новый. Восстановление проверяет запечатанную копию и ключи истории:
+конфликтующие секреты устройства отклоняются, временные материалы очищаются.
+При прерванном обмене клиент повторяет `prepare` и сверяет сохранённый пакет перед
+повтором `exchange`. Владение устройством проверяется атомарно, а бан аккаунта
+отзывает ожидающие 2FA-вызовы и блокирует восстановление по коду администратора
+или старому ключу только после проверки учётных данных. Для регистрации, смены
+режима и восстановления личным ключом обновите старые клиенты. TLS защищает
+транспорт, E2EE — содержимое сообщений.
 В обоих режимах видны идентификаторы участников и чатов, время
 и размеры. Публикации официального канала и системные события могут быть
 открытыми. Учитывайте также доверие к узлу, с которого загружается PWA.

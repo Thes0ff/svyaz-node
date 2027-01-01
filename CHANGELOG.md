@@ -6,6 +6,7 @@ Highlights by tag, newest first. Follow a version for release notes, upgrade ins
 
 ## 1.x
 
+- [v1.3.1](./docs/releases/v1.3.1.en.md) — Recovery fixes: history keys are isolated per node and account, interrupted recovery is verified with `prepare` and resumed across 2FA, escrow and rotation snapshots are validated, device ownership and password resets are atomic, and bans revoke pending 2FA challenges.
 - [v1.3.0](./docs/releases/v1.3.0.en.md) — Federation signs directory snapshots and reports honest delivery states; new accounts default to strict recovery with multi-device `v2` packages, while `1.2.7` clients get `HTTP 426` for setup and recovery. Fixed atomic 2FA on identity conflicts and the post-reset recovery warning.
 - [v1.2.7](./docs/releases/v1.2.7.en.md) — Messages keep blank lines and indentation, and copying text in Chromium and Edge no longer adds line breaks. A blank line separates official news headlines from the post body.
 - [v1.2.6](./docs/releases/v1.2.6.en.md) — Send 2–10 photos and videos together as an album in chats and channel comments. Albums share a caption, and you can retry each tile independently or browse loaded items in Lightbox.
