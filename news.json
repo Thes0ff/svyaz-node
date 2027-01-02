@@ -161,9 +161,18 @@
       "revision": 1,
       "server_version": "1.3.0",
       "title": "Связь / Svyaz 1.3.0 — Федерация и строгое восстановление / Federation and strict recovery"
+    },
+    {
+      "body": "RU: Нативные клиенты и PWA хранят ключи истории восстановления отдельно для каждого узла и аккаунта; старые общие ключи профиля игнорируются при расшифровке и сборке новых пакетов. Прерванный обмен восстановления сверяется повторным prepare с новым verifier и сравнением wrapped_backup побайтово: при сетевой ошибке, HTTP 408, 5xx или нечитаемом ответе exchange не повторяется, а после фиксации замена применяется при обычном входе, включая 2FA. Узел проверяет escrow и снимки ротации (непустой device_id без пробелов по краям до 128 байт UTF-8 и 32-байтный identity_secret в стандартном Base64); повреждённая копия скрывается из GET identity-backup и даёт server_backup_available=false, но миграция отвечает 409. Владение устройством и сброс пароля с пакетом фиксируются атомарно, конфликтующие секреты устройства отклоняются, временные материалы очищаются. Бан отзывает ожидающие 2FA-вызовы и блокирует уже начатый вход с ними, а восстановление по коду администратора или старому ключу получает 403 account_banned только после проверки кода или ключа. Версия протокола не изменилась; обновите сервер (sudo svyaz-update) и клиенты до 1.3.1. Миграция SQLite аддитивная (таблица banned_auth_challenges), server.env не меняется.\n\nEN: Native clients and the PWA now store recovery history keys separately for each node and account; older profile-wide keys are ignored when decrypting and building new packages. An interrupted recovery exchange is verified by repeating prepare with a new verifier and comparing wrapped_backup byte-for-byte: exchange is not repeated after a network error, HTTP 408, 5xx or an unreadable response, and a committed replacement is applied during normal sign-in, including 2FA. The server validates the escrow and rotation snapshots (non-empty device_id without edge whitespace up to 128 UTF-8 bytes and a standard Base64 32-byte identity_secret); a corrupt copy is hidden from GET identity-backup and reports server_backup_available=false, while migration returns 409. Device ownership and password reset with a package commit atomically, conflicting device secrets are rejected, and temporary recovery material is cleared. A ban revokes pending 2FA challenges and rejects in-flight 2FA logins, while admin-code or legacy key recovery returns 403 account_banned only after credential verification. The protocol version is unchanged; update the server (sudo svyaz-update) and clients to 1.3.1. The SQLite migration is additive (banned_auth_challenges) and server.env is unchanged.",
+      "id": "release-v1.3.1",
+      "kind": "release",
+      "published_at": 1798885921308,
+      "revision": 1,
+      "server_version": "1.3.1",
+      "title": "Связь / Svyaz 1.3.1 — Исправления восстановления / Recovery fixes"
     }
   ],
   "schema": 1,
-  "signature": "P7T70hSHDoAVcFlTcd7+zLKoxooMUq5NjaHRadC1JarX8BqAlB1I4yc4zIGs9hxZEM6L9L584THpKnJZXTsSDg==",
+  "signature": "11LOCuBgROMiEX8BudEo/Z1QFIE6tXUWnlw0K6AcXQQ/iwOtRyI4F7QdYeMEvr4X0sLi+kFgJhJ3Ub1MX9lHCw==",
   "supporters": []
 }
